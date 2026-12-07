@@ -1,0 +1,527 @@
+{
+  "complete_parameters": 19186689,
+  "learned_tensors_bound": 68,
+  "unmapped_constant_float_elements": 38,
+  "tensors": {
+    "backbone.embeddings.tok_embeddings.emb.weight": {
+      "parameter": "backbone.embeddings.tok_embeddings.emb.weight",
+      "shape": [
+        50368,
+        128
+      ],
+      "elements": 6447104
+    },
+    "val_7": {
+      "parameter": "backbone.embeddings.tok_embeddings.proj.weight",
+      "shape": [
+        128,
+        384
+      ],
+      "elements": 49152
+    },
+    "backbone.embeddings.norm.weight": {
+      "parameter": "backbone.embeddings.norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_75": {
+      "parameter": "backbone.layers.0.attn.Wqkv.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_171": {
+      "parameter": "backbone.layers.0.attn.Wo.weight",
+      "shape": [
+        384,
+        384
+      ],
+      "elements": 147456
+    },
+    "backbone.layers.0.mlp_norm.weight": {
+      "parameter": "backbone.layers.0.mlp_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_174": {
+      "parameter": "backbone.layers.0.mlp.Wi.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_184": {
+      "parameter": "backbone.layers.0.mlp.Wo.weight",
+      "shape": [
+        576,
+        384
+      ],
+      "elements": 221184
+    },
+    "backbone.layers.1.attn_norm.weight": {
+      "parameter": "backbone.layers.1.attn_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_187": {
+      "parameter": "backbone.layers.1.attn.Wqkv.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_277": {
+      "parameter": "backbone.layers.1.attn.Wo.weight",
+      "shape": [
+        384,
+        384
+      ],
+      "elements": 147456
+    },
+    "backbone.layers.1.mlp_norm.weight": {
+      "parameter": "backbone.layers.1.mlp_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_280": {
+      "parameter": "backbone.layers.1.mlp.Wi.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_288": {
+      "parameter": "backbone.layers.1.mlp.Wo.weight",
+      "shape": [
+        576,
+        384
+      ],
+      "elements": 221184
+    },
+    "backbone.layers.2.attn_norm.weight": {
+      "parameter": "backbone.layers.2.attn_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_291": {
+      "parameter": "backbone.layers.2.attn.Wqkv.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_381": {
+      "parameter": "backbone.layers.2.attn.Wo.weight",
+      "shape": [
+        384,
+        384
+      ],
+      "elements": 147456
+    },
+    "backbone.layers.2.mlp_norm.weight": {
+      "parameter": "backbone.layers.2.mlp_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_384": {
+      "parameter": "backbone.layers.2.mlp.Wi.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_392": {
+      "parameter": "backbone.layers.2.mlp.Wo.weight",
+      "shape": [
+        576,
+        384
+      ],
+      "elements": 221184
+    },
+    "backbone.layers.3.attn_norm.weight": {
+      "parameter": "backbone.layers.3.attn_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_395": {
+      "parameter": "backbone.layers.3.attn.Wqkv.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_485": {
+      "parameter": "backbone.layers.3.attn.Wo.weight",
+      "shape": [
+        384,
+        384
+      ],
+      "elements": 147456
+    },
+    "backbone.layers.3.mlp_norm.weight": {
+      "parameter": "backbone.layers.3.mlp_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_488": {
+      "parameter": "backbone.layers.3.mlp.Wi.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_496": {
+      "parameter": "backbone.layers.3.mlp.Wo.weight",
+      "shape": [
+        576,
+        384
+      ],
+      "elements": 221184
+    },
+    "backbone.layers.4.attn_norm.weight": {
+      "parameter": "backbone.layers.4.attn_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_499": {
+      "parameter": "backbone.layers.4.attn.Wqkv.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_589": {
+      "parameter": "backbone.layers.4.attn.Wo.weight",
+      "shape": [
+        384,
+        384
+      ],
+      "elements": 147456
+    },
+    "backbone.layers.4.mlp_norm.weight": {
+      "parameter": "backbone.layers.4.mlp_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_592": {
+      "parameter": "backbone.layers.4.mlp.Wi.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_600": {
+      "parameter": "backbone.layers.4.mlp.Wo.weight",
+      "shape": [
+        576,
+        384
+      ],
+      "elements": 221184
+    },
+    "backbone.layers.5.attn_norm.weight": {
+      "parameter": "backbone.layers.5.attn_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_603": {
+      "parameter": "backbone.layers.5.attn.Wqkv.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_693": {
+      "parameter": "backbone.layers.5.attn.Wo.weight",
+      "shape": [
+        384,
+        384
+      ],
+      "elements": 147456
+    },
+    "backbone.layers.5.mlp_norm.weight": {
+      "parameter": "backbone.layers.5.mlp_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_696": {
+      "parameter": "backbone.layers.5.mlp.Wi.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_704": {
+      "parameter": "backbone.layers.5.mlp.Wo.weight",
+      "shape": [
+        576,
+        384
+      ],
+      "elements": 221184
+    },
+    "backbone.layers.6.attn_norm.weight": {
+      "parameter": "backbone.layers.6.attn_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_707": {
+      "parameter": "backbone.layers.6.attn.Wqkv.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_797": {
+      "parameter": "backbone.layers.6.attn.Wo.weight",
+      "shape": [
+        384,
+        384
+      ],
+      "elements": 147456
+    },
+    "backbone.layers.6.mlp_norm.weight": {
+      "parameter": "backbone.layers.6.mlp_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_800": {
+      "parameter": "backbone.layers.6.mlp.Wi.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_808": {
+      "parameter": "backbone.layers.6.mlp.Wo.weight",
+      "shape": [
+        576,
+        384
+      ],
+      "elements": 221184
+    },
+    "backbone.layers.7.attn_norm.weight": {
+      "parameter": "backbone.layers.7.attn_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_811": {
+      "parameter": "backbone.layers.7.attn.Wqkv.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_901": {
+      "parameter": "backbone.layers.7.attn.Wo.weight",
+      "shape": [
+        384,
+        384
+      ],
+      "elements": 147456
+    },
+    "backbone.layers.7.mlp_norm.weight": {
+      "parameter": "backbone.layers.7.mlp_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_904": {
+      "parameter": "backbone.layers.7.mlp.Wi.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_912": {
+      "parameter": "backbone.layers.7.mlp.Wo.weight",
+      "shape": [
+        576,
+        384
+      ],
+      "elements": 221184
+    },
+    "backbone.layers.8.attn_norm.weight": {
+      "parameter": "backbone.layers.8.attn_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_915": {
+      "parameter": "backbone.layers.8.attn.Wqkv.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_1005": {
+      "parameter": "backbone.layers.8.attn.Wo.weight",
+      "shape": [
+        384,
+        384
+      ],
+      "elements": 147456
+    },
+    "backbone.layers.8.mlp_norm.weight": {
+      "parameter": "backbone.layers.8.mlp_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_1008": {
+      "parameter": "backbone.layers.8.mlp.Wi.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_1016": {
+      "parameter": "backbone.layers.8.mlp.Wo.weight",
+      "shape": [
+        576,
+        384
+      ],
+      "elements": 221184
+    },
+    "backbone.layers.9.attn_norm.weight": {
+      "parameter": "backbone.layers.9.attn_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_1019": {
+      "parameter": "backbone.layers.9.attn.Wqkv.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_1109": {
+      "parameter": "backbone.layers.9.attn.Wo.weight",
+      "shape": [
+        384,
+        384
+      ],
+      "elements": 147456
+    },
+    "backbone.layers.9.mlp_norm.weight": {
+      "parameter": "backbone.layers.9.mlp_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "val_1112": {
+      "parameter": "backbone.layers.9.mlp.Wi.weight",
+      "shape": [
+        384,
+        1152
+      ],
+      "elements": 442368
+    },
+    "val_1120": {
+      "parameter": "backbone.layers.9.mlp.Wo.weight",
+      "shape": [
+        576,
+        384
+      ],
+      "elements": 221184
+    },
+    "backbone.final_norm.weight": {
+      "parameter": "backbone.final_norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "project.weight": {
+      "parameter": "project.weight",
+      "shape": [
+        384,
+        384
+      ],
+      "elements": 147456
+    },
+    "norm.weight": {
+      "parameter": "norm.weight",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "norm.bias": {
+      "parameter": "norm.bias",
+      "shape": [
+        384
+      ],
+      "elements": 384
+    },
+    "scalar.weight": {
+      "parameter": "scalar.weight",
+      "shape": [
+        1,
+        384
+      ],
+      "elements": 384
+    },
+    "scalar.bias": {
+      "parameter": "scalar.bias",
+      "shape": [
+        1
+      ],
+      "elements": 1
+    }
+  }
+}

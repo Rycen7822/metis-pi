@@ -230,15 +230,18 @@ test("enhanced Recall is explicit, falls back within scope, and the configured p
   assert.doesNotMatch(text(ordinary), /EXCLUDED_ID|OTHER_FILE/);
   assert.equal((await call("hybrid")).details.enhancedReason, undefined);
 
-  const { METIS_RECALL_TEST_POTION, METIS_RECALL_TEST_YUANBAO, METIS_RECALL_TEST_PYTHON } = process.env;
-  if (!METIS_RECALL_TEST_POTION || !METIS_RECALL_TEST_YUANBAO || !METIS_RECALL_TEST_PYTHON) {
-    t.diagnostic("CUDA enhanced arm not run without local Potion, Yuanbao, and Python");
+  const { METIS_RECALL_TEST_POTION, METIS_RECALL_TEST_RERANKER, METIS_RECALL_TEST_PYTHON } = process.env;
+  if (!METIS_RECALL_TEST_POTION || !METIS_RECALL_TEST_PYTHON) {
+    t.diagnostic("enhanced Recall worker arm not run without local Potion and OpenVINO Python");
     return;
   }
   const config = join(dir, "metis-pi.toml");
-  const configure = (python: string) => writeFileSync(config, "[sessionRecall.enhanced]\n" +
-    `potionDir = ${JSON.stringify(METIS_RECALL_TEST_POTION)}\nmodelDir = ${JSON.stringify(METIS_RECALL_TEST_YUANBAO)}\n` +
-    `python = ${JSON.stringify(python)}\n`);
+  const modelLine = METIS_RECALL_TEST_RERANKER ? `modelDir = ${JSON.stringify(METIS_RECALL_TEST_RERANKER)}\n` : "";
+  const configure = (python: string, extra = "") => writeFileSync(config, "[sessionRecall.enhanced]\n" +
+    `potionDir = ${JSON.stringify(METIS_RECALL_TEST_POTION)}\n${modelLine}` +
+    `python = ${JSON.stringify(python)}\n${extra}`);
+  configure(METIS_RECALL_TEST_PYTHON, 'precision = "invalid"\n');
+  assert.equal((await call("enhanced")).details.enhancedReason, "not_configured");
   configure(METIS_RECALL_TEST_PYTHON);
   const original = readFileSync(sessionPath);
   const enhanced = await call("enhanced");

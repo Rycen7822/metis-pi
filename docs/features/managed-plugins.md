@@ -44,30 +44,31 @@ HNSW 默认关闭。显式设置 `backgroundIndex = true` 和 `hnsw = "on"` 后�
 
 ### 增强会话检索
 
-需要 Linux x64、随包原生 worker、Bekko128 和本地支持 BF16 的 NVIDIA CUDA 环境。准备好本地 Python 3.11+（验证环境为
-PyTorch 2.11 / Transformers 5.12，另需 Accelerate 和 Safetensors）。以下模型文件需按固定修订手动准备：
+需要 Linux x64、随包原生 worker、Bekko128 与随包内置的 `fleet-reranker-19m`（19.19M 参数 CPU OpenVINO ONNX Cross-Encoder，已随仓打包在 `src/pi-session-recall/assets/models/fleet-reranker-19m/`，无需 GPU 或 PyTorch）。准备好本地 Python 3.12（预装 `openvino`、`tokenizers`、`numpy`）以及固定修订的 Potion 权重：
 
 - [Potion-code-16M-v2](https://huggingface.co/minishlab/potion-code-16M-v2/tree/e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b)：`model.safetensors`、`tokenizer.json`。
-- [Yuanbao-Reranker-0.6B](https://huggingface.co/Yuanbao-Search/Yuanbao-Reranker-0.6B/tree/0101299a7937a016848d8d55b092f6e31cfa312d)：`model.safetensors`、`config.json`、`tokenizer.json`、`tokenizer_config.json`。
 
-配置可信解释器和本地权重的绝对路径：
+配置可信解释器和 Potion 权重的绝对路径（`modelDir` 默认指向随包 `fleet-reranker-19m`，无需手动填写；`precision` 默认 `"auto"`，在支持 BF16 的 CPU 上使用 OpenVINO BF16 否则自动回退 FP32；`threads` 默认 `8`）：
 
 ```toml
 [sessionRecall.enhanced]
 python = "/opt/recall-env/bin/python"
 potionDir = "/opt/recall-models/potion-code"
-modelDir = "/opt/recall-models/yuanbao"
+# 可选覆盖：
+# modelDir = "/path/to/fleet-reranker-19m"
+# precision = "auto"   # "auto" | "bf16" | "fp32"
+# threads = 8
 ```
 
-将上例的 `mode: "hybrid"` 改为 `mode: "enhanced"`。增强检索在同一授权范围内运行 BM25、Bekko128 和 Potion，按 25/60/15 融合结果，再由 Yuanbao 重排中心候选。结果先保留 K16 实际返回的前五个会话，再用 K64 补充原文。
+将上例的 `mode: "hybrid"` 改为 `mode: "enhanced"`。增强检索在同一授权范围内运行 BM25、Bekko128 和 Potion，按 25/60/15 融合结果，再由内置 `fleet-reranker-19m` 重排中心候选。结果先保留 K16 实际返回的前五个会话，再用 K64 补充原文。
 
 正常增强输出上限为 2,048 token，同时受该题 K16 实际原文预算约束。引文包含原记录和字节跨度，对话处理全程在本机完成。HNSW 与增强评分相互独立。
 
 Potion 缓存随显式增强请求按批准备，并与普通索引共享磁盘上限。现有索引可直接使用，JSONL 保持原格式。
 
-以下情况会回退到同一授权范围的普通 hybrid，并在结果中注明原因：首次调用、大范围索引待准备、模型缺失或不兼容、提示对超过 1,024 token、工作进程失败。回退沿用普通展示额度，结果标记为普通 hybrid。取消请求会直接结束。
+以下情况会回退到同一授权范围的普通 hybrid，并在结果中注明原因：首次调用、大范围索引待准备、模型校验或环境不兼容、单条提示对超过 512 token、工作进程失败。回退沿用普通展示额度，结果标记为普通 hybrid。取消请求会直接结束。
 
-显式增强会为重排启动本地 Python/CUDA 进程，占用额外时间、RAM 和显存。字面搜索直接扫描 JSONL，普通 hybrid 使用 BM25 / Bekko128；两个附加模型由显式增强请求加载。
+显式增强会为重排启动本地 Python/OpenVINO CPU 进程，占用额外时间与内存（无需独立显卡）。字面搜索直接扫描 JSONL，普通 hybrid 使用 BM25 / Bekko128；Potion 与内置 reranker 仅由显式增强请求加载。
 
 ## BTW 旁路对话
 

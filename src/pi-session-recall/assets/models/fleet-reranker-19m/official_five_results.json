@@ -1,0 +1,966 @@
+{
+  "candidate_name": "ettin32-r128-codeboost03-1500",
+  "model_manifest_sha256": "39a7a2e8e1437551291b4568dee1911de9fe7b5f6cd085c0a946befbe81641fb",
+  "per_question_sha256": "b779693386c2a386dd31d55dc0992dc0352b7c53a8669491e849b6a5bd036602",
+  "primary_thresholds_met": true,
+  "reference_parity_verified": true,
+  "results": {
+    "codememo": {
+      "by_stratum": {
+        "1": {
+          "means": {
+            "new16m": 0.45714285714285713,
+            "old16m": 0.45714285714285713,
+            "teacher06b": 0.45714285714285713
+          },
+          "n": 35
+        },
+        "2": {
+          "means": {
+            "new16m": 0.3850574712643678,
+            "old16m": 0.41379310344827586,
+            "teacher06b": 0.4425287356321839
+          },
+          "n": 29
+        },
+        "3": {
+          "means": {
+            "new16m": 0.5029761904761905,
+            "old16m": 0.47916666666666663,
+            "teacher06b": 0.4136904761904762
+          },
+          "n": 28
+        },
+        "4": {
+          "means": {
+            "new16m": 0.43253968253968256,
+            "old16m": 0.38492063492063494,
+            "teacher06b": 0.38095238095238093
+          },
+          "n": 21
+        },
+        "5": {
+          "means": {
+            "new16m": 0.375,
+            "old16m": 0.38333333333333336,
+            "teacher06b": 0.325
+          },
+          "n": 20
+        },
+        "6": {
+          "means": {
+            "new16m": 0.19833333333333333,
+            "old16m": 0.19083333333333333,
+            "teacher06b": 0.23833333333333334
+          },
+          "n": 20
+        }
+      },
+      "dispositions": {
+        "new16m": {
+          "enhanced": 153
+        },
+        "old16m": {
+          "enhanced": 153
+        },
+        "teacher06b": {
+          "enhanced": 153
+        }
+      },
+      "official_abstention": 0,
+      "primary": {
+        "full_population_bounds": {
+          "new16m": [
+            0.403921568627451,
+            0.403921568627451
+          ],
+          "old16m": [
+            0.3985838779956427,
+            0.3985838779956427
+          ],
+          "teacher06b": [
+            0.3900871459694989,
+            0.3900871459694989
+          ]
+        },
+        "means": {
+          "new16m": 0.403921568627451,
+          "old16m": 0.3985838779956427,
+          "teacher06b": 0.3900871459694989
+        },
+        "new_vs_old": {
+          "delta_pp": 0.5337690631808278,
+          "gate": "pass",
+          "losses": 8,
+          "relative": 0.013391637059305822,
+          "relative_bounds": [
+            0.013391637059305822,
+            0.013391637059305822
+          ],
+          "threshold": -0.005,
+          "ties": 137,
+          "wins": 8
+        },
+        "scored": 153,
+        "teacher": {
+          "gap_closed": null,
+          "new_minus_teacher_pp": 1.383442265795207,
+          "retained": 1.035464953923485
+        },
+        "total": 153,
+        "unknown": 0
+      },
+      "primary_metric": "native_shown_turn_recall_macro",
+      "release_rows": 153,
+      "swe_source_row_weighted": null,
+      "turn_coverage": {
+        "new16m": {
+          "all_marked": 45,
+          "full": 27,
+          "marked": 267,
+          "shown": 108,
+          "unprojected": 66
+        },
+        "old16m": {
+          "all_marked": 43,
+          "full": 26,
+          "marked": 267,
+          "shown": 108,
+          "unprojected": 66
+        },
+        "teacher06b": {
+          "all_marked": 43,
+          "full": 28,
+          "marked": 267,
+          "shown": 111,
+          "unprojected": 66
+        }
+      },
+      "unscorable_reasons": {}
+    },
+    "locomo-conv": {
+      "by_stratum": {
+        "composed": {
+          "means": {
+            "new16m": 0.342129768673397,
+            "old16m": 0.2835926730418776,
+            "teacher06b": 0.3682538527875882
+          },
+          "n": 1069
+        },
+        "counterfactual": {
+          "means": {
+            "new16m": 0.6052479064542483,
+            "old16m": 0.5881547721427752,
+            "teacher06b": 0.6296763757586368
+          },
+          "n": 1536
+        },
+        "dialog": {
+          "means": {
+            "new16m": 0.6536084406660693,
+            "old16m": 0.620246440237974,
+            "teacher06b": 0.6869939465058696
+          },
+          "n": 1982
+        },
+        "implicit": {
+          "means": {
+            "new16m": 0.329655661682721,
+            "old16m": 0.29450803893352623,
+            "teacher06b": 0.3911560455966691
+          },
+          "n": 1982
+        }
+      },
+      "dispositions": {
+        "new16m": {
+          "enhanced": 6581
+        },
+        "old16m": {
+          "enhanced": 6581
+        },
+        "teacher06b": {
+          "enhanced": 6581
+        }
+      },
+      "official_abstention": 0,
+      "primary": {
+        "full_population_bounds": {
+          "new16m": [
+            0.49296869136618887,
+            0.494792122455689
+          ],
+          "old16m": [
+            0.4588375133279112,
+            0.46066094441741123
+          ],
+          "teacher06b": [
+            0.5314905889898844,
+            0.5333140200793846
+          ]
+        },
+        "means": {
+          "new16m": 0.49386922787043525,
+          "old16m": 0.4596757002909093,
+          "teacher06b": 0.5324614958353523
+        },
+        "new_vs_old": {
+          "delta_pp": 3.419352757952593,
+          "gate": "pass",
+          "losses": 349,
+          "relative": 0.07438619783009259,
+          "relative_bounds": [
+            0.07013346223573746,
+            0.07836022139297627
+          ],
+          "threshold": 0.05,
+          "ties": 5462,
+          "wins": 758
+        },
+        "scored": 6569,
+        "teacher": {
+          "gap_closed": 0.4697829751499707,
+          "new_minus_teacher_pp": -3.859226796491711,
+          "retained": 0.9275210165114913
+        },
+        "total": 6581,
+        "unknown": 12
+      },
+      "primary_metric": "native_shown_turn_recall_macro",
+      "release_rows": 6581,
+      "swe_source_row_weighted": null,
+      "turn_coverage": {
+        "new16m": {
+          "all_marked": 2689,
+          "full": 4952,
+          "marked": 13132,
+          "shown": 4980,
+          "unprojected": 42
+        },
+        "old16m": {
+          "all_marked": 2520,
+          "full": 4474,
+          "marked": 13132,
+          "shown": 4501,
+          "unprojected": 42
+        },
+        "teacher06b": {
+          "all_marked": 2924,
+          "full": 5325,
+          "marked": 13132,
+          "shown": 5355,
+          "unprojected": 42
+        }
+      },
+      "unscorable_reasons": {
+        "no_published_turn_labels": 12
+      }
+    },
+    "longmemeval-m": {
+      "by_stratum": {
+        "knowledge-update": {
+          "means": {
+            "new16m": 0.9097222222222222,
+            "old16m": 0.8611111111111112,
+            "teacher06b": 0.9236111111111112
+          },
+          "n": 72
+        },
+        "multi-session": {
+          "means": {
+            "new16m": 0.7143250688705235,
+            "old16m": 0.6555096418732782,
+            "teacher06b": 0.7165289256198347
+          },
+          "n": 121
+        },
+        "single-session-assistant": {
+          "means": {
+            "new16m": 0.8928571428571429,
+            "old16m": 0.8214285714285714,
+            "teacher06b": 0.875
+          },
+          "n": 56
+        },
+        "single-session-preference": {
+          "means": {
+            "new16m": 0.3277777777777778,
+            "old16m": 0.29444444444444445,
+            "teacher06b": 0.3888888888888889
+          },
+          "n": 30
+        },
+        "single-session-user": {
+          "means": {
+            "new16m": 0.9375,
+            "old16m": 0.921875,
+            "teacher06b": 0.953125
+          },
+          "n": 64
+        },
+        "temporal-reasoning": {
+          "means": {
+            "new16m": 0.7270341207349081,
+            "old16m": 0.6965879265091863,
+            "teacher06b": 0.7044619422572178
+          },
+          "n": 127
+        }
+      },
+      "dispositions": {
+        "new16m": {
+          "enhanced": 500
+        },
+        "old16m": {
+          "enhanced": 500
+        },
+        "teacher06b": {
+          "enhanced": 500
+        }
+      },
+      "official_abstention": 30,
+      "primary": {
+        "full_population_bounds": {
+          "new16m": [
+            0.7746808510638298,
+            0.7746808510638298
+          ],
+          "old16m": [
+            0.7310992907801418,
+            0.7310992907801418
+          ],
+          "teacher06b": [
+            0.775177304964539,
+            0.775177304964539
+          ]
+        },
+        "means": {
+          "new16m": 0.7746808510638298,
+          "old16m": 0.7310992907801418,
+          "teacher06b": 0.775177304964539
+        },
+        "new_vs_old": {
+          "delta_pp": 4.358156028368795,
+          "gate": "pass",
+          "losses": 17,
+          "relative": 0.059611000630547605,
+          "relative_bounds": [
+            0.059611000630547605,
+            0.059611000630547605
+          ],
+          "threshold": 0.05,
+          "ties": 395,
+          "wins": 58
+        },
+        "scored": 470,
+        "teacher": {
+          "gap_closed": 0.9887369267900241,
+          "new_minus_teacher_pp": -0.04964539007092199,
+          "retained": 0.9993595608417201
+        },
+        "total": 470,
+        "unknown": 0
+      },
+      "primary_metric": "native_shown_turn_recall_macro",
+      "release_rows": 500,
+      "swe_source_row_weighted": null,
+      "turn_coverage": {
+        "new16m": {
+          "all_marked": 316,
+          "full": 585,
+          "marked": 886,
+          "shown": 651,
+          "unprojected": 0
+        },
+        "old16m": {
+          "all_marked": 295,
+          "full": 542,
+          "marked": 886,
+          "shown": 605,
+          "unprojected": 0
+        },
+        "teacher06b": {
+          "all_marked": 311,
+          "full": 576,
+          "marked": 886,
+          "shown": 642,
+          "unprojected": 0
+        }
+      },
+      "unscorable_reasons": {}
+    },
+    "longmemeval-s": {
+      "by_stratum": {
+        "knowledge-update": {
+          "means": {
+            "new16m": 0.9166666666666666,
+            "old16m": 0.8912037037037037,
+            "teacher06b": 0.9444444444444444
+          },
+          "n": 72
+        },
+        "multi-session": {
+          "means": {
+            "new16m": 0.8118457300275482,
+            "old16m": 0.7582644628099173,
+            "teacher06b": 0.7915977961432507
+          },
+          "n": 121
+        },
+        "single-session-assistant": {
+          "means": {
+            "new16m": 0.9285714285714286,
+            "old16m": 0.8571428571428571,
+            "teacher06b": 0.8928571428571429
+          },
+          "n": 56
+        },
+        "single-session-preference": {
+          "means": {
+            "new16m": 0.48333333333333334,
+            "old16m": 0.3777777777777778,
+            "teacher06b": 0.5277777777777778
+          },
+          "n": 30
+        },
+        "single-session-user": {
+          "means": {
+            "new16m": 0.96875,
+            "old16m": 0.96875,
+            "teacher06b": 0.96875
+          },
+          "n": 64
+        },
+        "temporal-reasoning": {
+          "means": {
+            "new16m": 0.8186351706036745,
+            "old16m": 0.7572178477690289,
+            "teacher06b": 0.7766404199475067
+          },
+          "n": 127
+        }
+      },
+      "dispositions": {
+        "new16m": {
+          "enhanced": 500
+        },
+        "old16m": {
+          "enhanced": 500
+        },
+        "teacher06b": {
+          "enhanced": 500
+        }
+      },
+      "official_abstention": 30,
+      "primary": {
+        "full_population_bounds": {
+          "new16m": [
+            0.8440425531914894,
+            0.8440425531914894
+          ],
+          "old16m": [
+            0.7945035460992907,
+            0.7945035460992907
+          ],
+          "teacher06b": [
+            0.8303191489361702,
+            0.8303191489361702
+          ]
+        },
+        "means": {
+          "new16m": 0.8440425531914894,
+          "old16m": 0.7945035460992907,
+          "teacher06b": 0.8303191489361702
+        },
+        "new_vs_old": {
+          "delta_pp": 4.953900709219858,
+          "gate": "pass",
+          "losses": 15,
+          "relative": 0.06235215353715688,
+          "relative_bounds": [
+            0.06235215353715688,
+            0.06235215353715688
+          ],
+          "threshold": -0.005,
+          "ties": 397,
+          "wins": 58
+        },
+        "scored": 470,
+        "teacher": {
+          "gap_closed": 1.383168316831683,
+          "new_minus_teacher_pp": 1.372340425531915,
+          "retained": 1.016527866752082
+        },
+        "total": 470,
+        "unknown": 0
+      },
+      "primary_metric": "native_shown_turn_recall_macro",
+      "release_rows": 500,
+      "swe_source_row_weighted": null,
+      "turn_coverage": {
+        "new16m": {
+          "all_marked": 355,
+          "full": 643,
+          "marked": 886,
+          "shown": 713,
+          "unprojected": 0
+        },
+        "old16m": {
+          "all_marked": 328,
+          "full": 597,
+          "marked": 886,
+          "shown": 665,
+          "unprojected": 0
+        },
+        "teacher06b": {
+          "all_marked": 345,
+          "full": 622,
+          "marked": 886,
+          "shown": 690,
+          "unprojected": 0
+        }
+      },
+      "unscorable_reasons": {}
+    },
+    "swe-contextbench": {
+      "by_stratum": {
+        "BurntSushi/ripgrep": {
+          "means": {
+            "new16m": 0.85,
+            "old16m": 0.85,
+            "teacher06b": 0.65
+          },
+          "n": 5
+        },
+        "PHP-CS-Fixer/PHP-CS-Fixer": {
+          "means": {
+            "new16m": 1.0,
+            "old16m": 1.0,
+            "teacher06b": 0.825
+          },
+          "n": 5
+        },
+        "PHPOffice/PhpSpreadsheet": {
+          "means": {
+            "new16m": 0.4166666666666667,
+            "old16m": 0.4166666666666667,
+            "teacher06b": 0.5416666666666666
+          },
+          "n": 4
+        },
+        "apache/lucene": {
+          "means": {
+            "new16m": 0.5,
+            "old16m": 0.5,
+            "teacher06b": 1.0
+          },
+          "n": 1
+        },
+        "astral-sh/ruff": {
+          "means": {
+            "new16m": 1.0,
+            "old16m": 0.9,
+            "teacher06b": 0.9
+          },
+          "n": 5
+        },
+        "astropy/astropy": {
+          "means": {
+            "new16m": 0.5549999999999999,
+            "old16m": 0.48,
+            "teacher06b": 0.51
+          },
+          "n": 10
+        },
+        "axios/axios": {
+          "means": {
+            "new16m": 0.8666666666666667,
+            "old16m": 0.8666666666666667,
+            "teacher06b": 0.8333333333333334
+          },
+          "n": 6
+        },
+        "babel/babel": {
+          "means": {
+            "new16m": 0.3333333333333333,
+            "old16m": 0.3333333333333333,
+            "teacher06b": 0.4166666666666667
+          },
+          "n": 3
+        },
+        "briannesbitt/Carbon": {
+          "means": {
+            "new16m": 0.0,
+            "old16m": 0.0,
+            "teacher06b": 0.0
+          },
+          "n": 1
+        },
+        "caddyserver/caddy": {
+          "means": {
+            "new16m": 0.2571428571428571,
+            "old16m": 0.2571428571428571,
+            "teacher06b": 0.2
+          },
+          "n": 5
+        },
+        "django/django": {
+          "means": {
+            "new16m": 0.5015022675736961,
+            "old16m": 0.49404761904761907,
+            "teacher06b": 0.6096702569916855
+          },
+          "n": 84
+        },
+        "fluent/fluentd": {
+          "means": {
+            "new16m": 0.25,
+            "old16m": 0.25,
+            "teacher06b": 0.5
+          },
+          "n": 2
+        },
+        "gin-gonic/gin": {
+          "means": {
+            "new16m": 0.8333333333333334,
+            "old16m": 0.8333333333333334,
+            "teacher06b": 0.6666666666666666
+          },
+          "n": 6
+        },
+        "gohugoio/hugo": {
+          "means": {
+            "new16m": 0.3703703703703704,
+            "old16m": 0.3666666666666667,
+            "teacher06b": 0.041666666666666664
+          },
+          "n": 3
+        },
+        "google/gson": {
+          "means": {
+            "new16m": 0.7333333333333334,
+            "old16m": 0.7333333333333334,
+            "teacher06b": 0.7333333333333334
+          },
+          "n": 3
+        },
+        "hashicorp/terraform": {
+          "means": {
+            "new16m": 0.0,
+            "old16m": 0.0,
+            "teacher06b": 0.0
+          },
+          "n": 2
+        },
+        "jqlang/jq": {
+          "means": {
+            "new16m": 0.4727272727272727,
+            "old16m": 0.5181818181818182,
+            "teacher06b": 0.36363636363636365
+          },
+          "n": 11
+        },
+        "laravel/framework": {
+          "means": {
+            "new16m": 0.5,
+            "old16m": 0.5,
+            "teacher06b": 0.6666666666666666
+          },
+          "n": 3
+        },
+        "matplotlib/matplotlib": {
+          "means": {
+            "new16m": 0.43260869565217386,
+            "old16m": 0.4253623188405797,
+            "teacher06b": 0.3250517598343685
+          },
+          "n": 23
+        },
+        "mwaskom/seaborn": {
+          "means": {
+            "new16m": 0.5,
+            "old16m": 0.5,
+            "teacher06b": 0.3333333333333333
+          },
+          "n": 3
+        },
+        "nushell/nushell": {
+          "means": {
+            "new16m": 0.7142857142857143,
+            "old16m": 0.7142857142857143,
+            "teacher06b": 0.3333333333333333
+          },
+          "n": 3
+        },
+        "pallets/flask": {
+          "means": {
+            "new16m": 0.0,
+            "old16m": 0.0,
+            "teacher06b": 1.0
+          },
+          "n": 1
+        },
+        "preactjs/preact": {
+          "means": {
+            "new16m": 0.06666666666666667,
+            "old16m": 0.06666666666666667,
+            "teacher06b": 0.16666666666666666
+          },
+          "n": 3
+        },
+        "projectlombok/lombok": {
+          "means": {
+            "new16m": 0.5666666666666667,
+            "old16m": 0.5666666666666667,
+            "teacher06b": 0.7
+          },
+          "n": 5
+        },
+        "prometheus/prometheus": {
+          "means": {
+            "new16m": 0.6333333333333333,
+            "old16m": 0.5,
+            "teacher06b": 0.6333333333333333
+          },
+          "n": 5
+        },
+        "psf/requests": {
+          "means": {
+            "new16m": 0.13333333333333333,
+            "old16m": 0.1388888888888889,
+            "teacher06b": 0.1111111111111111
+          },
+          "n": 9
+        },
+        "pydata/xarray": {
+          "means": {
+            "new16m": 0.2638888888888889,
+            "old16m": 0.2638888888888889,
+            "teacher06b": 0.1875
+          },
+          "n": 12
+        },
+        "pylint-dev/pylint": {
+          "means": {
+            "new16m": 0.4666666666666667,
+            "old16m": 0.4666666666666667,
+            "teacher06b": 0.4
+          },
+          "n": 5
+        },
+        "pytest-dev/pytest": {
+          "means": {
+            "new16m": 0.5,
+            "old16m": 0.5,
+            "teacher06b": 0.375
+          },
+          "n": 8
+        },
+        "redis/redis": {
+          "means": {
+            "new16m": 0.46296296296296297,
+            "old16m": 0.47222222222222227,
+            "teacher06b": 0.4166666666666667
+          },
+          "n": 6
+        },
+        "rubocop/rubocop": {
+          "means": {
+            "new16m": 0.07738095238095238,
+            "old16m": 0.07738095238095238,
+            "teacher06b": 0.0
+          },
+          "n": 4
+        },
+        "scikit-learn/scikit-learn": {
+          "means": {
+            "new16m": 0.6130952380952381,
+            "old16m": 0.6130952380952381,
+            "teacher06b": 0.6130952380952381
+          },
+          "n": 14
+        },
+        "sharkdp/bat": {
+          "means": {
+            "new16m": 0.42962962962962964,
+            "old16m": 0.42962962962962964,
+            "teacher06b": 0.42962962962962964
+          },
+          "n": 9
+        },
+        "sphinx-doc/sphinx": {
+          "means": {
+            "new16m": 0.21497584541062803,
+            "old16m": 0.20193236714975846,
+            "teacher06b": 0.17391304347826086
+          },
+          "n": 23
+        },
+        "sympy/sympy": {
+          "means": {
+            "new16m": 0.3449074074074074,
+            "old16m": 0.33101851851851855,
+            "teacher06b": 0.3148148148148148
+          },
+          "n": 54
+        },
+        "tokio-rs/axum": {
+          "means": {
+            "new16m": 1.0,
+            "old16m": 1.0,
+            "teacher06b": 1.0
+          },
+          "n": 1
+        },
+        "tokio-rs/tokio": {
+          "means": {
+            "new16m": 0.7142857142857143,
+            "old16m": 0.5476190476190476,
+            "teacher06b": 0.3333333333333333
+          },
+          "n": 3
+        },
+        "uutils/coreutils": {
+          "means": {
+            "new16m": 1.0,
+            "old16m": 1.0,
+            "teacher06b": 1.0
+          },
+          "n": 2
+        },
+        "valkey-io/valkey": {
+          "means": {
+            "new16m": 0.6666666666666666,
+            "old16m": 0.6666666666666666,
+            "teacher06b": 0.6666666666666666
+          },
+          "n": 3
+        },
+        "vuejs/core": {
+          "means": {
+            "new16m": 0.375,
+            "old16m": 0.375,
+            "teacher06b": 0.29166666666666663
+          },
+          "n": 2
+        }
+      },
+      "dispositions": {
+        "new16m": {
+          "baseline_1024_input_limit": 58,
+          "enhanced": 144,
+          "fallback/returned": 213,
+          "product_8192_byte_query_limit": 5,
+          "student_512_input_limit": 155
+        },
+        "old16m": {
+          "baseline_1024_input_limit": 58,
+          "enhanced": 144,
+          "fallback/returned": 213,
+          "product_8192_byte_query_limit": 5,
+          "student_512_input_limit": 155
+        },
+        "teacher06b": {
+          "baseline_1024_input_limit": 58,
+          "enhanced": 299,
+          "fallback/returned": 58,
+          "product_8192_byte_query_limit": 5
+        }
+      },
+      "official_abstention": 0,
+      "primary": {
+        "full_population_bounds": {
+          "new16m": [
+            0.4610144057623049,
+            0.4610144057623049
+          ],
+          "old16m": [
+            0.4507480770085812,
+            0.4507480770085812
+          ],
+          "teacher06b": [
+            0.44917411409008046,
+            0.44917411409008046
+          ]
+        },
+        "means": {
+          "new16m": 0.4610144057623049,
+          "old16m": 0.4507480770085812,
+          "teacher06b": 0.44917411409008046
+        },
+        "new_vs_old": {
+          "delta_pp": 1.0266328753723712,
+          "gate": "pass",
+          "losses": 7,
+          "relative": 0.02277620089220761,
+          "relative_bounds": [
+            0.02277620089220761,
+            0.02277620089220761
+          ],
+          "threshold": -0.005,
+          "ties": 334,
+          "wins": 16
+        },
+        "scored": 357,
+        "teacher": {
+          "gap_closed": null,
+          "new_minus_teacher_pp": 1.1840291672224446,
+          "retained": 1.0263601380863412
+        },
+        "total": 357,
+        "unknown": 0
+      },
+      "primary_metric": "native_shown_session_MRR@10_per_instance",
+      "release_rows": 362,
+      "swe_source_row_weighted": {
+        "full_population_bounds": {
+          "new16m": [
+            0.4636247040252565,
+            0.4636247040252565
+          ],
+          "old16m": [
+            0.4535001753924406,
+            0.4535001753924406
+          ],
+          "teacher06b": [
+            0.454019775497676,
+            0.454019775497676
+          ]
+        },
+        "means": {
+          "new16m": 0.4636247040252565,
+          "old16m": 0.4535001753924406,
+          "teacher06b": 0.454019775497676
+        },
+        "new_vs_old": {
+          "delta_pp": 1.0124528632815926,
+          "gate": "pass",
+          "losses": 7,
+          "relative": 0.02232530257359784,
+          "relative_bounds": [
+            0.02232530257359784,
+            0.02232530257359784
+          ],
+          "threshold": -0.005,
+          "ties": 339,
+          "wins": 16
+        },
+        "scored": 362,
+        "teacher": {
+          "gap_closed": 19.485232067510548,
+          "new_minus_teacher_pp": 0.9604928527580461,
+          "retained": 1.0211553087463028
+        },
+        "total": 362,
+        "unknown": 0
+      },
+      "turn_coverage": null,
+      "unscorable_reasons": {}
+    }
+  },
+  "schema": "session-recall-v4/balanced-distill-official-five-1",
+  "model_name": "fleet-reranker 19M",
+  "model_id": "fleet-reranker-19m",
+  "source_candidate": "ettin32-r128-codeboost03-1500"
+}

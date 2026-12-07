@@ -1,0 +1,300 @@
+{
+  "results": [
+    {
+      "model_dir": "artifacts/session-recall-v4/balanced-distill-01/sprint-dual-k24-3000/model",
+      "candidate": "dual-k24-anneal3000-last",
+      "params": 16863745,
+      "rank": null,
+      "onnx_mb": 65.13,
+      "backend": "openvino",
+      "precision": "fp32",
+      "threads": 8,
+      "tokenizer": "serialized-ettin",
+      "cold_tok_ms": 81.29,
+      "cold_compile_ms": 356.6,
+      "peak_rss_mb": 546.6,
+      "requests": 216,
+      "total_pairs": 16585,
+      "wall_s": 54.46,
+      "pairs_per_s": 304.6,
+      "overall": {
+        "k16": {
+          "mean_ms": 52.17,
+          "p50_ms": 54.62,
+          "p95_ms": 83.67
+        },
+        "k64": {
+          "mean_ms": 199.85,
+          "p50_ms": 224.28,
+          "p95_ms": 316.34
+        },
+        "total": {
+          "mean_ms": 252.03,
+          "p50_ms": 287.28,
+          "p95_ms": 396.45
+        }
+      },
+      "by_panel": {
+        "ccpe_m_72": {
+          "n": 72,
+          "k16": {
+            "mean_ms": 27.18,
+            "p50_ms": 25.01,
+            "p95_ms": 40.17
+          },
+          "k64": {
+            "mean_ms": 90.69,
+            "p50_ms": 88.13,
+            "p95_ms": 106.37
+          },
+          "total": {
+            "mean_ms": 117.87,
+            "p50_ms": 114.59,
+            "p95_ms": 142.5
+          }
+        },
+        "code_confirm_144": {
+          "n": 144,
+          "k16": {
+            "mean_ms": 64.67,
+            "p50_ms": 66.36,
+            "p95_ms": 84.71
+          },
+          "k64": {
+            "mean_ms": 254.44,
+            "p50_ms": 259.02,
+            "p95_ms": 328.9
+          },
+          "total": {
+            "mean_ms": 319.11,
+            "p50_ms": 318.93,
+            "p95_ms": 417.45
+          }
+        }
+      },
+      "label": "ettin17-champ"
+    },
+    {
+      "model_dir": "artifacts/session-recall-v4/balanced-distill-01/sprint-dual-k24-3000/model",
+      "candidate": "dual-k24-anneal3000-last",
+      "params": 16863745,
+      "rank": null,
+      "onnx_mb": 65.13,
+      "backend": "openvino",
+      "precision": "bf16",
+      "threads": 8,
+      "tokenizer": "serialized-ettin",
+      "cold_tok_ms": 60.47,
+      "cold_compile_ms": 315.44,
+      "peak_rss_mb": 645.9,
+      "requests": 216,
+      "total_pairs": 16585,
+      "wall_s": 45.09,
+      "pairs_per_s": 367.8,
+      "overall": {
+        "k16": {
+          "mean_ms": 43.93,
+          "p50_ms": 46.94,
+          "p95_ms": 66.33
+        },
+        "k64": {
+          "mean_ms": 164.76,
+          "p50_ms": 187.13,
+          "p95_ms": 245.36
+        },
+        "total": {
+          "mean_ms": 208.69,
+          "p50_ms": 240.38,
+          "p95_ms": 310.28
+        }
+      },
+      "by_panel": {
+        "ccpe_m_72": {
+          "n": 72,
+          "k16": {
+            "mean_ms": 24.75,
+            "p50_ms": 23.15,
+            "p95_ms": 36.63
+          },
+          "k64": {
+            "mean_ms": 81.42,
+            "p50_ms": 79.22,
+            "p95_ms": 96.93
+          },
+          "total": {
+            "mean_ms": 106.17,
+            "p50_ms": 103.19,
+            "p95_ms": 132.39
+          }
+        },
+        "code_confirm_144": {
+          "n": 144,
+          "k16": {
+            "mean_ms": 53.52,
+            "p50_ms": 53.89,
+            "p95_ms": 70.06
+          },
+          "k64": {
+            "mean_ms": 206.43,
+            "p50_ms": 209.93,
+            "p95_ms": 254.04
+          },
+          "total": {
+            "mean_ms": 259.95,
+            "p50_ms": 260.4,
+            "p95_ms": 320.51
+          }
+        }
+      },
+      "label": "ettin17-champ"
+    },
+    {
+      "model_dir": "artifacts/session-recall-v5-ettin32-fact/codeboost03-1500/model",
+      "candidate": "ettin32-r128-codeboost03-1500",
+      "params": 19186689,
+      "rank": 128,
+      "onnx_mb": 74.36,
+      "backend": "openvino",
+      "precision": "fp32",
+      "threads": 8,
+      "tokenizer": "serialized-ettin",
+      "cold_tok_ms": 67.2,
+      "cold_compile_ms": 378.71,
+      "peak_rss_mb": 1121.7,
+      "requests": 216,
+      "total_pairs": 16585,
+      "wall_s": 137.26,
+      "pairs_per_s": 120.8,
+      "overall": {
+        "k16": {
+          "mean_ms": 129.81,
+          "p50_ms": 136.44,
+          "p95_ms": 215.34
+        },
+        "k64": {
+          "mean_ms": 505.57,
+          "p50_ms": 566.61,
+          "p95_ms": 812.43
+        },
+        "total": {
+          "mean_ms": 635.38,
+          "p50_ms": 714.37,
+          "p95_ms": 1024.0
+        }
+      },
+      "by_panel": {
+        "ccpe_m_72": {
+          "n": 72,
+          "k16": {
+            "mean_ms": 69.31,
+            "p50_ms": 63.53,
+            "p95_ms": 105.7
+          },
+          "k64": {
+            "mean_ms": 232.11,
+            "p50_ms": 226.12,
+            "p95_ms": 271.21
+          },
+          "total": {
+            "mean_ms": 301.43,
+            "p50_ms": 291.54,
+            "p95_ms": 370.27
+          }
+        },
+        "code_confirm_144": {
+          "n": 144,
+          "k16": {
+            "mean_ms": 160.06,
+            "p50_ms": 159.76,
+            "p95_ms": 229.69
+          },
+          "k64": {
+            "mean_ms": 642.3,
+            "p50_ms": 647.35,
+            "p95_ms": 836.94
+          },
+          "total": {
+            "mean_ms": 802.36,
+            "p50_ms": 793.55,
+            "p95_ms": 1045.81
+          }
+        }
+      },
+      "label": "codeboost03-1500"
+    },
+    {
+      "model_dir": "artifacts/session-recall-v5-ettin32-fact/codeboost03-1500/model",
+      "candidate": "ettin32-r128-codeboost03-1500",
+      "params": 19186689,
+      "rank": 128,
+      "onnx_mb": 74.36,
+      "backend": "openvino",
+      "precision": "bf16",
+      "threads": 8,
+      "tokenizer": "serialized-ettin",
+      "cold_tok_ms": 65.76,
+      "cold_compile_ms": 363.36,
+      "peak_rss_mb": 1045.7,
+      "requests": 216,
+      "total_pairs": 16585,
+      "wall_s": 108.45,
+      "pairs_per_s": 152.9,
+      "overall": {
+        "k16": {
+          "mean_ms": 103.48,
+          "p50_ms": 111.07,
+          "p95_ms": 168.61
+        },
+        "k64": {
+          "mean_ms": 398.51,
+          "p50_ms": 448.03,
+          "p95_ms": 633.01
+        },
+        "total": {
+          "mean_ms": 501.99,
+          "p50_ms": 569.15,
+          "p95_ms": 784.84
+        }
+      },
+      "by_panel": {
+        "ccpe_m_72": {
+          "n": 72,
+          "k16": {
+            "mean_ms": 53.1,
+            "p50_ms": 49.72,
+            "p95_ms": 74.91
+          },
+          "k64": {
+            "mean_ms": 178.11,
+            "p50_ms": 172.66,
+            "p95_ms": 216.54
+          },
+          "total": {
+            "mean_ms": 231.21,
+            "p50_ms": 224.85,
+            "p95_ms": 295.39
+          }
+        },
+        "code_confirm_144": {
+          "n": 144,
+          "k16": {
+            "mean_ms": 128.67,
+            "p50_ms": 127.24,
+            "p95_ms": 173.39
+          },
+          "k64": {
+            "mean_ms": 508.72,
+            "p50_ms": 502.13,
+            "p95_ms": 649.95
+          },
+          "total": {
+            "mean_ms": 637.38,
+            "p50_ms": 626.49,
+            "p95_ms": 819.14
+          }
+        }
+      },
+      "label": "codeboost03-1500"
+    }
+  ]
+}

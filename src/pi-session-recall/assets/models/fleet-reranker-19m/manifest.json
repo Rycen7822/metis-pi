@@ -1,0 +1,71 @@
+{
+  "schema": "fleet-reranker/model-manifest-1",
+  "model_name": "fleet-reranker 19M",
+  "model_id": "fleet-reranker-19m",
+  "source_candidate": "ettin32-r128-codeboost03-1500",
+  "status": "promoted_delivery",
+  "base_model": "cross-encoder/ettin-reranker-32m-v1",
+  "base_revision": "b33e5ceb5110773ea9cf5e00c9bedc83a8c2afdd",
+  "factorized_embedding_rank": 128,
+  "complete_parameters": 19186689,
+  "learned_tensors_bound": 68,
+  "actual_backend": "openvino",
+  "actual_precision": "bf16",
+  "default_precision": "bf16",
+  "precision_fallback": "fp32",
+  "verified_precisions": [
+    "bf16",
+    "fp32"
+  ],
+  "inference_threads": 8,
+  "dynamic_bounds": {
+    "candidates": [
+      1,
+      128
+    ],
+    "tokens": [
+      2,
+      512
+    ]
+  },
+  "runtime": {
+    "torch": "2.13.0+cu130",
+    "onnx": "1.20.1",
+    "onnx_ir": "1.1.0",
+    "onnxscript": "0.7.2",
+    "ort": "1.26.0",
+    "openvino": "2025.4.1-20426-82bbf0292c5-releases/2025/4"
+  },
+  "checkpoint_sha256": "81f4ff74bfdfa693de6dc05ca53200184e216e768c3822077337ee46a1e01e2c",
+  "forward_parity": {
+    "1": {
+      "positions": 1,
+      "tokens": 57,
+      "max_abs": 2.384185791015625e-06,
+      "max_normalized": 3.7707658862018434e-07
+    },
+    "16": {
+      "positions": 16,
+      "tokens": 1311,
+      "max_abs": 2.384185791015625e-06,
+      "max_normalized": 4.0162046843761345e-07
+    },
+    "64": {
+      "positions": 64,
+      "tokens": 5412,
+      "max_abs": 4.291534423828125e-06,
+      "max_normalized": 6.727019012942037e-07
+    }
+  },
+  "artifact_sha256": {
+    "scorer.onnx": "3277552b5fb83bc4bcebf34f42bed0befb15810875219176c0adc295baae337e",
+    "parameters.json": "2ee7c67863aac310c7721623c31c95c9cb2e5e2f9173e6c6cb0dd0a24c544d0d",
+    "tokenizer.json": "28c5e078e4c52aa37cf0e6de1a212878f3dbd58dd1c70466298efe0b6b86db35",
+    "tokenizer_config.json": "2b85302525d8c528a9e1fbaea2733472bd00d4755eae881441c8c52b90e2d600",
+    "config.json": "a851a8c90dda8258ab60841d26cd68b69ce2e7950cf26cf7e61c8d30f9487cb9"
+  },
+  "official_five_primary_thresholds_met": true,
+  "official_five_results_sha256": "bbceafd3c52edd454217bcb8adfed4755a5971ca572a588390bd3647793df3cf",
+  "cpu_bench_265k_sha256": "ed6cf06f0f37e4371b27a36e50ca903b0ae5472a7193ce024b2a04d749a81094",
+  "bf16_parity_receipt_sha256": "01b0202b8fe951fadc63ff51375aaeb04a0feb447fcf55cc92af2adb36e452fd"
+}

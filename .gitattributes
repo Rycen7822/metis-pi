@@ -4,6 +4,7 @@
 *.dll binary
 *.so binary
 *.wasm binary
+*.onnx binary
 src/pi-session-recall/assets/linux-x64/bin/metis_session_recall binary
 src/pi-session-recall/assets/*/*NOTICES* -text -whitespace
 # Preserve generated third-party legal text and its manifest-recorded bytes.

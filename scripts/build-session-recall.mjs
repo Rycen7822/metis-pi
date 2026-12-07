@@ -10,6 +10,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const native = "src/pi-session-recall/native";
 const cargoManifest = `${native}/Cargo.toml`;
 const packaged = "src/pi-session-recall/assets/linux-x64";
+const bundledReranker = "src/pi-session-recall/assets/models/fleet-reranker-19m";
 const worker = "bin/metis_session_recall";
 const notice = "THIRD_PARTY_NOTICES.txt";
 const platform = "x86_64-unknown-linux-gnu";
@@ -64,6 +65,16 @@ function dependencyNotices() {
   return sections.join("\n\n") + "\n";
 }
 
+function verifyBundledReranker(directory) {
+  const manifest = JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8"));
+  assert.equal(manifest.model_id, "fleet-reranker-19m");
+  const artifacts = manifest.artifact_sha256;
+  assert.ok(artifacts && typeof artifacts === "object" && typeof artifacts["scorer.onnx"] === "string");
+  for (const [rel, sha256] of Object.entries(artifacts)) {
+    assert.equal(fileHash(join(directory, rel)), sha256, `Bundled reranker artifact ${rel} differs from manifest.json`);
+  }
+}
+
 function verify(directory) {
   const manifest = JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8"));
   assert.equal(manifest.target, platform);
@@ -71,7 +82,8 @@ function verify(directory) {
   assert.equal(manifest.sourceSha256, sourceDigest(), "Recall worker source changed; run npm run build:recall");
   assert.deepEqual(manifest.files, payload(directory), "Recall worker payload differs from its manifest");
   if (linux) verifyWorker(join(directory, worker));
-  console.log("Packaged Recall worker: source and payload verified.");
+  verifyBundledReranker(join(root, bundledReranker));
+  console.log("Packaged Recall worker and bundled fleet-reranker-19m: source and payload verified.");
 }
 
 function build(directory) {

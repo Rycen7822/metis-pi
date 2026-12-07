@@ -15,6 +15,10 @@ pub struct Reranker {
     pub model_dir: PathBuf,
     pub python: PathBuf,
     pub script: PathBuf,
+    #[serde(default)]
+    pub precision: Option<String>,
+    #[serde(default)]
+    pub threads: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -22,7 +26,7 @@ pub struct InputLimit;
 impl std::error::Error for InputLimit {}
 impl std::fmt::Display for InputLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Recall reranker input exceeds 1024 tokens")
+        f.write_str("Recall reranker input exceeds 512 tokens")
     }
 }
 
@@ -61,11 +65,26 @@ impl Reranker {
         {
             return Err("Recall local scorer requires absolute paths".into());
         }
+        if let Some(precision) = &self.precision
+            && !matches!(precision.as_str(), "auto" | "bf16" | "fp32")
+        {
+            return Err("Invalid Recall reranker precision".into());
+        }
+        if self.threads == Some(0) {
+            return Err("Invalid Recall reranker threads".into());
+        }
         let mut command = Command::new(&self.python);
         command
             .args(["-I", "-B"])
             .arg(&self.script)
-            .arg(&self.model_dir)
+            .arg(&self.model_dir);
+        if let Some(precision) = &self.precision {
+            command.args(["--precision", precision]);
+        }
+        if let Some(threads) = self.threads {
+            command.args(["--threads", &threads.to_string()]);
+        }
+        command
             .env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1")
             .env("HF_HUB_DISABLE_TELEMETRY", "1")

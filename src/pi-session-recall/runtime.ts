@@ -18,7 +18,15 @@ export const recallScope = Type.Union([
 ]);
 
 type RecallScope = Static<typeof recallScope>;
-interface LocalReranker { potionDir: string; modelDir: string; python: string; script: string }
+type RerankPrecision = "auto" | "bf16" | "fp32";
+interface LocalReranker {
+  potionDir: string;
+  modelDir: string;
+  python: string;
+  script: string;
+  precision?: RerankPrecision;
+  threads?: number;
+}
 type NativeScope =
   | { kind: "all" }
   | { kind: "project"; cwd: string }
@@ -92,6 +100,27 @@ function scopedPath(root: string, requested: string): string {
 
 let enhancementRunning = false;
 
+function resolveReranker(enhanced: Record<string, unknown> | undefined): LocalReranker | undefined {
+  if (!enhanced) return undefined;
+  const { potionDir, modelDir, python, precision, threads } = enhanced;
+  const resolvedModelDir = modelDir ?? fileURLToPath(new URL("./assets/models/fleet-reranker-19m", import.meta.url));
+  if (typeof potionDir !== "string" || !isAbsolute(potionDir)
+    || typeof resolvedModelDir !== "string" || !isAbsolute(resolvedModelDir)
+    || typeof python !== "string" || !isAbsolute(python)) return undefined;
+  if (precision !== undefined && precision !== "auto" && precision !== "bf16" && precision !== "fp32") return undefined;
+  if (threads !== undefined && (typeof threads !== "number" || !Number.isSafeInteger(threads) || threads <= 0 || threads > 0xffff_ffff)) {
+    return undefined;
+  }
+  return {
+    potionDir,
+    modelDir: resolvedModelDir,
+    python,
+    script: fileURLToPath(new URL("./rerank.py", import.meta.url)),
+    ...(precision !== undefined ? { precision } : {}),
+    ...(threads !== undefined ? { threads } : {}),
+  };
+}
+
 export async function searchRecall(
   agentDir: string, sessionDir: string, cwd: string, query: string, scope: RecallScope = { kind: "all" },
   signal?: AbortSignal, mode: "hybrid" | "enhanced" = "hybrid",
@@ -108,16 +137,13 @@ export async function searchRecall(
   const search: Operation = { type: "search", query, scope: range, refreshMillis: options.backgroundIndex ? 0 : 200 };
   if (mode === "hybrid") return runNative(agentDir, root, search, signal, options);
   let enhancedReason = "not_configured";
-  const { potionDir, modelDir, python } = options.enhanced ?? {};
-  if (typeof potionDir === "string" && isAbsolute(potionDir) && typeof modelDir === "string" && isAbsolute(modelDir)
-    && typeof python === "string" && isAbsolute(python)) {
+  const reranker = resolveReranker(options.enhanced);
+  if (reranker) {
     if (enhancementRunning) enhancedReason = "reranker_busy";
     else {
       enhancementRunning = true;
       try {
-        const script = fileURLToPath(new URL("./rerank.py", import.meta.url));
-        const result = await runNative(agentDir, root, { ...search, refreshMillis: 200 }, signal, options,
-          { potionDir, modelDir, python, script });
+        const result = await runNative(agentDir, root, { ...search, refreshMillis: 200 }, signal, options, reranker);
         if (result.enhanced || result.enhancedReason) return result;
         enhancedReason = "worker_does_not_support_enhanced";
       } catch (error) {
