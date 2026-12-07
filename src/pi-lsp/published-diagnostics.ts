@@ -109,7 +109,6 @@ export class PublishedDiagnostics {
           () => settleWith((this.#publications.get(key) ?? latestPublication)?.diagnostics ?? []),
           this.#adapter.diagnosticsSettleMs ?? PUBLISHED_DIAGNOSTICS_SETTLE_MS,
         );
-        settleTimer.unref?.();
       };
 
       const waiter = { onPublish, reject: fail };
@@ -125,7 +124,6 @@ export class PublishedDiagnostics {
           },
           Math.min(fallback.waitMs, this.#timeoutMs),
         );
-        fallbackTimer.unref?.();
       }
       overallTimer = setTimeout(() => {
         const latest = this.#publications.get(key) ?? latestPublication;
@@ -137,7 +135,6 @@ export class PublishedDiagnostics {
           fail(new Error(`${this.#adapter.name} LSP did not return diagnostics for ${uri} before timeout.`));
         }
       }, this.#timeoutMs);
-      overallTimer.unref?.();
 
       const existing = this.#publications.get(key);
       if (existing) onPublish(existing);

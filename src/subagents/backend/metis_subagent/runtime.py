@@ -760,7 +760,7 @@ class Runtime:
             if a["state"] not in {"closed", "dormant"}:
                 verdict = ownership(self.home / "agents" / a["id"], a)
                 proof = verdict["record"] or {}
-                verified = getattr(w, "cleanup_verified", False) or (
+                verified = a["cleanup"] == "verified" or (
                     verdict["status"] == "gone"
                     and proof.get("guard_pid") == w.proc.pid
                     and proof.get("generation") == w.generation

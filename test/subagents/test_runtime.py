@@ -108,7 +108,7 @@ class RuntimeTests(RuntimeHarness, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.rt.can_idle_shutdown())
         self.rt.parent_notifications.waits.clear()
         await self.mutation("close", a["agent_id"])
-        self.assertTrue(self.rt.can_idle_shutdown())
+        await self.until(self.rt.can_idle_shutdown)
         self.rt.store.execute("UPDATE agents SET cleanup='unknown' WHERE id=?", (a["agent_id"],))
         self.assertTrue(self.rt.can_idle_shutdown(), "parked history is not owned work")
         self.assertEqual(self.rt.store.agent(self.scope, a["agent_id"])["cleanup"], "unknown")
@@ -2224,7 +2224,7 @@ class ReconcileAndReapAgree(unittest.TestCase):
                     w = SimpleNamespace(
                         agent={"id": "ag_r1", "scope": sid, "name": "w1"}, generation=1,
                         proc=SimpleNamespace(pid=999997), run=RunProjection(),
-                        stopping=True, closed=True, exit_done=False, cleanup_verified=True,
+                        stopping=True, closed=True, exit_done=False,
                         tainted=None, transport_error=None, last_activity=1.0, events_written=0,
                     )
                     rt.on_event(w, {"type": "extension_ui_request", "id": "ui-1", "method": "confirm", "title": "Proceed?"})

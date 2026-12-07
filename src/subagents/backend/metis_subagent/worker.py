@@ -130,7 +130,6 @@ class Worker:
         self.stopping = False
         self.closed = False
         self.exit_done = False
-        self.cleanup_verified = False
         self.last_activity = now()
         self.idle_since = None
         self.events_written = 0
@@ -561,8 +560,6 @@ async def stop_owned_process(directory, agent, proc):
 async def terminate(directory, w):
     w.stopping = True
     cleanup, attempted = await stop_owned_process(directory, w.agent, w.proc)
-    if cleanup == "verified":
-        w.cleanup_verified = True
     if attempted:
         w.closed = True
     return cleanup
