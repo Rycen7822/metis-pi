@@ -90,7 +90,6 @@ impl Index {
         let expression = terms::query(query);
         let tx = self.db.unchecked_transaction()?;
         let filter = resolve_scope(&tx, scope, &mut check)?;
-        let lexical = lexical_lane(&tx, &filter, &expression, &mut check)?;
         let graph = if let Some(policy) = policy.filter(|_| whole_root) {
             graph_lane(&tx, &self.cache_path, policy, &query_vec, &mut check)?
         } else {
@@ -109,28 +108,31 @@ impl Index {
                 "exact",
             ),
         };
+        let dense_ids: BTreeSet<_> = dense.items.iter().map(|item| item.id).collect();
+        let mut lexical = Lane::default();
+        let lex_scores = scan_lexical(
+            &tx,
+            &filter,
+            &expression,
+            dense_ids.clone(),
+            &mut check,
+            |item| {
+                lexical.offer(item);
+                lexical.items.len() < LANE_LIMIT
+            },
+        )?;
         let ids: BTreeSet<_> = lexical
             .items
             .iter()
-            .chain(&dense.items)
             .map(|item| item.id)
+            .chain(dense_ids)
             .collect();
         let mut vector = tx.prepare_cached("SELECT payload FROM vectors WHERE chunk=?1")?;
-        let mut lexical_score = tx.prepare_cached(
-            "SELECT -bm25(chunks_fts) FROM chunks_fts WHERE chunks_fts MATCH ?1 AND rowid=?2",
-        )?;
         let mut scores = Vec::with_capacity(ids.len());
         for id in ids {
             check()?;
             let raw: [u8; DOCUMENT_BYTES] = vector.query_row([id], |row| row.get(0))?;
-            let bm25 = if expression.is_empty() {
-                0.0
-            } else {
-                lexical_score
-                    .query_row(params![expression, id], |row| row.get(0))
-                    .optional()?
-                    .unwrap_or(0.0)
-            };
+            let bm25 = lex_scores.get(&id).copied().unwrap_or(0.0);
             scores.push(Score {
                 id,
                 bm25,
@@ -202,15 +204,17 @@ impl Index {
     }
 }
 
-fn lexical_lane(
+pub(self) fn scan_lexical(
     db: &Connection,
     (project, source, ancestors): &Filter<'_>,
     expression: &str,
-    check: &mut impl FnMut() -> Result<()>,
-) -> Result<Lane> {
-    let mut lane = Lane::default();
+    mut needed: BTreeSet<i64>,
+    mut check: impl FnMut() -> Result<()>,
+    mut offer: impl FnMut(LaneItem) -> bool,
+) -> Result<HashMap<i64, f64>> {
+    let mut scores = HashMap::new();
     if expression.is_empty() {
-        return Ok(lane);
+        return Ok(scores);
     }
     let mut select = db.prepare(&format!(
         "SELECT c.id,c.source,-bm25(chunks_fts) FROM chunks_fts
@@ -218,17 +222,31 @@ fn lexical_lane(
          WHERE {IN_SCOPE} AND chunks_fts MATCH ?4 ORDER BY bm25(chunks_fts),c.id",
     ))?;
     let mut rows = select.query(params![project, source, ancestors, expression])?;
-    while lane.items.len() < LANE_LIMIT
+    let mut collecting = true;
+    while collecting
         && let Some(row) = rows.next()?
     {
         check()?;
-        lane.offer(LaneItem {
-            id: row.get(0)?,
+        let id = row.get(0)?;
+        let score = row.get(2)?;
+        scores.insert(id, score);
+        needed.remove(&id);
+        collecting = offer(LaneItem {
+            id,
             source: row.get(1)?,
-            score: row.get(2)?,
+            score,
         });
     }
-    Ok(lane)
+    while !needed.is_empty()
+        && let Some(row) = rows.next()?
+    {
+        check()?;
+        let id = row.get(0)?;
+        if needed.remove(&id) {
+            scores.insert(id, row.get(2)?);
+        }
+    }
+    Ok(scores)
 }
 
 fn exact_lane(

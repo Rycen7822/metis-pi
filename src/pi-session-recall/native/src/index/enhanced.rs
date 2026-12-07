@@ -1,14 +1,14 @@
 //! Exact three-lane candidates, original anchors, and post-score publication.
 use super::{
-    CANDIDATE_BY_ID, IN_SCOPE, Index, LANE_LIMIT, Lane, LaneItem, Scope, resolve_scope, similarity,
-    terms,
+    CANDIDATE_BY_ID, IN_SCOPE, Index, LANE_LIMIT, Lane, LaneItem, Scope, resolve_scope,
+    scan_lexical, similarity, terms,
 };
 use crate::{
     Result,
     index::{search::Candidate, sync::stamp},
 };
 use metis_blink as blink;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -173,24 +173,8 @@ impl Index {
                 JOIN chunks c ON c.id=v.chunk JOIN sources s ON s.id=c.source
                 LEFT JOIN blink_v1 b ON b.chunk=c.id WHERE {IN_SCOPE}"
             ))?;
-            let mut lex = tx.prepare(&format!(
-                "SELECT c.id,c.source,-bm25(chunks_fts) FROM chunks_fts
-                JOIN chunks c ON c.id=chunks_fts.rowid JOIN sources s ON s.id=c.source
-                WHERE {IN_SCOPE} AND chunks_fts MATCH ?4 ORDER BY bm25(chunks_fts),c.id"
-            ))?;
-            let mut lanes = [PairedLane::new(), PairedLane::new(), PairedLane::new()];
-            if !expression.is_empty() {
-                let mut rows = lex.query(params![filter.0, filter.1, filter.2, expression])?;
-                while lanes[0].narrow.items.len() < LANE_LIMIT
-                    && let Some(row) = rows.next()?
-                {
-                    lanes[0].offer(LaneItem {
-                        id: row.get(0)?,
-                        source: row.get(1)?,
-                        score: row.get(2)?,
-                    });
-                }
-            }
+            let mut bekko_lane = PairedLane::new();
+            let mut blink_lane = PairedLane::new();
             let mut rows = bk.query(lane_params)?;
             while let Some(row) = rows.next()? {
                 let id = row.get(0)?;
@@ -198,26 +182,36 @@ impl Index {
                 let payload = row
                     .get::<_, Option<[u8; blink::DOCUMENT_BYTES]>>(3)?
                     .ok_or("Blink index not ready for this scope")?;
-                lanes[1].offer(LaneItem {
+                bekko_lane.offer(LaneItem {
                     id,
                     source,
                     score: similarity(&row.get(2)?, &bekko)?,
                 });
-                lanes[2].offer(LaneItem {
+                blink_lane.offer(LaneItem {
                     id,
                     source,
                     score: blink::similarity(&payload, &blink_query)?,
                 });
             }
-            let views = lanes.map(PairedLane::finish);
-            let narrow_lanes = views.each_ref().map(|(old, _)| old);
-            let wide_lanes = views.each_ref().map(|(_, wide)| wide);
+            let bekko_views = bekko_lane.finish();
+            let blink_views = blink_lane.finish();
+            let needed: BTreeSet<i64> = bekko_views
+                .1
+                .iter()
+                .chain(&blink_views.1)
+                .copied()
+                .collect();
+            let mut lex_lane = PairedLane::new();
+            let lex_scores = scan_lexical(&tx, &filter, &expression, needed, || Ok(()), |item| {
+                lex_lane.offer(item);
+                lex_lane.narrow.items.len() < LANE_LIMIT
+            })?;
+            let lex_views = lex_lane.finish();
+            let narrow_lanes = [&lex_views.0, &bekko_views.0, &blink_views.0];
+            let wide_lanes = [&lex_views.1, &bekko_views.1, &blink_views.1];
             let mut components = BTreeMap::new();
             let mut vector = tx.prepare_cached(
                 "SELECT v.payload,b.payload FROM vectors v JOIN blink_v1 b ON b.chunk=v.chunk WHERE v.chunk=?1",
-            )?;
-            let mut bm25 = tx.prepare_cached(
-                "SELECT -bm25(chunks_fts) FROM chunks_fts WHERE chunks_fts MATCH ?1 AND rowid=?2",
             )?;
             let ids = wide_lanes
                 .iter()
@@ -225,13 +219,7 @@ impl Index {
                 .collect::<BTreeSet<_>>();
             for id in ids {
                 let (b, c) = vector.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-                let lexical = if expression.is_empty() {
-                    0.0
-                } else {
-                    bm25.query_row(params![expression, id], |row| row.get(0))
-                        .optional()?
-                        .unwrap_or(0.0)
-                };
+                let lexical = lex_scores.get(&id).copied().unwrap_or(0.0);
                 components.insert(
                     id,
                     [
