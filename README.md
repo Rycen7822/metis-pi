@@ -43,6 +43,23 @@ Use Pi package entry filters to disable features, for example `"extensions": ["-
 
 Preferences live only in global `~/.pi/agent/metis-pi.toml` (or `PI_CODING_AGENT_DIR`), not project overrides. `/metis-config init` creates missing defaults and the [parameter guide](metis-pi-config.md), without importing or rewriting other settings. Edit existing TOML directly; omitted fields use [package defaults](metis-pi.toml). LSP JSON migration is manual; safely restart the subagent daemon after backend changes. `[appearance] enabled = false` disables display only. Pi keeps its model/theme/package/trust/MCP credential files. See [configuration](docs/configuration.md).
 
+## Resume Latency (`metis -r` vs Stock Pi 1.8.0)
+
+Measured in the same `140×40` Linux PTY with the same Node runtime and the same 4-session directory (~1.58 GB total, including a 1.15 GB / 48,201-message session and a 23 MB / 926-message session; 3 warm runs per case). Metis ran with its full extension suite enabled; stock upstream Pi 1.8.0 ran with `--no-extensions --no-skills --no-prompt-templates --no-themes`.
+
+| Stage | Metis (`metis -r`, full extensions) | Stock Pi 1.8.0 (zero extensions) | Speedup |
+| --- | --- | --- | --- |
+| Command launch → first byte | `1.2–1.8 ms` | `150–159 ms` | ~100× |
+| Command launch → full 4-session list visible | **`3.2–4.3 ms`** (~3.6 ms) | **`6,218–6,617 ms`** (~6.3 s) | **~1,700×** |
+| Select **1.15 GB** session → first TUI frame | **`140–150 ms`** | **`3,702–3,989 ms`** (~3.9 s) | **~26×** |
+| Select **1.15 GB** session → fully ready (0s / 1.5s picker pause) | **`486–488 ms`** (cold `855 ms`) / **`350–359 ms`** | **`3,702–3,989 ms`** (~3.9 s) | **8×–11×** |
+| **End-to-end (1.15 GB session, excluding human pause)** | **`~0.49 s`** (cold `~0.86 s`) | **`~10.2 s`** | **~21×** |
+| Select **23 MB** session → first TUI frame | `308–320 ms` | `334–354 ms` | ~1.1× |
+| Select **23 MB** session → fully ready (0s / 1.5s picker pause) | `643–646 ms` / **`329–348 ms`** | `334–354 ms` | ~1× after prewarm |
+| **End-to-end (23 MB session, excluding human pause)** | **`~0.65 s`** | **`~6.6 s`** | **~10×** |
+
+During a normal pause on the `-r` picker (e.g. 1.5s while choosing a session), Metis prewarms the Node host in the background so full readiness completes ~10–210 ms after the local Rust frame renders.
+
 ## Compatibility boundaries
 
 - Only verified builtin tool origins are restyled. Unknown host shapes, foreign patches and immutable prototypes retain native behavior; `/codex-ui` reports why.
