@@ -759,7 +759,7 @@ process.on("exit", () => {
 	assert.equal(telemetry.model?.provider, "offline-test");
 	assert.equal(telemetry.model?.id, "offline-alpha");
 	assert.equal(telemetry.model?.thinkingLevel, "medium");
-	assert.equal(telemetry.appearanceVersion, "0.25.0");
+	assert.equal(telemetry.appearanceVersion, "1.0.0");
 
 	socket.write(encodeJsonLine({ v: 1, lane: "control", id: "ml1", type: "models.list", payload: {} }));
 	const listResp = await waitFor((e) => e.type === "response" && e.payload?.requestId === "ml1", "models.list response");

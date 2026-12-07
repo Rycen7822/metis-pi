@@ -1,6 +1,6 @@
 {
   "name": "@rycen7822/metis-pi",
-  "version": "0.25.0",
+  "version": "1.0.0",
   "description": "A full-featured, high-performance coding agent built for long-horizon engineering — based on Pi.",
   "type": "module",
   "license": "MIT",

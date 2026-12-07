@@ -2,7 +2,7 @@
 
 仅保留版本差异摘要。当前行为见 [功能手册](docs/README.md)。此前的详细发布/排查记录可用 `git show 4b1319a:CHANGELOG.md` 查看。
 
-## Unreleased
+## 1.0.0
 
 ### Pi 1.8.0 与 SDK 补丁
 
@@ -43,6 +43,7 @@
 - Condense 将归档写入、哈希、索引和分页读取移入 `metis_condense`，启动时直接从 `.v1.idx` 二进制索引建表。TypeScript 侧改用热尾采集与 rollup 计数，归档查询改用流水线 IPC，并释放宿主内存中已归档的工具正文。
 - 未打开 `/context` 时延迟物化完整上下文快照，仅在执行 `/context` 查看时按需生成。请求字节统计避免大字符串序列化，降低长会话内存占用。仓库新增可复现的 Condense 基准套件 `benchmarks/condense/`。
 - Session Recall 改为采样前缀恢复、跳过不可见历史记录，并对包含图片的工具结果做有界读取。
+- Session Recall 增强检索随包内置 `fleet-reranker-19m` 与原生三档 CPU 推理引擎 `fleet_engine`（零 Python / 零 OpenVINO，Arrow Lake `AVX-VNNI-INT8`+`AVX-NE-CONVERT` / 通用 `AVX2+FMA+F16C` / 标量回退），复用 Semantic Search 共享 `Blink-code-16M` 取代 Potion，统一 `metis-embedding-common` 零拷贝 `mmap` WordPiece 快路径与 `AVX2+F16C+FMA` 向量扫描并支持并发预热与单遍 FTS5 BM25 扫描；融合策略调优为 `25/50/25`、取消 `prefix=5` 锁定并在超 512 token 回退路径启用 `40/40/20` 三路融合，五套官方基准（8,096 题 / 8,019 计分题）Macro 达 `61.20%`（超过 `0.6B` Teacher `59.54%`）。
 - 输出速度统计恢复生成过程中的 `gen≈(live)` 实时更新（覆盖跨轮次和工具参数增量期间），完成后仍展示校准速度。
 - 可选 MCP 适配器增加无状态协议支持。
 

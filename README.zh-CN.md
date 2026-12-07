@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-基于 Pi 构建的全功能、高性能长程工程 Coding Agent。**Metis 0.25.0 仅适配 Pi 1.8.0**，需要 Node.js **22.19.0+**。
+基于 Pi 构建的全功能、高性能长程工程 Coding Agent。**Metis 1.0.0 仅适配 Pi 1.8.0**，需要 Node.js **22.19.0+**。
 
 ## 安装
 

@@ -1502,7 +1502,7 @@ mod tests {
     #[test]
     fn appearance_telemetry_parses_waiting_for_input_variants_without_leaking_status() {
         let mut store = AppStore::default();
-        assert_eq!(store.header.metis_version, "0.25.0");
+        assert_eq!(store.header.metis_version, "1.0.0");
         for (phase_str, expected) in [
             ("waiting-for-input", ActivityPhase::WaitingForInput),
             ("waiting_for_input", ActivityPhase::WaitingForInput),
