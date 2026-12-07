@@ -85,6 +85,7 @@ pub(super) fn rows_fingerprint(rows: &[StyledRow]) -> (usize, u64, u64) {
                 CopySpanKind::Decoration => 3u8.hash(&mut h1),
             }
         }
+        row.table_row.hash(&mut h1);
     }
     (rows.len(), h1.finish(), h2)
 }

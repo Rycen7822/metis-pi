@@ -300,6 +300,7 @@ fn art_to_styled_rows(art: &MermaidArt, source: &str, theme: &Theme, copy_mode: 
             copy_spans,
             line_break: brk,
             soft_wrap_bridge: String::new(),
+            table_row: None,
         });
     }
     if copy_mode == MermaidCopyMode::MermaidSource {

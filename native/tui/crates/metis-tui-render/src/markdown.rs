@@ -1,7 +1,7 @@
 use crate::highlight::highlight_code;
 use crate::provenance::{
-    CopySpan, CopySpanKind, RowBreakKind, StyledRow, StyledSpan, WrapInputSpan, WrapOptions,
-    wrap_spans,
+    CopySpan, CopySpanKind, RowBreakKind, StyledRow, StyledSpan, TableRowCopyMeta, WrapInputSpan,
+    WrapOptions, wrap_spans,
 };
 use crate::text::{
     SanitizeMode, display_width, raw_prefix_for_sanitized_multiline, sanitize_osc8_url,
@@ -1550,12 +1550,12 @@ impl<'a> BlockRenderer<'a> {
                     .collect()
             })
             .collect();
-        self.emit_table_row(&bold_header, &col_widths, &table.alignments, border_style, &quote_p);
+        self.emit_table_row(&bold_header, &col_widths, &table.alignments, true, border_style, &quote_p);
 
         self.rows.push(make_border("├─", "─┼─", "─┤", RowBreakKind::HardNewline));
 
         for (idx, row) in table.rows.iter().enumerate() {
-            self.emit_table_row(row, &col_widths, &table.alignments, border_style, &quote_p);
+            self.emit_table_row(row, &col_widths, &table.alignments, false, border_style, &quote_p);
             if idx + 1 < table.rows.len() {
                 self.rows.push(make_border("├─", "─┼─", "─┤", RowBreakKind::HardNewline));
             }
@@ -1569,6 +1569,7 @@ impl<'a> BlockRenderer<'a> {
         cells: &[Vec<WrapInputSpan>],
         col_widths: &[usize],
         alignments: &[Alignment],
+        is_header: bool,
         border_style: Style,
         quote_p: &[(StyledSpan, CopySpanKind)],
     ) {
@@ -1659,11 +1660,37 @@ impl<'a> BlockRenderer<'a> {
 
             push_dec(&mut out_cells, &mut out_copy, &mut cursor_col, " │", border_style);
 
+            let cell_bridges = wrapped_cols
+                .iter()
+                .map(|col_lines| {
+                    col_lines.get(line_idx).map_or_else(String::new, |r| match r.line_break {
+                        RowBreakKind::SoftWrap => r.soft_wrap_bridge.clone(),
+                        RowBreakKind::HardNewline | RowBreakKind::BlockBoundary => " ".to_string(),
+                    })
+                })
+                .collect();
+            let header_delimiters = if is_header && line_idx == 0 {
+                (0..col_widths.len())
+                    .map(|col| match alignments.get(col).copied().unwrap_or(Alignment::None) {
+                        Alignment::Left => ":---",
+                        Alignment::Center => ":---:",
+                        Alignment::Right => "---:",
+                        Alignment::None => "---",
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut row = StyledRow {
                 cells: out_cells,
                 copy_spans: out_copy,
                 line_break: RowBreakKind::HardNewline,
                 soft_wrap_bridge: String::new(),
+                table_row: Some(Box::new(TableRowCopyMeta {
+                    is_continuation: line_idx > 0,
+                    header_delimiters,
+                    cell_bridges,
+                })),
             };
             row.prepend(quote_p);
             self.rows.push(row);
@@ -1863,7 +1890,7 @@ mod tests {
     }
 
     #[test]
-    fn gfm_table_wraps_cells_proportionally_and_excludes_borders_from_copy() {
+    fn gfm_table_wraps_cells_proportionally_and_copies_as_markdown_table() {
         let theme = Theme::metis_default();
         let src = "| Column | Description |\n| :--- | ---: |\n| alpha | a fairly long description that wraps |\n";
         let rows = render_markdown(src, 36, &theme, &MarkdownOptions::default(), &NoopMarkdownHooks);
@@ -1872,7 +1899,14 @@ mod tests {
         assert_eq!(SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, 0, 36)), None);
         let header_copy = SelectionExtractor::extract(&rows, SelectionRange::new(1, 0, 1, 36))
             .expect("header row has copyable text");
-        assert_eq!(header_copy, "Column\tDescription");
+        assert_eq!(header_copy, "| Column | Description |");
+
+        let full_copy = SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, rows.len() - 1, 36))
+            .expect("full table has copyable markdown");
+        assert_eq!(
+            full_copy,
+            "| Column | Description |\n| :--- | ---: |\n| alpha | a fairly long description that wraps |"
+        );
 
         assert_eq!(
             SelectionExtractor::extract(&rows, SelectionRange::new(1, 0, 1, 9)).as_deref(),
@@ -1882,6 +1916,33 @@ mod tests {
         assert_eq!(
             SelectionExtractor::extract(&rows, SelectionRange::new(1, div_col, 1, div_col + 3)),
             None
+        );
+    }
+
+    #[test]
+    fn gfm_table_copy_rejoins_wrapped_cjk_and_escapes_pipes_with_surrounding_prose() {
+        let theme = Theme::metis_default();
+        let src = concat!(
+            "三个出口的现状\n\n",
+            "| 出口 | 渲染位置 | 现状 |\n",
+            "| --- | --- | --- |\n",
+            "| footer 摘要行 │ prune: ON · 12k->8k (-33%) | 输入框下方 footer（chrome.rs:864 起） | 仍在，条件 `a \\|\\| b` |\n",
+            "| ui.notify toast | dock 顶部 | boot 横幅改成 4 秒、每会话一次 |\n\n",
+            "后续说明\n",
+        );
+        let rows = render_markdown(src, 64, &theme, &MarkdownOptions::default(), &NoopMarkdownHooks);
+        let copied = SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, rows.len() - 1, 64))
+            .expect("document copyable");
+        assert_eq!(
+            copied,
+            concat!(
+                "三个出口的现状\n",
+                "| 出口 | 渲染位置 | 现状 |\n",
+                "| --- | --- | --- |\n",
+                "| footer 摘要行 │ prune: ON · 12k->8k (-33%) | 输入框下方 footer（chrome.rs:864 起） | 仍在，条件 a \\|\\| b |\n",
+                "| ui.notify toast | dock 顶部 | boot 横幅改成 4 秒、每会话一次 |\n",
+                "后续说明",
+            )
         );
     }
 

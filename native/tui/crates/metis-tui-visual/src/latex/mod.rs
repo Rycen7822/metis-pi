@@ -142,6 +142,7 @@ pub fn render_math_block_rows(
             copy_spans,
             line_break: brk,
             soft_wrap_bridge: String::new(),
+            table_row: None,
         });
     }
     if copy_mode == MathCopyMode::LatexSource {

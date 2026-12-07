@@ -65,6 +65,13 @@ pub struct CopySpan {
     pub kind: CopySpanKind,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TableRowCopyMeta {
+    pub is_continuation: bool,
+    pub header_delimiters: Vec<&'static str>,
+    pub cell_bridges: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StyledRow {
     pub cells: Vec<StyledSpan>,
@@ -73,6 +80,7 @@ pub struct StyledRow {
     /// Whitespace consumed at the end of this row when `line_break == SoftWrap`.
     /// Reinserted only when selection continues onto the next row.
     pub soft_wrap_bridge: String,
+    pub table_row: Option<Box<TableRowCopyMeta>>,
 }
 
 impl StyledRow {
@@ -92,6 +100,7 @@ impl StyledRow {
             copy_spans,
             line_break,
             soft_wrap_bridge: String::new(),
+            table_row: None,
         }
     }
 
@@ -109,6 +118,7 @@ impl StyledRow {
             }],
             line_break,
             soft_wrap_bridge: String::new(),
+            table_row: None,
         }
     }
 
@@ -122,6 +132,7 @@ impl StyledRow {
             copy_spans,
             line_break,
             soft_wrap_bridge: String::new(),
+            table_row: None,
         }
     }
 
@@ -735,6 +746,7 @@ fn build_row_from_atoms(atoms: &[Atom<'_>], line_break: RowBreakKind, soft_wrap_
         copy_spans,
         line_break,
         soft_wrap_bridge,
+        table_row: None,
     }
 }
 
@@ -825,33 +837,39 @@ impl SelectionExtractor {
         let mut out = String::new();
         let mut has_copyable = false;
         let mut pending: Option<PendingBreak<'_>> = None;
+        let mut table_rows: Vec<LogicalTableRow> = Vec::new();
 
         for (row_idx, row) in rows.iter().enumerate().take(last_row + 1).skip(start.row) {
             let Some((sel_start, sel_end)) = range.columns_for_row(row_idx) else {
                 continue;
             };
 
+            if let Some(meta) = row.table_row.as_deref() {
+                if !meta.header_delimiters.is_empty() && !table_rows.is_empty() {
+                    flush_table_rows(&mut table_rows, &mut out, &mut has_copyable, &mut pending);
+                }
+                push_table_visual_row(&mut table_rows, row, meta, sel_start, sel_end);
+                continue;
+            }
+
             let (row_text, had_empty_logical) = extract_row_slice(row, sel_start, sel_end);
 
-            if !row_text.is_empty() {
-                if has_copyable
-                    && let Some(brk) = pending.take()
-                {
-                    match brk {
-                        PendingBreak::Soft(bridge) => out.push_str(bridge),
-                        PendingBreak::Hard(count) => {
-                            for _ in 0..count {
-                                out.push('\n');
-                            }
-                        }
+            if !table_rows.is_empty() {
+                if row_text.is_empty() && !had_empty_logical {
+                    if row.line_break == RowBreakKind::BlockBoundary {
+                        flush_table_rows(&mut table_rows, &mut out, &mut has_copyable, &mut pending);
                     }
+                    continue;
                 }
-                out.push_str(&row_text);
-                has_copyable = true;
-                pending = Some(match row.line_break {
+                flush_table_rows(&mut table_rows, &mut out, &mut has_copyable, &mut pending);
+            }
+
+            if !row_text.is_empty() {
+                let next_break = match row.line_break {
                     RowBreakKind::SoftWrap => PendingBreak::Soft(&row.soft_wrap_bridge),
                     RowBreakKind::HardNewline | RowBreakKind::BlockBoundary => PendingBreak::Hard(1),
-                });
+                };
+                push_copy_segment(&mut out, &mut has_copyable, &mut pending, &row_text, next_break);
             } else if had_empty_logical && has_copyable {
                 pending = match pending {
                     Some(PendingBreak::Hard(n)) => Some(PendingBreak::Hard(n + 1)),
@@ -862,12 +880,171 @@ impl SelectionExtractor {
             }
         }
 
-        if has_copyable && !out.is_empty() {
-            Some(out)
-        } else {
-            None
+        flush_table_rows(&mut table_rows, &mut out, &mut has_copyable, &mut pending);
+
+        (has_copyable && !out.is_empty()).then_some(out)
+    }
+}
+
+struct LogicalTableRow {
+    header_delimiters: Vec<&'static str>,
+    cells: Vec<Option<String>>,
+    pending_bridges: Vec<String>,
+}
+
+fn push_copy_segment<'a>(
+    out: &mut String,
+    has_copyable: &mut bool,
+    pending: &mut Option<PendingBreak<'a>>,
+    text: &str,
+    next_break: PendingBreak<'a>,
+) {
+    if *has_copyable
+        && let Some(brk) = pending.take()
+    {
+        match brk {
+            PendingBreak::Soft(bridge) => out.push_str(bridge),
+            PendingBreak::Hard(count) => out.extend(std::iter::repeat_n('\n', count)),
         }
     }
+    out.push_str(text);
+    *has_copyable = true;
+    *pending = Some(next_break);
+}
+
+fn slice_copy_span(span: &CopySpan, s: &str, sel_start: usize, sel_end: usize) -> Option<String> {
+    let from = span.col_start.max(sel_start);
+    let to = span.col_end.min(sel_end);
+    if to <= from {
+        return None;
+    }
+    let piece = if from == span.col_start && to == span.col_end {
+        s.to_string()
+    } else {
+        slice_by_column(s, from - span.col_start, to - from, false).0
+    };
+    (!piece.is_empty()).then_some(piece)
+}
+
+fn push_table_visual_row(
+    table_rows: &mut Vec<LogicalTableRow>,
+    row: &StyledRow,
+    meta: &TableRowCopyMeta,
+    sel_start: usize,
+    sel_end: usize,
+) {
+    let num_cols = meta.cell_bridges.len().max(1);
+    let mut pieces: Vec<Option<String>> = vec![None; num_cols];
+    let mut col_idx = 0usize;
+    for span in &row.copy_spans {
+        match &span.kind {
+            CopySpanKind::Decoration => continue,
+            CopySpanKind::Separator(_) => col_idx = (col_idx + 1).min(num_cols - 1),
+            CopySpanKind::LogicalRange { text: s, .. } | CopySpanKind::Literal(s) => {
+                if let Some(piece) = slice_copy_span(span, s, sel_start, sel_end) {
+                    pieces[col_idx].get_or_insert_with(String::new).push_str(&piece);
+                }
+            }
+        }
+    }
+
+    if meta.is_continuation
+        && let Some(cur) = table_rows.last_mut()
+        && cur.cells.len() == num_cols
+    {
+        for col in 0..num_cols {
+            if let Some(piece) = pieces[col].as_deref() {
+                match &mut cur.cells[col] {
+                    Some(existing) => {
+                        existing.push_str(&cur.pending_bridges[col]);
+                        existing.push_str(piece);
+                    }
+                    slot => *slot = Some(piece.to_string()),
+                }
+            }
+            cur.pending_bridges[col].clone_from(&meta.cell_bridges[col]);
+        }
+        return;
+    }
+
+    table_rows.push(LogicalTableRow {
+        header_delimiters: meta.header_delimiters.clone(),
+        cells: pieces,
+        pending_bridges: meta.cell_bridges.clone(),
+    });
+}
+
+fn flush_table_rows<'a>(
+    table_rows: &mut Vec<LogicalTableRow>,
+    out: &mut String,
+    has_copyable: &mut bool,
+    pending: &mut Option<PendingBreak<'a>>,
+) {
+    if table_rows.is_empty() {
+        return;
+    }
+    let rows = std::mem::take(table_rows);
+    let active: Vec<&LogicalTableRow> = rows.iter().filter(|r| r.cells.iter().any(Option::is_some)).collect();
+    let Some(min_col) = active
+        .iter()
+        .flat_map(|r| r.cells.iter().enumerate().filter_map(|(i, c)| c.is_some().then_some(i)))
+        .min()
+    else {
+        return;
+    };
+    let max_col = active
+        .iter()
+        .flat_map(|r| r.cells.iter().enumerate().filter_map(|(i, c)| c.is_some().then_some(i)))
+        .max()
+        .unwrap_or(min_col);
+
+    let formatted = if active.len() == 1 && min_col == max_col {
+        active[0].cells[min_col].clone().unwrap_or_default()
+    } else {
+        let mut lines = Vec::with_capacity(active.len() + 1);
+        for (idx, row) in active.iter().enumerate() {
+            lines.push(format_md_row((min_col..=max_col).map(|col| {
+                escape_md_table_cell(row.cells.get(col).and_then(Option::as_deref).unwrap_or(""))
+            })));
+            if idx == 0 && active.len() > 1 && !row.header_delimiters.is_empty() {
+                lines.push(format_md_row(
+                    (min_col..=max_col).map(|col| row.header_delimiters.get(col).copied().unwrap_or("---").to_string()),
+                ));
+            }
+        }
+        lines.join("\n")
+    };
+
+    if !formatted.is_empty() {
+        push_copy_segment(out, has_copyable, pending, &formatted, PendingBreak::Hard(1));
+    }
+}
+
+fn format_md_row(cells: impl Iterator<Item = String>) -> String {
+    let mut line = String::from("|");
+    for cell in cells {
+        if cell.is_empty() {
+            line.push_str(" |");
+        } else {
+            line.push(' ');
+            line.push_str(&cell);
+            line.push_str(" |");
+        }
+    }
+    line
+}
+
+fn escape_md_table_cell(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        match ch {
+            '|' => out.push_str("\\|"),
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn extract_row_slice(row: &StyledRow, sel_start: usize, sel_end: usize) -> (String, bool) {
@@ -879,9 +1056,7 @@ fn extract_row_slice(row: &StyledRow, sel_start: usize, sel_end: usize) -> (Stri
         match &span.kind {
             CopySpanKind::Decoration => continue,
             CopySpanKind::Separator(sep) => {
-                let from = span.col_start.max(sel_start);
-                let to = span.col_end.min(sel_end);
-                if to > from && !text.is_empty() {
+                if span.col_end.min(sel_end) > span.col_start.max(sel_start) && !text.is_empty() {
                     pending_sep = Some(sep.as_str());
                 }
             }
@@ -892,19 +1067,7 @@ fn extract_row_slice(row: &StyledRow, sel_start: usize, sel_end: usize) -> (Stri
                     }
                     continue;
                 }
-                let from = span.col_start.max(sel_start);
-                let to = span.col_end.min(sel_end);
-                if to <= from {
-                    continue;
-                }
-                let piece = if from == span.col_start && to == span.col_end {
-                    s.clone()
-                } else {
-                    let local_start = from - span.col_start;
-                    let local_len = to - from;
-                    slice_by_column(s, local_start, local_len, false).0
-                };
-                if !piece.is_empty() {
+                if let Some(piece) = slice_copy_span(span, s, sel_start, sel_end) {
                     if let Some(sep) = pending_sep.take() {
                         text.push_str(sep);
                     }
