@@ -9,7 +9,7 @@ use crate::{
 };
 use metis_potion as potion;
 use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::MetadataExt,
@@ -22,19 +22,34 @@ const POTION_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS potion_v1 (
 ) STRICT";
 const WEIGHTS: [f64; 3] = [0.25, 0.60, 0.15];
 
-#[derive(Serialize)]
 pub struct EnhancedCenter {
     id: i64,
     source: String,
     entry: String,
-    block: usize,
-    start: usize,
-    end: usize,
     text: String,
     passage: String,
 }
 
 impl EnhancedCenter {
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn passage(&self) -> &str {
+        &self.passage
+    }
     fn new(index: &Index, candidate: &Candidate) -> Result<Self> {
         let hit = &candidate.hit;
         let anchor = &candidate.anchor;
@@ -60,21 +75,22 @@ impl EnhancedCenter {
             id: hit.chunk_id,
             source,
             entry: hit.entry_id.clone(),
-            block,
-            start,
-            end,
             text,
             passage,
         })
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnhancedSelection {
     ids: Vec<i64>,
     tokens: usize,
     cap: usize,
+}
+
+impl EnhancedSelection {
+    pub fn new(ids: Vec<i64>, tokens: usize, cap: usize) -> Self {
+        Self { ids, tokens, cap }
+    }
 }
 
 #[derive(Serialize)]

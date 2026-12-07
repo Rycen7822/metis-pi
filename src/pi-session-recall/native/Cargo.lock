@@ -700,6 +700,7 @@ dependencies = [
 name = "metis-session-recall"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "jiff",
  "memchr",
  "metis-bekko",
@@ -710,6 +711,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tokenizers",
  "usearch",
 ]
 

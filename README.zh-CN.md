@@ -32,6 +32,7 @@ pi install git:git@github.com:Rycen7822/metis-pi.git
 | [随包 skills](docs/features/skills.md#随包-skills) | `ast-grep`、`commit`、`github`、`uv`；外部 CLI 另装。 |
 | [MCP](docs/configuration.md#mcp) | 默认关闭；缓存发现、懒连接、空闲回收，共用原生 CLI/OAuth 与权限。 |
 | [Neural Search](docs/features/neural-search.md) | 经 `tool_search` 发现 deferred `neural_search`，提供原生路径/内容搜索及 CPU 语义搜索。 |
+| [会话检索](docs/features/managed-plugins.md#会话检索) | deferred `session_recall`：字面 JSONL 搜索、本地 BM25 + Bekko128 混合检索，以及零 Python 原生 `fleet-reranker-19m` 增强重排。 |
 | [LSP](docs/features/lsp.md) | direct `lsp` 诊断/修复，`write: true` 才写入；只读策略请同时检查 `action` 和 `write`。 |
 | [子代理](docs/subagents/native.md) | 持久 Pi 子代理、deferred codemode 工具、问题与完成唤醒；需 Python 3.11+，只启用一个提供者。 |
 | [执行工具](docs/execution.md) | deferred PTY 会话；图片用 Pi `read` + `image()`，provider 和登录归 Pi。 |
@@ -59,6 +60,21 @@ pi install git:git@github.com:Rycen7822/metis-pi.git
 | **端到端总耗时（23 MB 会话，不含人眼停顿）** | **`~0.65 s`** | **`~6.6 s`** | **快 ~10×** |
 
 在 `-r` 列表界面停留选会话期间（如 1.5 秒），Metis 会在后台 prewarm Node 宿主，选中回车后本地 Rust 先出屏，约 10–210 ms 后完整宿主即就绪。
+
+## 增强会话检索重排实测（原生 `fleet_engine` vs OpenVINO）
+
+同机 Intel Core Ultra 7 265K（Arrow Lake-S，20 物理核，WSL2 Linux x64）、同一 `fleet-reranker-19m` 模型、完全同口径 K16+K64 负载（60 请求 / 4,800 对：30 memory + 30 code，warmup = 6，关闭候选去重）。随包原生 C/Rust 引擎（`scorer.fleetbin`，`26.09 MiB`，零 Python / 零 OpenVINO）按 CPUID 运行时自动分发 Arrow Lake（`AVX-VNNI-INT8` + `AVX-NE-CONVERT`）、通用 `AVX2+FMA+F16C` 与纯标量路径；在 100% 全量 30,608 对验证集上做到**零精度损失**（三集 Macro `nDCG@10 = 0.62371`，高于无损 FP16 基线 `0.62294` `+0.00077`，各分片相关性全部 `r ≥ 0.99977`）。完整数据见[原生引擎实测文档](src/pi-session-recall/native/src/fleet/README.md)。
+
+| 指标 | 原生 `fleet_engine`（`VNNI-SQ-mwo64`） | OpenVINO `bf16:8`（原默认） | OpenVINO `fp32:8` | 相对 OV `bf16:8`（`fp32:8`）提升 |
+| --- | --- | --- | --- | --- |
+| 热态 K16+K64 吞吐（8t / 16t / 单批 80 对） | **`581.6` / `715.8`（冷睿频 `790.9`）/ `818.0 p/s`** | `79.7 p/s`（`16t`: `102.3 p/s`） | `56.5 p/s` | **快 7.3× / 9.0×–9.9× / 10.3×**（**10.3×–14.5×**） |
+| 热态 K16+K64 平均延迟（16t，2-call / 单批） | **`111.8 ms`**（冷睿频 `101.2 ms`）/ **`97.8 ms`** | `1,003.3 ms` | `1,416.2 ms` | **快 9.0×–10.3×**（**12.7×–14.5×**） |
+| 热态 `memory_k16_k64` p50 / `code_k16_k64` p50（16t） | **`36.8–41.3 ms`** / **`159.9–179.7 ms`** | `338.3 ms` / `1,574.7 ms` | `394.8 ms` / `2,318.0 ms` | **快 8.2×–9.2×** / **快 8.8×–9.8×** |
+| 冷启动单次端到端（`memory` K16+K64，输出完全一致） | **`83.7 ms`** | `1,143.8 ms` | `1,330.7 ms` | **快 13.7×**（**快 15.9×**） |
+| 冷启动单次端到端（`code` K16+K64，输出完全一致） | **`128.0 ms`** | `2,074.8 ms` | `3,011.4 ms` | **快 16.2×**（**快 23.5×**） |
+| 模型加载（零拷贝 `mmap` vs OpenVINO 编译） | **`0.8–1.4 ms`** | `373.6 ms` | `329.6 ms` | **快 ~270×–460×** |
+| 峰值 RSS 内存（8t / 16t） | **`100.4 MB` / `128.8 MB`** | `795.6 MB` | `1,137.7 MB` | **降 6.2×–7.9×**（**降 8.8×–11.3×**） |
+| 随包模型磁盘体积 | **`26.09 MiB`**（`scorer.fleetbin`） | `37.78 MiB`（FP16 ONNX） | `74.36 MiB`（FP32 ONNX） | **减 31%**（**减 65%**） |
 
 ## 兼容边界
 

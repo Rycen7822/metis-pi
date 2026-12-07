@@ -21,4 +21,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
 tempfile = "3"
+tokenizers = { version = "=0.23.1", default-features = false, features = ["fancy-regex"] }
 usearch = { version = "=2.26.6", default-features = false }
+
+[build-dependencies]
+cc = "1"

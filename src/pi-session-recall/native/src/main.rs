@@ -1,9 +1,11 @@
 //! Private per-request worker for the Pi Recall extension. No stdout diagnostics.
-mod rerank;
 use metis_bekko::Encoder;
-use metis_session_recall::index::{
-    CACHE_SCHEMA, Coverage, EnhancedResult, GraphPolicy, GraphReport, HybridResult, Index,
-    IndexState, Scope,
+use metis_session_recall::{
+    index::{
+        CACHE_SCHEMA, Coverage, EnhancedResult, GraphPolicy, GraphReport, HybridResult, Index,
+        IndexState, Scope,
+    },
+    rerank,
 };
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
 use serde::{Deserialize, Serialize};
@@ -113,8 +115,38 @@ impl std::fmt::Display for Deadline {
 }
 
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--protocol") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--protocol") {
         println!("{PROTOCOL}");
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--check-reranker") {
+        let model_dir = match args.get(2) {
+            Some(path) => PathBuf::from(path),
+            None => {
+                eprintln!("Usage: metis_session_recall --check-reranker <model_dir> [--threads N]");
+                std::process::exit(1);
+            }
+        };
+        let threads = args
+            .windows(2)
+            .find(|w| w[0] == "--threads")
+            .and_then(|w| w[1].parse::<u32>().ok());
+        let check = rerank::NativeScorer::load(&model_dir, threads)
+            .and_then(|s| s.smoke_check(&model_dir))
+            .and_then(|info| Ok((info.smoke_ok, serde_json::to_string(&info)?)));
+        match check {
+            Ok((ok, wire)) => {
+                println!("{wire}");
+                if !ok {
+                    std::process::exit(1);
+                }
+            }
+            Err(error) => {
+                eprintln!("Recall reranker check: {error}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     let result = run().and_then(|value| Ok(serde_json::to_string(&value)?));

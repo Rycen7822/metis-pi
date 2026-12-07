@@ -44,20 +44,18 @@ HNSW 默认关闭。显式设置 `backgroundIndex = true` 和 `hnsw = "on"` 后�
 
 ### 增强会话检索
 
-需要 Linux x64、随包原生 worker、Bekko128 与随包内置的 `fleet-reranker-19m`（19.19M 参数 CPU OpenVINO ONNX Cross-Encoder，已随仓打包在 `src/pi-session-recall/assets/models/fleet-reranker-19m/`，无需 GPU 或 PyTorch）。准备好本地 Python 3.12（预装 `openvino`、`tokenizers`、`numpy`）以及固定修订的 Potion 权重：
+需要 Linux x64、随包原生 worker（内置极轻 C/Rust 推理引擎，零 Python / 零 OpenVINO 依赖）、Bekko128 与随包内置的 `fleet-reranker-19m`（19.19M 参数 `scorer.fleetbin`，已随仓打包在 `src/pi-session-recall/assets/models/fleet-reranker-19m/`，运行时按 CPUID 自动分发 Arrow Lake `AVX-VNNI-INT8`/`AVX-NE-CONVERT`、通用 `AVX2+FMA+F16C` 或标量内核）。仅需准备固定修订的 Potion 权重：
 
 - [Potion-code-16M-v2](https://huggingface.co/minishlab/potion-code-16M-v2/tree/e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b)：`model.safetensors`、`tokenizer.json`。
 
-配置可信解释器和 Potion 权重的绝对路径（`modelDir` 默认指向随包 `fleet-reranker-19m`，无需手动填写；`precision` 默认 `"auto"`，在支持 BF16 的 CPU 上使用 OpenVINO BF16 否则自动回退 FP32；`threads` 默认 `8`）：
+配置 Potion 权重的绝对路径即可（`modelDir` 默认指向随包 `fleet-reranker-19m`，`threads` 默认自动取 `min(CPU 核数, 16)`，无需 Python 解释器）：
 
 ```toml
 [sessionRecall.enhanced]
-python = "/opt/recall-env/bin/python"
 potionDir = "/opt/recall-models/potion-code"
 # 可选覆盖：
 # modelDir = "/path/to/fleet-reranker-19m"
-# precision = "auto"   # "auto" | "bf16" | "fp32"
-# threads = 8
+# threads = 16
 ```
 
 将上例的 `mode: "hybrid"` 改为 `mode: "enhanced"`。增强检索在同一授权范围内运行 BM25、Bekko128 和 Potion，按 25/60/15 融合结果，再由内置 `fleet-reranker-19m` 重排中心候选。结果先保留 K16 实际返回的前五个会话，再用 K64 补充原文。
@@ -68,7 +66,7 @@ Potion 缓存随显式增强请求按批准备，并与普通索引共享磁盘�
 
 以下情况会回退到同一授权范围的普通 hybrid，并在结果中注明原因：首次调用、大范围索引待准备、模型校验或环境不兼容、单条提示对超过 512 token、工作进程失败。回退沿用普通展示额度，结果标记为普通 hybrid。取消请求会直接结束。
 
-显式增强会为重排启动本地 Python/OpenVINO CPU 进程，占用额外时间与内存（无需独立显卡）。字面搜索直接扫描 JSONL，普通 hybrid 使用 BM25 / Bekko128；Potion 与内置 reranker 仅由显式增强请求加载。
+显式增强在独立原生 worker 进程内完成重排（零拷贝 `mmap` 加载 `scorer.fleetbin`，无需 Python 或独立显卡）。字面搜索直接扫描 JSONL，普通 hybrid 使用 BM25 / Bekko128；Potion 与内置 reranker 仅由显式增强请求加载。
 
 ## BTW 旁路对话
 

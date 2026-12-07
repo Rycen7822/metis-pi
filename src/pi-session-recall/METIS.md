@@ -11,10 +11,10 @@ Metis loads this `.ts` source through `extensions/session-recall.ts`; references
 - Hybrid search uses a separate native worker and private disposable FTS5/FP16 index.
   It never uses the provider, the Semantic daemon, or raw tool bodies. Every returned excerpt is checked against JSONL.
 - Opt-in enhanced search adds a lazy, cascading Potion vector table to the same bounded SQLite cache; existing v4 cores do not migrate.
-  Frozen exact shortlist views share one SQLite snapshot. Only their bounded center text reaches the bundled offline `fleet-reranker-19m` CPU OpenVINO scorer (default BF16/8t with automatic FP32 fallback, 512-token input limit, SHA-256 verified against `manifest.json`).
+  Frozen exact shortlist views share one SQLite snapshot. Only their bounded center text reaches the bundled offline `fleet-reranker-19m` native CPU scorer inside `metis_session_recall` (zero Python/OpenVINO, zero-copy `mmap` `scorer.fleetbin` with runtime CPUID dispatch across Arrow Lake `AVX-VNNI-INT8`/`AVX-NE-CONVERT`, universal `AVX2+FMA+F16C`, and scalar fallback; 512-token input limit, SHA-256 verified against `manifest.json`).
   After scoring, the worker verifies the original root and every chosen byte span again; success never uses an older source binding.
-  Python is a request-owned child, not part of the Pi process; local asset/setup failures are disclosed with ordinary scoped hybrid results.
-- The Linux x64 worker and `fleet-reranker-19m` ONNX model (`assets/models/fleet-reranker-19m/`) are packaged with the plugin. Build the worker with `npm run build:recall`; release checks verify the worker source fingerprint, payload, and bundled reranker SHA-256 manifest.
+  Scoring runs inside the request-owned worker process, never inside the Pi host process; local asset/setup failures are disclosed with ordinary scoped hybrid results.
+- The Linux x64 worker and native SmoothQuant `fleet-reranker-19m` weights (`assets/models/fleet-reranker-19m/scorer.fleetbin`) are packaged with the plugin. Build the worker with `npm run build:recall`; release checks verify the worker source fingerprint, payload, native smoke check, and bundled reranker SHA-256 manifest.
   Recall uses the shared read-only [Semantic asset catalog reader](../neural-search/runtime/catalog.mjs) to locate Bekko128;
   Semantic Search owns installation. There is no separate model download or copy. For development,
   `METIS_RECALL_RUNTIME_DIR` can select an independent worker and `METIS_BEKKO_DIR` can select already prepared weights.

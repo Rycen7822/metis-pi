@@ -348,10 +348,8 @@ provider 请求按 `max(1024, ceil(2 × R))` 预留文本输出空间；思考�
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
 | `potionDir` | 无（必填） | Potion-code-16M-v2 固定修订的本地 tokenizer 和 safetensors 目录绝对路径。 |
-| `python` | 无（必填） | 可信的本地 Python 解释器绝对路径；需预装 `openvino`、`tokenizers` 与 `numpy`（纯 CPU，无需 CUDA/PyTorch）。 |
-| `modelDir` | 随包 `fleet-reranker-19m` | 可选覆盖内置 `fleet-reranker-19m` 模型目录的绝对路径（须含 `manifest.json` 校验清单）。 |
-| `precision` | `"auto"` | OpenVINO CPU 精度：`"auto"`（支持 BF16 时用 BF16，否则自动回退 FP32）、`"bf16"` 或 `"fp32"`。 |
-| `threads` | `8` | OpenVINO CPU 推理线程数，正整数。 |
+| `modelDir` | 随包 `fleet-reranker-19m` | 可选覆盖内置 `fleet-reranker-19m` 原生模型目录的绝对路径（须含 `manifest.json` 与 `scorer.fleetbin`）。 |
+| `threads` | 自动（`min(CPU 核数, 16)`） | 原生 CPU 推理线程数，正整数。 |
 
 模型修订、启动与回退方式见[增强检索用法](docs/features/managed-plugins.md#增强会话检索)。
 

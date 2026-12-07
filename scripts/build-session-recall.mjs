@@ -18,11 +18,11 @@ const glibcBaseline = [2, 39];
 const minimumGlibc = glibcBaseline.join(".");
 const linux = process.platform === "linux" && process.arch === "x64";
 const command = (file, args, options) => execFileSync(file, args, { cwd: root, encoding: "utf8", ...options });
-const include = name => /\.(rs|sql)$/.test(name);
+const include = name => /\.(rs|sql|c|h)$/.test(name);
 const encoderCrates = ["src/local-embedding/bekko", "src/local-embedding/potion"];
 const sourceDigest = () => hash(JSON.stringify([
   ...sourceInputs(root, join(root, native, "src"), include,
-    [cargoManifest, `${native}/Cargo.lock`, "scripts/build-session-recall.mjs", "scripts/lib/native-assets.mjs"]),
+    [cargoManifest, `${native}/Cargo.lock`, `${native}/build.rs`, "scripts/build-session-recall.mjs", "scripts/lib/native-assets.mjs"]),
   ...sourceInputs(root, join(root, native, "licenses"), () => true),
   ...encoderCrates.flatMap(dir => sourceInputs(root, join(root, dir, "src"), include, [`${dir}/Cargo.toml`])),
 ]));
@@ -40,6 +40,8 @@ function verifyWorker(file) {
   assert.ok(glibc.length && glibc.every(([, major, minor]) => +major < baselineMajor || +major === baselineMajor && +minor <= baselineMinor),
     `Recall worker must target glibc ${minimumGlibc} or earlier symbols`);
   assert.equal(command(file, ["--protocol"]).trim(), "1");
+  const smoke = JSON.parse(command(file, ["--check-reranker", join(root, bundledReranker), "--threads", "4"]));
+  assert.equal(smoke.smokeOk, true, "Recall worker bundled native reranker smoke check failed");
 }
 
 function dependencyNotices() {
@@ -69,7 +71,7 @@ function verifyBundledReranker(directory) {
   const manifest = JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8"));
   assert.equal(manifest.model_id, "fleet-reranker-19m");
   const artifacts = manifest.artifact_sha256;
-  assert.ok(artifacts && typeof artifacts === "object" && typeof artifacts["scorer.onnx"] === "string");
+  assert.ok(artifacts && typeof artifacts === "object" && typeof artifacts["scorer.fleetbin"] === "string");
   for (const [rel, sha256] of Object.entries(artifacts)) {
     assert.equal(fileHash(join(directory, rel)), sha256, `Bundled reranker artifact ${rel} differs from manifest.json`);
   }

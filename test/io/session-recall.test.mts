@@ -230,19 +230,18 @@ test("enhanced Recall is explicit, falls back within scope, and the configured p
   assert.doesNotMatch(text(ordinary), /EXCLUDED_ID|OTHER_FILE/);
   assert.equal((await call("hybrid")).details.enhancedReason, undefined);
 
-  const { METIS_RECALL_TEST_POTION, METIS_RECALL_TEST_RERANKER, METIS_RECALL_TEST_PYTHON } = process.env;
-  if (!METIS_RECALL_TEST_POTION || !METIS_RECALL_TEST_PYTHON) {
-    t.diagnostic("enhanced Recall worker arm not run without local Potion and OpenVINO Python");
+  const { METIS_RECALL_TEST_POTION, METIS_RECALL_TEST_RERANKER } = process.env;
+  if (!METIS_RECALL_TEST_POTION) {
+    t.diagnostic("enhanced Recall worker arm not run without local Potion");
     return;
   }
   const config = join(dir, "metis-pi.toml");
+  const configure = (extra = "") => writeFileSync(config, "[sessionRecall.enhanced]\n" +
+    `potionDir = ${JSON.stringify(METIS_RECALL_TEST_POTION)}\n${extra}`);
   const modelLine = METIS_RECALL_TEST_RERANKER ? `modelDir = ${JSON.stringify(METIS_RECALL_TEST_RERANKER)}\n` : "";
-  const configure = (python: string, extra = "") => writeFileSync(config, "[sessionRecall.enhanced]\n" +
-    `potionDir = ${JSON.stringify(METIS_RECALL_TEST_POTION)}\n${modelLine}` +
-    `python = ${JSON.stringify(python)}\n${extra}`);
-  configure(METIS_RECALL_TEST_PYTHON, 'precision = "invalid"\n');
+  configure(`${modelLine}threads = 0\n`);
   assert.equal((await call("enhanced")).details.enhancedReason, "not_configured");
-  configure(METIS_RECALL_TEST_PYTHON);
+  configure(modelLine);
   const original = readFileSync(sessionPath);
   const enhanced = await call("enhanced");
   assert.equal(enhanced.details.mode, "enhanced", text(enhanced));
@@ -253,7 +252,7 @@ test("enhanced Recall is explicit, falls back within scope, and the configured p
   assert.ok(Number(enhanced.details.outputTokens) > 0);
   assert.ok(Number(enhanced.details.outputTokens) <= Number(enhanced.details.outputCap));
 
-  configure(join(dir, "missing-python"));
+  configure(`modelDir = ${JSON.stringify(join(dir, "missing-reranker"))}\n`);
   const unavailable = await call("enhanced");
   assert.equal(unavailable.details.mode, "hybrid");
   assert.ok(unavailable.details.enhancedReason);
@@ -261,33 +260,9 @@ test("enhanced Recall is explicit, falls back within scope, and the configured p
   assert.doesNotMatch(text(unavailable), /EXCLUDED_ID|OTHER_FILE/);
   const outside = await call("enhanced", "quartz", { ...scope, sessionPath: join(dir, "outside.jsonl") });
   assert.equal(outside.details.error, true);
-  const waiting = join(dir, "scorer-waiting"), scorer = join(dir, "blocking-scorer");
-  writeFileSync(scorer, `#!/bin/sh\nprintf '%s' "$$" > ${shellQuote(waiting)}\nexec /bin/sleep 20\n`, { mode: 0o755 });
-  configure(scorer);
-  const cancellation = new AbortController();
-  const pending = call("enhanced", undefined, scope, cancellation.signal);
-  let scorerPid: string | undefined;
-  try {
-    for (let i = 0; i < 300 && !scorerPid; i++) {
-      if (existsSync(waiting)) scorerPid = readFileSync(waiting, "utf8");
-      if (!scorerPid) await delay(10);
-    }
-    assert.ok(scorerPid, "a child of the real Recall worker reached the waiting scorer");
-  } finally {
-    cancellation.abort(new Error("stop enhanced Recall"));
-  }
-  assert.equal((await pending).details.cancelled, true);
-  const stopped = () => {
-    try {
-      // Linux can temporarily retain a dead orphan as a zombie; it cannot keep processing data.
-      return readFileSync(`/proc/${scorerPid}/stat`, "utf8").includes(") Z ");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-      throw error;
-    }
-  };
-  for (let i = 0; i < 100 && !stopped(); i++) await delay(10);
-  assert.ok(stopped(), "cancellation stopped the local scoring process, not just its caller");
+  configure(modelLine);
+  const cancelled = await call("enhanced", undefined, scope, AbortSignal.abort(new Error("stop enhanced Recall")));
+  assert.equal(cancelled.details.cancelled, true);
   assert.deepEqual(readFileSync(sessionPath), original, "indexing and reranking never write the JSONL source");
   assert.equal(captured.length, 0, "both local search paths must not use the session provider");
 });

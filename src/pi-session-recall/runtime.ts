@@ -18,13 +18,9 @@ export const recallScope = Type.Union([
 ]);
 
 type RecallScope = Static<typeof recallScope>;
-type RerankPrecision = "auto" | "bf16" | "fp32";
 interface LocalReranker {
   potionDir: string;
   modelDir: string;
-  python: string;
-  script: string;
-  precision?: RerankPrecision;
   threads?: number;
 }
 type NativeScope =
@@ -102,21 +98,16 @@ let enhancementRunning = false;
 
 function resolveReranker(enhanced: Record<string, unknown> | undefined): LocalReranker | undefined {
   if (!enhanced) return undefined;
-  const { potionDir, modelDir, python, precision, threads } = enhanced;
+  const { potionDir, modelDir, threads } = enhanced;
   const resolvedModelDir = modelDir ?? fileURLToPath(new URL("./assets/models/fleet-reranker-19m", import.meta.url));
   if (typeof potionDir !== "string" || !isAbsolute(potionDir)
-    || typeof resolvedModelDir !== "string" || !isAbsolute(resolvedModelDir)
-    || typeof python !== "string" || !isAbsolute(python)) return undefined;
-  if (precision !== undefined && precision !== "auto" && precision !== "bf16" && precision !== "fp32") return undefined;
+    || typeof resolvedModelDir !== "string" || !isAbsolute(resolvedModelDir)) return undefined;
   if (threads !== undefined && (typeof threads !== "number" || !Number.isSafeInteger(threads) || threads <= 0 || threads > 0xffff_ffff)) {
     return undefined;
   }
   return {
     potionDir,
     modelDir: resolvedModelDir,
-    python,
-    script: fileURLToPath(new URL("./rerank.py", import.meta.url)),
-    ...(precision !== undefined ? { precision } : {}),
     ...(threads !== undefined ? { threads } : {}),
   };
 }
@@ -210,7 +201,7 @@ async function runNative(
   if (active >= 3) throw new Error("Recall workers are busy; retry the query.");
   active++;
   try {
-    const JSONText = await execute(executable, payload, requestSignal, reranker !== undefined);
+    const JSONText = await execute(executable, payload, requestSignal);
     requestSignal.throwIfAborted();
     const value: unknown = JSON.parse(JSONText);
     if (!Check(response, value) || (value.enhanced && value.enhanced.outputTokens > value.enhanced.outputCap)) {
@@ -222,17 +213,15 @@ async function runNative(
   }
 }
 
-function execute(executable: string, payload: string, signal: AbortSignal, hasScorer: boolean): Promise<string> {
+function execute(executable: string, payload: string, signal: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, [], { detached: hasScorer, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(executable, [], { stdio: ["pipe", "pipe", "pipe"] });
     const text: Buffer[] = [], diagnostic: Buffer[] = [];
     let size = 0, errors = 0, failure: unknown;
     const stop = (reason: unknown) => {
       if (failure) return;
       failure = reason;
-      if (hasScorer && child.pid !== undefined) {
-        try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
-      } else child.kill("SIGKILL");
+      child.kill("SIGKILL");
     };
     const abort = () => stop(signal.reason);
     signal.addEventListener("abort", abort, { once: true });

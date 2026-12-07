@@ -32,6 +32,7 @@ Use Pi package entry filters to disable features, for example `"extensions": ["-
 | [Bundled skills](docs/features/skills.md#随包-skills) | `ast-grep`, `commit`, `github`, `uv`; external CLIs are installed separately. |
 | [MCP](docs/configuration.md#mcp) | Opt-in cached discovery, lazy connections and idle shutdown; native CLI/OAuth and permissions. |
 | [Neural Search](docs/features/neural-search.md) | Deferred `neural_search`: native path/content search and CPU semantic search, discovered via `tool_search`. |
+| [Session Recall](docs/features/managed-plugins.md#会话检索) | Deferred `session_recall`: literal JSONL search, local hybrid BM25 + Bekko128, and zero-Python native `fleet-reranker-19m` enhanced reranking. |
 | [LSP](docs/features/lsp.md) | Direct `lsp` diagnostics/fix; fixes preview unless `write: true`. Read-only policies must inspect arguments, not just the tool name. |
 | [Subagents](docs/subagents/native.md) | Durable native Pi children, deferred codemode tools, questions and completion wakeups. Requires Python 3.11+ and one active subagent provider. |
 | [Execution](docs/execution.md) | Deferred PTY sessions; images use Pi `read` + `image()`. Pi owns providers and login. |
@@ -59,6 +60,21 @@ Measured in the same `140×40` Linux PTY with the same Node runtime and the same
 | **End-to-end (23 MB session, excluding human pause)** | **`~0.65 s`** | **`~6.6 s`** | **~10×** |
 
 During a normal pause on the `-r` picker (e.g. 1.5s while choosing a session), Metis prewarms the Node host in the background so full readiness completes ~10–210 ms after the local Rust frame renders.
+
+## Session Recall Reranker (`fleet_engine` Native vs OpenVINO)
+
+Measured on the same Intel Core Ultra 7 265K (Arrow Lake-S, 20 physical cores, WSL2 Linux x64) running `fleet-reranker-19m` on the identical K16+K64 workload (60 requests / 4,800 pairs: 30 memory + 30 code, warmup = 6, deduplication disabled). The bundled native C/Rust engine (`scorer.fleetbin`, `26.09 MiB`, zero Python/OpenVINO) dispatches at runtime across Arrow Lake (`AVX-VNNI-INT8` + `AVX-NE-CONVERT`), universal `AVX2+FMA+F16C`, and scalar fallback, with **zero ranking loss** across all 30,608 held-out validation pairs (`nDCG@10` macro `0.62371` vs lossless FP16 `0.62294`, `+0.00077`; `r ≥ 0.99977` on every split). See [engine benchmarks](src/pi-session-recall/native/src/fleet/README.md) for full tables.
+
+| Metric | Native `fleet_engine` (`VNNI-SQ-mwo64`) | OpenVINO `bf16:8` (default) | OpenVINO `fp32:8` | Speedup / Reduction vs OV `bf16:8` (`fp32:8`) |
+| --- | --- | --- | --- | --- |
+| Hot K16+K64 throughput (8t / 16t / single-batch 80) | **`581.6` / `715.8` (cold turbo `790.9`) / `818.0 p/s`** | `79.7 p/s` (`16t`: `102.3 p/s`) | `56.5 p/s` | **7.3× / 9.0×–9.9× / 10.3×** (**10.3×–14.5×**) |
+| Hot K16+K64 mean latency (16t, 2-call / single-batch) | **`111.8 ms`** (cold turbo `101.2 ms`) / **`97.8 ms`** | `1,003.3 ms` | `1,416.2 ms` | **9.0×–10.3×** (**12.7×–14.5×**) |
+| Hot `memory_k16_k64` p50 / `code_k16_k64` p50 (16t) | **`36.8–41.3 ms`** / **`159.9–179.7 ms`** | `338.3 ms` / `1,574.7 ms` | `394.8 ms` / `2,318.0 ms` | **8.2×–9.2×** / **8.8×–9.8×** |
+| Cold CLI end-to-end (`memory` K16+K64, exact output match) | **`83.7 ms`** | `1,143.8 ms` | `1,330.7 ms` | **13.7×** (**15.9×**) |
+| Cold CLI end-to-end (`code` K16+K64, exact output match) | **`128.0 ms`** | `2,074.8 ms` | `3,011.4 ms` | **16.2×** (**23.5×**) |
+| Model load (`mmap` vs OpenVINO compile) | **`0.8–1.4 ms`** | `373.6 ms` | `329.6 ms` | **~270×–460× faster** |
+| Peak RSS (8t / 16t) | **`100.4 MB` / `128.8 MB`** | `795.6 MB` | `1,137.7 MB` | **6.2×–7.9× lower** (**8.8×–11.3× lower**) |
+| Bundled weight size on disk | **`26.09 MiB`** (`scorer.fleetbin`) | `37.78 MiB` (FP16 ONNX) | `74.36 MiB` (FP32 ONNX) | **-31%** (**-65%**) |
 
 ## Compatibility boundaries
 
