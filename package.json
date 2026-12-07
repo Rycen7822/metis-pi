@@ -1,7 +1,7 @@
 {
   "name": "@rycen7822/metis-pi",
   "version": "0.25.0",
-  "description": "Codex-style terminal UI and workflow extensions for Pi, with context management, tool discovery, and subagents.",
+  "description": "A full-featured, high-performance coding agent built for long-horizon engineering — based on Pi.",
   "type": "module",
   "license": "MIT",
   "repository": {

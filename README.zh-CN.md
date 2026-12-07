@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-Pi 的 Codex 风格转录界面与工作流扩展。**Metis 0.25.0 仅适配 Pi 1.8.0**，需要 Node.js **22.19.0+**。
+基于 Pi 构建的全功能、高性能长程工程 Coding Agent。**Metis 0.25.0 仅适配 Pi 1.8.0**，需要 Node.js **22.19.0+**。
 
 ## 安装
 
@@ -11,40 +11,56 @@ pi install git:git@github.com:Rycen7822/metis-pi.git
 # 本地开发：npm install 后执行 pi install .
 ```
 
-安装或更新 Metis 前先使用 Pi 1.8.0；旧 SDK 不再支持。官方 managed 布局通过普通 Git/npm 安装或 `pi update --extensions`，会自动安装随包预编译的 [SDK 补丁](sdk-patches/pi-1.8.0/README.md)，并在 `pi` 入口同目录自动注册 `metis` 命令，更新后可直接运行 `metis` 启动原生 Rust TUI。Metis 切换到完整的新发行目录并保留上一版用于回退。重启 Pi 后生效，`/reload` 无法替换运行中的 SDK。其他 Pi 版本或非 managed 布局保持原样并提示。
+安装或更新 Metis 前先安装 Pi 1.8.0；不支持更早 SDK。在官方受管 Pi 1.8.0 布局上，普通 Git/npm 安装或 `pi update --extensions` 会自动应用随包预编译的 [SDK 补丁](sdk-patches/pi-1.8.0/README.md)，并在 `pi` 同目录注册 `metis` 可执行文件（Linux x64 与 Windows x64）。更新后可直接运行 `metis` 启动原生 Rust TUI，也可继续使用传统 `pi` 前端（在传统 `pi` 中选择 `metis-pi` 主题）。
 
-重启 Pi 并选择 `metis-pi` 主题。先禁用同名独立提供者：`@howaboua/pi-codex-conversion`、`pi-web-access`、`pi-session-recall`、`@narumitw/pi-lsp`，以及 agent-stuff 的 BTW/commit/github/uv 资源；原文件和会话保留。详见[内置维护扩展](docs/features/managed-plugins.md)和 [LSP](docs/features/lsp.md)。
+Metis 按完整发行目录原子切换，并保留上一版供回退。更新后须完全退出并重启运行中的 `pi`、`metis` 和原生服务进程——`/reload` 仅重载扩展，无法替换运行中的 SDK 与可执行文件。其他 Pi 版本或非受管布局保持原样并提示。
 
-用 Pi 包入口过滤单独停用功能，例如在包配置中设 `"extensions": ["-extensions/goal.ts"]`；详见[功能手册](docs/README.md)。
+先禁用冲突的同名独立提供者：`@howaboua/pi-codex-conversion`、`pi-web-access`、`pi-session-recall`、`@narumitw/pi-lsp`，以及 agent-stuff 的 BTW/commit/github/uv 资源；原文件和会话均保留。详见[内置维护扩展](docs/features/managed-plugins.md)和 [LSP](docs/features/lsp.md)。单独停用某项功能可用 Pi 包入口过滤，例如 `"extensions": ["-extensions/goal.ts"]`；完整说明见[功能手册](docs/README.md)。
 
 ## 功能
 
+### 原生 Rust TUI 与界面
+
 | 功能 | 行为 |
 | --- | --- |
-| [工具转录](docs/features/display.md) | 内建工具紧凑行、探索分组、流式 write 预览与 diff；第三方保留原生 renderer。 |
-| [思考显示](docs/features/display.md#思考块) | 流式显示最新 6 行，结束折叠；左键切换窥视，右键切换全展开/关闭，Ctrl+T 沿用宿主。 |
-| [输入与状态](docs/features/interface.md#输入区) | 灰色输入区、模型/上下文、Working 阶段、实时估算/校准速度、用量及未提交改动。 |
-| [选区复制](docs/features/selection-copy.md) | fullscreen 应用选区还原逻辑原文，无法验证的内容回退原生提取。 |
-| [长历史](docs/features/interface.md#全屏历史与留白) | 最多保留 5,000 显示行，按需翻页、释放派生缓存；原始记录完整保存。 |
-| [goal](docs/features/goal.md) | `/goal` 管理持久目标、计时、预算及跨轮续跑。 |
-| [BTW](docs/features/managed-plugins.md#btw-旁路对话) | 沿用当前 Pi 模型/认证的旁路对话，可将摘要送回主会话。 |
-| [多 skill](docs/features/skills.md) | 一次展开多个 skill，在转录中合并折叠。 |
-| [随包 skills](docs/features/skills.md#随包-skills) | `ast-grep`、`commit`、`github`、`uv`；外部 CLI 另装。 |
-| [MCP](docs/configuration.md#mcp) | 默认关闭；缓存发现、懒连接、空闲回收，共用原生 CLI/OAuth 与权限。 |
-| [Neural Search](docs/features/neural-search.md) | 经 `tool_search` 发现 deferred `neural_search`，提供原生路径/内容搜索及 CPU 语义搜索。 |
-| [会话检索](docs/features/managed-plugins.md#会话检索) | deferred `session_recall`：字面 JSONL 搜索、本地 BM25 + Bekko128 混合检索，以及零配置增强重排（复用 Blink-code-16M + 随包原生 `fleet-reranker-19m`）。 |
-| [LSP](docs/features/lsp.md) | direct `lsp` 诊断/修复，`write: true` 才写入；只读策略请同时检查 `action` 和 `write`。 |
-| [子代理](docs/subagents/native.md) | 持久 Pi 子代理、deferred codemode 工具、问题与完成唤醒；需 Python 3.11+，只启用一个提供者。 |
-| [执行工具](docs/execution.md) | deferred PTY 会话；图片用 Pi `read` + `image()`，provider 和登录归 Pi。 |
-| [Dynamic agents](docs/features/dynamic-agents.md) | 按 provider/模型选择下一 run 的全局指令，保留项目规则与源文件。 |
-| [Action Fusion](docs/features/action-fusion.md) | edit/write 成功后执行 `then_run`，分别保留状态、diff 和日志。 |
-| [远端压缩](docs/features/codex-compaction.md) | OpenAI/Codex 加密检查点、持久化回放与跨模型恢复。 |
-| [OpenAI 模型目录](docs/configuration.md#pi-152-模型与预热) | 按当前 ChatGPT 登录刷新 `openai` 和 `openai-codex` 的可用模型。 |
-| [condense](docs/features/condense.md) | 整理工具历史，按引用回读原文；自动整理和空闲整段压缩默认关闭。 |
+| [原生 Rust TUI（`metis`）](docs/architecture.md) | 随包预编译的 Rust 终端客户端（Linux x64 / Windows x64）连接无头 Node 宿主，通过本地 `.v1.idx` 二进制索引秒开大历史，支持 `/hibernate` 关闭后台 Node 宿主同时保留界面并在下次发消息时自动恢复。 |
+| [工具转录与思考块](docs/features/display.md) | 内建工具紧凑行、探索分组、流式 `write` 预览与 diff；[思考块](docs/features/display.md#思考块)带实时计时与自动折叠，左键窥视、右键全展开/关闭；第三方保留原生 renderer。 |
+| [输入区与状态栏](docs/features/interface.md#输入区) | 斜杠命令与参数补全、鼠标/键盘选区与范围删除、模型/上下文状态、Working 阶段、实时估算/校准输出速度、用量及 Git 未提交改动。 |
+| [选区复制](docs/features/selection-copy.md) | 全屏应用选区还原逻辑原文，复制渲染后的 GFM 表格时还原为标准 Markdown 表格；无法验证的内容回退原生提取。 |
+| [长历史](docs/features/interface.md#全屏历史与留白) | 最多保留 5,000 显示行，按需翻页并释放派生缓存；原始 JSONL 记录完整保存。 |
 
-偏好统一存于全局 `~/.pi/agent/metis-pi.toml`（跟随 `PI_CODING_AGENT_DIR`），项目级覆盖不在支持范围内。`/metis-config init` 创建缺失默认配置及[参数说明](metis-pi-config.md)，已有 TOML 直接编辑，缺项采用[默认模板](metis-pi.toml)。旧 LSP JSON 须手工迁移，子代理后端变更后须安全重启 daemon。`[appearance] enabled = false` 只关显示；Pi 的模型/主题/packages/trust/MCP 凭据仍留原处。详见[配置参考](docs/configuration.md)。
+### 长程任务与上下文管理
 
-## 恢复延迟实测（`metis -r` vs 原版无插件 Pi 1.8.0）
+| 功能 | 行为 |
+| --- | --- |
+| [长任务目标（`/goal`）](docs/features/goal.md) | 持久目标与跨轮续跑，支持内联 `GoalContract` / `/goal draft`、计时与预算、模型不可绕过的 shell 质量门槛（`/goal gate`）、只读监督 Judge（`/goal judge`）、防打转护栏与仅激活态可见的 `update_plan`。 |
+| [子代理](docs/subagents/native.md) | 持久原生 Pi 子代理、deferred codemode 工具、提问与完成唤醒；已接受任务在父端退出后继续运行。需 Python 3.11+ 且仅启用一个子代理提供者。 |
+| [Condense（`/pruner`）](docs/features/condense.md) | 由 `metis_condense` 归档工具原文并在请求中投影摘要，按需通过 `context_tree_query` 回读原文；自动整理与空闲整段压缩默认关闭。 |
+| [上下文压缩](docs/features/codex-compaction.md) | 支持 OpenAI/Codex 远端加密检查点与跨模型恢复、可选本地结构化压缩（`[ContextCompaction]`），并在压缩边界[保留近期活跃工具定义](docs/features/tool-discovery.md#压缩边界工具保留)。 |
+| [BTW 与结构化提问](docs/features/managed-plugins.md#btw-旁路对话) | `/btw` 复用当前 Pi 模型/认证发起旁路对话并可选把摘要送回主会话；[`ask_user_question`](docs/features/ask-user-question.md) 提供交互式结构化问卷。 |
+| [用量与上下文透视](docs/commands.md) | `/usage` 增量扫描会话用量与费用分布，`/context` 只读查看最近请求的 13 类 token 占比与扩展注入来源（`metis` 显示原生面板，`pi` 输出文本摘要）。 |
+
+### 本地搜索与会话记忆
+
+| 功能 | 行为 |
+| --- | --- |
+| [Neural Search](docs/features/neural-search.md) | 经 `tool_search` 发现 deferred `neural_search`：常驻 `fff-core` 路径/内容检索服务（`metis_search_daemon`）及 Linux x64 CPU 语义检索（`Blink-Code-16M` + `Bekko128` + Guarded A 重排）。 |
+| [会话检索](docs/features/managed-plugins.md#会话检索) | deferred `session_recall`：字面 JSONL 搜索、本地 BM25 + `Bekko128` 混合检索，以及零 Python 增强重排（共享 `Blink-code-16M` + 随包原生 `fleet-reranker-19m`，`25/50/25` 融合，超 512 token 回退启用 `40/40/20` 三路融合）。 |
+
+### 工程工具链与提供商
+
+| 功能 | 行为 |
+| --- | --- |
+| [执行会话与 Action Fusion](docs/execution.md) | deferred PTY 会话（`metis_exec_bridge`），以及 `edit`/`write` 的 [`then_run`](docs/features/action-fusion.md) 修改后命令（分别保留状态、diff 与日志）。 |
+| [LSP、MCP 与网页访问](docs/features/lsp.md) | direct `lsp` 诊断/修复（`write: true` 才写入）；默认关闭的懒连接 [MCP](docs/configuration.md#mcp)（缓存发现、共用原生 CLI/OAuth）；由 `metis_web_worker` 支撑的 [`web_access`](docs/features/managed-plugins.md#网页访问)。 |
+| [提供商与模型目录](docs/commands.md) | `/providers` 自定义 LLM 提供商工作台（网关探测与 `models.dev` 元数据同步），以及按当前登录账号[刷新 OpenAI / `openai-codex` 模型目录](docs/configuration.md#模型目录与预热)。 |
+| [Skills 与动态指令](docs/features/skills.md) | 单次展开多 skill 并合并折叠、随包 `ast-grep`/`commit`/`github`/`uv` skills，以及[按 provider/模型切换全局指令](docs/features/dynamic-agents.md)。 |
+
+偏好统一存于全局 `~/.pi/agent/metis-pi.toml`（跟随 `PI_CODING_AGENT_DIR`），不支持项目级覆盖。`/metis-config init` 创建缺失默认配置及[参数说明](metis-pi-config.md)，已有 TOML 直接编辑，缺项采用[默认模板](metis-pi.toml)。旧 LSP JSON 须手工迁移，子代理后端变更后须安全重启 daemon。`[appearance] enabled = false` 只关显示；Pi 的模型/主题/packages/trust/MCP 凭据仍留原处。详见[配置参考](docs/configuration.md)和[操作速查](docs/commands.md)。
+
+## 性能与效果实测
+
+### 恢复延迟（`metis -r` vs 原版无插件 Pi 1.8.0）
 
 同机、同 `140×40` Linux PTY、同 `pi-node` 运行时、同项目会话目录（4 个会话共约 1.58 GB，含 1.15 GB / 48,201 条消息的超大历史与 23 MB / 926 条消息的常规历史；每组连续 3 次热态采样）。Metis 开启全套内置扩展；原版 Pi 1.8.0 使用 `--no-extensions --no-skills --no-prompt-templates --no-themes` 关闭所有扩展与资源。
 
@@ -61,7 +77,7 @@ pi install git:git@github.com:Rycen7822/metis-pi.git
 
 在 `-r` 列表界面停留选会话期间（如 1.5 秒），Metis 会在后台 prewarm Node 宿主，选中回车后本地 Rust 先出屏，约 10–210 ms 后完整宿主即就绪。
 
-## 增强会话检索重排实测（原生 `fleet_engine` vs OpenVINO）
+### 增强会话检索重排（原生 `fleet_engine` vs OpenVINO）
 
 同机 Intel Core Ultra 7 265K（Arrow Lake-S，20 物理核，WSL2 Linux x64）、同一 `fleet-reranker-19m` 模型、完全同口径 K16+K64 负载（60 请求 / 4,800 对：30 memory + 30 code，warmup = 6，关闭候选去重）。随包原生 C/Rust 引擎（`scorer.fleetbin`，`26.09 MiB`，零 Python / 零 OpenVINO）按 CPUID 运行时自动分发 Arrow Lake（`AVX-VNNI-INT8` + `AVX-NE-CONVERT`）、通用 `AVX2+FMA+F16C` 与纯标量路径；在 100% 全量 30,608 对验证集上做到**零精度损失**（三集 Macro `nDCG@10 = 0.62371`，高于无损 FP16 基线 `0.62294` `+0.00077`，各分片相关性全部 `r ≥ 0.99977`）。完整数据见[原生引擎实测文档](src/pi-session-recall/native/src/fleet/README.md)。
 
@@ -81,7 +97,7 @@ pi install git:git@github.com:Rycen7822/metis-pi.git
 - `Bekko128` 冷加载 `42.7 → 6.4 ms`（**6.6×**）、128 条真实文本单核编码+FP16 `4.21 → 0.12 ms`（**35.5×**）、万条文档余弦扫描 `3.16 → 0.069 ms`（**46.2×**）；`Blink-code-16M` 冷加载 `37.5 → 1.75 ms`（**~21×**）、万条余弦扫描 `1.35 → 0.18 ms`（**7.5×**）。
 - 完整独立 worker 冷启端到端延迟（128 chunks）：`mode="hybrid"` 首次冷建 `90.3 → 40.0 ms`（**2.26×**）、热缓存查询 `74.3 → 37.5 ms`（**1.98×**）；`mode="enhanced"` 首次冷建+64 候选精排 `330.8 → 183.0 ms`（**1.81×**）。
 
-### 五套官方基准端到端检索效果（8,096 题 / 8,019 计分题）
+### 会话检索五套官方基准端到端实测（8,096 题 / 8,019 计分题）
 
 当前 `mode="enhanced"` 全链路无缓存实测（`BM25 / Bekko128 / Blink-code-16M` `25/50/25` 融合并保留各路独占名额、取消 `prefix=5` 锁定并在同题 K16 精确 token 上限 `cap` 内直接按 `fleet-reranker-19m` 排序填充原文、零超预算样本，以及超 512 token `reranker_input_limit` 回退启用 `40/40/20` 三路融合）。完整说明见[模型包实测文档](src/pi-session-recall/assets/models/fleet-reranker-19m/README.md)。
 
@@ -97,10 +113,10 @@ pi install git:git@github.com:Rycen7822/metis-pi.git
 ## 兼容边界
 
 - 只接管来源明确的内建工具；陌生宿主、外来补丁或冻结原型走原生，`/codex-ui` 说明原因。
-- 精确复制依赖 fullscreen 应用选区；表格、未知 Markdown、图片和终端原生选区保留各自回退。
+- 精确复制依赖 fullscreen 应用选区；无法验证的内容、图片和终端原生选区保留各自回退。
 - 5,000 行限制显示窗口；超大组件可能完整排版一次，原生搜索只查已加载历史。
-- editor/footer/Working 替换可能冲突；与 `pi-copy-soft-wrap` 只能启用其一。
-- 随包 PTY/FFF 支持 Linux x64（FFF 要求 glibc ≥2.31）及 Windows 10/11 x64；Windows 需 Git Bash，semantic 另需准备 Linux x64 运行包。更新已加载原生资产前先退出 Pi。
+- 在传统 `pi` 前端中，editor/footer/Working 替换可能与其他 UI 扩展冲突；与 `pi-copy-soft-wrap` 只能启用其一。
+- 随包原生二进制（`metis` Rust TUI、`metis_native.node`、`metis_exec_bridge`、`metis_condense`、`metis_serve_ipc`、`metis_search_daemon`、`metis_web_worker`、`metis_subagent_bridge`）支持 Linux x64（`metis_search_daemon` 要求 glibc ≥ 2.38）与 Windows 10/11 x64（需 Git Bash；ConPTY 要求 Windows 10 1809+）。语义搜索与 `metis_session_recall` 要求 Linux x64（glibc ≥ 2.39，零 Python/OpenVINO）。更新已加载原生资产前先退出运行中的 `pi`/`metis` 进程。
 
 [兼容性](docs/compatibility.md)列出契约与限制，插件组合请以实测为准。
 
@@ -111,7 +127,7 @@ npm ci --ignore-scripts --bin-links=false --no-audit --no-fund
 npm run verify
 ```
 
-`npm run test:pty` 检查终端交互，`npm run preview` 生成静态预览。[开发说明](docs/development.md)涵盖检查/构建/发布，[架构](docs/architecture.md)列出所有权，[CHANGELOG](CHANGELOG.md)记录版本变更。
+`npm run test:pty` 检查终端交互，`npm run test:formal` 运行 TLA+ 并发验证，`npm run preview` 生成静态预览。[开发说明](docs/development.md)涵盖检查/构建/发布，[架构](docs/architecture.md)列出所有权，[CHANGELOG](CHANGELOG.md)记录版本变更。
 
 ## 来源与许可
 
