@@ -3,9 +3,19 @@
 mod vnni;
 
 use half::{f16, slice::HalfFloatSliceExt};
+use memmap2::Mmap;
 use serde::Deserialize;
-use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
-use tokenizers::Tokenizer;
+use std::{collections::BTreeMap, fs::File, path::Path};
+
+// This prepared vocabulary is WordPiece. Fixed dispatch avoids ModelWrapper's
+// intermediate JSON tree without changing the tokenizer's other components.
+type Tokenizer = tokenizers::TokenizerImpl<
+    tokenizers::models::wordpiece::WordPiece,
+    tokenizers::normalizers::NormalizerWrapper,
+    tokenizers::pre_tokenizers::PreTokenizerWrapper,
+    tokenizers::processors::PostProcessorWrapper,
+    tokenizers::decoders::DecoderWrapper,
+>;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub const DIMENSIONS: usize = 256;
@@ -24,19 +34,19 @@ struct Tensor {
     data_offsets: [usize; 2],
 }
 
-fn read_bounded(path: &Path, cap: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(cap as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > cap {
+fn map_bounded(path: &Path, min: usize, max: usize) -> Result<Mmap> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    let len = usize::try_from(meta.len())?;
+    if !meta.is_file() || len < min || len > max {
         return Err("Unsupported Blink-code-16M-int8 artifact".into());
     }
-    Ok(bytes)
+    // Prepared model files are immutable while mapped; never edited in place.
+    Ok(unsafe { Mmap::map(&file)? })
 }
 
 pub struct Encoder {
-    weights: Vec<u8>,
+    weights: Mmap,
     tokenizer: Tokenizer,
     unknown: u32,
     #[cfg(target_arch = "x86_64")]
@@ -45,7 +55,11 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn open(directory: &Path) -> Result<Self> {
-        let weights = read_bounded(&directory.join("model.safetensors"), TABLE_BYTES + (1 << 20))?;
+        let weights = map_bounded(
+            &directory.join("model.safetensors"),
+            8 + TABLE_BYTES,
+            TABLE_BYTES + (1 << 20),
+        )?;
         let header_len =
             u64::from_le_bytes(weights.get(..8).ok_or("Missing Blink header")?.try_into()?);
         let split = usize::try_from(header_len)?
@@ -69,8 +83,10 @@ impl Encoder {
         {
             return Err("Unsupported Blink tensor representation".into());
         }
-        let config = read_bounded(&directory.join("tokenizer.json"), 4 << 20)?;
-        let mut tokenizer = Tokenizer::from_bytes(config)?;
+        let mut tokenizer: Tokenizer = {
+            let json = map_bounded(&directory.join("tokenizer.json"), 1, 4 << 20)?;
+            std::str::from_utf8(&json)?.parse()?
+        };
         tokenizer.with_padding(None);
         let unknown = tokenizer
             .token_to_id("[UNK]")
@@ -145,26 +161,33 @@ pub fn document(vector: &Vector) -> [u8; DOCUMENT_BYTES] {
 }
 
 pub fn similarity(bytes: &[u8; DOCUMENT_BYTES], query: &Vector) -> Result<f64> {
-    let mut decoded = [0.0_f32; DIMENSIONS];
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") {
-        // SAFETY: runtime detection guarantees AVX2 and F16C are available.
-        unsafe { decode_raw_f16c(bytes, &mut decoded) };
-    } else {
-        decode_raw_scalar(bytes, &mut decoded);
+    if is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("f16c")
+        && is_x86_feature_detected!("fma")
+    {
+        // SAFETY: runtime detection guarantees AVX2, F16C and FMA are available.
+        return unsafe { similarity_avx2_fma(bytes, query) };
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    decode_raw_scalar(bytes, &mut decoded);
+    similarity_scalar(bytes, query)
+}
 
+fn similarity_scalar(bytes: &[u8; DOCUMENT_BYTES], query: &Vector) -> Result<f64> {
     let mut dot = 0.0_f32;
     let mut norm = 0.0_f32;
-    for (d, &q) in decoded.into_iter().zip(query) {
+    for (chunk, &q) in bytes.chunks_exact(2).zip(query) {
+        let d = f16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
         if !d.is_finite() {
             return Err("Invalid Blink vector in Recall cache".into());
         }
         dot += d * q;
         norm += d * d;
     }
+    finish_cosine(dot, norm)
+}
+
+#[inline]
+fn finish_cosine(dot: f32, norm: f32) -> Result<f64> {
     let score = if norm > 0.0 {
         f64::from(dot * norm.sqrt().recip())
     } else {
@@ -176,24 +199,67 @@ pub fn similarity(bytes: &[u8; DOCUMENT_BYTES], query: &Vector) -> Result<f64> {
     Ok(score)
 }
 
-fn decode_raw_scalar(raw: &[u8; DOCUMENT_BYTES], dst: &mut Vector) {
-    for (slot, chunk) in dst.iter_mut().zip(raw.chunks_exact(2)) {
-        *slot = f16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
-    }
-}
-
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,f16c")]
-unsafe fn decode_raw_f16c(raw: &[u8; DOCUMENT_BYTES], dst: &mut Vector) {
-    use std::arch::x86_64::{_mm_loadu_si128, _mm256_cvtph_ps, _mm256_storeu_ps};
-    let src = raw.as_ptr();
-    let out = dst.as_mut_ptr();
-    for i in 0..(DIMENSIONS / 8) {
-        // SAFETY: raw has 512 bytes (32 * 16) and dst has 256 f32s (32 * 8).
-        let bits = unsafe { _mm_loadu_si128(src.add(i * 16).cast()) };
-        let vals = _mm256_cvtph_ps(bits);
-        unsafe { _mm256_storeu_ps(out.add(i * 8), vals) };
+#[target_feature(enable = "avx2,f16c,fma")]
+unsafe fn similarity_avx2_fma(bytes: &[u8; DOCUMENT_BYTES], query: &Vector) -> Result<f64> {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_cvtss_f32, _mm_hadd_ps, _mm_movehdup_ps, _mm256_add_ps, _mm256_and_si256,
+        _mm256_castps256_ps128, _mm256_castsi256_si128, _mm256_cmpeq_epi16, _mm256_cvtph_ps,
+        _mm256_extractf128_ps, _mm256_extracti128_si256, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi16,
+        _mm256_setzero_ps, _mm256_setzero_si256,
+    };
+    let exp_mask = _mm256_set1_epi16(0x7c00_u16 as i16);
+    let mut any_nf = _mm256_setzero_si256();
+    let mut dot0 = _mm256_setzero_ps();
+    let mut dot1 = _mm256_setzero_ps();
+    let mut dot2 = _mm256_setzero_ps();
+    let mut dot3 = _mm256_setzero_ps();
+    let mut norm0 = _mm256_setzero_ps();
+    let mut norm1 = _mm256_setzero_ps();
+    let mut norm2 = _mm256_setzero_ps();
+    let mut norm3 = _mm256_setzero_ps();
+    let src = bytes.as_ptr();
+    let q_ptr = query.as_ptr();
+    for step in 0..8 {
+        let bo = step * 64;
+        let fo = step * 32;
+        // SAFETY: bytes is 512 bytes (8 * 64) and query is 256 f32s (8 * 32).
+        let v0 = unsafe { _mm256_loadu_si256(src.add(bo).cast()) };
+        let v1 = unsafe { _mm256_loadu_si256(src.add(bo + 32).cast()) };
+        let nf0 = _mm256_cmpeq_epi16(_mm256_and_si256(v0, exp_mask), exp_mask);
+        let nf1 = _mm256_cmpeq_epi16(_mm256_and_si256(v1, exp_mask), exp_mask);
+        any_nf = _mm256_or_si256(any_nf, _mm256_or_si256(nf0, nf1));
+
+        let d0 = _mm256_cvtph_ps(_mm256_castsi256_si128(v0));
+        let d1 = _mm256_cvtph_ps(_mm256_extracti128_si256::<1>(v0));
+        let d2 = _mm256_cvtph_ps(_mm256_castsi256_si128(v1));
+        let d3 = _mm256_cvtph_ps(_mm256_extracti128_si256::<1>(v1));
+
+        let q0 = unsafe { _mm256_loadu_ps(q_ptr.add(fo)) };
+        let q1 = unsafe { _mm256_loadu_ps(q_ptr.add(fo + 8)) };
+        let q2 = unsafe { _mm256_loadu_ps(q_ptr.add(fo + 16)) };
+        let q3 = unsafe { _mm256_loadu_ps(q_ptr.add(fo + 24)) };
+
+        dot0 = _mm256_fmadd_ps(d0, q0, dot0);
+        norm0 = _mm256_fmadd_ps(d0, d0, norm0);
+        dot1 = _mm256_fmadd_ps(d1, q1, dot1);
+        norm1 = _mm256_fmadd_ps(d1, d1, norm1);
+        dot2 = _mm256_fmadd_ps(d2, q2, dot2);
+        norm2 = _mm256_fmadd_ps(d2, d2, norm2);
+        dot3 = _mm256_fmadd_ps(d3, q3, dot3);
+        norm3 = _mm256_fmadd_ps(d3, d3, norm3);
     }
+    if _mm256_movemask_epi8(any_nf) != 0 {
+        return Err("Invalid Blink vector in Recall cache".into());
+    }
+    let dot = _mm256_add_ps(_mm256_add_ps(dot0, dot1), _mm256_add_ps(dot2, dot3));
+    let norm = _mm256_add_ps(_mm256_add_ps(norm0, norm1), _mm256_add_ps(norm2, norm3));
+    let d4 = _mm_add_ps(_mm256_castps256_ps128(dot), _mm256_extractf128_ps::<1>(dot));
+    let n4 = _mm_add_ps(_mm256_castps256_ps128(norm), _mm256_extractf128_ps::<1>(norm));
+    let dn4 = _mm_hadd_ps(d4, n4);
+    let dn2 = _mm_hadd_ps(dn4, dn4);
+    finish_cosine(_mm_cvtss_f32(dn2), _mm_cvtss_f32(_mm_movehdup_ps(dn2)))
 }
 
 #[cfg(test)]
@@ -201,24 +267,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn document_roundtrip_and_similarity_reject_non_finite() {
+    fn document_roundtrip_matches_scalar_and_rejects_non_finite() {
         let mut v = [0.0_f32; DIMENSIONS];
-        for (i, slot) in v.iter_mut().enumerate() {
-            *slot = ((i as f32 * 0.23).sin()) * 0.125;
+        let mut q = [0.0_f32; DIMENSIONS];
+        for i in 0..DIMENSIONS {
+            v[i] = ((i as f32 * 0.23).sin()) * 0.125;
+            q[i] = ((i as f32 * 0.37).cos()) * 0.125;
         }
-        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        v.iter_mut().for_each(|x| *x /= norm);
+        for vec in [&mut v, &mut q] {
+            let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+            vec.iter_mut().for_each(|x| *x /= norm);
+        }
         let bytes = document(&v);
-        let score = similarity(&bytes, &v).unwrap();
-        assert!((score - 1.0).abs() < 1e-3, "self similarity was {score}");
+        let self_sim = similarity(&bytes, &v).unwrap();
+        assert!((self_sim - 1.0).abs() < 1e-3, "self similarity was {self_sim}");
+        let simd_score = similarity(&bytes, &q).unwrap();
+        let scalar_score = similarity_scalar(&bytes, &q).unwrap();
+        assert!(
+            (simd_score - scalar_score).abs() < 1e-5,
+            "simd={simd_score} scalar={scalar_score}"
+        );
 
         let zero = document(&[0.0; DIMENSIONS]);
         assert_eq!(similarity(&zero, &v).unwrap(), 0.0);
 
-        for bad_bits in [0x7c00_u16, 0xfc00_u16, 0x7e01_u16] {
-            let mut bad = bytes;
-            bad[14..16].copy_from_slice(&bad_bits.to_le_bytes());
-            assert!(similarity(&bad, &v).is_err());
+        for lane in [0usize, 7, 15, 128, 255] {
+            for bad_bits in [0x7c00_u16, 0xfc00_u16, 0x7e01_u16, 0xffff_u16] {
+                let mut bad = bytes;
+                bad[lane * 2..lane * 2 + 2].copy_from_slice(&bad_bits.to_le_bytes());
+                assert!(similarity(&bad, &v).is_err(), "lane={lane} bits={bad_bits:#x}");
+            }
         }
     }
 }

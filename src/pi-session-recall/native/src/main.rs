@@ -19,6 +19,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::Arc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -263,121 +264,137 @@ fn run() -> Result<Response> {
         .model_dir
         .as_deref()
         .ok_or("Missing Recall model path")?;
-    let encoder = Arc::new(Encoder::open(model)?);
-    let mut index = Index::open_hybrid(&root, &cache, encoder)?;
-    let mut enhanced_reason = attempted.then_some("index_pending");
-    let mut blink = None;
-    let can_read_blink = |options: &rerank::Reranker| metis_blink::Encoder::open(&options.blink_dir);
-    if let Some((_lease, remaining)) = admission {
-        index.limit_growth(remaining / 2)?;
-        let deadline = Instant::now() + Duration::from_millis(millis);
-        if let Err(error) = index.refresh(|| {
-            if Instant::now() >= deadline {
-                return Err(Deadline.into());
-            }
-            Ok(())
-        }) {
-            reason = Some(if error.is::<Deadline>() {
-                "index_pending"
-            } else if error.downcast_ref::<IndexState>() == Some(&IndexState::SourceChanged) {
-                "source_changed"
-            } else if error
-                .downcast_ref::<rusqlite::Error>()
-                .is_some_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
-            {
-                "disk_budget"
-            } else {
-                return Err(error);
-            });
-        }
-        if let (Some(options), Operation::Search { scope, .. }) =
-            (&request.reranker, &request.operation)
-            && reason.is_none()
-            && index.coverage()?.complete
-        {
-            match can_read_blink(options) {
-                Ok(model) => {
-                    let deadline = Instant::now() + Duration::from_millis(1500);
-                    match index.prepare_blink(scope.resolve(), &model, deadline) {
-                        Ok(true) => blink = Some(model),
-                        Ok(false) => {}
-                        Err(_) => enhanced_reason = Some("blink_index_unavailable"),
-                    }
+    let preload = match (&request.reranker, &request.operation) {
+        (Some(options), Operation::Search { .. }) => Some(options),
+        _ => None,
+    };
+    thread::scope(|scope| {
+        let blink_load = preload.map(|options| {
+            scope.spawn(move || metis_blink::Encoder::open(&options.blink_dir))
+        });
+        let scorer_load = preload.map(|options| scope.spawn(move || options.load_scorer()));
+
+        let encoder = Arc::new(Encoder::open(model)?);
+        let mut index = Index::open_hybrid(&root, &cache, encoder)?;
+        let mut enhanced_reason = attempted.then_some("index_pending");
+        let mut blink = None;
+        if let Some((_lease, remaining)) = admission {
+            index.limit_growth(remaining / 2)?;
+            let deadline = Instant::now() + Duration::from_millis(millis);
+            if let Err(error) = index.refresh(|| {
+                if Instant::now() >= deadline {
+                    return Err(Deadline.into());
                 }
+                Ok(())
+            }) {
+                reason = Some(if error.is::<Deadline>() {
+                    "index_pending"
+                } else if error.downcast_ref::<IndexState>() == Some(&IndexState::SourceChanged) {
+                    "source_changed"
+                } else if error
+                    .downcast_ref::<rusqlite::Error>()
+                    .is_some_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+                {
+                    "disk_budget"
+                } else {
+                    return Err(error);
+                });
+            }
+            if let (Some(_), Operation::Search { scope, .. }) =
+                (&request.reranker, &request.operation)
+                && reason.is_none()
+                && index.coverage()?.complete
+            {
+                match join_loader(blink_load) {
+                    Ok(model) => {
+                        let deadline = Instant::now() + Duration::from_millis(1500);
+                        match index.prepare_blink(scope.resolve(), &model, deadline) {
+                            Ok(true) => blink = Some(model),
+                            Ok(false) => {}
+                            Err(_) => enhanced_reason = Some("blink_index_unavailable"),
+                        }
+                    }
+                    Err(_) => enhanced_reason = Some("blink_unavailable"),
+                }
+            }
+        } else if reason.is_none() && request.reranker.is_some() {
+            match join_loader(blink_load) {
+                Ok(model) => blink = Some(model),
                 Err(_) => enhanced_reason = Some("blink_unavailable"),
             }
         }
-    } else if reason.is_none()
-        && let Some(options) = &request.reranker
-    {
-        match can_read_blink(options) {
-            Ok(model) => blink = Some(model),
-            Err(_) => enhanced_reason = Some("blink_unavailable"),
-        }
-    }
-    let mut coverage = index.coverage()?;
-    coverage.complete &= reason.is_none();
-    if !coverage.complete && reason.is_none() {
-        reason = Some("index_incomplete");
-    }
-    let results = match request.operation {
-        Operation::Search { query, scope, .. } => {
-            if coverage.complete
-                && let (Some(options), Some(blink)) = (&request.reranker, blink)
-            {
-                match index.enhanced(&query, scope.resolve(), &blink, |old, wide| {
-                    options.rank(&query, old, wide)
-                }) {
-                    Ok(enhanced) => {
-                        return Ok(Response {
-                            protocol: PROTOCOL,
-                            results: None,
-                            coverage,
-                            reason: None,
-                            graph: None,
-                            enhanced: Some(enhanced),
-                            enhanced_reason: None,
-                        });
-                    }
-                    Err(e) if e.is::<rerank::InputLimit>() => {
-                        enhanced_reason = Some("reranker_input_limit")
-                    }
-                    Err(_) => enhanced_reason = Some("enhancement_unavailable"),
-                }
-            }
-            match index.hybrid_with_graph(&query, scope.resolve(), Some(policy), || Ok(())) {
-                Ok(hits) => Some(hits),
-                Err(error)
-                    if !coverage.complete
-                        && error.downcast_ref::<IndexState>()
-                            == Some(&IndexState::SourceMissing) =>
-                {
-                    None
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Operation::Refresh | Operation::Maintain { .. } => None,
-    };
-    if let Some(result) = &results {
-        coverage = result.coverage;
-        if result.stale_candidates != 0 {
-            reason = Some("source_changed");
-        }
+        let mut coverage = index.coverage()?;
         coverage.complete &= reason.is_none();
         if !coverage.complete && reason.is_none() {
             reason = Some("index_incomplete");
         }
-    }
-    Ok(Response {
-        protocol: PROTOCOL,
-        results,
-        coverage,
-        reason,
-        graph: None,
-        enhanced: None,
-        enhanced_reason,
+        let results = match request.operation {
+            Operation::Search { query, scope, .. } => {
+                if coverage.complete
+                    && let (Some(options), Some(blink)) = (&request.reranker, blink)
+                {
+                    match index.enhanced(&query, scope.resolve(), &blink, |old, wide| {
+                        let scorer = join_loader(scorer_load)?;
+                        options.rank_with(&scorer, &query, old, wide)
+                    }) {
+                        Ok(enhanced) => {
+                            return Ok(Response {
+                                protocol: PROTOCOL,
+                                results: None,
+                                coverage,
+                                reason: None,
+                                graph: None,
+                                enhanced: Some(enhanced),
+                                enhanced_reason: None,
+                            });
+                        }
+                        Err(e) if e.is::<rerank::InputLimit>() => {
+                            enhanced_reason = Some("reranker_input_limit")
+                        }
+                        Err(_) => enhanced_reason = Some("enhancement_unavailable"),
+                    }
+                }
+                match index.hybrid_with_graph(&query, scope.resolve(), Some(policy), || Ok(())) {
+                    Ok(hits) => Some(hits),
+                    Err(error)
+                        if !coverage.complete
+                            && error.downcast_ref::<IndexState>()
+                                == Some(&IndexState::SourceMissing) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Operation::Refresh | Operation::Maintain { .. } => None,
+        };
+        if let Some(result) = &results {
+            coverage = result.coverage;
+            if result.stale_candidates != 0 {
+                reason = Some("source_changed");
+            }
+            coverage.complete &= reason.is_none();
+            if !coverage.complete && reason.is_none() {
+                reason = Some("index_incomplete");
+            }
+        }
+        Ok(Response {
+            protocol: PROTOCOL,
+            results,
+            coverage,
+            reason,
+            graph: None,
+            enhanced: None,
+            enhanced_reason,
+        })
     })
+}
+
+fn join_loader<T>(handle: Option<thread::ScopedJoinHandle<'_, Result<T>>>) -> Result<T> {
+    match handle {
+        Some(h) => h.join().unwrap_or_else(|_| Err("Recall model loader panicked".into())),
+        None => Err("Missing Recall model loader".into()),
+    }
 }
 
 fn maintain(

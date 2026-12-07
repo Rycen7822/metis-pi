@@ -691,6 +691,7 @@ name = "metis-blink"
 version = "0.1.0"
 dependencies = [
  "half",
+ "memmap2",
  "serde",
  "serde_json",
  "tokenizers",

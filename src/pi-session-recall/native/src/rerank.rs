@@ -115,6 +115,10 @@ pub struct NativeScorer {
     sep_id: u32,
 }
 
+// SAFETY: FleetModel owns its mmap and condvar pthread pool with no thread-local affinity,
+// so transferring unique ownership of NativeScorer across threads is sound.
+unsafe impl Send for NativeScorer {}
+
 impl Drop for NativeScorer {
     fn drop(&mut self) {
         unsafe { fleet_free(self.ptr) };
@@ -278,19 +282,23 @@ impl NativeScorer {
 }
 
 impl Reranker {
-    pub fn rank(
+    pub fn load_scorer(&self) -> Result<NativeScorer> {
+        if !self.model_dir.is_absolute() || !self.blink_dir.is_absolute() {
+            return Err("Recall local scorer requires absolute paths".into());
+        }
+        NativeScorer::load(&self.model_dir, self.threads)
+    }
+
+    pub fn rank_with(
         &self,
+        scorer: &NativeScorer,
         query: &str,
         reference: &[&EnhancedCenter],
         wide: &[&EnhancedCenter],
     ) -> Result<EnhancedSelection> {
-        if !self.model_dir.is_absolute() || !self.blink_dir.is_absolute() {
-            return Err("Recall local scorer requires absolute paths".into());
-        }
         if reference.is_empty() || reference.len() > 16 || wide.is_empty() || wide.len() > 64 {
             return Err("Unexpected Recall candidate budget".into());
         }
-        let scorer = NativeScorer::load(&self.model_dir, self.threads)?;
 
         // Deduplicate identical candidate texts across reference & wide (100% score-identical).
         let mut unique_texts: Vec<&str> = Vec::with_capacity(reference.len() + wide.len());
@@ -307,7 +315,7 @@ impl Reranker {
 
         let old_ranked = rank_slice(reference, &scores, &text_to_idx);
         let wide_ranked = rank_slice(wide, &scores, &text_to_idx);
-        allocate(&old_ranked, &wide_ranked, &scorer)
+        allocate(&old_ranked, &wide_ranked, scorer)
     }
 }
 
