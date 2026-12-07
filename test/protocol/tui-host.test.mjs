@@ -8,6 +8,9 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { adaptRuntimeToAdapter, createBootPrompter } from "../../src/tui-host/cli.ts";
+import { ExtensionRenderHost } from "../../src/tui-host/ext-render.ts";
+import { MetisBridgeRegistry } from "../../src/tui-host/metis-bridges/index.ts";
+import { NativeUiController } from "../../src/tui-host/native-ui-context.ts";
 import { extractBoundedToolDiff, summarizeToolArgsFor } from "../../src/tui-host/stream-helpers.ts";
 import {
 	BINARY_BLOB_KIND,
@@ -3960,4 +3963,66 @@ test("session.reload clears stale statuses before session_start and session.swit
 	assert.equal(replaced.payload.snapshot.sessionId, "sess-2");
 	assert.ok(replayedStatus.payload.text.includes("(sess-2)"));
 	assert.equal(swResp.payload.ok, true);
+});
+
+test("DualLaneScheduler avoids sub-threshold credit deadlock and cancelAllPending dismisses decisions & settles custom overlays", async () => {
+	const scheduler = new DualLaneScheduler();
+	scheduler.enqueue({ v: PROTOCOL_MAJOR, lane: "control", type: "notify", payload: { level: "info", message: "a".repeat(50 * 1024) } });
+	const first = scheduler.popNext();
+	assert.ok(first);
+	scheduler.enqueue({ v: PROTOCOL_MAJOR, lane: "control", type: "notify", payload: { level: "info", message: "b".repeat(220 * 1024) } });
+	const second = scheduler.popNext();
+	assert.ok(second, "control frame within window must borrow credit when unacked bytes are below replenish threshold");
+	scheduler.grantCredit("control", first.encoded.length + second.encoded.length);
+	assert.equal(scheduler.availableCredit("control"), 256 * 1024);
+
+	const dismissed = [];
+	const closedViews = [];
+	const uiCtrl = new NativeUiController({
+		isConnected: () => true,
+		sendDecisionOpen: () => {},
+		sendDecisionDismiss: (p) => dismissed.push(p),
+		sendEditorReadText: () => {},
+		sendEditorSetText: () => {},
+		sendViewOpen: () => {},
+		sendViewStatePatch: () => {},
+		sendViewClose: (viewId, reason) => closedViews.push({ viewId, reason }),
+		sendNotify: () => {},
+		sendStatus: () => {},
+		sendWidget: () => {},
+		sendWorking: () => {},
+		sendTitle: () => {},
+		sendEditorLabel: () => {},
+	});
+	const bridges = new MetisBridgeRegistry({
+		ui: uiCtrl.context,
+		getViewGeneration: (id) => uiCtrl.getViewGeneration(id),
+		getSessionEpoch: () => 1,
+		setWorking: () => {},
+		emitStreamStarted: () => {},
+		emitBlockDelta: () => {},
+		emitToolStarted: () => {},
+		emitToolPreview: () => {},
+		emitToolFinished: () => {},
+		emitRunSettled: () => {},
+	});
+	const extRender = new ExtensionRenderHost({ ui: uiCtrl.context, bridges, themeSearchDirs: [] });
+	const confirmP = uiCtrl.context.confirm("Confirm?", "Body");
+	let customSettled = false;
+	const customP = extRender
+		.openCustomOverlay(() => ({ render: () => ["overlay"], invalidate: () => {} }))
+		.then(() => {
+			customSettled = true;
+		});
+	await Promise.resolve();
+	await Promise.resolve();
+
+	uiCtrl.cancelAllPending("session.switch");
+	await bridges.onSessionTransition("session.switch");
+	assert.equal(await confirmP, false);
+	await customP;
+	assert.equal(dismissed.length, 1);
+	assert.equal(customSettled, true);
+	assert.ok(closedViews.length >= 1);
+	extRender.dispose();
 });

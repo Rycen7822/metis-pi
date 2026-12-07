@@ -1,7 +1,7 @@
 //! Enforces fail-closed semantics on security/trust/permission decisions and masks secret inputs
 //! from display, debug logs, and composer history.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use metis_tui_protocol::{
@@ -872,6 +872,7 @@ pub struct ModalStack {
     pub boot: Option<BootDecisionModal>,
     pub login: Option<LoginModal>,
     pub questionnaire: Option<QuestionnaireModal>,
+    pub questionnaire_queue: VecDeque<QuestionnaireModal>,
     pub decisions: Vec<DecisionModal>,
     pub selector: Option<ActiveSelector>,
     pub selector_gen: u64,
@@ -938,6 +939,18 @@ impl ModalStack {
         self.decisions.last_mut()
     }
 
+    pub fn open_questionnaire(&mut self, modal: QuestionnaireModal) {
+        if self.questionnaire.is_none() {
+            self.questionnaire = Some(modal);
+        } else {
+            self.questionnaire_queue.push_back(modal);
+        }
+    }
+
+    pub fn advance_questionnaire(&mut self) {
+        self.questionnaire = self.questionnaire_queue.pop_front();
+    }
+
     pub fn close_decision(&mut self, request_id: &str) -> bool {
         let mut closed = false;
         if self
@@ -945,7 +958,13 @@ impl ModalStack {
             .as_ref()
             .is_some_and(|q| q.request_id == request_id)
         {
-            self.questionnaire = None;
+            self.advance_questionnaire();
+            closed = true;
+        }
+        let q_before = self.questionnaire_queue.len();
+        self.questionnaire_queue
+            .retain(|q| q.request_id != request_id);
+        if self.questionnaire_queue.len() != q_before {
             closed = true;
         }
         let ov_before = self.overlays.len();
@@ -1001,6 +1020,7 @@ impl ModalStack {
             login.wipe_secret();
         }
         self.questionnaire = None;
+        self.questionnaire_queue.clear();
         self.decisions.clear();
         self.selector = None;
         self.overlays.clear();
@@ -1220,5 +1240,43 @@ mod tests {
         assert!(stack.selector.is_none());
         assert!(stack.overlays.is_empty());
         assert!(stack.search.is_some());
+    }
+
+    #[test]
+    fn questionnaire_queue_preserves_concurrent_modals_and_dismiss_advances() {
+        use metis_tui_widgets::{QuestionData, QuestionMode, QuestionOption, QuestionParams};
+
+        let make_q = |id: &str| {
+            QuestionnaireModal::new(
+                id.to_string(),
+                QuestionParams {
+                    questions: vec![QuestionData {
+                        question: "Pick".into(),
+                        header: "Q".into(),
+                        options: vec![
+                            QuestionOption { label: "A".into(), description: "Option A".into(), preview: None },
+                            QuestionOption { label: "B".into(), description: "Option B".into(), preview: None },
+                        ],
+                        multi_select: false,
+                    }],
+                    mode: QuestionMode::Blocking,
+                },
+            )
+        };
+        let mut stack = ModalStack::default();
+        stack.open_questionnaire(make_q("q-1"));
+        stack.open_questionnaire(make_q("q-2"));
+        assert_eq!(stack.questionnaire.as_ref().map(|q| q.request_id.as_str()), Some("q-1"));
+        assert_eq!(stack.questionnaire_queue.len(), 1);
+        assert!(stack.close_decision("q-1"));
+        assert_eq!(stack.questionnaire.as_ref().map(|q| q.request_id.as_str()), Some("q-2"));
+        assert!(stack.questionnaire_queue.is_empty());
+        stack.open_questionnaire(make_q("q-3"));
+        assert!(stack.close_decision("q-3"));
+        assert!(stack.questionnaire_queue.is_empty());
+        assert_eq!(stack.questionnaire.as_ref().map(|q| q.request_id.as_str()), Some("q-2"));
+        stack.clear_on_disconnect();
+        assert!(stack.questionnaire.is_none());
+        assert!(stack.questionnaire_queue.is_empty());
     }
 }

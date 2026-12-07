@@ -167,6 +167,7 @@ export class BtwBridge implements MetisBridge {
 	private pendingQuestion: string | null = null;
 	private activeSide: { session: BtwSideSession; modelKey: string; unsubscribe: () => void } | null = null;
 	private sideGeneration = 0;
+	private handoffInFlight = false;
 	private pendingRun: {
 		streamId: string;
 		streamStarted: boolean;
@@ -331,9 +332,10 @@ export class BtwBridge implements MetisBridge {
 
 		this.status = "Streaming side response...";
 		this.unregisterOp?.();
-		this.unregisterOp = this.host?.registerCancellableOp(streamId, async () => {
+		const myUnregister = this.host?.registerCancellableOp(streamId, async () => {
 			await this.abortActivePrompt();
 		});
+		this.unregisterOp = myUnregister;
 		run.streamStarted = true;
 		this.host?.emitStreamStarted({
 			runId: streamId,
@@ -360,8 +362,10 @@ export class BtwBridge implements MetisBridge {
 				this.host?.notify("error", failure);
 			}
 		} finally {
-			this.unregisterOp?.();
-			this.unregisterOp = undefined;
+			myUnregister?.();
+			if (this.unregisterOp === myUnregister) {
+				this.unregisterOp = undefined;
+			}
 			if (this.pendingRun === run) {
 				const model = side.session.model;
 				const answer = (assistantMsg ? extractTextFromContent(assistantMsg.content) : "") || failure || "(No text response)";
@@ -431,20 +435,34 @@ export class BtwBridge implements MetisBridge {
 	}
 
 	async handoffToMain(): Promise<{ handedOff: boolean; summary?: string }> {
+		if (this.handoffInFlight) return { handedOff: false };
 		if (this.thread.length === 0) {
 			this.host?.notify("warning", "No BTW thread to summarize.");
 			return { handedOff: false };
 		}
+		const epoch = this.sideGeneration;
+		const snapshot = [...this.thread];
+		this.handoffInFlight = true;
 		this.status = "Summarizing BTW thread for handoff...";
 		this.syncView();
-		const summary = this.backend?.summarizeThread
-			? await this.backend.summarizeThread(this.thread)
-			: this.thread.map((item) => `User: ${item.question}\nAssistant: ${item.answer}`).join("\n\n---\n\n");
-		const message = `Summary of my BTW side conversation:\n\n${summary}`;
-		await this.backend?.sendHandoffMessage?.(message);
-		await this.resetThread();
-		this.host?.notify("info", "Injected BTW summary into main chat.");
-		return { handedOff: true, summary };
+		try {
+			const summary = this.backend?.summarizeThread
+				? await this.backend.summarizeThread(snapshot)
+				: snapshot.map((item) => `User: ${item.question}\nAssistant: ${item.answer}`).join("\n\n---\n\n");
+			if (this.sideGeneration !== epoch) {
+				return { handedOff: false };
+			}
+			const message = `Summary of my BTW side conversation:\n\n${summary}`;
+			await this.backend?.sendHandoffMessage?.(message);
+			if (this.sideGeneration !== epoch) {
+				return { handedOff: false };
+			}
+			await this.resetThread();
+			this.host?.notify("info", "Injected BTW summary into main chat.");
+			return { handedOff: true, summary };
+		} finally {
+			this.handoffInFlight = false;
+		}
 	}
 
 	async close(options: { handoff?: boolean; reason?: string } = {}): Promise<BtwViewState> {
@@ -622,13 +640,13 @@ export class BtwBridge implements MetisBridge {
 	private async disposeSideSession(): Promise<void> {
 		this.sideGeneration += 1;
 		const current = this.activeSide;
+		this.activeSide = null;
 		if (!current) return;
+		current.unsubscribe();
 		try {
 			await current.session.abort();
 		} finally {
-			current.unsubscribe();
 			current.session.dispose();
-			if (this.activeSide === current) this.activeSide = null;
 		}
 	}
 

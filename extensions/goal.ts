@@ -236,12 +236,14 @@ export default function goal(pi: ExtensionAPI): void {
     if (initialized) return;
     if (initPromise) return initPromise;
     const startEpoch = generation;
-    initPromise = loadGoalModule()
+    const pending = loadGoalModule()
       .then(async ({ createGoalExtension }) => {
-        if (generation !== startEpoch) return;
+        if (generation !== startEpoch) {
+          if (initPromise === pending) initPromise = undefined;
+          return;
+        }
         unsubscribePreEvents();
         createGoalExtension({ agentDir: initialAgentDir })(proxy.pi);
-        initialized = true;
         if (pendingSession && generation === startEpoch) {
           const session = pendingSession;
           pendingSession = undefined;
@@ -250,12 +252,18 @@ export default function goal(pi: ExtensionAPI): void {
         if (inTurn && generation === startEpoch) {
           await proxy.run("agent_start", {}, undefined);
         }
+        if (generation === startEpoch) {
+          initialized = true;
+        } else if (initPromise === pending) {
+          initPromise = undefined;
+        }
       })
       .catch((error) => {
-        initPromise = undefined;
+        if (initPromise === pending) initPromise = undefined;
         throw error;
       });
-    return initPromise;
+    initPromise = pending;
+    return pending;
   };
 
   pi.registerMessageRenderer("goal-continuation", (_message, { outputPad }, theme) => {

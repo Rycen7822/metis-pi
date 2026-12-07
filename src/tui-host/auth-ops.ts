@@ -205,7 +205,8 @@ export class NativeAuthController {
 		const promptHandler = async (authPrompt: PiAuthPrompt): Promise<string> => {
 			if (authPrompt.type === "select" && authPrompt.options && authPrompt.options.length > 0 && ui) {
 				const labels = authPrompt.options.map((o) => o.label);
-				const chosen = await ui.select(authPrompt.message, labels);
+				const chosen = await ui.select(authPrompt.message, labels, { signal: abortController.signal });
+				if (abortController.signal.aborted) throw new Error("Login cancelled");
 				const match = chosen ? authPrompt.options.find((o) => o.label === chosen) : undefined;
 				if (!match) throw new Error("Login cancelled");
 				return match.id;
@@ -289,7 +290,14 @@ export class NativeAuthController {
 			.then(async () => {
 				tx.settled = true;
 				this.pending.delete(loginId);
+				if (abortController.signal.aborted) {
+					if (tx.waiter) {
+						deliverStep(tx, { done: true, cancelled: true, provider: provider.id });
+					}
+					return;
+				}
 				const model = await this.deps.onAuthenticated?.(provider.id);
+				if (abortController.signal.aborted) return;
 				const finalStep: AuthStepResult = {
 					done: true,
 					provider: provider.id,
@@ -333,6 +341,7 @@ export class NativeAuthController {
 		}
 		const pendingPrompt = tx.pendingPrompt;
 		tx.pendingPrompt = undefined;
+		tx.queuedStep = undefined;
 		const nextStep = waitForNextStep(tx);
 		pendingPrompt.resolve(value ?? "");
 		return nextStep;
@@ -346,6 +355,9 @@ export class NativeAuthController {
 		tx.abortController.abort();
 		tx.pendingPrompt?.reject(new Error("Login cancelled"));
 		tx.pendingPrompt = undefined;
+		if (tx.waiter) {
+			deliverStep(tx, { done: true, cancelled: true, provider: tx.providerId });
+		}
 		return { cancelled: true };
 	}
 

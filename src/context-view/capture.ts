@@ -1,6 +1,7 @@
 import { estimateTokens, formatSize, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { declarationsEqual, getCurrentSystemMessage, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { isMetisConfigTable, readMetisConfigSection, updateMetisConfig } from "../configuration/store.ts";
+import { METIS_EVENTS, type BeforeRemoteCompactRequest } from "../collaboration.ts";
 import { charTokens } from "./measure.ts";
 import {
   ICON_STYLE_ORDER,
@@ -48,6 +49,12 @@ export class SnapshotStore {
     for (const fn of this.listeners) fn(this.latest);
   }
 
+  enrich(id: number, patch: Pick<RequestSnapshot, "systemChanges" | "conversationChanges">): void {
+    if (!this.latest || this.latest.id !== id) return;
+    this.latest = { ...this.latest, ...patch };
+    for (const fn of this.listeners) fn(this.latest);
+  }
+
   attachWireSummary(wire: WireSummary): void {
     if (!this.latest) return;
     this.latest = { ...this.latest, wireSummary: wire };
@@ -68,17 +75,39 @@ export class SnapshotStore {
 
 export class CompactionGuard {
   private active = false;
+  private readonly listeners = new Set<(active: boolean) => void>();
+  private unsubBeforeRemote?: () => void;
 
   isCompacting(): boolean {
     return this.active;
   }
 
+  subscribe(fn: (active: boolean) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private setActive(next: boolean): void {
+    if (this.active === next) return;
+    this.active = next;
+    for (const fn of this.listeners) fn(next);
+  }
+
   register(pi: ExtensionAPI): void {
-    pi.on("session_before_compact", () => { this.active = true; });
-    pi.on("session_compact", () => { this.active = false; });
-    pi.on("session_compact_failed", () => { this.active = false; });
-    pi.on("session_start", () => { this.active = false; });
-    pi.on("session_shutdown", () => { this.active = false; });
+    this.unsubBeforeRemote?.();
+    this.unsubBeforeRemote = pi.events?.on?.(METIS_EVENTS.beforeRemoteCompact, (payload) => {
+      this.setActive(true);
+      const req = payload as Partial<BeforeRemoteCompactRequest> | undefined;
+      if (req?.signal) {
+        if (req.signal.aborted) this.setActive(false);
+        else req.signal.addEventListener("abort", () => this.setActive(false), { once: true });
+      }
+    });
+    pi.on("session_before_compact", () => { this.setActive(true); });
+    pi.on("session_compact", () => { this.setActive(false); });
+    pi.on("session_compact_failed", () => { this.setActive(false); });
+    pi.on("session_start", () => { this.setActive(false); });
+    pi.on("session_shutdown", () => { this.setActive(false); });
   }
 }
 
@@ -288,53 +317,14 @@ export function diffConversationMessages(
 
 export function registerContextCapture(pi: ExtensionAPI, store: SnapshotStore, compaction: CompactionGuard): () => void {
   let nextId = 1;
+  let sessionEpoch = 0;
   let lastHiddenTools: string[] = [];
   let unsubPrepared: (() => void) | undefined;
 
   compaction.register(pi);
 
-  pi.on("before_agent_start", (event) => {
-    const hidden = (event as { systemPromptOptions?: { hiddenTools?: readonly string[] } }).systemPromptOptions?.hiddenTools;
-    lastHiddenTools = Array.isArray(hidden) ? [...hidden] : [];
-  });
-
-  pi.on("context_with_system", (event, ctx: ExtensionContext) => {
-    if (!ctx.hasUI) return;
-    const captureId = nextId++;
-    const baseline = ctx.sessionManager.buildSessionProjection().messages;
-    const reqMessages = [...event.messages];
-    const leafId = ctx.sessionManager.getLeafId();
-    const systemPrompt = ctx.getSystemPrompt();
-    const baselinePrompt = getCurrentSystemPrompt(baseline);
-    const forcedPrompt = baselinePrompt !== undefined && systemPrompt !== baselinePrompt ? systemPrompt : undefined;
-    const model: ModelIdentity | undefined = ctx.model
-      ? { provider: ctx.model.provider, api: ctx.model.api, id: ctx.model.id }
-      : undefined;
-    const modelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-    const hiddenTools = [...lastHiddenTools];
-
-    setImmediate(() => {
-      try {
-        const systemChanges = diffSystemState(baseline, reqMessages);
-        const conversationChanges = diffConversationMessages(baseline, reqMessages);
-        store.publish({
-          id: captureId,
-          capturedAt: Date.now(),
-          leafId,
-          model,
-          modelLabel,
-          systemPrompt,
-          forcedPrompt,
-          hiddenTools,
-          systemChanges,
-          conversationChanges,
-          requestMessages: reqMessages.map(redactMessage),
-        });
-      } catch {}
-    });
-  });
-
-  if (pi.onProviderRequestPrepared) {
+  const attachPreparedListener = () => {
+    if (unsubPrepared || !pi.onProviderRequestPrepared) return;
     unsubPrepared = pi.onProviderRequestPrepared(({ payload, model }) => {
       try {
         const rec = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
@@ -349,16 +339,73 @@ export function registerContextCapture(pi: ExtensionAPI, store: SnapshotStore, c
         });
       } catch {}
     });
-  }
+  };
+  attachPreparedListener();
+
+  const invalidateStore = () => {
+    sessionEpoch++;
+    store.clear();
+  };
+
+  pi.on("before_agent_start", (event) => {
+    const hidden = (event as { systemPromptOptions?: { hiddenTools?: readonly string[] } }).systemPromptOptions?.hiddenTools;
+    lastHiddenTools = Array.isArray(hidden) ? [...hidden] : [];
+  });
+
+  pi.on("context_with_system", (event, ctx: ExtensionContext) => {
+    if (!ctx.hasUI) return;
+    if ((ctx as { signal?: AbortSignal }).signal?.aborted) return;
+    const captureId = nextId++;
+    const captureEpoch = sessionEpoch;
+    const baseline = ctx.sessionManager.buildSessionProjection().messages;
+    const reqMessages = [...event.messages];
+    const leafId = ctx.sessionManager.getLeafId();
+    const systemPrompt = ctx.getSystemPrompt();
+    const baselinePrompt = getCurrentSystemPrompt(baseline);
+    const forcedPrompt = baselinePrompt !== undefined && systemPrompt !== baselinePrompt ? systemPrompt : undefined;
+    const model: ModelIdentity | undefined = ctx.model
+      ? { provider: ctx.model.provider, api: ctx.model.api, id: ctx.model.id }
+      : undefined;
+    const modelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+    const hiddenTools = [...lastHiddenTools];
+
+    store.publish({
+      id: captureId,
+      capturedAt: Date.now(),
+      leafId,
+      model,
+      modelLabel,
+      systemPrompt,
+      forcedPrompt,
+      hiddenTools,
+      systemChanges: [],
+      conversationChanges: [],
+      requestMessages: reqMessages.map(redactMessage),
+    });
+
+    setImmediate(() => {
+      if (captureEpoch !== sessionEpoch) return;
+      try {
+        const systemChanges = diffSystemState(baseline, reqMessages);
+        const conversationChanges = diffConversationMessages(baseline, reqMessages);
+        store.enrich(captureId, { systemChanges, conversationChanges });
+      } catch {}
+    });
+  });
 
   pi.on("session_start", () => {
     lastHiddenTools = [];
-    store.clear();
+    invalidateStore();
+    attachPreparedListener();
   });
+
+  pi.on("session_compact", invalidateStore);
+  pi.on("session_tree", invalidateStore);
+  pi.on("model_select", invalidateStore);
 
   pi.on("session_shutdown", () => {
     lastHiddenTools = [];
-    store.clear();
+    invalidateStore();
     unsubPrepared?.();
     unsubPrepared = undefined;
   });

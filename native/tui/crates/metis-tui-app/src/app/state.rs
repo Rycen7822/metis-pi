@@ -483,6 +483,12 @@ impl AppState {
         }
     }
 
+    pub(crate) fn clear_pending_prompt(&mut self, request_id: &str) {
+        if let Some(idx) = self.pending_prompts.iter().position(|(id, _, _)| id == request_id) {
+            self.pending_prompts.remove(idx);
+        }
+    }
+
     fn restore_submitted_prompt(&mut self, submitted: String, attached: Vec<PastedImageFile>) {
         if submitted.is_empty() && attached.is_empty() {
             return;
@@ -781,6 +787,7 @@ impl AppState {
         self.mark_full_dirty();
         let was_idle = self.next_animation_interval().is_none();
         let seed_history_page = matches!(&env.message, Message::HistoryPage(_));
+        let session_replaced = matches!(&env.message, Message::SessionReplaced(_));
         let continue_rehydration = matches!(
             &env.message,
             Message::BodyPartResult(_) | Message::HistoryPage(_) | Message::EntryLink(_)
@@ -792,6 +799,9 @@ impl AppState {
             _ => None,
         };
         let effects = self.store.reduce_envelope(env);
+        if session_replaced {
+            self.pending_prompts.clear();
+        }
         let mut cmds = Vec::new();
         for effect in effects {
             match effect {
@@ -850,7 +860,7 @@ impl AppState {
                         if modal.take_bell_flag() {
                             cmds.push(AppCommand::WriteTerminalRaw("\x07".to_string()));
                         }
-                        self.modals.questionnaire = Some(modal);
+                        self.modals.open_questionnaire(modal);
                         self.last_anim_tick = Some(Instant::now());
                     } else if payload.kind == DecisionKind::Form
                         && panels::is_pruner_form_decision(&payload)

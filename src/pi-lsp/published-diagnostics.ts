@@ -11,6 +11,7 @@ export class PublishedDiagnostics {
   #waiters = new Map<string, Set<{ onPublish: (publication: Publication) => void; reject: (reason: unknown) => void }>>();
   #pins = new Map<string, number>();
   #nextVersion = 0;
+  #closedReason: string | undefined;
   #adapter: Pick<LspServerAdapter, "name" | "diagnosticsSettleMs">;
   #timeoutMs: number;
 
@@ -57,6 +58,7 @@ export class PublishedDiagnostics {
   }
 
   rejectAll(message: string) {
+    this.#closedReason = message;
     for (const waiters of this.#waiters.values()) {
       for (const waiter of [...waiters]) waiter.reject(new Error(message));
     }
@@ -67,6 +69,9 @@ export class PublishedDiagnostics {
     uri: string,
     fallback?: { afterVersion: number; diagnostics: LspDiagnostic[]; waitMs: number },
   ) {
+    if (this.#closedReason !== undefined) {
+      return Promise.reject(new Error(this.#closedReason));
+    }
     const key = documentKey(uri);
     return new Promise<LspDiagnostic[]>((resolve, reject) => {
       let settleTimer: NodeJS.Timeout | undefined;
@@ -104,6 +109,7 @@ export class PublishedDiagnostics {
           () => settleWith((this.#publications.get(key) ?? latestPublication)?.diagnostics ?? []),
           this.#adapter.diagnosticsSettleMs ?? PUBLISHED_DIAGNOSTICS_SETTLE_MS,
         );
+        settleTimer.unref?.();
       };
 
       const waiter = { onPublish, reject: fail };
@@ -119,6 +125,7 @@ export class PublishedDiagnostics {
           },
           Math.min(fallback.waitMs, this.#timeoutMs),
         );
+        fallbackTimer.unref?.();
       }
       overallTimer = setTimeout(() => {
         const latest = this.#publications.get(key) ?? latestPublication;
@@ -130,6 +137,7 @@ export class PublishedDiagnostics {
           fail(new Error(`${this.#adapter.name} LSP did not return diagnostics for ${uri} before timeout.`));
         }
       }, this.#timeoutMs);
+      overallTimer.unref?.();
 
       const existing = this.#publications.get(key);
       if (existing) onPublish(existing);

@@ -443,6 +443,9 @@ impl AppStore {
         self.host_thinking_open = false;
         self.doc.close_active_thinking(Instant::now());
         self.active_tools.clear();
+        self.compacting_active = false;
+        self.retrying_active = false;
+        self.condense_progress.active = false;
         self.working_indicator.set_snapshot(WorkingSnapshot::default());
         let summary = summarize_disconnect_diagnostics(&diagnostics);
         self.connection = ConnectionState::Disconnected { reason, diagnostics };

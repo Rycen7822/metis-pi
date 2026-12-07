@@ -934,11 +934,14 @@ export function adaptRuntimeToAdapter(
 		}
 	};
 	let retryCountdownTimer: ReturnType<typeof setInterval> | undefined;
-	const clearRetryIndicator = () => {
+	const stopRetryTimer = () => {
 		if (retryCountdownTimer) {
 			clearInterval(retryCountdownTimer);
 			retryCountdownTimer = undefined;
 		}
+	};
+	const clearRetryIndicator = () => {
+		stopRetryTimer();
 		boundUiContext?.setStatus("metis:retry-active", undefined);
 		if (currentRunId) {
 			boundUiContext?.setWorkingMessage("Working");
@@ -949,7 +952,7 @@ export function adaptRuntimeToAdapter(
 		}
 	};
 	const startRetryCountdown = (prefix: string, delayMs: number) => {
-		if (retryCountdownTimer) clearInterval(retryCountdownTimer);
+		stopRetryTimer();
 		let remainingSec = Math.max(1, Math.ceil(delayMs / 1000));
 		const push = () => {
 			boundUiContext?.setStatus("metis:retry-active", "1");
@@ -960,10 +963,7 @@ export function adaptRuntimeToAdapter(
 		retryCountdownTimer = setInterval(() => {
 			remainingSec = Math.max(0, remainingSec - 1);
 			if (remainingSec <= 0) {
-				if (retryCountdownTimer) {
-					clearInterval(retryCountdownTimer);
-					retryCountdownTimer = undefined;
-				}
+				stopRetryTimer();
 				return;
 			}
 			push();
@@ -1636,10 +1636,7 @@ export function adaptRuntimeToAdapter(
 				} else if (type === "summarization_retry_attempt_start") {
 					const attempt = typeof ev.attempt === "number" ? ev.attempt : 1;
 					const maxAttempts = typeof ev.maxAttempts === "number" ? ev.maxAttempts : 3;
-					if (retryCountdownTimer) {
-						clearInterval(retryCountdownTimer);
-						retryCountdownTimer = undefined;
-					}
+					stopRetryTimer();
 					const label =
 						ev.operation === "branch_summary"
 							? `Summarizing branch… (attempt ${attempt}/${maxAttempts})`
@@ -1648,6 +1645,7 @@ export function adaptRuntimeToAdapter(
 					boundUiContext?.setWorkingMessage(label);
 					boundUiContext?.setWorkingVisible(true);
 				} else if (type === "summarization_retry_finished") {
+					clearCompactionIndicator();
 					clearRetryIndicator();
 				}
 			});
@@ -1659,6 +1657,13 @@ export function adaptRuntimeToAdapter(
 		async bindExtensions(uiContext, mode) {
 			boundUiContext = uiContext;
 			runtime.setRebindSession?.(async (nextSession) => {
+				stopRetryTimer();
+				compactionInFlight = undefined;
+				currentRunId = undefined;
+				runStartedEmittedForId = undefined;
+				assistantMsgSeq = 0;
+				currentAssistantLiveId = undefined;
+				pendingAssistantLiveIds.length = 0;
 				invalidateSlashCommandCache();
 				await ensureBound(nextSession, uiContext, mode, uiContext.capabilities);
 			});
@@ -2656,6 +2661,8 @@ export function adaptRuntimeToAdapter(
 			return lines ? { lines, width: extRender.currentWidth } : undefined;
 		},
 		async dispose() {
+			stopRetryTimer();
+			compactionInFlight = undefined;
 			extRender?.dispose("session_dispose");
 			options.uiController?.attachExtensionAdapter(undefined);
 			auth.dispose();

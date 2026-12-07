@@ -450,27 +450,64 @@ impl CreditTracker {
                 self.control_bytes = self.control_bytes.saturating_add(approx_bytes);
                 if self.control_bytes >= CREDIT_REPLENISH_THRESHOLD {
                     let grant = self.control_bytes.min(u32::MAX as usize) as u32;
-                    self.control_bytes = 0;
-                    let _ = control_tx.try_send(WireEnvelope::control(
-                        None,
-                        None,
-                        Message::Credit(CreditPayload { lane: Lane::Control, bytes: grant }),
-                    ));
+                    if control_tx
+                        .try_send(WireEnvelope::control(
+                            None,
+                            None,
+                            Message::Credit(CreditPayload { lane: Lane::Control, bytes: grant }),
+                        ))
+                        .is_ok()
+                    {
+                        self.control_bytes = self.control_bytes.saturating_sub(grant as usize);
+                    }
                 }
             }
             Lane::Data => {
                 self.data_bytes = self.data_bytes.saturating_add(approx_bytes);
                 if self.data_bytes >= CREDIT_REPLENISH_THRESHOLD {
                     let grant = self.data_bytes.min(u32::MAX as usize) as u32;
-                    self.data_bytes = 0;
-                    let _ = control_tx.try_send(WireEnvelope::control(
-                        None,
-                        None,
-                        Message::Credit(CreditPayload { lane: Lane::Data, bytes: grant }),
-                    ));
+                    if control_tx
+                        .try_send(WireEnvelope::control(
+                            None,
+                            None,
+                            Message::Credit(CreditPayload { lane: Lane::Data, bytes: grant }),
+                        ))
+                        .is_ok()
+                    {
+                        self.data_bytes = self.data_bytes.saturating_sub(grant as usize);
+                    }
                 }
             }
             Lane::Unknown(_) => {}
+        }
+    }
+
+    fn flush_pending(&mut self, control_tx: &mpsc::Sender<WireEnvelope>) {
+        if self.control_bytes > 0 {
+            let grant = self.control_bytes.min(u32::MAX as usize) as u32;
+            if control_tx
+                .try_send(WireEnvelope::control(
+                    None,
+                    None,
+                    Message::Credit(CreditPayload { lane: Lane::Control, bytes: grant }),
+                ))
+                .is_ok()
+            {
+                self.control_bytes = self.control_bytes.saturating_sub(grant as usize);
+            }
+        }
+        if self.data_bytes > 0 {
+            let grant = self.data_bytes.min(u32::MAX as usize) as u32;
+            if control_tx
+                .try_send(WireEnvelope::control(
+                    None,
+                    None,
+                    Message::Credit(CreditPayload { lane: Lane::Data, bytes: grant }),
+                ))
+                .is_ok()
+            {
+                self.data_bytes = self.data_bytes.saturating_sub(grant as usize);
+            }
         }
     }
 }
@@ -531,6 +568,7 @@ async fn dispatch_decoded_frames(
     {
         return false;
     }
+    credits.flush_pending(control_tx);
     true
 }
 

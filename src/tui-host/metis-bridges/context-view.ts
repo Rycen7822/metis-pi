@@ -76,6 +76,7 @@ export class ContextViewBridge implements MetisBridge {
 
   onSessionTransition(reason: string): void {
     this.close(reason);
+    this.factory = undefined;
   }
 
   dispose(reason: string): void {

@@ -539,7 +539,10 @@ impl ScopeWatcher {
             WatchMode::SingleFile { parent, .. } => parent,
         };
         for idx in dirty {
-            request::check()?;
+            if let Err(err) = request::check() {
+                self.invalidate();
+                return Err(err);
+            }
             let raw = &self.snapshot.files[idx].path;
             let rel = Path::new(OsStr::from_bytes(raw));
             let rel = rel.strip_prefix(".").unwrap_or(rel);
@@ -557,7 +560,10 @@ impl ScopeWatcher {
             let digest = match snapshot::file_sha256(&full) {
                 Ok(d) => d,
                 Err(err) => {
-                    request::check()?;
+                    if let Err(cancel_err) = request::check() {
+                        self.invalidate();
+                        return Err(cancel_err);
+                    }
                     let outcome = if err
                         .downcast_ref::<io::Error>()
                         .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
@@ -628,7 +634,14 @@ impl ScopeWatchCache {
         };
         let outcome = {
             let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
-            guard.verify(expected_snapshot, expected_gen)?
+            guard.verify(expected_snapshot, expected_gen)
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.remove_watcher(&watcher);
+                return Err(err);
+            }
         };
         if outcome != WatchOutcome::Verified {
             self.remove_watcher(&watcher);

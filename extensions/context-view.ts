@@ -58,9 +58,12 @@ export default function contextViewExtension(pi: ExtensionAPI): void {
   const compaction = new CompactionGuard();
   const disposeCapture = registerContextCapture(pi, store, compaction);
   let nativeBridge: ContextViewBridge | undefined;
+  let lifecycleGeneration = 0;
 
   async function openNativePanel(ctx: ExtensionCommandContext, initialTab: ContextViewTab): Promise<void> {
+    const gen = lifecycleGeneration;
     const { ContextViewController } = await loadControllerModule();
+    if (gen !== lifecycleGeneration) return;
     const provider = makeProvider(pi, ctx);
     const bridge = ensureNativeBridge(ctx.ui, CONTEXT_VIEW_BRIDGE_ID, () => nativeBridge ?? new ContextViewBridge())
       ?? (nativeBridge ??= new ContextViewBridge());
@@ -134,6 +137,7 @@ export default function contextViewExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", () => {
+    lifecycleGeneration++;
     nativeBridge?.onSessionTransition("session_shutdown");
     nativeBridge = undefined;
     disposeCapture();

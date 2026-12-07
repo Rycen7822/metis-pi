@@ -118,7 +118,6 @@ export function registerTextCompaction(pi: ExtensionAPI) {
         ? remote.route.preparePortable(ctx, signal) : manager.buildSessionProjectionAsync({ signal }));
       signal.throwIfAborted();
       if (source(pi, ctx) !== before) throw new Error("History, model or tools changed while preparing compaction");
-      if (!manual) attempted = before;
 
       let cut = entries.findIndex(entry => entry.sourceEntry.id === preparation.firstKeptEntryId);
       if (event.willRetry || event.reason === "overflow") {
@@ -155,6 +154,7 @@ export function registerTextCompaction(pi: ExtensionAPI) {
           tokensBefore: preparation.tokensBefore }]);
         return projected <= ceiling && projected <= baseline - minimumSaving;
       };
+      if (!manual) attempted = before;
       const result = fitHandoff(output, fits);
       signal.throwIfAborted();
       if (source(pi, ctx) !== before) throw new Error("History, model or tools changed while summarizing");

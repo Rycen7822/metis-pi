@@ -174,6 +174,9 @@ export class LspClient {
   }
 
   async diagnostics(uri: string) {
+    if (!this.#child) {
+      throw new Error(`${this.#adapter.name} LSP server is not running.`);
+    }
     if (!this.#serverCapabilities.diagnosticProvider) {
       return this.#publications.wait(
         uri,

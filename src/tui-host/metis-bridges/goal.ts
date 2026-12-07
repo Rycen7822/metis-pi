@@ -117,7 +117,18 @@ interface ActiveOpEntry {
 	opId: string;
 	label: string;
 	unregister: () => void;
-	abort: () => void;
+	abort: (reason?: string) => void;
+}
+
+function isSystemCancelReason(reason: string): boolean {
+	return (
+		reason.startsWith("session_transition") ||
+		reason === "dispose" ||
+		reason === "shutdown" ||
+		reason === "replaced" ||
+		reason === "reload" ||
+		reason === "superseded"
+	);
 }
 
 export class GoalBridge implements MetisBridge {
@@ -202,26 +213,30 @@ export class GoalBridge implements MetisBridge {
 	): ActiveGoalOpHandle {
 		const existing = this.activeOps[kind];
 		if (existing) {
-			existing.abort();
+			existing.abort("superseded");
 			existing.unregister();
 		}
 		const opId = `goal-${kind}-${randomUUID()}`;
 		let cancelled = false;
+		let cancelledByUserFlag = false;
 		const abort = (reason = defaultReason) => {
 			if (cancelled) return;
 			cancelled = true;
+			if (!isSystemCancelReason(reason)) {
+				cancelledByUserFlag = true;
+			}
 			onCancel?.(reason);
 			if (!controller.signal.aborted) controller.abort(new Error(reason));
 		};
 		const unregister = this.host?.registerCancellableOp(opId, (reason) => abort(reason)) ?? (() => {});
-		const entry: ActiveOpEntry = { opId, label, unregister, abort: () => abort(defaultReason) };
+		const entry: ActiveOpEntry = { opId, label, unregister, abort: (reason = defaultReason) => abort(reason) };
 		this.activeOps[kind] = entry;
 		this.syncWorkingState();
 		this.syncViews();
 		return {
 			opId,
 			kind,
-			cancelledByUser: () => cancelled,
+			cancelledByUser: () => cancelledByUserFlag,
 			finish: () => {
 				unregister();
 				if (this.activeOps[kind] === entry) {
@@ -276,7 +291,7 @@ export class GoalBridge implements MetisBridge {
 	onSessionTransition(reason: string): void {
 		const hadActive = this.activeOps.gate !== null || this.activeOps.judge !== null;
 		for (const kind of ["gate", "judge"] as const) {
-			this.activeOps[kind]?.abort();
+			this.activeOps[kind]?.abort(reason);
 			this.activeOps[kind]?.unregister();
 			this.activeOps[kind] = null;
 		}

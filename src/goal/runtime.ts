@@ -353,7 +353,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let resumeGrant: { token: string; goalId: string; session: string } | undefined;
     let judgeRunning = false;
     let judgeAbort: AbortController | undefined;
-    let judgeAbortReason: "escape" | "input" | undefined;
+    let judgeAbortReason: "escape" | "input" | "system" | undefined;
     let gateAbort: AbortController | undefined;
     let nativeGoalBridge: GoalBridge | undefined;
     const goalNotesById = new Map<string, string[]>();
@@ -636,7 +636,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       }
     }
 
-    function abortRunningJudge(reason: "escape" | "input"): void {
+    function abortRunningJudge(reason: "escape" | "input" | "system"): void {
       if (!judgeAbort) return;
       judgeAbortReason = reason;
       judgeAbort.abort(new Error(`Judge aborted by ${reason}`));
@@ -1157,6 +1157,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
     pi.on("agent_start", async () => {
       turnGeneration++;
+      abortRunningJudge("system");
+      abortRunningGates();
       pendingError = undefined;
       inAgentTurn = true;
       loopGuardAbortedTurn = false;
@@ -1342,8 +1344,9 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       expectedGateVersion: number,
       externalAbortSignal: AbortSignal | undefined,
     ): Promise<QualityGatesRun | "stale" | "reconfigured"> {
+      const expectedTurn = turnGeneration;
       const isCurrent = () => state.current?.id === expectedGoalId && state.current.status === "active"
-        && revision === expectedRevision && inputGeneration === expectedInput;
+        && revision === expectedRevision && inputGeneration === expectedInput && turnGeneration === expectedTurn;
       if (!isCurrent()) return "stale";
       if (gateVersion !== expectedGateVersion) return "reconfigured";
       if (externalAbortSignal?.aborted) {
@@ -1681,24 +1684,35 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
       const expectedRevision = revision;
       const expectedInput = inputGeneration;
+      const expectedTurn = turnGeneration;
       const expectedGoalId = goal.id;
+      abortRunningJudge("system");
       const ac = new AbortController();
       judgeAbort = ac;
       judgeAbortReason = undefined;
       judgeRunning = true;
       updateStatus(ctx);
 
-      const onHostAbort = () => abortRunningJudge("escape");
-      if (externalAbortSignal?.aborted) abortRunningJudge("escape");
+      const abortThisJudge = (reason: "escape" | "input" | "system") => {
+        if (judgeAbort !== ac) return;
+        abortRunningJudge(reason);
+      };
+      const onHostAbort = () => abortThisJudge("escape");
+      if (externalAbortSignal?.aborted) abortThisJudge("escape");
       else externalAbortSignal?.addEventListener("abort", onHostAbort, { once: true });
       const nativeJudgeOp = isNativeUiMode(ctx)
-        ? ensureNativeGoalBridge(ctx)?.beginJudgeOperation(ac, () => abortRunningJudge("escape"))
+        ? ensureNativeGoalBridge(ctx)?.beginJudgeOperation(ac, (reason) => {
+            const isSystem = reason.startsWith("session_transition")
+              || reason === "dispose" || reason === "shutdown" || reason === "replaced"
+              || reason === "reload" || reason === "superseded";
+            abortThisJudge(isSystem ? "system" : "escape");
+          })
         : undefined;
       const offTerminalInput = !isNativeUiMode(ctx) && ctx.hasUI && typeof ctx.ui.onTerminalInput === "function"
         ? ctx.ui.onTerminalInput(data => {
             const { matchesKey } = loadGoalPiTuiSync();
             if (matchesKey(data, "escape") || data === "\x1b") {
-              abortRunningJudge("escape");
+              abortThisJudge("escape");
               return { consume: true };
             }
             return undefined;
@@ -1743,10 +1757,22 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         nativeJudgeOp?.finish();
         offTerminalInput?.();
         externalAbortSignal?.removeEventListener("abort", onHostAbort);
-        if (judgeAbort === ac) judgeAbort = undefined;
-        judgeRunning = false;
+        if (judgeAbort === ac) {
+          judgeAbort = undefined;
+          judgeRunning = false;
+        }
         updateStatus(ctx);
       }
+
+      const judgeIsCurrent = state.current?.id === expectedGoalId && state.current.status === "active"
+        && revision === expectedRevision && inputGeneration === expectedInput && turnGeneration === expectedTurn;
+      if (result.aborted || judgeAbortReason === "escape" || externalAbortSignal?.aborted) {
+        if ((judgeAbortReason === "escape" || externalAbortSignal?.aborted) && judgeIsCurrent) {
+          finalizeStopped(ctx, "paused", "Judge interrupted with Esc; Goal paused.");
+        }
+        return;
+      }
+      if (!judgeIsCurrent) return;
 
       if (result.tokensUsed > 0 && state.current?.id === expectedGoalId) {
         const billed = state.accountUsage(result.tokensUsed);
@@ -1758,16 +1784,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           return;
         }
       }
-
-      const judgeIsCurrent = state.current?.id === expectedGoalId && state.current.status === "active"
-        && revision === expectedRevision && inputGeneration === expectedInput;
-      if (result.aborted || judgeAbortReason === "escape" || externalAbortSignal?.aborted) {
-        if ((judgeAbortReason === "escape" || externalAbortSignal?.aborted) && judgeIsCurrent) {
-          finalizeStopped(ctx, "paused", "Judge interrupted with Esc; Goal paused.");
-        }
-        return;
-      }
-      if (!judgeIsCurrent) return;
 
       if (!result.ok || !result.record) {
         handleJudgeFailure(ctx, result.failureKind ?? "transport", result.error ?? "transient error");
@@ -1824,10 +1840,21 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     }
 
     async function pauseAfterAbort(ctx: ExtensionContext): Promise<boolean> {
-      if (ctx.hasUI && !await ctx.ui.confirm(
+      const expectedGoalId = state.current?.id;
+      const expectedRevision = revision;
+      const expectedInput = inputGeneration;
+      const expectedSession = ctx.sessionManager.getSessionId();
+      const confirmed = !ctx.hasUI || await ctx.ui.confirm(
         "Pause active goal?",
         "Operation aborted. Pause this goal instead of automatically continuing?",
-      )) return false;
+      );
+      const stillCurrent = state.current?.id === expectedGoalId
+        && state.current?.status === "active"
+        && revision === expectedRevision
+        && inputGeneration === expectedInput
+        && ctx.sessionManager.getSessionId() === expectedSession;
+      if (!stillCurrent) return true;
+      if (!confirmed) return false;
       state.transition("paused");
       syncUpdatePlanVisibility();
       persist("status");
@@ -2104,6 +2131,9 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
             return;
           }
           const thinkingLevel = config.judge.thinking || (typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : "off");
+          const draftSession = ctx.sessionManager.getSessionId();
+          const draftRevision = revision;
+          const draftGoalId = state.current?.id;
           try {
             const drafted = await draftGoalContract({
               rawInput,
@@ -2113,6 +2143,9 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
               thinkingLevel,
               runner,
             });
+            if (ctx.sessionManager.getSessionId() !== draftSession || revision !== draftRevision || state.current?.id !== draftGoalId) {
+              return;
+            }
             const preview = [
               `Objective: ${drafted.objective}`,
               ...(drafted.contract ? ["", "Contract:", formatGoalContract(drafted.contract)] : []),
@@ -2130,7 +2163,10 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
               ? `This will replace the current unfinished goal (${state.current!.status}).\n\n${preview}`
               : preview;
             if (!await ctx.ui.confirm(title, body)) {
-              showGoalMessage(`Draft cancelled.\n\n${preview}`);
+              if (ctx.sessionManager.getSessionId() === draftSession) showGoalMessage(`Draft cancelled.\n\n${preview}`);
+              return;
+            }
+            if (ctx.sessionManager.getSessionId() !== draftSession || revision !== draftRevision || state.current?.id !== draftGoalId) {
               return;
             }
             startNewGoal(drafted.objective, ctx, { contract: drafted.contract });
@@ -2186,6 +2222,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
             if (ctx.mode === "tui" || isNativeUiMode(ctx)) ctx.ui.notify(notice, "warning");
             else showGoalMessage(notice);
           } else {
+            abortRunningJudge("system");
+            abortRunningGates();
             clearDeferredContinuation();
             editGrant = { token: randomUUID(), goalId: state.current.id, session: ctx.sessionManager.getSessionId() };
             pi.sendMessage({
@@ -2247,8 +2285,14 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
             showGoalMessage("An unfinished goal already exists. Run /goal clear first, or use interactive mode to confirm replacement.");
             return;
           }
+          const replaceSession = ctx.sessionManager.getSessionId();
+          const replaceRevision = revision;
+          const replaceGoalId = state.current.id;
           const replace = await ctx.ui.confirm("Replace goal?", `New objective: ${objective}`);
           if (!replace) return;
+          if (ctx.sessionManager.getSessionId() !== replaceSession || revision !== replaceRevision || state.current?.id !== replaceGoalId) {
+            return;
+          }
         }
 
         startNewGoal(objective, ctx, { contract: parsedInline.contract });

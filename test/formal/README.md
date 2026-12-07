@@ -55,6 +55,11 @@ Java/JAR 缺失、解析失败、超时、检查未完成或指定性质未命�
 | CodemodeAndNested | `createLimiter` 槽位直交防插队、abort 分类、`tracker.close` 守卫与 `nested-capture` 重复/迟到清理 | SDK 补丁 0011、`src/condense/nested-capture.ts` |
 | McpSessionLifecycle | `suspend` 取消在途握手、scope 变更退休旧连接、关后状态守卫与 `toggleServer` epoch 校验 | `src/mcp/session.ts`、`extensions/mcp.ts` |
 | SubagentDeliveryLifecycle | `pi_waiting` 断连回滚、停机后忽略排空事件、`cleanup="verified"` 保持与 `watch_exit` 空闲保护 | `src/subagents/backend/metis_subagent/{daemon,pi_parent,runtime,worker}.py` |
+| TuiDualLaneControl | 双通道信用窗口死锁与背压保留、`SessionReplaced` 清空旧数据、`turn.steer` 清理 `pending_prompts`、`branch_summary` 清除压缩态与问卷 FIFO/`decision.dismiss`/`ui.custom()` 收敛 | `src/tui-host/{transport,host-server,cli,native-ui-context,ext-render}.ts`、`metis-tui-app/src/{ipc,modals,store,app/state,commands/hydrate}.rs` |
+| GoalBridgeLifecycle | `pauseAfterAbort` 跨会话守卫、Native-UI 切换原因与 Esc 区分、Judge `turnGeneration`/顺序防自杀、中止不计费与 `extensions/goal.ts` 懒加载防卡死 | `src/goal/runtime.ts`、`src/tui-host/metis-bridges/goal.ts`、`extensions/goal.ts` |
+| BtwSideSessionLifecycle | `restoreThread` 先清 `pending`、`summarizeThread` 分支代次守卫、`disposeSideSession` 先解绑 `activeSide` 与 `unregisterOp` 归属校验 | `src/btw/runtime.ts`、`src/tui-host/metis-bridges/btw.ts` |
+| CompactionAndContextView | `remote-compaction` 归属 `pending`/代次/远端重验、`CompactionGuard` 独立加载序、同步快照与 epoch 异步补全、`attempted`/工具保留清理 | `src/remote-compaction/runtime.ts`、`src/context-compaction/runtime.ts`、`src/context-view/capture.ts`、`extensions/tool-search.ts` |
+| ServiceIpcAndWatchCache | `ScopeWatcher` 取消失效防陈旧缓存、`quota.lock` 并发 `Drop` 容忍 `ENOENT`、Unix Daemon 启动锁与 inode 校验解绑、`NativeHelperClient` 双传输隔离与中止后空闲回收 | `src/neural-search/semantic/src/{source/watch,index/storage}.rs`、`native/services/crates/*/src/ipc.rs`、`src/native-helper/client.ts` |
 
 ## 压力与费用模型
 

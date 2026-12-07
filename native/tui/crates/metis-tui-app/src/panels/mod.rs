@@ -314,7 +314,7 @@ pub fn apply_questionnaire_outcome(
             initial_value,
         }],
         QuestionnaireOutcome::Done(result) => {
-            app.modals.questionnaire = None;
+            app.modals.advance_questionnaire();
             vec![build_questionnaire_reply_cmd(request_id, result)]
         }
     }

@@ -452,6 +452,10 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       syncRetentionNoticeWithActive(ctx, tools);
     });
 
+    pi.on("session_compact_failed", () => {
+      pendingKeepTools = undefined;
+    });
+
     pi.on("session_compact", (event, ctx) => {
       cachedRetention = undefined;
       pendingRetained.clear();

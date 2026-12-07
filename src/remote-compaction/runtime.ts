@@ -516,25 +516,44 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
   });
 
   pi.on("session_before_compact", async (event, ctx) => {
-    const remote = isRemoteModel(ctx.model);
     const metisText = textCompactionMode(pi).enabled;
-    if (!remote && metisText) return;
+    const initialRemote = isRemoteModel(ctx.model);
+    if (!initialRemote && metisText) return;
     const diagnostic: Item = { reason: event.reason, provider: ctx.model?.provider, api: ctx.model?.api };
     const secrets: string[] = [];
     const sanitize = (value: unknown) => safeError(value, secrets);
+    let controller: AbortController | undefined;
+    const entryGeneration = generation;
+    let invalidatedByLifecycle = false;
+    let session: string | undefined;
+    let source: string | undefined;
+    const isStale = (): boolean => {
+      if (event.signal.aborted) return true;
+      const stale = generation !== entryGeneration
+        || (session !== undefined && (session !== ctx.sessionManager.getSessionId() || source !== sourceVersion(ctx)));
+      if (stale) invalidatedByLifecycle = true;
+      return stale;
+    };
     try {
       const previous = active(ctx);
-      if (!remote && !previous) return;
+      if (!initialRemote && !previous) return;
       const waits: Promise<void>[] = [];
       pi.events.emit(METIS_EVENTS.beforeRemoteCompact, { waits, signal: event.signal } satisfies BeforeRemoteCompactRequest);
       await Promise.all(waits);
-      const version = generation, model = ctx.model;
-      const session = ctx.sessionManager.getSessionId(), source = sourceVersion(ctx);
+      if (isStale()) return { cancel: true };
+      const model = ctx.model;
+      const remote = isRemoteModel(model);
+      if (!remote && metisText) return;
+      if (!remote && !previous) return;
+      session = ctx.sessionManager.getSessionId();
+      source = sourceVersion(ctx);
       const request = remote && model ? await resolveRequest(ctx, model) : undefined;
+      if (isStale()) return { cancel: true };
       if (request?.auth.apiKey) secrets.push(request.auth.apiKey);
       const hybrid = model?.provider === "openai" && model.api === "openai-responses"
         && request?.scope.credential === "oauth";
       const compactor = hybrid ? await codexRequest(ctx, model) : request;
+      if (isStale()) return { cancel: true };
       if (compactor?.auth.apiKey) secrets.push(compactor.auth.apiKey);
       diagnostic.compactorProvider = compactor?.model.provider;
       diagnostic.compactorApi = compactor?.model.api;
@@ -595,6 +614,7 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
         for (const path of Array.isArray(files.modifiedFiles) ? files.modifiedFiles : [])
           if (typeof path === "string") event.preparation.fileOps.edited.add(path);
       }
+      if (isStale()) return { cancel: true };
       if (!remote) {
         // Pi's native summarizer receives the portable context rather than
         // the opaque marker from the Codex session.
@@ -608,7 +628,7 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
       if (!isRemoteModel(model) || !request || !compactor) throw new Error("Unsupported Codex API");
       const responses = model.api === "openai-responses" && !hybrid;
       if (!prefix.some(m => m.role !== "system")) throw new Error("No discarded history to compact");
-      pending?.abort(); const controller = new AbortController(); pending = controller;
+      pending?.abort(); controller = new AbortController(); pending = controller;
       const signal = AbortSignal.any([event.signal, controller.signal, AbortSignal.timeout(TIMEOUT)]);
       const progress = { inputPrepared: false, completed: false, failed: false, checkpointCount: 0 };
       const items: Item[] = [];
@@ -754,7 +774,7 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
       const finalRequest = await resolveRequest(ctx, model);
       const finalCompactor = hybrid ? await codexRequest(ctx, model) : compactor;
       if (signal.aborted) throw new Error("Compaction was cancelled");
-      if (version !== generation) throw new Error("Compaction lifecycle changed");
+      if (entryGeneration !== generation) throw new Error("Compaction lifecycle changed");
       if (session !== ctx.sessionManager.getSessionId()) throw new Error("Compaction session changed");
       if (source !== sourceVersion(ctx)) throw new Error("Compaction history changed");
       const change = requestChange(request, finalRequest);
@@ -772,7 +792,13 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
           ...(hybrid ? { codexScope: compactor.scope } : {}),
         } satisfies Checkpoint } } };
     } catch (error) {
-      pending?.abort(); pending = undefined;
+      if (controller && pending === controller) {
+        controller.abort();
+        pending = undefined;
+      }
+      if (invalidatedByLifecycle || generation !== entryGeneration) {
+        return { cancel: true };
+      }
       const reason = sanitize(error);
       diagnostic.failure = reason;
       diagnostic.message ??= reason;

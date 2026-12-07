@@ -730,6 +730,14 @@ export class NativeHostServer {
 		this.unsubscribeEntryLink?.();
 		this.session = session;
 		this.sessionEpoch += 1;
+		this.activeRunId = undefined;
+		this.activeRunAssistantSeq = 0;
+		this.currentAssistantLiveId = undefined;
+		this.lastStreamDeltaBlockKind = undefined;
+		this.activeRunTurns = 0;
+		this.activeRunMessages = 0;
+		this.activeRunToolResults = 0;
+		this.partByteOffsets.clear();
 
 		if (!this.historyView) {
 			this.historyView = new HistoryViewService(session.sessionManager, {
@@ -781,6 +789,7 @@ export class NativeHostServer {
 
 	private emitSessionReplaced(reason: string, previousSessionId?: string): void {
 		if (!this.historyView || this.disposed) return;
+		this.transport.clearQueuedData();
 		const cwd = this.session?.sessionManager.getCwd?.();
 		const projectTrusted = this.session?.projectTrusted;
 		this.emit("control", "session.replaced", {

@@ -48,9 +48,10 @@ function run() {
     const log = (child.stdout ?? "") + (child.stderr ?? "");
     writeFileSync(join(output, `${name}.log`), log);
     const invariant = /Invariant (\w+) is violated/.exec(log)?.[1];
-    const expectedExit = item.expect?.temporal ? 13 : item.expect?.invariant ? 12 : 0;
+    const expectedExit = item.expect?.temporal ? 13 : item.expect?.invariant ? 12 : item.expect?.deadlock ? 11 : 0;
     const completed = item.expect?.temporal ? /Temporal properties were violated/.test(log)
       : item.expect?.invariant ? invariant === item.expect.invariant
+      : item.expect?.deadlock ? /Error:\s+Deadlock reached/.test(log)
       : /Model checking completed\. No error has been found/.test(log);
     const matched = !child.error && !child.signal && child.status === expectedExit && completed;
     results.push({ name, expected: item.expect ?? "no error", exit: child.status,

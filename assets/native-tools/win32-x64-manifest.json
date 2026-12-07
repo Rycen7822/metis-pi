@@ -3,11 +3,11 @@
   "target": "x86_64-pc-windows-msvc",
   "source": {
     "root": "native",
-    "baseRevision": "3e82b28a28c6bb00b2c5e380575eecd7742e0690",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-202-g3e82b28a",
+    "baseRevision": "17e84e873e7208a32f793570310ec4a165bff3f0",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-218-g17e84e87",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain helper bytes only.",
-    "sha256": "3b53cef42c7a87436dcd5c41ec2c03e9b6d2842016973232006a6a7aef1ff676",
+    "sha256": "ed9d972a7ae2c2137bfb0fd28f05bb1b3b4f0995deb6b2190198ae197669d82f",
     "inputs": [
       {
         "path": "native/tools/Cargo.lock",
@@ -171,7 +171,7 @@
       },
       {
         "path": "native/services/crates/metis-helper/src/ipc.rs",
-        "sha256": "69b2aa67356b6da580cc0a3f81a1cfe343a105af9615917371d4b303912140c5"
+        "sha256": "c044ab4364ad28a55e5c2646a759840e6866064acf8c2282fc3fa67daa41e09c"
       },
       {
         "path": "native/services/crates/metis-helper/src/json_size.rs",
@@ -245,7 +245,7 @@
   "assets": [
     {
       "path": "assets/native-tools/exec/win32-x64/metis_exec_bridge.exe",
-      "sha256": "1f2e0dc814f13cf1c8b428402163609827a9642211558832f459b544c7897e56",
+      "sha256": "0ffbe848b33d6bab5acefa5b2958f6cfe5a946b098d8d2fcc12712dc0b33377a",
       "bytes": 1333760,
       "abi": {
         "machine": "x86-64",
@@ -263,7 +263,7 @@
     },
     {
       "path": "assets/native-tools/helper/win32-x64/metis_serve_ipc.exe",
-      "sha256": "d96cc5ca52fa40b6ec54f0848c6c7161127bc56d03daffbd8630ca5779990d2c",
+      "sha256": "b361be4fe820faa245061083f9f46fb640726e15d7c1aef9e9ddc736f5bfcac3",
       "bytes": 4220416,
       "abi": {
         "machine": "x86-64",
@@ -278,7 +278,7 @@
     },
     {
       "path": "assets/native-tools/helper/win32-x64/metis_condense.exe",
-      "sha256": "91dcad36d1bc8121e84ffa2f02f36fb0f0a7835728f2ed6db29980ecd1f8fe28",
+      "sha256": "6ad9d67ae814b19b8fede0b8608ce67d673634b216d9e87d30431a4b65ee7359",
       "bytes": 944128,
       "abi": {
         "machine": "x86-64",

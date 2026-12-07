@@ -627,6 +627,11 @@ export class DualLaneScheduler {
 		this.pendingReset = undefined;
 	}
 
+	clearQueuedData(): void {
+		this.dataQueue.length = 0;
+		this.dataQueuedBytes = 0;
+	}
+
 	ackDataReset(throughSeq: number): boolean {
 		if (!this.dataInReset) return false;
 		if (this.resetDroppedSeq !== undefined && throughSeq < this.resetDroppedSeq) return false;
@@ -807,13 +812,16 @@ export class DualLaneScheduler {
 		return "enqueued";
 	}
 
+	private canSendWithCredit(byteLength: number, credit: number, maxWindow: number, allowOversized: boolean): boolean {
+		if (credit >= byteLength) return true;
+		if (credit <= 0) return false;
+		if (allowOversized && byteLength > maxWindow) return true;
+		return byteLength <= maxWindow && credit + 64 * 1024 > maxWindow;
+	}
+
 	popNext(): QueuedWireItem | undefined {
 		const ctrl = this.controlQueue[0];
-		if (
-			ctrl &&
-			(this.controlCredit >= ctrl.byteLength ||
-				(ctrl.byteLength > this.maxControlCreditWindow && this.controlCredit > 0))
-		) {
+		if (ctrl && this.canSendWithCredit(ctrl.byteLength, this.controlCredit, this.maxControlCreditWindow, true)) {
 			this.controlQueue.shift();
 			this.controlCredit -= ctrl.byteLength;
 			return { kind: ctrl.kind, envelope: ctrl.envelope, binaryFrame: ctrl.binaryFrame, encoded: ctrl.encoded! };
@@ -830,7 +838,7 @@ export class DualLaneScheduler {
 			return { kind: "json", envelope: resetEnv, encoded };
 		}
 		const data = this.dataQueue[0];
-		if (data && this.dataCredit >= data.byteLength) {
+		if (data && this.canSendWithCredit(data.byteLength, this.dataCredit, this.maxDataCreditWindow, false)) {
 			this.dataQueue.shift();
 			this.dataCredit -= data.byteLength;
 			this.dataQueuedBytes = Math.max(0, this.dataQueuedBytes - data.byteLength);
@@ -1032,6 +1040,11 @@ export class NativeHostTransport {
 	clearDataReset(): void {
 		this.clearPendingBinaryDelta();
 		this.scheduler.clearDataReset();
+	}
+
+	clearQueuedData(): void {
+		this.clearPendingBinaryDelta();
+		this.scheduler.clearQueuedData();
 	}
 
 	ackDataReset(throughSeq: number): boolean {

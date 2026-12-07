@@ -112,10 +112,28 @@ pub fn serve_ipc(endpoint: &str, idle_ms: u64, notify_ready: bool) -> io::Result
     use std::path::Path;
 
     let path = Path::new(endpoint);
+    use std::os::unix::fs::MetadataExt;
+
     if let Some(parent) = path.parent() {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder.create(parent)?;
+    }
+
+    let lock_path = {
+        let mut s = path.as_os_str().to_os_string();
+        s.push(".lock");
+        std::path::PathBuf::from(s)
+    };
+    let startup_lock = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok();
+    if let Some(ref f) = startup_lock {
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
     }
 
     if path.exists() {
@@ -134,6 +152,8 @@ pub fn serve_ipc(endpoint: &str, idle_ms: u64, notify_ready: bool) -> io::Result
 
     let listener = UnixListener::bind(path)?;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    let bound_socket_id = fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    drop(startup_lock);
     listener.set_nonblocking(true)?;
 
     if notify_ready {
@@ -177,7 +197,17 @@ pub fn serve_ipc(endpoint: &str, idle_ms: u64, notify_ready: bool) -> io::Result
         }
     }
 
-    let _ = fs::remove_file(path);
+    let shutdown_lock = fs::OpenOptions::new().read(true).write(true).open(&lock_path).ok();
+    if let Some(ref f) = shutdown_lock {
+        let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+    }
+    if let Some(expected_id) = bound_socket_id {
+        let current_id = fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        if current_id == Some(expected_id) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    drop(shutdown_lock);
     Ok(())
 }
 

@@ -163,9 +163,17 @@ pub(super) fn recover(roots: &[PathBuf], ledger: &Path) -> Result<()> {
             if metadata.len() != 0 || metadata.nlink() != 1 {
                 continue;
             }
-            let file = open(&path, false, true)?;
+            let file = match open(&path, false, true) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
             match file.try_lock() {
-                Ok(()) => std::fs::remove_file(path)?,
+                Ok(()) => match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                },
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -182,13 +190,21 @@ pub(super) fn recover(roots: &[PathBuf], ledger: &Path) -> Result<()> {
         if owner_meta.len() != 0 || owner_meta.nlink() != 1 {
             return Err("invalid writer owner lock".into());
         }
-        let owner = open(&owner_path, false, true)?;
+        let owner = match open(&owner_path, false, true) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
         match owner.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => continue,
             Err(error) => return Err(error.into()),
         }
-        let record = read_record(&path)?;
+        let record = match read_record(&path) {
+            Ok(record) => record,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
         if (device, inode) != (record.charge.device, record.charge.inode) {
             return Err("writer identity mismatch".into());
         }

@@ -141,7 +141,8 @@ var NativeAuthController = class {
     const promptHandler = async (authPrompt) => {
       if (authPrompt.type === "select" && authPrompt.options && authPrompt.options.length > 0 && ui) {
         const labels = authPrompt.options.map((o) => o.label);
-        const chosen = await ui.select(authPrompt.message, labels);
+        const chosen = await ui.select(authPrompt.message, labels, { signal: abortController.signal });
+        if (abortController.signal.aborted) throw new Error("Login cancelled");
         const match = chosen ? authPrompt.options.find((o) => o.label === chosen) : void 0;
         if (!match) throw new Error("Login cancelled");
         return match.id;
@@ -221,7 +222,14 @@ var NativeAuthController = class {
     ).then(async () => {
       tx.settled = true;
       this.pending.delete(loginId);
+      if (abortController.signal.aborted) {
+        if (tx.waiter) {
+          deliverStep(tx, { done: true, cancelled: true, provider: provider.id });
+        }
+        return;
+      }
       const model = await this.deps.onAuthenticated?.(provider.id);
+      if (abortController.signal.aborted) return;
       const finalStep = {
         done: true,
         provider: provider.id,
@@ -262,6 +270,7 @@ var NativeAuthController = class {
     }
     const pendingPrompt = tx.pendingPrompt;
     tx.pendingPrompt = void 0;
+    tx.queuedStep = void 0;
     const nextStep = waitForNextStep(tx);
     pendingPrompt.resolve(value ?? "");
     return nextStep;
@@ -274,6 +283,9 @@ var NativeAuthController = class {
     tx.abortController.abort();
     tx.pendingPrompt?.reject(new Error("Login cancelled"));
     tx.pendingPrompt = void 0;
+    if (tx.waiter) {
+      deliverStep(tx, { done: true, cancelled: true, provider: tx.providerId });
+    }
     return { cancelled: true };
   }
   dispose() {
@@ -1038,11 +1050,21 @@ var ExtensionRenderHost = class {
   };
   autocompleteRegistered = false;
   unregisterRenderAction;
+  unregisterLifecycleBridge;
+  disposed = false;
   constructor(opts) {
     this.opts = opts;
     this.theme = loadHeadlessTheme(opts.getThemeName?.(), opts.themeSearchDirs);
     this.unregisterRenderAction = opts.bridges.registerActionHandler("ext_render", async (action) => {
       return this.handleRenderAction(action.kind, action.payload);
+    });
+    this.unregisterLifecycleBridge = opts.bridges.register({
+      id: "ext_render_lifecycle",
+      attach() {
+      },
+      onSessionTransition: () => {
+        this.settleCustomOverlays();
+      }
     });
   }
   get currentTheme() {
@@ -1450,13 +1472,17 @@ var ExtensionRenderHost = class {
         }
       };
       const done = (result) => mounted.finish(result);
+      if (this.disposed) {
+        mounted.finish(void 0);
+        return;
+      }
+      this.customOverlays.set(viewId, mounted);
       Promise.resolve().then(() => factory(virtualTui, this.theme, makeKeybindingsAdapter(), done)).then((comp) => {
-        if (settled) {
+        if (settled || this.disposed) {
           comp?.dispose?.();
           return;
         }
         mounted.component = comp;
-        this.customOverlays.set(viewId, mounted);
         let initialLines = [];
         try {
           const raw = comp.render(mounted.width);
@@ -1653,9 +1679,18 @@ var ExtensionRenderHost = class {
     }
     return {};
   }
+  settleCustomOverlays() {
+    for (const ov of [...this.customOverlays.values()]) {
+      ov.finish(void 0);
+    }
+    this.customOverlays.clear();
+  }
   dispose(reason = "dispose") {
+    this.disposed = true;
     this.unregisterRenderAction?.();
     this.unregisterRenderAction = void 0;
+    this.unregisterLifecycleBridge?.();
+    this.unregisterLifecycleBridge = void 0;
     for (const w of this.componentWidgets.values()) {
       if (w.pendingTimer) clearTimeout(w.pendingTimer);
       try {
@@ -1664,10 +1699,7 @@ var ExtensionRenderHost = class {
       }
     }
     this.componentWidgets.clear();
-    for (const ov of [...this.customOverlays.values()]) {
-      ov.finish(void 0);
-    }
-    this.customOverlays.clear();
+    this.settleCustomOverlays();
     this.renderCache.clear();
     void reason;
   }
@@ -3161,9 +3193,13 @@ var NativeUiController = class {
     return true;
   }
   cancelAllPending(reason) {
+    const connected = this.bridge.isConnected();
     for (const [requestId, pending] of this.pendingDecisions) {
       if (pending.timer) clearTimeout(pending.timer);
       pending.cleanup?.();
+      if (connected) {
+        this.bridge.sendDecisionDismiss({ requestId, reason });
+      }
       pending.resolve({ requestId, cancelled: true, confirmed: false });
     }
     this.pendingDecisions.clear();
@@ -3172,12 +3208,15 @@ var NativeUiController = class {
       pending.resolve({ requestId, draftRev: 0, text: "", cancelled: true });
     }
     this.pendingEditorReads.clear();
-    if (this.bridge.isConnected()) {
+    if (connected) {
       for (const viewId of this.viewGenerations.keys()) {
         this.bridge.sendViewClose(viewId, reason);
       }
     }
     this.viewGenerations.clear();
+    this.workingVisible = false;
+    this.workingMessage = void 0;
+    this.hiddenThinkingLabel = void 0;
   }
   get pendingDecisionCount() {
     return this.pendingDecisions.size;
@@ -3920,6 +3959,14 @@ var NativeHostServer = class {
     this.unsubscribeEntryLink?.();
     this.session = session;
     this.sessionEpoch += 1;
+    this.activeRunId = void 0;
+    this.activeRunAssistantSeq = 0;
+    this.currentAssistantLiveId = void 0;
+    this.lastStreamDeltaBlockKind = void 0;
+    this.activeRunTurns = 0;
+    this.activeRunMessages = 0;
+    this.activeRunToolResults = 0;
+    this.partByteOffsets.clear();
     if (!this.historyView) {
       this.historyView = new HistoryViewService(session.sessionManager, {
         connectionId: this.connectionId,
@@ -3965,6 +4012,7 @@ var NativeHostServer = class {
   }
   emitSessionReplaced(reason, previousSessionId) {
     if (!this.historyView || this.disposed) return;
+    this.transport.clearQueuedData();
     const cwd = this.session?.sessionManager.getCwd?.();
     const projectTrusted = this.session?.projectTrusted;
     this.emit("control", "session.replaced", {
@@ -4849,6 +4897,10 @@ var DualLaneScheduler = class {
     this.resetDroppedSeq = void 0;
     this.pendingReset = void 0;
   }
+  clearQueuedData() {
+    this.dataQueue.length = 0;
+    this.dataQueuedBytes = 0;
+  }
   ackDataReset(throughSeq) {
     if (!this.dataInReset) return false;
     if (this.resetDroppedSeq !== void 0 && throughSeq < this.resetDroppedSeq) return false;
@@ -4974,9 +5026,15 @@ var DualLaneScheduler = class {
     this.dataQueue.push({ kind: "binary", encoded, byteLength: encoded.length, seq });
     return "enqueued";
   }
+  canSendWithCredit(byteLength, credit, maxWindow, allowOversized) {
+    if (credit >= byteLength) return true;
+    if (credit <= 0) return false;
+    if (allowOversized && byteLength > maxWindow) return true;
+    return byteLength <= maxWindow && credit + 64 * 1024 > maxWindow;
+  }
   popNext() {
     const ctrl = this.controlQueue[0];
-    if (ctrl && (this.controlCredit >= ctrl.byteLength || ctrl.byteLength > this.maxControlCreditWindow && this.controlCredit > 0)) {
+    if (ctrl && this.canSendWithCredit(ctrl.byteLength, this.controlCredit, this.maxControlCreditWindow, true)) {
       this.controlQueue.shift();
       this.controlCredit -= ctrl.byteLength;
       return { kind: ctrl.kind, envelope: ctrl.envelope, binaryFrame: ctrl.binaryFrame, encoded: ctrl.encoded };
@@ -4993,7 +5051,7 @@ var DualLaneScheduler = class {
       return { kind: "json", envelope: resetEnv, encoded };
     }
     const data = this.dataQueue[0];
-    if (data && this.dataCredit >= data.byteLength) {
+    if (data && this.canSendWithCredit(data.byteLength, this.dataCredit, this.maxDataCreditWindow, false)) {
       this.dataQueue.shift();
       this.dataCredit -= data.byteLength;
       this.dataQueuedBytes = Math.max(0, this.dataQueuedBytes - data.byteLength);
@@ -5154,6 +5212,10 @@ var NativeHostTransport = class {
   clearDataReset() {
     this.clearPendingBinaryDelta();
     this.scheduler.clearDataReset();
+  }
+  clearQueuedData() {
+    this.clearPendingBinaryDelta();
+    this.scheduler.clearQueuedData();
   }
   ackDataReset(throughSeq) {
     return this.scheduler.ackDataReset(throughSeq);
@@ -5926,11 +5988,14 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     }
   };
   let retryCountdownTimer;
-  const clearRetryIndicator = () => {
+  const stopRetryTimer = () => {
     if (retryCountdownTimer) {
       clearInterval(retryCountdownTimer);
       retryCountdownTimer = void 0;
     }
+  };
+  const clearRetryIndicator = () => {
+    stopRetryTimer();
     boundUiContext?.setStatus("metis:retry-active", void 0);
     if (currentRunId) {
       boundUiContext?.setWorkingMessage("Working");
@@ -5941,7 +6006,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     }
   };
   const startRetryCountdown = (prefix, delayMs) => {
-    if (retryCountdownTimer) clearInterval(retryCountdownTimer);
+    stopRetryTimer();
     let remainingSec = Math.max(1, Math.ceil(delayMs / 1e3));
     const push = () => {
       boundUiContext?.setStatus("metis:retry-active", "1");
@@ -5952,10 +6017,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     retryCountdownTimer = setInterval(() => {
       remainingSec = Math.max(0, remainingSec - 1);
       if (remainingSec <= 0) {
-        if (retryCountdownTimer) {
-          clearInterval(retryCountdownTimer);
-          retryCountdownTimer = void 0;
-        }
+        stopRetryTimer();
         return;
       }
       push();
@@ -6515,15 +6577,13 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         } else if (type === "summarization_retry_attempt_start") {
           const attempt = typeof ev.attempt === "number" ? ev.attempt : 1;
           const maxAttempts = typeof ev.maxAttempts === "number" ? ev.maxAttempts : 3;
-          if (retryCountdownTimer) {
-            clearInterval(retryCountdownTimer);
-            retryCountdownTimer = void 0;
-          }
+          stopRetryTimer();
           const label = ev.operation === "branch_summary" ? `Summarizing branch\u2026 (attempt ${attempt}/${maxAttempts})` : `Compacting context\u2026 (attempt ${attempt}/${maxAttempts})`;
           boundUiContext?.setStatus("metis:compaction-active", "1");
           boundUiContext?.setWorkingMessage(label);
           boundUiContext?.setWorkingVisible(true);
         } else if (type === "summarization_retry_finished") {
+          clearCompactionIndicator();
           clearRetryIndicator();
         }
       });
@@ -6535,6 +6595,13 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     async bindExtensions(uiContext, mode) {
       boundUiContext = uiContext;
       runtime.setRebindSession?.(async (nextSession) => {
+        stopRetryTimer();
+        compactionInFlight = void 0;
+        currentRunId = void 0;
+        runStartedEmittedForId = void 0;
+        assistantMsgSeq = 0;
+        currentAssistantLiveId = void 0;
+        pendingAssistantLiveIds.length = 0;
         invalidateSlashCommandCache();
         await ensureBound(nextSession, uiContext, mode, uiContext.capabilities);
       });
@@ -7447,6 +7514,8 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       return lines ? { lines, width: extRender.currentWidth } : void 0;
     },
     async dispose() {
+      stopRetryTimer();
+      compactionInFlight = void 0;
       extRender?.dispose("session_dispose");
       options.uiController?.attachExtensionAdapter(void 0);
       auth.dispose();

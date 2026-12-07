@@ -325,9 +325,11 @@ async function install(base, signal) {
     stagedRuntime = undefined;
     sync(base);
     if (previous) await drainService(activeRuntime, signal);
-    const keptIds = new Set([distribution.engine.id, ...models.map(model => model.asset.id)]);
-    const keptDirs = new Set([path.basename(engine), ...models.map(model => path.basename(model.directory))]);
-    reclaimRetired(base, objects, activeRuntime, keptIds, keptDirs);
+    if (!signal?.aborted) {
+      const keptIds = new Set([distribution.engine.id, ...models.map(model => model.asset.id)]);
+      const keptDirs = new Set([path.basename(engine), ...models.map(model => path.basename(model.directory))]);
+      reclaimRetired(base, objects, activeRuntime, keptIds, keptDirs);
+    }
   } finally {
     if (stagedRuntime) fs.rmSync(stagedRuntime, { recursive: true, force: true });
     try { await context.agent?.close(); } finally { await release(); }

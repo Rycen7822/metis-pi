@@ -605,12 +605,21 @@ export class ExtensionRenderHost {
 	};
 	private autocompleteRegistered = false;
 	private unregisterRenderAction: (() => void) | undefined;
+	private unregisterLifecycleBridge: (() => void) | undefined;
+	private disposed = false;
 
 	constructor(opts: ExtensionRenderHostOptions) {
 		this.opts = opts;
 		this.theme = loadHeadlessTheme(opts.getThemeName?.(), opts.themeSearchDirs);
 		this.unregisterRenderAction = opts.bridges.registerActionHandler("ext_render", async (action) => {
 			return this.handleRenderAction(action.kind, action.payload);
+		});
+		this.unregisterLifecycleBridge = opts.bridges.register({
+			id: "ext_render_lifecycle",
+			attach() {},
+			onSessionTransition: () => {
+				this.settleCustomOverlays();
+			},
 		});
 	}
 
@@ -1096,15 +1105,19 @@ export class ExtensionRenderHost {
 			};
 
 			const done = (result: T) => mounted.finish(result);
+			if (this.disposed) {
+				mounted.finish(undefined);
+				return;
+			}
+			this.customOverlays.set(viewId, mounted);
 			Promise.resolve()
 				.then(() => factory(virtualTui, this.theme, makeKeybindingsAdapter(), done))
 				.then((comp) => {
-					if (settled) {
+					if (settled || this.disposed) {
 						comp?.dispose?.();
 						return;
 					}
 					mounted.component = comp;
-					this.customOverlays.set(viewId, mounted);
 					let initialLines: string[] = [];
 					try {
 						const raw = comp.render(mounted.width);
@@ -1302,9 +1315,19 @@ export class ExtensionRenderHost {
 		return {};
 	}
 
+	settleCustomOverlays(): void {
+		for (const ov of [...this.customOverlays.values()]) {
+			ov.finish(undefined);
+		}
+		this.customOverlays.clear();
+	}
+
 	dispose(reason = "dispose"): void {
+		this.disposed = true;
 		this.unregisterRenderAction?.();
 		this.unregisterRenderAction = undefined;
+		this.unregisterLifecycleBridge?.();
+		this.unregisterLifecycleBridge = undefined;
 		for (const w of this.componentWidgets.values()) {
 			if (w.pendingTimer) clearTimeout(w.pendingTimer);
 			try {
@@ -1312,10 +1335,7 @@ export class ExtensionRenderHost {
 			} catch {}
 		}
 		this.componentWidgets.clear();
-		for (const ov of [...this.customOverlays.values()]) {
-			ov.finish(undefined);
-		}
-		this.customOverlays.clear();
+		this.settleCustomOverlays();
 		this.renderCache.clear();
 		void reason;
 	}

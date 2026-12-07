@@ -167,9 +167,13 @@ export class NativeUiController {
 	}
 
 	cancelAllPending(reason: string): void {
+		const connected = this.bridge.isConnected();
 		for (const [requestId, pending] of this.pendingDecisions) {
 			if (pending.timer) clearTimeout(pending.timer);
 			pending.cleanup?.();
+			if (connected) {
+				this.bridge.sendDecisionDismiss({ requestId, reason });
+			}
 			pending.resolve({ requestId, cancelled: true, confirmed: false });
 		}
 		this.pendingDecisions.clear();
@@ -178,12 +182,15 @@ export class NativeUiController {
 			pending.resolve({ requestId, draftRev: 0, text: "", cancelled: true });
 		}
 		this.pendingEditorReads.clear();
-		if (this.bridge.isConnected()) {
+		if (connected) {
 			for (const viewId of this.viewGenerations.keys()) {
 				this.bridge.sendViewClose(viewId, reason);
 			}
 		}
 		this.viewGenerations.clear();
+		this.workingVisible = false;
+		this.workingMessage = undefined;
+		this.hiddenThinkingLabel = undefined;
 	}
 
 	get pendingDecisionCount(): number {

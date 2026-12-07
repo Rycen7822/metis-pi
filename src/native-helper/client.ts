@@ -344,7 +344,10 @@ export class NativeHelperClient {
 			void this.ensureSocket()
 				.then((socket) => {
 					const entry = this.pending.get(id);
-					if (!entry || gen !== this.transportGeneration) return;
+					if (!entry || gen !== this.transportGeneration) {
+						this.maybeScheduleIdle();
+						return;
+					}
 					if (socket.destroyed || !socket.writable) {
 						throw new Error(`${this.processName} IPC socket is not writable`);
 					}
@@ -365,6 +368,12 @@ export class NativeHelperClient {
 					if (gen !== this.transportGeneration) return;
 					// Fall back transparently to local stdio child if IPC cannot connect.
 					this.ipcDisabled = true;
+					const staleSocket = this.socket;
+					this.socket = undefined;
+					this.stdoutBuffer = "";
+					if (staleSocket && !staleSocket.destroyed) {
+						staleSocket.destroy();
+					}
 					this.pending.delete(id);
 					entry.cleanup();
 					this.requestOverChild<T>(id, line, signal).then(resolve, reject);

@@ -65,6 +65,8 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
         return Vec::new();
     }
 
+    app.clear_pending_prompt(&response.request_id);
+
     let Some(op) = op else {
         return Vec::new();
     };

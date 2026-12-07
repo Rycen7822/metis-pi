@@ -143,7 +143,8 @@ pub fn run_ipc_server(
     notify_ready: bool,
 ) -> Result<(), String> {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
 
@@ -152,6 +153,22 @@ pub fn run_ipc_server(
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create socket directory {}: {e}", parent.display()))?;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+
+    let lock_path = {
+        let mut s = path.as_os_str().to_os_string();
+        s.push(".lock");
+        std::path::PathBuf::from(s)
+    };
+    let startup_lock = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok();
+    if let Some(ref f) = startup_lock {
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
     }
 
     if path.exists() {
@@ -178,6 +195,8 @@ pub fn run_ipc_server(
         }
     };
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    let bound_socket_id = fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    drop(startup_lock);
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("Failed to set UDS nonblocking: {e}"))?;
@@ -231,7 +250,17 @@ pub fn run_ipc_server(
         let _ = worker.join();
     }
     state.wait_for_in_flight_zero(Duration::from_secs(2));
-    let _ = fs::remove_file(path);
+    let shutdown_lock = fs::OpenOptions::new().read(true).write(true).open(&lock_path).ok();
+    if let Some(ref f) = shutdown_lock {
+        let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+    }
+    if let Some(expected_id) = bound_socket_id {
+        let current_id = fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        if current_id == Some(expected_id) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    drop(shutdown_lock);
     Ok(())
 }
 

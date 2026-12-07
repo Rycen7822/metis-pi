@@ -328,13 +328,13 @@ export default function (pi: ExtensionAPI) {
 	async function disposeSideSession(): Promise<void> {
 		sideGeneration += 1;
 		const current = activeSideSession;
+		activeSideSession = null;
 		if (!current) return;
+		current.unsubscribe();
 		try {
 			await current.session.abort();
 		} finally {
-			current.unsubscribe();
 			current.session.dispose();
-			if (activeSideSession === current) activeSideSession = null;
 		}
 
 		if (overlayRefreshTimer) {
@@ -357,11 +357,11 @@ export default function (pi: ExtensionAPI) {
 
 	async function restoreThread(ctx: ExtensionContext): Promise<void> {
 		access = "read";
-		await disposeSideSession();
-		thread = [];
 		pending = null;
+		thread = [];
 		overlayStatus = "Ready";
 		overlayDraft = "";
+		await disposeSideSession();
 		const branch = ctx.sessionManager.getBranchMetadata();
 		const lastResetIndex = branch.findLastIndex((entry) => entry.type === "custom" && entry.customType === BTW_RESET_TYPE);
 		const active = new Set(branch.slice(lastResetIndex + 1)
@@ -439,6 +439,10 @@ export default function (pi: ExtensionAPI) {
 				import("../appearance/transcript/surface.ts"),
 				import("../presentation/palette.ts"),
 			]);
+			if (generation !== sideGeneration) {
+				session.dispose();
+				return null;
+			}
 			surface = createTranscriptSurface(detectColorLevel(), sourceInfoFor);
 		}
 		const messages = threadMessages(ctx, thread);
@@ -563,15 +567,30 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	let handoffInFlight = false;
+
 	async function injectSummaryIntoMain(ctx: ExtensionContext): Promise<void> {
+		if (handoffInFlight) return;
 		if (thread.length === 0) {
 			notify(ctx, "No BTW thread to summarize.", "warning");
 			return;
 		}
 
+		const epoch = sideGeneration;
+		const snapSessionId = ctx.sessionManager.getSessionId();
+		const snapLeafId = ctx.sessionManager.getLeafId();
+		const snapshot = [...thread];
+		handoffInFlight = true;
 		setOverlayStatus("Summarizing BTW thread for injection...");
 		try {
-			const summary = await summarizeThread(ctx, thread);
+			const summary = await summarizeThread(ctx, snapshot);
+			if (
+				sideGeneration !== epoch ||
+				ctx.sessionManager.getSessionId() !== snapSessionId ||
+				ctx.sessionManager.getLeafId() !== snapLeafId
+			) {
+				return;
+			}
 			const message = `Summary of my BTW side conversation:\n\n${summary}`;
 			if (ctx.isIdle()) {
 				pi.sendUserMessage(message);
@@ -582,7 +601,11 @@ export default function (pi: ExtensionAPI) {
 			await resetThread();
 			notify(ctx, "Injected BTW summary into main chat.", "info");
 		} catch (error) {
-			notify(ctx, error instanceof Error ? error.message : String(error), "error");
+			if (sideGeneration === epoch) {
+				notify(ctx, error instanceof Error ? error.message : String(error), "error");
+			}
+		} finally {
+			handoffInFlight = false;
 		}
 	}
 
@@ -598,7 +621,9 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
+		const epoch = sideGeneration;
 		const choice = await ctx.ui.select("Close BTW:", ["Keep side thread", "Inject summary into main chat"]);
+		if (sideGeneration !== epoch) return;
 		if (choice === "Inject summary into main chat") {
 			await injectSummaryIntoMain(ctx);
 		}
@@ -746,8 +771,11 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
-		await nativeBridge?.close({ reason: "session_shutdown" });
+		pending = null;
+		const bridge = nativeBridge;
 		nativeBridge = undefined;
+		await bridge?.close({ reason: "session_shutdown" });
+		bridge?.setBackend(undefined);
 		await disposeSideSession();
 		dismissOverlay();
 	});

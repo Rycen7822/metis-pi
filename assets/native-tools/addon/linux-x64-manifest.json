@@ -3,11 +3,11 @@
   "target": "x86_64-unknown-linux-gnu",
   "source": {
     "root": "native",
-    "baseRevision": "3e82b28a28c6bb00b2c5e380575eecd7742e0690",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-202-g3e82b28a",
+    "baseRevision": "17e84e873e7208a32f793570310ec4a165bff3f0",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-218-g17e84e87",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain addon bytes only.",
-    "sha256": "386adb8ea279ffcf39ec6eab7c5f9ed3cd5fb15fa04eb859fed2ede4b8613a05",
+    "sha256": "cc9a6db1ef525e1c37228bc2f344ac31df9c624399f8bbb25844b747f19752a0",
     "inputs": [
       {
         "path": "native/services/crates/metis-helper/Cargo.lock",
@@ -55,7 +55,7 @@
       },
       {
         "path": "native/services/crates/metis-helper/src/ipc.rs",
-        "sha256": "69b2aa67356b6da580cc0a3f81a1cfe343a105af9615917371d4b303912140c5"
+        "sha256": "c044ab4364ad28a55e5c2646a759840e6866064acf8c2282fc3fa67daa41e09c"
       },
       {
         "path": "native/services/crates/metis-helper/src/json_size.rs",

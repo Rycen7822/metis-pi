@@ -828,6 +828,12 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         {
             self.awaiting_post_wake_history = false;
             self.flush_pending_wake_envelopes();
+        } else if !self.pending_wake_envelopes.is_empty()
+            && !self.awaiting_post_wake_history
+            && self.awaiting_leaf_restore_req.is_none()
+            && !self.state.store.doc.awaiting_initial_open()
+        {
+            self.flush_pending_wake_envelopes();
         }
         self.note_activity();
         Ok(())

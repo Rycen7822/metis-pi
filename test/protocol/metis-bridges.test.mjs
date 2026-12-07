@@ -2209,3 +2209,56 @@ test("context-view extension exposes /context, opens native ContextViewBridge, a
 	);
 	for (const fn of handlers.get("session_shutdown") ?? []) await fn();
 });
+
+test("GoalBridge and BtwBridge isolate session transitions, side-session teardown, and handoff epochs", async () => {
+	const goalBridge = new GoalBridge();
+	const ac = new AbortController();
+	let cancelReason = "";
+	const handle = goalBridge.beginJudgeOperation(ac, (reason) => {
+		cancelReason = reason;
+	});
+	goalBridge.onSessionTransition("session_transition:session.switch");
+	assert.equal(cancelReason, "session_transition:session.switch");
+	assert.equal(handle.cancelledByUser(), false);
+
+	let created = 0;
+	let resolveAbort;
+	let resolveSummary;
+	const handoffs = [];
+	const btw = new BtwBridge({
+		getModelLabel: () => "test/m1",
+		createSideSession: async () => {
+			const id = ++created;
+			return {
+				sessionId: `side-${id}`,
+				model: { provider: "test", id: "m1" },
+				thinkingLevel: "off",
+				isStreaming: false,
+				setActiveToolsByName() {},
+				subscribe: () => () => {},
+				prompt: async () => {},
+				abort: async () => {
+					if (id === 1) await new Promise((r) => { resolveAbort = r; });
+				},
+				dispose() {},
+			};
+		},
+		summarizeThread: async () => await new Promise((r) => { resolveSummary = () => r("stale summary"); }),
+		sendHandoffMessage(msg) { handoffs.push(msg); },
+		appendEntry() {},
+	});
+	await btw.runPrompt("q1");
+	btw.restoreThread([{ question: "b1", answer: "a1", timestamp: 1, provider: "test", model: "m1", thinkingLevel: "off" }]);
+	await btw.runPrompt("q2");
+	assert.equal(created, 2, "restoreThread must detach dying side session before abort resolves");
+	resolveAbort?.();
+
+	const handoffP = btw.handoffToMain();
+	await Promise.resolve();
+	btw.restoreThread([{ question: "b2", answer: "a2", timestamp: 2, provider: "test", model: "m1", thinkingLevel: "off" }]);
+	resolveSummary?.();
+	const res = await handoffP;
+	assert.equal(res.handedOff, false);
+	assert.equal(handoffs.length, 0);
+	assert.equal(btw.getState().thread.length, 1);
+});

@@ -8,6 +8,7 @@ import {
   diffConversationMessages,
   diffSystemState,
   redactMessage,
+  registerContextCapture,
   SnapshotStore,
 } from "../../src/context-view/capture.ts";
 import { ContextViewController } from "../../src/context-view/controller.ts";
@@ -109,4 +110,62 @@ test("ContextViewController supports Usage 3-level drilldown, Injections filter/
 
   ctrl.dispose();
   assert.match(readFileSync(join(dir, "metis-pi.toml"), "utf8"), /iconStyle = "Circle"/);
+});
+
+test("registerContextCapture attaches wire summary synchronously, prevents zombie setImmediate resurrection, and activates CompactionGuard on beforeRemoteCompact", async () => {
+  const handlers = new Map();
+  const events = new Map();
+  let preparedCb = null;
+  const pi = {
+    on(ev, fn) {
+      const list = handlers.get(ev) ?? [];
+      list.push(fn);
+      handlers.set(ev, list);
+    },
+    onProviderRequestPrepared(cb) {
+      preparedCb = cb;
+      return () => { preparedCb = null; };
+    },
+    events: {
+      on(ev, fn) {
+        const list = events.get(ev) ?? [];
+        list.push(fn);
+        events.set(ev, list);
+        return () => {};
+      },
+      emit(ev, payload) {
+        for (const fn of events.get(ev) ?? []) fn(payload);
+      },
+    },
+  };
+  const store = new SnapshotStore();
+  const compaction = new CompactionGuard();
+  registerContextCapture(pi, store, compaction);
+
+  const ctx = {
+    hasUI: true,
+    model: { provider: "openai", api: "openai-responses", id: "gpt-5" },
+    getSystemPrompt: () => "sys",
+    sessionManager: {
+      getLeafId: () => "l1",
+      buildSessionProjection: () => ({ messages: [{ role: "user", content: "hi" }] }),
+    },
+  };
+
+  for (const fn of handlers.get("context_with_system") ?? []) fn({ messages: [{ role: "user", content: "hi" }] }, ctx);
+  preparedCb?.({ payload: { tools: [{ name: "a" }] }, model: { provider: "openai", api: "openai-responses", id: "gpt-5" } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(store.get()?.wireSummary?.toolCount, 1);
+
+  for (const fn of handlers.get("context_with_system") ?? []) fn({ messages: [{ role: "user", content: "old" }] }, ctx);
+  for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+  assert.equal(store.get(), undefined);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(store.get(), undefined, "delayed setImmediate must not resurrect cleared snapshot");
+
+  const ac = new AbortController();
+  pi.events.emit("metis:before-remote-compact", { waits: [], signal: ac.signal });
+  assert.equal(compaction.isCompacting(), true);
+  ac.abort();
+  assert.equal(compaction.isCompacting(), false);
 });

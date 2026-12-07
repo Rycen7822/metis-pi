@@ -416,10 +416,19 @@ fn entries(roots: &[PathBuf]) -> Result<Vec<(SystemTime, PathBuf, u64)>> {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if !owned(&name) || !entry.file_type()?.is_file() {
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if !owned(&name) || !file_type.is_file() {
                 continue;
             }
-            let metadata = regular(&entry.path())?;
+            let metadata = match regular(&entry.path()) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
             result.push((metadata.modified()?, entry.path(), allocated(&metadata)));
         }
     }
@@ -511,12 +520,25 @@ fn measure_usage_except(
         }
     }
     for (_, path, _) in entries(roots)? {
-        charge_file(regular(&path)?)?;
+        match regular(&path) {
+            Ok(metadata) => charge_file(metadata)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     for entry in std::fs::read_dir(ledger)? {
         let entry = entry?;
-        if entry.file_type()?.is_file() {
-            charge_file(regular(&entry.path())?)?;
+        let is_file = match entry.file_type() {
+            Ok(ft) => ft.is_file(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if is_file {
+            match regular(&entry.path()) {
+                Ok(metadata) => charge_file(metadata)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     // Immutable reader inodes may no longer have a live path; their actual bytes remain charged.
@@ -524,22 +546,39 @@ fn measure_usage_except(
         let entry = entry?;
         let name = entry.file_name();
         if name.as_encoded_bytes().starts_with(b"lease-") {
-            let control = open(&entry.path(), false, true)?;
+            let control = match open(&entry.path(), false, true) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
             let unlocked = control.try_lock().is_ok();
-            if regular(&entry.path())?.len() > MAX_CHARGE_RECORD {
+            let lease_meta = match regular(&entry.path()) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if lease_meta.len() > MAX_CHARGE_RECORD {
                 return Err("invalid reader lease record".into());
             }
             let record: InodeCharge = serde_json::from_reader(&control)?;
             if unlocked && record.owner_gone() {
                 drop(control);
-                std::fs::remove_file(entry.path())?;
+                match std::fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             } else {
                 charge(record.device, record.inode, record.bytes, record.bytes)?;
             }
         } else if name.as_encoded_bytes().starts_with(b"writer-")
             && name.as_encoded_bytes().ends_with(b".json")
         {
-            let record = writer_reservation::read_record(&entry.path())?;
+            let record = match writer_reservation::read_record(&entry.path()) {
+                Ok(rec) => rec,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
             charge(
                 record.charge.device,
                 record.charge.inode,

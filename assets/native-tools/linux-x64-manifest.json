@@ -3,11 +3,11 @@
   "target": "x86_64-unknown-linux-musl",
   "source": {
     "root": "native",
-    "baseRevision": "3e82b28a28c6bb00b2c5e380575eecd7742e0690",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-202-g3e82b28a",
+    "baseRevision": "17e84e873e7208a32f793570310ec4a165bff3f0",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-218-g17e84e87",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain helper bytes only.",
-    "sha256": "3b53cef42c7a87436dcd5c41ec2c03e9b6d2842016973232006a6a7aef1ff676",
+    "sha256": "ed9d972a7ae2c2137bfb0fd28f05bb1b3b4f0995deb6b2190198ae197669d82f",
     "inputs": [
       {
         "path": "native/tools/Cargo.lock",
@@ -171,7 +171,7 @@
       },
       {
         "path": "native/services/crates/metis-helper/src/ipc.rs",
-        "sha256": "69b2aa67356b6da580cc0a3f81a1cfe343a105af9615917371d4b303912140c5"
+        "sha256": "c044ab4364ad28a55e5c2646a759840e6866064acf8c2282fc3fa67daa41e09c"
       },
       {
         "path": "native/services/crates/metis-helper/src/json_size.rs",
@@ -259,7 +259,7 @@
     },
     {
       "path": "assets/native-tools/helper/linux-x64/metis_serve_ipc",
-      "sha256": "25dd78e80abaafeac87a0d5f77e1c40471e74845c0a0526a62edc7a1dfd88568",
+      "sha256": "a0e288078ac03b8779bb64b07eca007be7f6d70ad68ec5f600cd4d4b3b41fe5b",
       "bytes": 4248416,
       "abi": {
         "machine": "x86-64",

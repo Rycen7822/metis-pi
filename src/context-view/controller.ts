@@ -131,6 +131,7 @@ export class ContextViewController {
   private readonly provider: ContextDataProvider;
   private readonly onChange?: (state: ContextViewPanelState) => void;
   private readonly unsubStore: () => void;
+  private readonly unsubCompaction: () => void;
 
   private settings: ContextViewSettings;
   private iconDirty = false;
@@ -168,10 +169,15 @@ export class ContextViewController {
       this.recompute();
       this.emit();
     });
+    this.unsubCompaction = this.compaction.subscribe((active) => {
+      if (!active) this.recompute();
+      this.emit();
+    });
   }
 
   dispose(): void {
     this.unsubStore();
+    this.unsubCompaction();
     if (this.iconDirty) {
       saveContextViewIconStyle(this.agentDir, this.settings.iconStyle);
       this.iconDirty = false;

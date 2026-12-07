@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -435,4 +437,51 @@ test("metis_serve_ipc write_diff matches JS Myers diff across edits, CRLF, separ
 	const expectedDiff = computeWriteDiff(pre, post, nextContent);
 	const actualDiff = await computeWriteDiffFileAsync(pre, filePath, nextContent, false);
 	assert.deepEqual(actualDiff, expectedDiff);
+});
+
+test("metis_serve_ipc idle shutdown preserves a successor daemon's Unix socket (inode check)", async (t) => {
+	if (process.platform === "win32") {
+		t.skip("Unix domain socket inode check is Unix-only");
+		return;
+	}
+	const bin = helperBinaryOrSkip(t);
+	if (!bin) return;
+	const dir = temporaryDirectory(t, "metis-helper-inode-");
+	const sockPath = join(dir, "serve.sock");
+	const d1 = spawn(bin, ["--listen", sockPath, "--idle-ms", "200", "--notify-ready"], {
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	t.after(() => {
+		try {
+			d1.kill("SIGKILL");
+		} catch {}
+	});
+	await new Promise<void>((resolve, reject) => {
+		let buf = "";
+		const timer = setTimeout(() => reject(new Error("d1 READY timeout")), 5_000);
+		d1.stdout?.on("data", (chunk: Buffer) => {
+			buf += chunk.toString();
+			if (buf.includes("READY")) {
+				clearTimeout(timer);
+				resolve();
+			}
+		});
+		d1.once("exit", (code) => {
+			clearTimeout(timer);
+			reject(new Error(`d1 exited early: ${code}`));
+		});
+	});
+	unlinkSync(sockPath);
+	const successor = net.createServer();
+	t.after(() => {
+		try {
+			successor.close();
+		} catch {}
+	});
+	await new Promise<void>((resolve, reject) => {
+		successor.once("error", reject);
+		successor.listen(sockPath, resolve);
+	});
+	await new Promise<void>((resolve) => d1.once("exit", () => resolve()));
+	assert.equal(existsSync(sockPath), true, "exiting daemon must not unlink a newer socket with a different inode");
 });
