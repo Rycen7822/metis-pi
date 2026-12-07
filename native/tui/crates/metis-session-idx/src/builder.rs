@@ -20,8 +20,8 @@ use crate::format::{
     Record64, SFLAG_ON_ACTIVE_BRANCH, SparseSlot, THINK_OFF, compute_header_crc32, fnv1a_fmix32,
     special_kind_for_record,
 };
-use crate::io_ext::read_exact_at;
-use crate::scanner::{ScannedEntry, ScannedUsage, find_next_newline, scan_byte_range};
+use crate::io_ext::{read_at, read_exact_at};
+use crate::scanner::{ScannedEntry, ScannedUsage, find_next_newline, scan_byte_range, scan_jsonl_line};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -149,6 +149,46 @@ pub fn build_index_bytes(jsonl_path: &Path, threads: usize) -> io::Result<(Vec<u
     Ok((out, stats))
 }
 
+fn snap_complete_jsonl_end(file: &File, file_size: u64) -> io::Result<u64> {
+    if file_size == 0 {
+        return Ok(0);
+    }
+    let mut last = [0u8; 1];
+    read_exact_at(file, &mut last, file_size - 1)?;
+    if last[0] == b'\n' {
+        return Ok(file_size);
+    }
+    const CHUNK: u64 = 64 * 1024;
+    let mut end = file_size;
+    let mut buf = vec![0u8; CHUNK as usize];
+    let mut last_nl_end = 0u64;
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK);
+        let len = (end - start) as usize;
+        let n = read_at(file, &mut buf[..len], start)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(pos) = buf[..n].iter().rposition(|&b| b == b'\n') {
+            last_nl_end = start + pos as u64 + 1;
+            break;
+        }
+        end = start;
+    }
+    let tail_len = file_size - last_nl_end;
+    if tail_len > 0 && tail_len <= 1024 * 1024 {
+        let mut tail = vec![0u8; tail_len as usize];
+        read_exact_at(file, &mut tail, last_nl_end)?;
+        if tail.last() == Some(&b'\r') {
+            tail.pop();
+        }
+        if scan_jsonl_line(&tail, last_nl_end).is_some() && file.metadata()?.len() == file_size {
+            return Ok(file_size);
+        }
+    }
+    Ok(last_nl_end)
+}
+
 fn write_index_to_writer<W: Write>(
     jsonl_path: &Path,
     threads: usize,
@@ -157,7 +197,9 @@ fn write_index_to_writer<W: Write>(
     let t_total = Instant::now();
     let file = File::open(jsonl_path)?;
     let meta = file.metadata()?;
-    let file_size = meta.len();
+    let raw_size = meta.len();
+    let file_size = snap_complete_jsonl_end(&file, raw_size)?;
+    let before_crcs = compute_boundary_crcs(&file, file_size)?;
     let mtime_ns = meta
         .modified()
         .ok()
@@ -189,14 +231,23 @@ fn write_index_to_writer<W: Write>(
         boundaries.push(file_size);
 
         let mut results: Vec<io::Result<Vec<ScannedEntry>>> = Vec::new();
+        let file_ref = &file;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(boundaries.len() - 1);
             for w in boundaries.windows(2) {
                 let (s, e) = (w[0], w[1]);
                 handles.push(scope.spawn(move || {
-                    let worker_file = File::open(jsonl_path)?;
                     let mut local = Vec::with_capacity(((e - s) / 4096) as usize);
-                    scan_byte_range(&worker_file, s, e, |entry| local.push(entry))?;
+                    #[cfg(unix)]
+                    {
+                        scan_byte_range(file_ref, s, e, |entry| local.push(entry))?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = file_ref;
+                        let worker_file = File::open(jsonl_path)?;
+                        scan_byte_range(&worker_file, s, e, |entry| local.push(entry))?;
+                    }
                     Ok(local)
                 }));
             }
@@ -588,7 +639,20 @@ fn write_index_to_writer<W: Write>(
     let link_ms = t_link.elapsed().as_secs_f64() * 1000.0;
 
     let t_write = Instant::now();
-    let (head_crc32, mid_crc32, tail_crc32) = compute_boundary_crcs(&file, file_size)?;
+    if file.metadata()?.len() < file_size {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "session jsonl shrank during index build",
+        ));
+    }
+    let after_crcs = compute_boundary_crcs(&file, file_size)?;
+    if after_crcs != before_crcs {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "session jsonl modified during index build",
+        ));
+    }
+    let (head_crc32, mid_crc32, tail_crc32) = after_crcs;
 
     let records_offset = IDX_HEADER_SIZE as u64;
     let records_bytes = (records.len() * IDX_RECORD_STRIDE) as u64;

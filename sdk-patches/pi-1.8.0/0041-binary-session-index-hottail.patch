@@ -198,12 +198,12 @@ index 2e4635228..e73ca34af 100644
  
 diff --git a/packages/coding-agent/src/core/session-binary-index.ts b/packages/coding-agent/src/core/session-binary-index.ts
 new file mode 100644
-index 000000000..23c6c69e7
+index 000000000..f7ba8d57d
 --- /dev/null
 +++ b/packages/coding-agent/src/core/session-binary-index.ts
-@@ -0,0 +1,1046 @@
+@@ -0,0 +1,1171 @@
 +import { createHash } from "node:crypto";
-+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
++import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 +import { join, resolve, win32 } from "node:path";
 +import { crc32 } from "node:zlib";
 +import type { Usage } from "@earendil-works/pi-ai/compat";
@@ -279,6 +279,14 @@ index 000000000..23c6c69e7
 +	cost: number;
 +}
 +
++/** Thrown when a reopened `.v1.idx` file no longer matches the immutable snapshot originally loaded. */
++export class BinarySessionIndexStaleError extends Error {
++	constructor(idxPath: string) {
++		super(`Binary session index changed or disappeared on disk: ${idxPath}`);
++		this.name = "BinarySessionIndexStaleError";
++	}
++}
++
 +export interface BinaryIndexHeader {
 +	flags: number;
 +	recordCount: number;
@@ -286,6 +294,7 @@ index 000000000..23c6c69e7
 +	headCrc32: number;
 +	midCrc32: number;
 +	tailCrc32: number;
++	headerCrc32: number;
 +	recordsOffset: number;
 +	hashOffset: number;
 +	hashCap: number;
@@ -478,6 +487,7 @@ index 000000000..23c6c69e7
 +		headCrc32: dv.getUint32(32, true),
 +		midCrc32: dv.getUint32(36, true),
 +		tailCrc32: dv.getUint32(40, true),
++		headerCrc32: storedCrc,
 +		recordsOffset: Number(dv.getBigUint64(48, true)),
 +		hashOffset: Number(dv.getBigUint64(56, true)),
 +		hashCap: dv.getUint32(64, true),
@@ -573,6 +583,8 @@ index 000000000..23c6c69e7
 +	readonly idxPath: string;
 +	readonly jsonlPath: string;
 +	readonly fileSize: number;
++	readonly idxFileSize: number;
++	readonly idxMtimeMs: number;
 +	readonly header: BinaryIndexHeader;
 +	readonly sessionHeader: SessionHeader;
 +	readonly internStrings: readonly string[];
@@ -587,6 +599,7 @@ index 000000000..23c6c69e7
 +	private fd?: number;
 +	private jsonlFd?: number;
 +	private fdTimer?: ReturnType<typeof setTimeout>;
++	private invalidated = false;
 +	private readonly scratch64 = Buffer.allocUnsafe(64);
 +	private readonly scratchHashChunk = Buffer.allocUnsafe(64);
 +	private readonly coldCache = new Map<string, MaterializedBinaryRecord>();
@@ -598,6 +611,8 @@ index 000000000..23c6c69e7
 +		idxPath: string,
 +		jsonlPath: string,
 +		fileSize: number,
++		idxFileSize: number,
++		idxMtimeMs: number,
 +		header: BinaryIndexHeader,
 +		sessionHeader: SessionHeader,
 +		internStrings: string[],
@@ -612,6 +627,8 @@ index 000000000..23c6c69e7
 +		this.idxPath = idxPath;
 +		this.jsonlPath = jsonlPath;
 +		this.fileSize = fileSize;
++		this.idxFileSize = idxFileSize;
++		this.idxMtimeMs = idxMtimeMs;
 +		this.header = header;
 +		this.sessionHeader = sessionHeader;
 +		this.internStrings = internStrings;
@@ -631,7 +648,7 @@ index 000000000..23c6c69e7
 +			if (!existsSync(idxPath)) return undefined;
 +			const fd = openSync(idxPath, "r");
 +			try {
-+				const st = statSync(idxPath);
++				const st = fstatSync(fd);
 +				if (st.size < IDX_HEADER_SIZE) {
 +					closeSync(fd);
 +					return undefined;
@@ -644,6 +661,16 @@ index 000000000..23c6c69e7
 +					return undefined;
 +				}
 +				if (hdr.hotTailStartIdx > hdr.recordCount || hdr.hotTailStartIdx + hdr.hotTailCount > hdr.recordCount) {
++					closeSync(fd);
++					return undefined;
++				}
++				if (
++					hdr.recordsOffset + hdr.recordCount * IDX_RECORD_STRIDE > st.size ||
++					hdr.hashOffset + hdr.hashCap * 8 > st.size ||
++					hdr.internOffset + hdr.internCount * 8 > st.size ||
++					hdr.labelOffset + hdr.labelCount * 16 > st.size ||
++					hdr.stringPoolOffset + hdr.stringPoolLen > st.size
++				) {
 +					closeSync(fd);
 +					return undefined;
 +				}
@@ -759,6 +786,8 @@ index 000000000..23c6c69e7
 +					idxPath,
 +					jsonlPath,
 +					validated.fileSize,
++					st.size,
++					st.mtimeMs,
 +					hdr,
 +					sessionHeader,
 +					internStrings,
@@ -771,6 +800,8 @@ index 000000000..23c6c69e7
 +					hasThinkingEntryFlag,
 +				);
 +				idxObj.fd = fd;
++				idxObj.cachedIndexedLeafId = idxObj.readIdAtIndex(hdr.leafIdx);
++				idxObj.cachedHotTailBoundaryId = hdr.hotTailCount > 0 ? idxObj.readIdAtIndex(hdr.hotTailStartIdx) : null;
 +				idxObj.scheduleFdClose();
 +				return idxObj;
 +			} catch (err) {
@@ -788,16 +819,111 @@ index 000000000..23c6c69e7
 +
 +	private scheduleFdClose(): void {
 +		if (this.fdTimer) clearTimeout(this.fdTimer);
-+		this.fdTimer = setTimeout(() => this.close(), FD_IDLE_CLOSE_MS);
++		this.fdTimer = setTimeout(() => this.closeIdle(), FD_IDLE_CLOSE_MS);
 +		this.fdTimer.unref();
 +	}
 +
++	private closeIdle(): void {
++		if (this.fdTimer) {
++			clearTimeout(this.fdTimer);
++			this.fdTimer = undefined;
++		}
++		if (this.jsonlFd !== undefined) {
++			const jfd = this.jsonlFd;
++			this.jsonlFd = undefined;
++			try {
++				closeSync(jfd);
++			} catch {
++				// ignore
++			}
++		}
++		// On POSIX, keep the opened idx inode pinned until close() so concurrent atomic renames never race.
++		// On Windows, close on idle so background index rebuilds can replace the path cleanly; acquireFd() re-validates.
++		if (process.platform === "win32" && this.fd !== undefined) {
++			const fd = this.fd;
++			this.fd = undefined;
++			try {
++				closeSync(fd);
++			} catch {
++				// ignore
++			}
++		}
++	}
++
++	private isMatchingHeader(hdr: BinaryIndexHeader): boolean {
++		return (
++			hdr.headerCrc32 === this.header.headerCrc32 &&
++			hdr.indexedBytes === this.header.indexedBytes &&
++			hdr.recordCount === this.header.recordCount &&
++			hdr.recordsOffset === this.header.recordsOffset &&
++			hdr.hashOffset === this.header.hashOffset &&
++			hdr.hashCap === this.header.hashCap &&
++			hdr.stringPoolOffset === this.header.stringPoolOffset &&
++			hdr.stringPoolLen === this.header.stringPoolLen
++		);
++	}
++
++	private invalidate(extraFd?: number): never {
++		if (extraFd !== undefined && extraFd !== this.fd) {
++			try {
++				closeSync(extraFd);
++			} catch {
++				// ignore
++			}
++		}
++		this.invalidated = true;
++		this.close();
++		throw new BinarySessionIndexStaleError(this.idxPath);
++	}
++
++	private validateFdIdentity(fd: number, allowMtimeFastPath: boolean): boolean {
++		let st: ReturnType<typeof fstatSync>;
++		try {
++			st = fstatSync(fd);
++		} catch {
++			return false;
++		}
++		if (allowMtimeFastPath && st.size === this.idxFileSize && st.mtimeMs === this.idxMtimeMs) return true;
++		if (st.size !== this.idxFileSize || st.size < IDX_HEADER_SIZE) return false;
++		const hdrBuf = Buffer.allocUnsafe(IDX_HEADER_SIZE);
++		try {
++			readExactAt(fd, hdrBuf, 0, IDX_HEADER_SIZE);
++		} catch {
++			return false;
++		}
++		const hdr = parseHeader(hdrBuf);
++		return hdr !== undefined && this.isMatchingHeader(hdr);
++	}
++
 +	private acquireFd(): number {
++		if (this.invalidated) throw new BinarySessionIndexStaleError(this.idxPath);
 +		if (this.fd === undefined) {
-+			this.fd = openSync(this.idxPath, "r");
++			let reopened: number;
++			try {
++				reopened = openSync(this.idxPath, "r");
++			} catch {
++				this.invalidate();
++			}
++			if (!this.validateFdIdentity(reopened, false)) this.invalidate(reopened);
++			this.fd = reopened;
 +		}
 +		this.scheduleFdClose();
 +		return this.fd;
++	}
++
++	/** Verify that the currently open (or reopened) idx descriptor still matches this snapshot. */
++	verifyCurrent(): void {
++		const fd = this.acquireFd();
++		if (!this.validateFdIdentity(fd, true)) this.invalidate();
++	}
++
++	private readIdxExactAt(buf: Buffer, offset: number, length: number): void {
++		const fd = this.acquireFd();
++		try {
++			readExactAt(fd, buf, offset, length);
++		} catch {
++			this.invalidate();
++		}
 +	}
 +
 +	private acquireJsonlFd(): number {
@@ -843,9 +969,8 @@ index 000000000..23c6c69e7
 +
 +	readString(off: number, len: number): string {
 +		if (len === 0) return "";
-+		const fd = this.acquireFd();
 +		const b = Buffer.allocUnsafe(len);
-+		readExactAt(fd, b, this.header.stringPoolOffset + off, len);
++		this.readIdxExactAt(b, this.header.stringPoolOffset + off, len);
 +		return b.toString("utf8");
 +	}
 +
@@ -853,8 +978,7 @@ index 000000000..23c6c69e7
 +		if (idx === NO_IDX || idx >= this.header.recordCount) return null;
 +		const cached = this.coldIdByIdx.get(idx);
 +		if (cached !== undefined) return cached;
-+		const fd = this.acquireFd();
-+		readExactAt(fd, this.scratch64, this.header.recordsOffset + idx * IDX_RECORD_STRIDE, IDX_RECORD_STRIDE);
++		this.readIdxExactAt(this.scratch64, this.header.recordsOffset + idx * IDX_RECORD_STRIDE, IDX_RECORD_STRIDE);
 +		const idOff = this.scratch64.readUInt32LE(32);
 +		const idLen = this.scratch64.readUInt16LE(36);
 +		const id = this.readString(idOff, idLen);
@@ -881,6 +1005,7 @@ index 000000000..23c6c69e7
 +	/** Compute active settings strictly before hotTailStartIdx on the indexed active branch using v1.1 SparseSlot. */
 +	getPreTailOnlyActiveSettings(): BinaryIndexActiveSettings | undefined {
 +		if (!this.hasSparseSpecial) return undefined;
++		this.verifyCurrent();
 +		let model: { provider: string; modelId: string } | null = null;
 +		let thinkingLevel = "off";
 +		let sawThinking = false;
@@ -904,6 +1029,7 @@ index 000000000..23c6c69e7
 +
 +	getPreTailActiveBranchSparseRecords(specialKind: number, customType?: string): MaterializedBinaryRecord[] {
 +		if (!this.hasSparseSpecial || this.sparseSlots.length === 0) return [];
++		this.verifyCurrent();
 +		const limit = this.header.hotTailStartIdx;
 +		const out: MaterializedBinaryRecord[] = [];
 +		for (const slot of this.sparseSlots) {
@@ -922,6 +1048,7 @@ index 000000000..23c6c69e7
 +		customType?: string,
 +	): MaterializedBinaryRecord | undefined {
 +		if (!this.hasSparseSpecial || this.sparseSlots.length === 0) return undefined;
++		this.verifyCurrent();
 +		const limit = this.header.hotTailStartIdx;
 +		for (let i = this.sparseSlots.length - 1; i >= 0; i--) {
 +			const slot = this.sparseSlots[i]!;
@@ -1136,9 +1263,8 @@ index 000000000..23c6c69e7
 +		const start = this.header.hotTailStartIdx;
 +		const count = this.header.hotTailCount;
 +		if (count === 0) return [];
-+		const fd = this.acquireFd();
 +		const recBuf = Buffer.allocUnsafe(count * IDX_RECORD_STRIDE);
-+		readExactAt(fd, recBuf, this.header.recordsOffset + start * IDX_RECORD_STRIDE, recBuf.length);
++		this.readIdxExactAt(recBuf, this.header.recordsOffset + start * IDX_RECORD_STRIDE, recBuf.length);
 +
 +		const rawList = new Array<RawBinaryRecord>(count);
 +		let minIdOff = 0xffffffff;
@@ -1151,7 +1277,7 @@ index 000000000..23c6c69e7
 +		}
 +		const idSpan = maxIdEnd > minIdOff ? Buffer.allocUnsafe(maxIdEnd - minIdOff) : Buffer.alloc(0);
 +		if (idSpan.length > 0) {
-+			readExactAt(fd, idSpan, this.header.stringPoolOffset + minIdOff, idSpan.length);
++			this.readIdxExactAt(idSpan, this.header.stringPoolOffset + minIdOff, idSpan.length);
 +		}
 +		const idCache = new Map<number, string>();
 +		for (let i = 0; i < count; i++) {
@@ -1171,6 +1297,7 @@ index 000000000..23c6c69e7
 +	lookupColdRecord(id: string): MaterializedBinaryRecord | undefined {
 +		const cached = this.coldCache.get(id);
 +		if (cached !== undefined) return cached;
++		this.verifyCurrent();
 +
 +		const idBytes = Buffer.from(id, "utf8");
 +		const h = fnv1aFmix32(idBytes);
@@ -1178,18 +1305,17 @@ index 000000000..23c6c69e7
 +		if (cap === 0) return undefined;
 +		const mask = cap - 1;
 +		let pos = h & mask;
-+		const fd = this.acquireFd();
 +		let probed = 0;
 +		while (probed < cap) {
 +			const run = Math.min(8, cap - pos);
-+			readExactAt(fd, this.scratchHashChunk, this.header.hashOffset + pos * 8, run * 8);
++			this.readIdxExactAt(this.scratchHashChunk, this.header.hashOffset + pos * 8, run * 8);
 +			for (let k = 0; k < run; k++) {
 +				const slotHash = this.scratchHashChunk.readUInt32LE(k * 8);
 +				const recIdx = this.scratchHashChunk.readUInt32LE(k * 8 + 4);
 +				if (recIdx === NO_IDX) return undefined;
 +				if (slotHash === h) {
-+					readExactAt(
-+						fd,
++					if (recIdx >= this.header.recordCount) this.invalidate();
++					this.readIdxExactAt(
 +						this.scratch64,
 +						this.header.recordsOffset + recIdx * IDX_RECORD_STRIDE,
 +						IDX_RECORD_STRIDE,
@@ -1217,8 +1343,7 @@ index 000000000..23c6c69e7
 +
 +	readRecordAtIndex(idx: number): MaterializedBinaryRecord | undefined {
 +		if (idx < 0 || idx >= this.header.recordCount) return undefined;
-+		const fd = this.acquireFd();
-+		readExactAt(fd, this.scratch64, this.header.recordsOffset + idx * IDX_RECORD_STRIDE, IDX_RECORD_STRIDE);
++		this.readIdxExactAt(this.scratch64, this.header.recordsOffset + idx * IDX_RECORD_STRIDE, IDX_RECORD_STRIDE);
 +		const raw = decodeRawRecord(this.scratch64, 0);
 +		return this.materializeRecord(idx, raw);
 +	}
@@ -1227,14 +1352,14 @@ index 000000000..23c6c69e7
 +	scanPreTailBackwards(visit: (metadata: SessionEntryMetadata) => boolean): void {
 +		const end = this.header.hotTailStartIdx;
 +		if (end === 0) return;
-+		const fd = this.acquireFd();
++		this.verifyCurrent();
 +		const chunkRecords = 1024;
 +		const buf = Buffer.allocUnsafe(chunkRecords * IDX_RECORD_STRIDE);
 +		let hi = end;
 +		while (hi > 0) {
 +			const lo = Math.max(0, hi - chunkRecords);
 +			const count = hi - lo;
-+			readExactAt(fd, buf, this.header.recordsOffset + lo * IDX_RECORD_STRIDE, count * IDX_RECORD_STRIDE);
++			this.readIdxExactAt(buf, this.header.recordsOffset + lo * IDX_RECORD_STRIDE, count * IDX_RECORD_STRIDE);
 +			for (let i = count - 1; i >= 0; i--) {
 +				const raw = decodeRawRecord(buf, i * IDX_RECORD_STRIDE);
 +				const rec = this.materializeRecord(lo + i, raw);
@@ -1249,10 +1374,10 @@ index 000000000..23c6c69e7
 +	}
 +}
 diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
-index cb5585910..69552b116 100644
+index cb5585910..a4cdc6684 100644
 --- a/packages/coding-agent/src/core/session-entry-store.ts
 +++ b/packages/coding-agent/src/core/session-entry-store.ts
-@@ -1,6 +1,12 @@
+@@ -1,6 +1,13 @@
  import { type FileHandle, open } from "node:fs/promises";
  import { setImmediate } from "node:timers/promises";
  import { appendFileSync, closeSync, openSync, readSync, statSync, writeFileSync } from "fs";
@@ -1261,11 +1386,12 @@ index cb5585910..69552b116 100644
 +	type BinaryIndexLabel,
 +	type BinaryIndexRollup,
 +	BinarySessionIndex,
++	BinarySessionIndexStaleError,
 +} from "./session-binary-index.ts";
  import { type SessionEntryMetadata, toSessionEntryMetadata } from "./session-entry-metadata.ts";
  import { type SessionEntryLocation, scanSessionFile } from "./session-file-reader.ts";
  import {
-@@ -79,6 +85,12 @@ export class SessionEntryStore {
+@@ -79,6 +86,12 @@ export class SessionEntryStore {
  	private rewriteEpoch = 0;
  	private retainTreePreviews = true;
  	private sourceIsCurrent?: () => boolean;
@@ -1278,7 +1404,7 @@ index cb5585910..69552b116 100644
  
  	constructor(entries: FileEntry[] = [], path?: string, options?: SessionEntryStoreOpenOptions) {
  		this.path = path;
-@@ -90,6 +102,16 @@ export class SessionEntryStore {
+@@ -90,6 +103,16 @@ export class SessionEntryStore {
  		const retainTreePreviews = options?.retainTreePreviews ?? true;
  		const store = new SessionEntryStore([], path, { retainTreePreviews });
  		if (!retainTreePreviews) {
@@ -1295,7 +1421,7 @@ index cb5585910..69552b116 100644
  			const cached = readSessionIndexCache(path);
  			if (cached) {
  				store.loadFromIndexCache(cached.header, cached.offsets, cached.lengths, cached.metadata);
-@@ -111,6 +133,17 @@ export class SessionEntryStore {
+@@ -111,6 +134,17 @@ export class SessionEntryStore {
  		return store;
  	}
  
@@ -1313,7 +1439,7 @@ index cb5585910..69552b116 100644
  	private loadFromIndexCache(
  		header: SessionHeader,
  		offsets: number[],
-@@ -132,7 +165,7 @@ export class SessionEntryStore {
+@@ -132,7 +166,7 @@ export class SessionEntryStore {
  	}
  
  	private persistIndexCache(): void {
@@ -1322,7 +1448,7 @@ index cb5585910..69552b116 100644
  		const header = this.getHeader();
  		if (!header || (header.version ?? 1) < 3) return;
  		try {
-@@ -168,20 +201,125 @@ export class SessionEntryStore {
+@@ -168,20 +202,202 @@ export class SessionEntryStore {
  		};
  		this.records.push(record);
  		this.byId.set(entry.id, record);
@@ -1366,8 +1492,23 @@ index cb5585910..69552b116 100644
 +		return this.binaryIdx?.activeSettings;
 +	}
 +
++	private withBinaryIdx<T>(op: (idx: BinarySessionIndex) => T, fallback: () => T): T {
++		if (!this.binaryIdx) return fallback();
++		try {
++			return op(this.binaryIdx);
++		} catch (error) {
++			if (error instanceof BinarySessionIndexStaleError && this.hydratePreTailFromJsonl()) {
++				return fallback();
++			}
++			throw error;
++		}
++	}
++
 +	getPreTailOnlyActiveSettings(): BinaryIndexActiveSettings | undefined {
-+		return this.binaryIdx?.getPreTailOnlyActiveSettings();
++		return this.withBinaryIdx(
++			(idx) => idx.getPreTailOnlyActiveSettings(),
++			() => undefined,
++		);
 +	}
 +
 +	getPreTailSessionName(): string | undefined {
@@ -1395,17 +1536,20 @@ index cb5585910..69552b116 100644
 +	}
 +
 +	getPreTailActiveBranchSparseMetadata(specialKind: number, customType?: string): SessionEntryMetadata[] {
-+		if (!this.binaryIdx) return [];
-+		return this.binaryIdx
-+			.getPreTailActiveBranchSparseRecords(specialKind, customType)
-+			.map((record) => record.metadata);
++		return this.withBinaryIdx(
++			(idx) => idx.getPreTailActiveBranchSparseRecords(specialKind, customType).map((record) => record.metadata),
++			() => [],
++		);
 +	}
 +
 +	getLastPreTailActiveBranchSparseMetadata(
 +		specialKind: number,
 +		customType?: string,
 +	): SessionEntryMetadata | undefined {
-+		return this.binaryIdx?.getLastPreTailActiveBranchSparseRecord(specialKind, customType)?.metadata;
++		return this.withBinaryIdx(
++			(idx) => idx.getLastPreTailActiveBranchSparseRecord(specialKind, customType)?.metadata,
++			() => undefined,
++		);
 +	}
 +
 +	hasPreTailActiveBranchSparseKind(specialKind: number, customType?: string): boolean {
@@ -1424,12 +1568,71 @@ index cb5585910..69552b116 100644
 +		return this.binaryIdx?.hasCustomType(customType) ?? false;
 +	}
 +
++	/**
++	 * Hydrates pre-tail entries directly from the ground-truth JSONL file if the sidecar `.v1.idx`
++	 * was replaced or deleted on disk after an idle descriptor close. Preserves all in-memory
++	 * hot-tail, post-index, and unflushed entries along with their cached bodies.
++	 */
++	private hydratePreTailFromJsonl(): boolean {
++		if (!this.hotTailOnly || !this.binaryIdx || !this.path) return false;
++		const indexedBytes = this.binaryIdx.header.indexedBytes;
++		const hotTailCount = this.binaryIdx.header.hotTailCount;
++		let preTailEndOffset = indexedBytes;
++		if (hotTailCount > 0) {
++			for (const rec of this.records) {
++				if (rec.kind === "entry" && rec.offset !== undefined) {
++					preTailEndOffset = Math.min(indexedBytes, rec.offset);
++					break;
++				}
++			}
++		}
++		this.binaryIdx.close();
++		this.binaryIdx = undefined;
++
++		const preTailRecords: StoredSessionEntry[] = [];
++		scanSessionFile(
++			this.path,
++			(entry, location) => {
++				if (entry.type === "session") return;
++				if (this.byId.has(entry.id)) return;
++				const treePreview =
++					this.retainTreePreviews && entry.type === "message"
++						? createSessionTreeMessagePreview(entry.message)
++						: undefined;
++				const record: StoredSessionEntry = {
++					kind: "entry",
++					metadata: toSessionEntryMetadata(entry),
++					...(treePreview ? { treePreview } : {}),
++					offset: location.offset,
++					length: location.length,
++				};
++				preTailRecords.push(record);
++				this.byId.set(entry.id, record);
++			},
++			{ startOffset: 0, endOffset: preTailEndOffset },
++		);
++
++		if (preTailRecords.length > 0) {
++			const headerIdx = this.records.findIndex((rec) => rec.kind === "header");
++			const insertAt = headerIdx >= 0 ? headerIdx + 1 : 0;
++			this.records.splice(insertAt, 0, ...preTailRecords);
++		}
++		this._preTailCount = 0;
++		this.hotTailOnly = false;
++		this.postIndexRecords = [];
++		this.coldFullMaterializationCount++;
++		return true;
++	}
++
 +	private resolveRecord(id: string): StoredSessionEntry | undefined {
 +		const hot = this.byId.get(id);
 +		if (hot) return hot;
 +		if (!this.binaryIdx) return undefined;
 +		this.coldLookupCount++;
-+		return this.binaryIdx.lookupColdRecord(id);
++		return this.withBinaryIdx(
++			(idx) => idx.lookupColdRecord(id),
++			() => this.byId.get(id),
++		);
 +	}
 +
 +	getHotTailMetadata(): SessionEntryMetadata[] {
@@ -1451,7 +1654,7 @@ index cb5585910..69552b116 100644
  	}
  
  	getHeader(): SessionHeader | null {
-@@ -200,7 +338,7 @@ export class SessionEntryStore {
+@@ -200,7 +416,7 @@ export class SessionEntryStore {
  		const header = this.getHeader();
  		if (header) preview.records.push({ kind: "header", header });
  		for (const metadata of branch) {
@@ -1460,7 +1663,7 @@ index cb5585910..69552b116 100644
  			if (!record) throw new Error(`Session entry not found: ${metadata.id}`);
  			// Copy envelopes: later persistence must not rebind this preview's source locations.
  			const snapshot = { ...record, body: record.body ?? this.cache.get(record)?.entry };
-@@ -211,12 +349,16 @@ export class SessionEntryStore {
+@@ -211,12 +427,16 @@ export class SessionEntryStore {
  	}
  
  	getMetadata(id: string): SessionEntryMetadata | undefined {
@@ -1478,7 +1681,7 @@ index cb5585910..69552b116 100644
  	}
  
  	/**
-@@ -229,7 +371,7 @@ export class SessionEntryStore {
+@@ -229,7 +449,7 @@ export class SessionEntryStore {
  		byteOffset: number,
  		maxBytes: number,
  	): { bytes: Buffer; totalBytes: number; eof: boolean } | undefined {
@@ -1487,7 +1690,7 @@ index cb5585910..69552b116 100644
  		if (!record || !this.path || record.offset === undefined || record.length === undefined) return undefined;
  		this.assertReadableSource();
  		const totalBytes = record.length;
-@@ -246,7 +388,7 @@ export class SessionEntryStore {
+@@ -246,7 +466,7 @@ export class SessionEntryStore {
  	}
  
  	getTreeMessagePreview(id: string): SessionTreeMessagePreview | undefined {
@@ -1496,41 +1699,61 @@ index cb5585910..69552b116 100644
  		if (!record) return undefined;
  		if (record.treePreview) return record.treePreview;
  		if (record.metadata.type !== "message") return undefined;
-@@ -256,32 +398,64 @@ export class SessionEntryStore {
+@@ -254,34 +474,89 @@ export class SessionEntryStore {
+ 		return entry.type === "message" ? createSessionTreeMessagePreview(entry.message) : undefined;
+ 	}
  
++	private readPreTailRecords<T>(map: (rec: StoredSessionEntry) => T): T[] | undefined {
++		if (!this.hotTailOnly || !this.binaryIdx) return undefined;
++		return this.withBinaryIdx(
++			(idx) => {
++				idx.verifyCurrent();
++				this.coldFullMaterializationCount++;
++				const out: T[] = [];
++				for (let i = 0; i < this._preTailCount; i++) {
++					const rec = idx.readRecordAtIndex(i);
++					if (rec) out.push(map(rec));
++				}
++				return out;
++			},
++			() => undefined,
++		);
++	}
++
  	getEntriesMetadata(): SessionEntryMetadata[] {
- 		const entries: SessionEntryMetadata[] = [];
-+		if (this.hotTailOnly && this.binaryIdx) {
-+			this.coldFullMaterializationCount++;
-+			for (let i = 0; i < this._preTailCount; i++) {
-+				const rec = this.binaryIdx.readRecordAtIndex(i);
-+				if (rec) entries.push(rec.metadata);
-+			}
-+		}
+-		const entries: SessionEntryMetadata[] = [];
++		const entries = this.readPreTailRecords((rec) => rec.metadata) ?? [];
  		for (const record of this.records) if (record.kind === "entry") entries.push(record.metadata);
  		return entries;
  	}
  
  	*getIndexedMetadata(): IterableIterator<SessionEntryMetadata> {
-+		if (this.hotTailOnly && this.binaryIdx) {
-+			this.coldFullMaterializationCount++;
-+			for (let i = 0; i < this._preTailCount; i++) {
-+				const rec = this.binaryIdx.readRecordAtIndex(i);
-+				if (rec) yield rec.metadata;
-+			}
-+		}
++		const preTail = this.readPreTailRecords((rec) => rec.metadata);
++		if (preTail) for (const meta of preTail) yield meta;
  		for (const record of this.byId.values()) yield record.metadata;
  	}
  
  	scanMetadataBackwards(visit: (metadata: SessionEntryMetadata) => boolean): void {
- 		for (let index = this.records.length - 1; index >= 0; index--) {
+-		for (let index = this.records.length - 1; index >= 0; index--) {
 -			const record = this.records[index];
++		const hotTailLength = this.records.length;
++		for (let index = hotTailLength - 1; index >= 0; index--) {
 +			const record = this.records[index]!;
  			if (record.kind === "entry" && visit(record.metadata)) return;
  		}
-+		if (this.hotTailOnly && this.binaryIdx) {
-+			this.binaryIdx.scanPreTailBackwards(visit);
-+		}
++		if (!this.hotTailOnly) return;
++		this.withBinaryIdx(
++			(idx) => idx.scanPreTailBackwards(visit),
++			() => {
++				const preTailCount = this.records.length - hotTailLength;
++				const headerIdx = this.records.findIndex((rec) => rec.kind === "header");
++				const start = headerIdx >= 0 ? headerIdx + 1 : 0;
++				for (let index = start + preTailCount - 1; index >= start; index--) {
++					const record = this.records[index]!;
++					if (record.kind === "entry" && visit(record.metadata)) return;
++				}
++			},
++		);
  	}
  
  	getLastMetadata(type: SessionEntryMetadata["type"]): SessionEntryMetadata | undefined {
@@ -1539,22 +1762,30 @@ index cb5585910..69552b116 100644
 +			const record = this.records[index]!;
  			if (record.kind === "entry" && record.metadata.type === type) return record.metadata;
  		}
-+		if (this.hotTailOnly && this.binaryIdx) {
-+			if (type === "session_info") {
-+				const name = this.binaryIdx.sessionName;
-+				return name ? { id: "", parentId: null, timestamp: "", type: "session_info", name } : undefined;
-+			}
-+			let found: SessionEntryMetadata | undefined;
-+			this.binaryIdx.scanPreTailBackwards((meta) => {
-+				if (meta.type === type) {
+-		return undefined;
++		if (!this.hotTailOnly || !this.binaryIdx) return undefined;
++		if (type === "session_info") {
++			const name = this.binaryIdx.sessionName;
++			return name ? { id: "", parentId: null, timestamp: "", type: "session_info", name } : undefined;
++		}
++		return this.withBinaryIdx(
++			(idx) => {
++				let found: SessionEntryMetadata | undefined;
++				idx.scanPreTailBackwards((meta) => {
++					if (meta.type !== type) return false;
 +					found = meta;
 +					return true;
++				});
++				return found;
++			},
++			() => {
++				for (let index = this.records.length - 1; index >= 0; index--) {
++					const record = this.records[index]!;
++					if (record.kind === "entry" && record.metadata.type === type) return record.metadata;
 +				}
-+				return false;
-+			});
-+			return found;
-+		}
- 		return undefined;
++				return undefined;
++			},
++		);
  	}
  
  	readEntries(metadata: readonly SessionEntryMetadata[]): SessionEntry[] {
@@ -1564,7 +1795,7 @@ index cb5585910..69552b116 100644
  			if (!record) throw new Error(`Session entry not found: ${entry.id}`);
  			return this.read(record);
  		});
-@@ -293,9 +467,9 @@ export class SessionEntryStore {
+@@ -293,9 +568,9 @@ export class SessionEntryStore {
  		const admitted = new Set<StoredSessionEntry>();
  		let remaining = MAX_CACHED_SESSION_ENTRY_BYTES;
  		for (let i = path.length - 1; i >= 0 && selected.size; i--) {
@@ -1577,7 +1808,7 @@ index cb5585910..69552b116 100644
  			const bytes = record.body ? 0 : (record.length ?? 0);
  			if (bytes > MAX_CACHED_SESSION_ENTRY_BYTES) continue;
  			if (bytes > remaining) break;
-@@ -311,14 +485,14 @@ export class SessionEntryStore {
+@@ -311,14 +586,14 @@ export class SessionEntryStore {
  	): SessionEntry[] {
  		if (
  			metadata.every((entry) => {
@@ -1594,7 +1825,7 @@ index cb5585910..69552b116 100644
  			if (!record) throw new Error(`Session entry not found: ${entry.id}`);
  			return this.read(record, "transient");
  		});
-@@ -329,7 +503,7 @@ export class SessionEntryStore {
+@@ -329,7 +604,7 @@ export class SessionEntryStore {
  	private publishProjectionCache(entries: readonly SessionEntry[], admitted: ReadonlySet<StoredSessionEntry>): void {
  		// A miss must not evict a still-unread hit from this same projection.
  		for (const entry of entries) {
@@ -1603,7 +1834,7 @@ index cb5585910..69552b116 100644
  			if (record && record.length !== undefined && admitted.has(record) && !this.cachedEntry(record)) {
  				this.remember(record, entry, record.length);
  			}
-@@ -360,7 +534,7 @@ export class SessionEntryStore {
+@@ -360,7 +635,7 @@ export class SessionEntryStore {
  		try {
  			for (const reference of metadata) {
  				assertCurrent();
@@ -1612,7 +1843,7 @@ index cb5585910..69552b116 100644
  				if (!record) throw new Error(`Session entry not found: ${reference.id}`);
  				const cached = this.cachedEntry(record);
  				if (cached) entries.push(cached);
-@@ -415,24 +589,51 @@ export class SessionEntryStore {
+@@ -415,24 +690,42 @@ export class SessionEntryStore {
  	}
  
  	getEntry(id: string): SessionEntry | undefined {
@@ -1629,37 +1860,29 @@ index cb5585910..69552b116 100644
  	}
  
  	getEntries(): SessionEntry[] {
- 		const entries: SessionEntry[] = [];
-+		if (this.hotTailOnly && this.binaryIdx) {
-+			this.coldFullMaterializationCount++;
-+			for (let i = 0; i < this._preTailCount; i++) {
-+				const rec = this.binaryIdx.readRecordAtIndex(i);
-+				if (rec) entries.push(this.read(rec, "transient"));
-+			}
-+		}
+-		const entries: SessionEntry[] = [];
++		const entries = this.readPreTailRecords((rec) => this.read(rec, "transient")) ?? [];
  		for (const record of this.records) if (record.kind === "entry") entries.push(this.read(record));
  		return entries;
  	}
  
  	getFileEntries(): FileEntry[] {
 -		return this.records.map((record) => (record.kind === "header" ? record.header : this.read(record)));
++		const preTail = this.readPreTailRecords((rec) => this.read(rec, "transient"));
 +		const out: FileEntry[] = [];
-+		let emittedPreTail = false;
-+		const emitPreTail = () => {
-+			if (emittedPreTail || !this.hotTailOnly || !this.binaryIdx) return;
-+			emittedPreTail = true;
-+			this.coldFullMaterializationCount++;
-+			for (let i = 0; i < this._preTailCount; i++) {
-+				const rec = this.binaryIdx.readRecordAtIndex(i);
-+				if (rec) out.push(this.read(rec, "transient"));
-+			}
-+		};
++		let emittedPreTail = !preTail;
 +		for (const record of this.records) {
 +			if (record.kind === "header") {
 +				out.push(record.header);
-+				emitPreTail();
++				if (!emittedPreTail && preTail) {
++					out.push(...preTail);
++					emittedPreTail = true;
++				}
 +			} else {
-+				emitPreTail();
++				if (!emittedPreTail && preTail) {
++					out.push(...preTail);
++					emittedPreTail = true;
++				}
 +				out.push(this.read(record));
 +			}
 +		}
@@ -1667,7 +1890,7 @@ index cb5585910..69552b116 100644
  	}
  
  	append(entry: SessionEntry): void {
-@@ -446,6 +647,7 @@ export class SessionEntryStore {
+@@ -446,6 +739,7 @@ export class SessionEntryStore {
  			throw new Error("Cannot roll back a non-tail session entry");
  		this.records.pop();
  		this.byId.delete(id);
@@ -1675,43 +1898,28 @@ index cb5585910..69552b116 100644
  		const cached = this.cache.get(record);
  		if (cached) {
  			this.cache.delete(record);
-@@ -467,6 +669,7 @@ export class SessionEntryStore {
+@@ -466,6 +760,11 @@ export class SessionEntryStore {
+ 		if (this.sourceIsCurrent && !this.sourceIsCurrent()) throw new SessionEntryStoreChangedError();
  	}
  
- 	closeReadFd(): void {
++	close(): void {
++		this.closeReadFd();
 +		this.binaryIdx?.close();
++	}
++
+ 	closeReadFd(): void {
  		if (this.readFdTimer) {
  			clearTimeout(this.readFdTimer);
- 			this.readFdTimer = undefined;
-@@ -578,6 +781,37 @@ export class SessionEntryStore {
+@@ -578,6 +877,18 @@ export class SessionEntryStore {
  
  	/** Rewrites explicitly materialize before truncation, so old offsets cannot refer into an overwritten source. */
  	writeToFile(path: string, flag: "w" | "wx"): void {
-+		if (this.hotTailOnly && this.binaryIdx) {
-+			this.coldFullMaterializationCount++;
-+			const fullRecords: StoredRecord[] = [];
-+			let insertedPreTail = false;
-+			const insertPreTail = () => {
-+				if (insertedPreTail || !this.binaryIdx) return;
-+				insertedPreTail = true;
-+				for (let i = 0; i < this._preTailCount; i++) {
-+					const preRec = this.binaryIdx.readRecordAtIndex(i);
-+					if (preRec) {
-+						fullRecords.push(preRec);
-+						this.byId.set(preRec.metadata.id, preRec);
-+					}
-+				}
-+			};
-+			for (const rec of this.records) {
-+				if (rec.kind === "header") {
-+					fullRecords.push(rec);
-+					insertPreTail();
-+				} else {
-+					insertPreTail();
-+					fullRecords.push(rec);
-+				}
-+			}
-+			this.records = fullRecords;
++		const preTail = this.readPreTailRecords((rec) => rec);
++		if (preTail && this.binaryIdx) {
++			const headerIdx = this.records.findIndex((rec) => rec.kind === "header");
++			const insertAt = headerIdx >= 0 ? headerIdx + 1 : 0;
++			for (const preRec of preTail) this.byId.set(preRec.metadata.id, preRec);
++			this.records.splice(insertAt, 0, ...preTail);
 +			this.binaryIdx.close();
 +			this.binaryIdx = undefined;
 +			this._preTailCount = 0;
@@ -1721,8 +1929,51 @@ index cb5585910..69552b116 100644
  		const files = this.records.map((record) =>
  			record.kind === "header"
  				? { kind: "header" as const, entry: record.header }
+diff --git a/packages/coding-agent/src/core/session-file-reader.ts b/packages/coding-agent/src/core/session-file-reader.ts
+index 3d039d061..b47f4583b 100644
+--- a/packages/coding-agent/src/core/session-file-reader.ts
++++ b/packages/coding-agent/src/core/session-file-reader.ts
+@@ -24,6 +24,8 @@ export function parseSessionEntryLine(line: string): FileEntry | null {
+ export interface ScanSessionFileOptions {
+ 	/** Resume scanning from a previously validated byte offset (skips initial header check). */
+ 	startOffset?: number;
++	/** Stop scanning at this exclusive byte offset without modifying trailing newlines. */
++	endOffset?: number;
+ }
+ 
+ /** Visits validated-session JSONL records one at a time; malformed lines retain the legacy skip contract. */
+@@ -35,6 +37,8 @@ export function scanSessionFile(
+ 	const path = normalizePath(filePath);
+ 	if (!existsSync(path)) return 0;
+ 	const startOffset = options?.startOffset ?? 0;
++	const endOffset = options?.endOffset;
++	if (endOffset !== undefined && endOffset <= startOffset) return 0;
+ 	const requireHeader = startOffset === 0;
+ 	let count = 0;
+ 	const accept = (bytes: Buffer, offset: number): boolean => {
+@@ -52,7 +56,9 @@ export function scanSessionFile(
+ 	try {
+ 		const buffer = Buffer.allocUnsafe(SESSION_SCAN_CHUNK_BYTES);
+ 		while (true) {
+-			const bytesRead = readSync(fd, buffer, 0, buffer.length, fileOffset);
++			const remaining = endOffset !== undefined ? endOffset - fileOffset : buffer.length;
++			if (remaining <= 0) break;
++			const bytesRead = readSync(fd, buffer, 0, Math.min(buffer.length, remaining), fileOffset);
+ 			if (bytesRead === 0) break;
+ 			let start = 0;
+ 			let end = buffer.indexOf(NEWLINE_BYTE, start);
+@@ -77,7 +83,7 @@ export function scanSessionFile(
+ 	} finally {
+ 		closeSync(fd);
+ 	}
+-	// Preserve loadEntriesFromFile's repair only after accepting a real session header.
+-	if ((count > 0 || !requireHeader) && parts.length) appendFileSync(path, "\n");
++	// Preserve loadEntriesFromFile's repair only after accepting a real session header on full scans.
++	if (endOffset === undefined && (count > 0 || !requireHeader) && parts.length) appendFileSync(path, "\n");
+ 	return count;
+ }
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index 95d900bc5..a268764d3 100644
+index 95d900bc5..a5b74fb10 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -1,8 +1,10 @@
@@ -1797,6 +2048,24 @@ index 95d900bc5..a268764d3 100644
  	private restoreContext?: SessionContext;
  	private restoreDisplay?: Map<string, SessionEntry>;
  
+@@ -1003,7 +1029,7 @@ export class SessionManager {
+ 			cwd: this.cwd,
+ 			parentSession: options?.parentSession,
+ 		};
+-		this.store.closeReadFd();
++		this.store.close();
+ 		this.store = new SessionEntryStore([header]);
+ 		this.storeGeneration++;
+ 		this.branchViewEpoch++;
+@@ -1023,7 +1049,7 @@ export class SessionManager {
+ 	private _loadStore(store: SessionEntryStore, options?: NewSessionOptions): void {
+ 		const header = store.getHeader();
+ 		if (header) {
+-			if (this.store !== store) this.store.closeReadFd();
++			if (this.store !== store) this.store.close();
+ 			this.store = store;
+ 			this.sessionId = header.id;
+ 			this.storeGeneration++;
 @@ -1047,6 +1073,25 @@ export class SessionManager {
  		this.labelTimestampsById.clear();
  		this.leafId = null;
@@ -1923,7 +2192,7 @@ index 95d900bc5..a268764d3 100644
  			throw new Error(`Entry ${targetId} is not on the active branch`);
  		}
  		const editable =
-@@ -1498,9 +1577,233 @@ export class SessionManager {
+@@ -1498,9 +1577,255 @@ export class SessionManager {
  		return preview;
  	}
  
@@ -1975,6 +2244,15 @@ index 95d900bc5..a268764d3 100644
 +					: sawHotTailBoundary && store.hasSparseSpecial()
 +						? store.getPreTailOnlyActiveSettings()
 +						: store.getPreTailActiveSettings();
++				if (!store.isHotTailOnly) {
++					return {
++						path: this.branchMetadata(store, startId),
++						seed: undefined,
++						stoppedAtHotTail: false,
++						onIndexedBranch: false,
++						sawIndexedLeaf: false,
++					};
++				}
 +				return {
 +					path,
 +					seed,
@@ -2009,6 +2287,7 @@ index 95d900bc5..a268764d3 100644
 +			const storeGen = this.getStoreGeneration();
 +			if (
 +				this.activeWindowCache === undefined ||
++				(this.activeWindowCache.stoppedAtHotTail && !this.store.isHotTailOnly) ||
 +				this.activeWindowStoreGen !== storeGen ||
 +				this.activeWindowViewEpoch !== this.branchViewEpoch ||
 +				this.activeWindowLeafId !== this.leafId
@@ -2072,7 +2351,9 @@ index 95d900bc5..a268764d3 100644
 +		if (!win.stoppedAtHotTail) return undefined;
 +		if (win.onIndexedBranch && this.store.hasSparseSpecial()) {
 +			const sparse = this.store.getLastPreTailActiveBranchSparseMetadata(SPARSE_KIND_THINKING_LEVEL_CHANGE);
-+			return sparse?.type === "thinking_level_change" ? sparse : undefined;
++			if (this.store.isHotTailOnly) {
++				return sparse?.type === "thinking_level_change" ? sparse : undefined;
++			}
 +		}
 +		return this.getBranchMetadata().findLast(
 +			(entry): entry is Extract<SessionEntryMetadata, { type: "thinking_level_change" }> =>
@@ -2087,7 +2368,9 @@ index 95d900bc5..a268764d3 100644
 +		if (!win.stoppedAtHotTail) return hotSystem;
 +		if (win.onIndexedBranch && this.store.hasSparseSpecial()) {
 +			const preSystem = this.store.getPreTailActiveBranchSparseMetadata(SPARSE_KIND_SYSTEM_MSG);
-+			return preSystem.length > 0 ? [...preSystem, ...hotSystem] : hotSystem;
++			if (this.store.isHotTailOnly) {
++				return preSystem.length > 0 ? [...preSystem, ...hotSystem] : hotSystem;
++			}
 +		}
 +		return this.getBranchMetadata().filter((entry) => entry.type === "message" && entry.message.role === "system");
 +	}
@@ -2100,7 +2383,9 @@ index 95d900bc5..a268764d3 100644
 +		if (!win.stoppedAtHotTail) return hotCustom;
 +		if (win.onIndexedBranch && this.store.hasSparseSpecial()) {
 +			const preCustom = this.store.getPreTailActiveBranchSparseMetadata(SPARSE_KIND_CUSTOM, customType);
-+			return preCustom.length > 0 ? [...preCustom, ...hotCustom] : hotCustom;
++			if (this.store.isHotTailOnly) {
++				return preCustom.length > 0 ? [...preCustom, ...hotCustom] : hotCustom;
++			}
 +		}
 +		return this.getBranchMetadata().filter((entry) => entry.type === "custom" && entry.customType === customType);
 +	}
@@ -2131,6 +2416,9 @@ index 95d900bc5..a268764d3 100644
 +					}
 +					if (!change) {
 +						const preChange = this.store.getLastPreTailActiveBranchSparseMetadata(SPARSE_KIND_MODEL_CHANGE);
++						if (!this.store.isHotTailOnly) {
++							return getBranchSelection(this.getBranchMetadata(), getModel);
++						}
 +						if (preChange?.type === "model_change") {
 +							change = { provider: preChange.provider, modelId: preChange.modelId };
 +						}
@@ -2140,6 +2428,9 @@ index 95d900bc5..a268764d3 100644
 +				}
 +			}
 +			const preChange = this.store.getLastPreTailActiveBranchSparseMetadata(SPARSE_KIND_MODEL_CHANGE);
++			if (!this.store.isHotTailOnly) {
++				return getBranchSelection(this.getBranchMetadata(), getModel);
++			}
 +			if (preChange?.type === "model_change") {
 +				const model = getModel(preChange.provider, preChange.modelId);
 +				if (model && isVirtualModel(model)) {
@@ -2158,7 +2449,7 @@ index 95d900bc5..a268764d3 100644
  	}
  
  	/** Visit entry metadata in reverse file order until the visitor returns true. */
-@@ -1578,7 +1881,7 @@ export class SessionManager {
+@@ -1578,7 +1903,7 @@ export class SessionManager {
  	 * Uses tree traversal from current leaf.
  	 */
  	buildContextEntries(): SessionEntry[] {
@@ -2167,7 +2458,7 @@ index 95d900bc5..a268764d3 100644
  		return this.store.readProjectionEntries(selectContextEntries(path), path);
  	}
  
-@@ -1587,10 +1890,10 @@ export class SessionManager {
+@@ -1587,10 +1912,10 @@ export class SessionManager {
  	 * Uses tree traversal from current leaf.
  	 */
  	buildSessionProjection(options: SessionProjectionOptions = {}): SessionProjection {
@@ -2180,7 +2471,7 @@ index 95d900bc5..a268764d3 100644
  		);
  	}
  
-@@ -1600,21 +1903,23 @@ export class SessionManager {
+@@ -1600,21 +1925,23 @@ export class SessionManager {
  			leaf = this.leafId,
  			epoch = store.projectionEpoch,
  			source = this.sessionFile;
@@ -2209,7 +2500,7 @@ index 95d900bc5..a268764d3 100644
  			));
  		};
  		return {
-@@ -1623,11 +1928,11 @@ export class SessionManager {
+@@ -1623,11 +1950,11 @@ export class SessionManager {
  			},
  			get entries() {
  				if (entries) return entries;
@@ -2223,7 +2514,7 @@ index 95d900bc5..a268764d3 100644
  					);
  					return (entries = scoped.entries);
  				}
-@@ -1651,7 +1956,7 @@ export class SessionManager {
+@@ -1651,7 +1978,7 @@ export class SessionManager {
  		signal?.throwIfAborted();
  		const store = this.store;
  		const leaf = this.leafId;
@@ -2232,7 +2523,7 @@ index 95d900bc5..a268764d3 100644
  		try {
  			const entries = await store.readProjectionEntriesAsync(
  				selectProjectionEntries(path, options.entries),
-@@ -1660,7 +1965,7 @@ export class SessionManager {
+@@ -1660,7 +1987,7 @@ export class SessionManager {
  			);
  			signal?.throwIfAborted();
  			if (store !== this.store || leaf !== this.leafId) return this.buildSessionProjection(options);
@@ -2241,7 +2532,7 @@ index 95d900bc5..a268764d3 100644
  		} catch (error) {
  			signal?.throwIfAborted();
  			// A concurrent rewrite/reload must not publish a torn set of locations.
-@@ -1705,10 +2010,10 @@ export class SessionManager {
+@@ -1705,10 +2032,10 @@ export class SessionManager {
  	/** @internal Prepare the context once for CLI model selection and SDK creation. */
  	prepareSessionRestore(includeDisplay: boolean): boolean {
  		this.discardPreparedRestore();
@@ -2254,7 +2545,7 @@ index 95d900bc5..a268764d3 100644
  		this.restoreDisplay = display;
  		return messages.length > 0;
  	}
-@@ -1724,7 +2029,7 @@ export class SessionManager {
+@@ -1724,7 +2051,7 @@ export class SessionManager {
  	consumeInitialDisplayEntries(hasCustomRenderer?: (customType: string) => boolean): SessionEntry[] {
  		const display = this.restoreDisplay;
  		this.restoreDisplay = undefined;
@@ -2263,7 +2554,7 @@ index 95d900bc5..a268764d3 100644
  		const context = selectContextEntries(path);
  		const selected = hasCustomRenderer
  			? context.filter((entry) => entry.type !== "custom" || hasCustomRenderer(entry.customType))
-@@ -1735,7 +2040,7 @@ export class SessionManager {
+@@ -1735,7 +2062,7 @@ export class SessionManager {
  			path,
  		);
  		let next = 0;
@@ -2272,7 +2563,7 @@ index 95d900bc5..a268764d3 100644
  	}
  
  	/** @internal Release unconsumed startup data before changing the branch or leaving the UI path. */
-@@ -1745,8 +2050,8 @@ export class SessionManager {
+@@ -1745,8 +2072,8 @@ export class SessionManager {
  	}
  
  	buildSessionContext(): SessionContext {
@@ -2285,10 +2576,10 @@ index 95d900bc5..a268764d3 100644
  	/**
 diff --git a/packages/coding-agent/test/session-binary-index.test.ts b/packages/coding-agent/test/session-binary-index.test.ts
 new file mode 100644
-index 000000000..f420c2584
+index 000000000..452af1936
 --- /dev/null
 +++ b/packages/coding-agent/test/session-binary-index.test.ts
-@@ -0,0 +1,828 @@
+@@ -0,0 +1,970 @@
 +import {
 +	appendFileSync,
 +	existsSync,
@@ -2296,6 +2587,7 @@ index 000000000..f420c2584
 +	mkdtempSync,
 +	readdirSync,
 +	readFileSync,
++	renameSync,
 +	rmSync,
 +	writeFileSync,
 +} from "node:fs";
@@ -3115,5 +3407,146 @@ index 000000000..f420c2584
 +		raw[44] = (raw[44]! ^ 0xff) & 0xff;
 +		writeFileSync(idxPath, raw);
 +		expect(BinarySessionIndex.open(jsonl)).toBeUndefined();
++	});
++
++	it("preserves pre-tail system entries when .v1.idx is replaced or deleted mid-session", () => {
++		const agentDir = join(tempDir, "agent-race");
++		mkdirSync(agentDir, { recursive: true });
++		process.env.PI_CODING_AGENT_DIR = agentDir;
++		const jsonl = join(tempDir, "race.jsonl");
++		writeFileSync(jsonl, "", "utf8");
++		const idxPath = binaryIndexCachePath(jsonl);
++
++		const initialEntries = [
++			{ type: "session", version: 3, id: "s-race", timestamp: "2026-11-01T00:00:00.000Z", cwd: tempDir },
++			{
++				type: "message",
++				id: "sys1",
++				parentId: null,
++				timestamp: "2026-11-01T00:00:01.000Z",
++				message: {
++					role: "system",
++					content: "base prompt",
++					toolsAdded: [{ name: "read" }, { name: "bash" }, { name: "edit" }, { name: "write" }],
++					timestamp: 1000,
++				},
++			},
++			{
++				type: "message",
++				id: "u1",
++				parentId: "sys1",
++				timestamp: "2026-11-01T00:00:02.000Z",
++				message: { role: "user", content: "turn 1", timestamp: 2000 },
++			},
++			{
++				type: "compaction",
++				id: "cmp1",
++				parentId: "u1",
++				timestamp: "2026-11-01T00:00:03.000Z",
++				summary: "summary 1",
++				firstKeptEntryId: "u1",
++				tokensBefore: 1000,
++			},
++			{
++				type: "message",
++				id: "sys2",
++				parentId: "cmp1",
++				timestamp: "2026-11-01T00:00:04.000Z",
++				message: { role: "system", content: "", toolsAdded: [{ name: "subagents_inspect_agent" }], timestamp: 4000 },
++			},
++		];
++		// Build old v1.idx covering initialEntries (hotTailStartIdx = u1, sys1 is pre-tail).
++		buildMtsxV11(jsonl, idxPath, initialEntries);
++
++		// Append newer turns + a second compaction after the old v1.idx.
++		const appendedEntries = [
++			{
++				type: "message",
++				id: "u2",
++				parentId: "sys2",
++				timestamp: "2026-11-01T00:00:05.000Z",
++				message: { role: "user", content: "turn 2", timestamp: 5000 },
++			},
++			{
++				type: "compaction",
++				id: "cmp2",
++				parentId: "u2",
++				timestamp: "2026-11-01T00:00:06.000Z",
++				summary: "summary 2",
++				firstKeptEntryId: "u2",
++				tokensBefore: 2000,
++			},
++			{
++				type: "message",
++				id: "u3",
++				parentId: "cmp2",
++				timestamp: "2026-11-01T00:00:07.000Z",
++				message: { role: "user", content: "turn 3", timestamp: 7000 },
++			},
++		];
++		appendFileSync(jsonl, `${appendedEntries.map((o) => JSON.stringify(o)).join("\n")}\n`, "utf8");
++
++		// Scenario A1: Open with old .v1.idx, read a JSONL body (must NOT close binaryIdx.fd),
++		// then atomically rename a rebuilt .v1.idx over idxPath (matching Rust metis_session_idx::build_index).
++		const smPinned = SessionManager.open(jsonl);
++		expect(smPinned.isHotTailOnly()).toBe(true);
++		expect(smPinned.getEntry("u3")?.id).toBe("u3");
++
++		const rebuiltAll = [...initialEntries, ...appendedEntries];
++		const tmpIdx = `${idxPath}.rebuilt`;
++		buildMtsxV11(jsonl, tmpIdx, rebuiltAll);
++		renameSync(tmpIdx, idxPath);
++
++		// On POSIX the pinned fd stays on the old immutable inode and serves sys1 directly.
++		expect(smPinned.getBranchSystemMetadata().map((m) => m.id)).toEqual(["sys1", "sys2"]);
++		expect(smPinned.getEntry("sys1")?.id).toBe("sys1");
++		(smPinned as any).store.close();
++
++		// Scenario A2: Even an in-place overwrite (same inode) while fd is open is caught and hydrated cleanly.
++		buildMtsxV11(jsonl, idxPath, initialEntries);
++		appendFileSync(jsonl, `${appendedEntries.map((o) => JSON.stringify(o)).join("\n")}\n`, "utf8");
++		const smInPlace = SessionManager.open(jsonl);
++		expect(smInPlace.isHotTailOnly()).toBe(true);
++		buildMtsxV11(jsonl, tmpIdx, rebuiltAll);
++		writeFileSync(idxPath, readFileSync(tmpIdx));
++		rmSync(tmpIdx, { force: true });
++		expect(smInPlace.getBranchSystemMetadata().map((m) => m.id)).toEqual(["sys1", "sys2"]);
++		expect(smInPlace.isHotTailOnly()).toBe(false);
++		expect(smInPlace.getEntry("sys1")?.id).toBe("sys1");
++		(smInPlace as any).store.close();
++
++		// Scenario B: Force binaryIdx.close() (simulating idle fd close / Windows) AFTER opening old .v1.idx,
++		// replace .v1.idx on disk with the newer index, and verify self-healing hydration recovers all entries.
++		buildMtsxV11(jsonl, idxPath, initialEntries);
++		appendFileSync(jsonl, `${appendedEntries.map((o) => JSON.stringify(o)).join("\n")}\n`, "utf8");
++		const smReplaced = SessionManager.open(jsonl);
++		expect(smReplaced.isHotTailOnly()).toBe(true);
++		// Close binaryIdx fd explicitly, then replace idxPath with a differently shaped .v1.idx.
++		(smReplaced as any).store.binaryIdx.close();
++		buildMtsxV11(jsonl, tmpIdx, rebuiltAll);
++		writeFileSync(idxPath, readFileSync(tmpIdx));
++
++		expect(smReplaced.getBranchSystemMetadata().map((m) => m.id)).toEqual(["sys1", "sys2"]);
++		expect(smReplaced.isHotTailOnly()).toBe(false);
++		expect(smReplaced.getEntry("sys1")?.id).toBe("sys1");
++		expect(smReplaced.getEntries().map((e) => e.id)).toEqual(["sys1", "u1", "cmp1", "sys2", "u2", "cmp2", "u3"]);
++		const rewritten = join(tempDir, "race-rewritten.jsonl");
++		(smReplaced as any).store.writeToFile(rewritten, "w");
++		const smAfterRewrite = SessionManager.open(rewritten);
++		expect(smAfterRewrite.getEntries().map((e) => e.id)).toEqual(["sys1", "u1", "cmp1", "sys2", "u2", "cmp2", "u3"]);
++		(smReplaced as any).store.close();
++		(smAfterRewrite as any).store.close();
++
++		// Scenario C: Delete .v1.idx after idle close and verify cold lookup hydrates transparently.
++		buildMtsxV11(jsonl, idxPath, initialEntries);
++		appendFileSync(jsonl, `${appendedEntries.map((o) => JSON.stringify(o)).join("\n")}\n`, "utf8");
++		const smDeleted = SessionManager.open(jsonl);
++		expect(smDeleted.isHotTailOnly()).toBe(true);
++		(smDeleted as any).store.binaryIdx.close();
++		rmSync(idxPath, { force: true });
++		expect(smDeleted.getEntry("sys1")?.id).toBe("sys1");
++		expect(smDeleted.isHotTailOnly()).toBe(false);
++		expect(smDeleted.getBranchSystemMetadata().map((m) => m.id)).toEqual(["sys1", "sys2"]);
++		(smDeleted as any).store.close();
 +	});
 +});

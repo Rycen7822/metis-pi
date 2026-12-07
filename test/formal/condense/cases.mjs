@@ -409,4 +409,21 @@ export default [
         invariants: ['ResumeSameBody', 'PrefixPresent'] },
     ],
   },
+  {
+    module: 'BinaryIndexConcurrency',
+    constants: { MaxEntries: 4, MaxIdxGen: 3, MaxRewrites: 1, VerifyHeaderOnReopen: true,
+      SnapCompleteLines: true, VerifyCrcAfterScan: true, CheckSessionOnAttach: true },
+    invariants: ['TypeOK', 'NoSilentPreTailLoss', 'NoCorruptPublishedIndex', 'NoCrossSessionIdxOverwrite'],
+    cases: [
+      { name: 'concurrent-safe' },
+      ...[
+        ['reopen-unverified', { VerifyHeaderOnReopen: false }, 'NoSilentPreTailLoss'],
+        ['midline-index', { SnapCompleteLines: false }, 'NoCorruptPublishedIndex'],
+        ['rewrite-mid-scan', { VerifyCrcAfterScan: false }, 'NoCorruptPublishedIndex'],
+        ['cross-session-attach', { CheckSessionOnAttach: false }, 'NoCrossSessionIdxOverwrite'],
+      ].map(([name, constants, invariant]) => ({
+        name, constants, invariants: ['TypeOK', invariant], expect: { invariant },
+      })),
+    ],
+  },
 ];

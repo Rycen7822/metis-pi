@@ -36,6 +36,7 @@ Java/JAR 缺失、解析失败、超时、检查未完成或指定性质未命�
 | RetryLifecycle | 稳定引用、每项一次归档、候选拒绝结果的缓存与重试 | `indexer.ts`、`runtime.ts` |
 | DeferredGuards | 延期重试复用完整校验，处理位置停在缺口之前 | `runtime.ts` |
 | AsyncReaders | 两个读取者使用独立 buffer；来源失效、取消、I/O 失败和文件关闭 | SDK 补丁 0010 |
+| BinaryIndexConcurrency | 二进制 `.v1.idx` 重开/原地覆写校验与 JSONL 自愈回填、完整行对齐、扫描期重写拦截与跨会话附着保护 | SDK 补丁 0041、`metis-session-idx/builder.rs`、`metis-tui-app/runtime.rs` |
 | WindowAdmission | 选中分支的尾窗口、有界 LRU、记录顺序与热窗口保留 | SDK 补丁 0010 |
 | EncoderMemo | 排队快照、编码模式缓存键、计数复用、预算重算及有界 LRU | `token-estimator.ts` |
 | LayeredCycles | 多代参数、工具、共享摘要和 Native 裁剪交错；来源、保护和摘要变化 | `runtime.ts`、`argument-history.ts`、`pruner.ts` |
@@ -81,6 +82,7 @@ Java/JAR 缺失、解析失败、超时、检查未完成或指定性质未命�
 | 模型 | 模型假设与实现侧补充 |
 | --- | --- |
 | AsyncReaders / WindowAdmission | 活性依赖弱公平、有限干扰和成功关闭。同步回退视为原子快照，缓存大小缩放，pinned 数据独立于 LRU；无公平性对照须出现时间性质失败。 |
+| BinaryIndexConcurrency | 有限条目与索引代次下验证原子 rename、原地覆写、缓存删除、半行追加与扫描期重写交错；真实文件偏移、CRC32 与多平台 fd 行为由 SDK/Rust 单测补充。 |
 | EncoderMemo | 使用确定性的符号计数，tokenizer 由实现测试覆盖。source/metadata 为模型辅助字段，运行时缓存只保存实际所需数据。 |
 | RetryLifecycle | 区分候选事实与无关尾部变化，缓存请求前的结构性拒绝。三轮符号集合用于状态探索，实际 64 项淘汰由实现测试覆盖；归档修复发生在发布前，外部删除已发布归档属于运行维护范围。 |
 | DeferredGuards | 统计完整来源复核次数。实际耗时、整个 flush 的 I/O 和三请求并发由实现测试与运行测量覆盖。 |

@@ -227,4 +227,31 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn snaps_indexed_bytes_back_to_last_complete_line_on_partial_tail() {
+        let dir = std::env::temp_dir().join(format!("metis-idx-partial-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("partial.jsonl");
+        let idx = dir.join("partial.v1.idx");
+
+        let complete = concat!(
+            r#"{"type":"session","version":3,"id":"s-part","timestamp":"2026-11-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-11-01T00:00:01.000Z","message":{"role":"user","content":"hi"}}"#,
+            "\n"
+        );
+        let partial_fragment = r#"{"type":"message","id":"u2","parentId":"u1","message":{"role":"user","content":"incom"#;
+        fs::write(&jsonl, format!("{complete}{partial_fragment}")).unwrap();
+
+        let stats = build_index(&jsonl, &idx, 1).unwrap();
+        assert_eq!(stats.record_count, 1);
+
+        let reader = SessionIndex::open(&jsonl, &idx).unwrap();
+        assert_eq!(reader.header().indexed_bytes, complete.len() as u64);
+        assert_eq!(reader.tail_unindexed_bytes, partial_fragment.len() as u64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

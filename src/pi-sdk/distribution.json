@@ -137,7 +137,7 @@
     },
     {
       "file": "0041-binary-session-index-hottail.patch",
-      "sha256": "644271c0f66390d93a64b8bb4f84fa25c7f383e62b6053f7737f301825df6370"
+      "sha256": "17c8a76c77418a9f58f2b50f38fa058499f93c41147ed20992f3d9b6a9361e54"
     },
     {
       "file": "0042-fast-extension-dispatch-and-projection.patch",
@@ -152,11 +152,11 @@
       "sha256": "d422d528bfde0484c49dd19b403e0b2283cee5facd016822068676f8846c47c7"
     }
   ],
-  "patchSet": "2095233ddf1d04f184722e94bbc708ca18e3e296dafe2326994c7b5aa889c455",
+  "patchSet": "3d0f174a08ea42d11382d273da320b40339308d51489a62b20163a2e13e4d71d",
   "archive": {
     "file": "pi-1.8.0.tgz",
-    "sha256": "f9ee0245c1f09c47ffbad25780a81ea2873f1da36b9ee1cd31b6cade6285d356",
-    "bytes": 7668746,
-    "unpackedBytes": 33352740
+    "sha256": "d3edfc3b6fe9a65302974c55dd178676c61ff50649815716aaba9b4835628a3c",
+    "bytes": 7676652,
+    "unpackedBytes": 33388599
   }
 }

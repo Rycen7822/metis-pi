@@ -335,7 +335,7 @@ struct TuiRuntime<'a, E: EnvLookup> {
     direct_tree: bool,
     direct_session_list: bool,
     boot_all_inflight: bool,
-    idx_build_rx: Option<tokio::sync::oneshot::Receiver<PathBuf>>,
+    idx_build_rx: Option<tokio::sync::oneshot::Receiver<(PathBuf, PathBuf)>>,
     catalog_tx: mpsc::UnboundedSender<LocalCatalogReply>,
     wake_task: Option<WakeJoinHandle>,
     prewarm_active: bool,
@@ -851,11 +851,11 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
     }
 
     fn spawn_background_idx_build(&mut self, jsonl_p: PathBuf, idx_p: PathBuf) {
-        let (tx, rx) = tokio::sync::oneshot::channel::<PathBuf>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<(PathBuf, PathBuf)>();
         let threads = default_index_threads();
         tokio::task::spawn_blocking(move || {
             if metis_session_idx::build_index(&jsonl_p, &idx_p, threads).is_ok() {
-                let _ = tx.send(idx_p);
+                let _ = tx.send((jsonl_p, idx_p));
             }
         });
         self.idx_build_rx = Some(rx);
@@ -1410,11 +1410,11 @@ pub async fn run_tui(
     });
 
     let idx_build_rx = bg_idx_build_target.map(|(jsonl_p, idx_p)| {
-        let (tx, rx) = tokio::sync::oneshot::channel::<PathBuf>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<(PathBuf, PathBuf)>();
         let threads = default_index_threads();
         tokio::task::spawn_blocking(move || {
             if metis_session_idx::build_index(&jsonl_p, &idx_p, threads).is_ok() {
-                let _ = tx.send(idx_p);
+                let _ = tx.send((jsonl_p, idx_p));
             }
         });
         rx
@@ -1696,7 +1696,9 @@ pub async fn run_tui(
                 }
             } => {
                 rt.idx_build_rx = None;
-                if let Some(built_path) = idx_res {
+                if let Some((built_jsonl, built_path)) = idx_res
+                    && rt.known_session_path.as_deref() == Some(built_jsonl.as_path())
+                {
                     rt.known_idx_path = Some(built_path.clone());
                     if let Some(reader) = &mut rt.local_reader {
                         reader.attach_built_index(built_path);
