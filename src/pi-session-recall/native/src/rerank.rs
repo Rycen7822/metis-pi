@@ -401,26 +401,8 @@ fn allocate(
     scorer: &NativeScorer,
 ) -> Result<EnhancedSelection> {
     let (old, cap) = render(reference, scorer, BUDGET)?;
-    let mut featured: HashSet<&str> = HashSet::new();
-    let mut prefix: Vec<&EnhancedCenter> = Vec::new();
-    for &item in &old {
-        if featured.insert(item.source()) {
-            prefix.push(item);
-            if prefix.len() == 5 {
-                break;
-            }
-        }
-    }
-    let mut combined = Vec::with_capacity(prefix.len() + wide.len());
-    combined.extend_from_slice(&prefix);
-    combined.extend_from_slice(wide);
-    let (mut chosen, mut tokens) = render(&combined, scorer, cap)?;
-    let prefix_ok = chosen.len() >= prefix.len()
-        && chosen
-            .iter()
-            .zip(prefix.iter())
-            .all(|(a, b)| a.id() == b.id());
-    if !prefix_ok {
+    let (mut chosen, mut tokens) = render(wide, scorer, cap)?;
+    if chosen.is_empty() && !old.is_empty() {
         chosen = old;
         tokens = cap;
     }

@@ -331,9 +331,9 @@ fn run() -> Result<Response> {
         let results = match request.operation {
             Operation::Search { query, scope, .. } => {
                 if coverage.complete
-                    && let (Some(options), Some(blink)) = (&request.reranker, blink)
+                    && let (Some(options), Some(blink_model)) = (&request.reranker, blink.as_ref())
                 {
-                    match index.enhanced(&query, scope.resolve(), &blink, |old, wide| {
+                    match index.enhanced(&query, scope.resolve(), blink_model, |old, wide| {
                         let scorer = join_loader(scorer_load)?;
                         options.rank_with(&scorer, &query, old, wide)
                     }) {
@@ -354,7 +354,13 @@ fn run() -> Result<Response> {
                         Err(_) => enhanced_reason = Some("enhancement_unavailable"),
                     }
                 }
-                match index.hybrid_with_graph(&query, scope.resolve(), Some(policy), || Ok(())) {
+                match index.hybrid_with_blink(
+                    &query,
+                    scope.resolve(),
+                    Some(policy),
+                    blink.as_ref(),
+                    || Ok(()),
+                ) {
                     Ok(hits) => Some(hits),
                     Err(error)
                         if !coverage.complete

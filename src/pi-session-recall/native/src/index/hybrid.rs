@@ -75,6 +75,17 @@ impl Index {
         query: &str,
         scope: Scope<'_>,
         policy: Option<GraphPolicy>,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<HybridResult> {
+        self.hybrid_with_blink(query, scope, policy, None, check)
+    }
+
+    pub fn hybrid_with_blink(
+        &self,
+        query: &str,
+        scope: Scope<'_>,
+        policy: Option<GraphPolicy>,
+        blink: Option<&metis_blink::Encoder>,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<HybridResult> {
         check()?;
@@ -87,6 +98,7 @@ impl Index {
             .as_ref()
             .ok_or("Recall hybrid requires a Bekko index")?;
         let (query_vec, _) = encoder.encode(query)?;
+        let blink_query = blink.map(|m| m.encode(query).map(|v| v.0)).transpose()?;
         let expression = terms::query(query);
         let tx = self.db.unchecked_transaction()?;
         let filter = resolve_scope(&tx, scope, &mut check)?;
@@ -108,7 +120,14 @@ impl Index {
                 "exact",
             ),
         };
-        let dense_ids: BTreeSet<_> = dense.items.iter().map(|item| item.id).collect();
+        let blink_hits = match blink_query.as_ref() {
+            Some(bq) => blink_lane(&tx, &filter, bq, &mut check)?,
+            None => None,
+        };
+        let mut dense_ids: BTreeSet<_> = dense.items.iter().map(|item| item.id).collect();
+        if let Some(ref lane) = blink_hits {
+            dense_ids.extend(lane.items.iter().map(|item| item.id));
+        }
         let mut lexical = Lane::default();
         let lex_scores = scan_lexical(
             &tx,
@@ -128,19 +147,34 @@ impl Index {
             .chain(dense_ids)
             .collect();
         let mut vector = tx.prepare_cached("SELECT payload FROM vectors WHERE chunk=?1")?;
+        let use_blink = blink_hits.is_some();
+        let mut blink_vec = if use_blink {
+            Some(tx.prepare_cached("SELECT payload FROM blink_v1 WHERE chunk=?1")?)
+        } else {
+            None
+        };
         let mut scores = Vec::with_capacity(ids.len());
         for id in ids {
             check()?;
             let raw: [u8; DOCUMENT_BYTES] = vector.query_row([id], |row| row.get(0))?;
             let bm25 = lex_scores.get(&id).copied().unwrap_or(0.0);
+            let blink_score = match (blink_query.as_ref(), blink_vec.as_mut()) {
+                (Some(bq), Some(stmt)) => {
+                    let braw: [u8; metis_blink::DOCUMENT_BYTES] =
+                        stmt.query_row([id], |row| row.get(0))?;
+                    metis_blink::similarity(&braw, bq)?
+                }
+                _ => 0.0,
+            };
             scores.push(Score {
                 id,
                 bm25,
                 semantic: similarity(&raw, &query_vec)?,
+                blink: blink_score,
                 fused: 0.0,
             });
         }
-        fuse(&mut scores);
+        fuse(&mut scores, use_blink);
         let mut result = self.read_results(&tx, scores, filter.2.is_some(), &mut check)?;
         result.engine = engine;
         result.semantic_candidates = dense.items.iter().rev().map(|item| item.id).collect();
@@ -313,6 +347,41 @@ fn graph_lane(
     Ok(Some((lane, serde_json::to_string(&covered)?)))
 }
 
+fn blink_lane(
+    db: &Connection,
+    (project, source, ancestors): &Filter<'_>,
+    query: &metis_blink::Vector,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Option<Lane>> {
+    let has_table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='blink_v1')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(None);
+    }
+    let mut select = db.prepare(&format!(
+        "SELECT c.id,c.source,b.payload FROM vectors v
+         JOIN chunks c ON c.id=v.chunk JOIN sources s ON s.id=c.source
+         LEFT JOIN blink_v1 b ON b.chunk=v.chunk WHERE {IN_SCOPE}",
+    ))?;
+    let mut rows = select.query(params![project, source, ancestors])?;
+    let mut lane = Lane::default();
+    while let Some(row) = rows.next()? {
+        check()?;
+        let Some(raw) = row.get::<_, Option<[u8; metis_blink::DOCUMENT_BYTES]>>(2)? else {
+            return Ok(None);
+        };
+        lane.offer(LaneItem {
+            id: row.get(0)?,
+            source: row.get(1)?,
+            score: metis_blink::similarity(&raw, query)?,
+        });
+    }
+    Ok(Some(lane))
+}
+
 fn similarity(raw: &[u8; DOCUMENT_BYTES], query: &[f32; EMBEDDING_DIMENSION]) -> Result<f64> {
     Document::score_bytes(raw, query).ok_or_else(|| "Invalid Bekko vector in Recall cache".into())
 }
@@ -400,10 +469,11 @@ struct Score {
     id: i64,
     bm25: f64,
     semantic: f64,
+    blink: f64,
     fused: f64,
 }
 
-fn fuse(scores: &mut [Score]) {
+fn fuse(scores: &mut [Score], with_blink: bool) {
     let range = |get: fn(&Score) -> f64| {
         scores
             .iter()
@@ -414,6 +484,7 @@ fn fuse(scores: &mut [Score]) {
     };
     let bm25 = range(|x| x.bm25);
     let semantic = range(|x| x.semantic);
+    let blink = range(|x| x.blink);
     let relative = |x: f64, (min, max)| {
         if min < max {
             (x - min) / (max - min)
@@ -421,8 +492,15 @@ fn fuse(scores: &mut [Score]) {
             0.0
         }
     };
+    let (w_lex, w_bekko, w_blink) = if with_blink {
+        (0.40, 0.40, 0.20)
+    } else {
+        (0.25, 0.75, 0.0)
+    };
     for row in scores.iter_mut() {
-        row.fused = 0.25 * relative(row.bm25, bm25) + 0.75 * relative(row.semantic, semantic);
+        row.fused = w_lex * relative(row.bm25, bm25)
+            + w_bekko * relative(row.semantic, semantic)
+            + w_blink * relative(row.blink, blink);
     }
     scores.sort_unstable_by(|a, b| {
         b.fused
@@ -438,20 +516,38 @@ mod tests {
 
     #[test]
     fn normalized_oracle_prefers_semantic_only_match_over_lexical_only_match() {
-        let score = |id, bm25, semantic| Score {
+        let score = |id, bm25, semantic, blink| Score {
             id,
             bm25,
             semantic,
+            blink,
             fused: 0.0,
         };
-        let mut scores = [score(1, 9.0, -0.5), score(2, 0.0, 0.5), score(3, 9.0, 0.0)];
-        fuse(&mut scores);
+        let mut scores = [
+            score(1, 9.0, -0.5, 0.0),
+            score(2, 0.0, 0.5, 0.0),
+            score(3, 9.0, 0.0, 0.0),
+        ];
+        fuse(&mut scores, false);
         assert_eq!(
             scores.map(|s| (s.id, s.fused)),
             [(2, 0.75), (3, 0.625), (1, 0.25)]
         );
-        let mut scores = [score(2, 0.0, 0.0), score(1, 0.0, 0.0)];
-        fuse(&mut scores);
+        let mut three_lane = [
+            score(1, 9.0, 0.0, 0.0),
+            score(2, 0.0, 1.0, 0.0),
+            score(3, 0.0, 0.0, 1.0),
+            score(4, 9.0, 0.0, 1.0),
+        ];
+        fuse(&mut three_lane, true);
+        assert!((three_lane[0].fused - 0.60).abs() < 1e-12);
+        assert_eq!(
+            three_lane.map(|s| s.id),
+            [4, 1, 2, 3],
+            "3-lane fallback weights lexical+blink above any single lane"
+        );
+        let mut scores = [score(2, 0.0, 0.0, 0.0), score(1, 0.0, 0.0, 0.0)];
+        fuse(&mut scores, false);
         assert_eq!(scores.map(|s| (s.id, s.fused)), [(1, 0.0), (2, 0.0)]);
     }
 }

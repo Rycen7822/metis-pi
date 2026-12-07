@@ -81,6 +81,19 @@ In addition, `metis_session_recall`'s shared `Bekko128` + `Blink-code-16M` encod
 - `Bekko128` cold open `42.7 → 6.4 ms` (**6.6×**), single-thread encode+FP16 (128 chunks) `4.21 → 0.12 ms` (**35.5×**), 10k-doc cosine scan `3.16 → 0.069 ms` (**46.2×**); `Blink-code-16M` cold open `37.5 → 1.75 ms` (**~21×**), 10k-doc cosine scan `1.35 → 0.18 ms` (**7.5×**).
 - End-to-end fresh worker process latency (128 chunks): `mode="hybrid"` cold index `90.3 → 40.0 ms` (**2.26×**), warm-cache query `74.3 → 37.5 ms` (**1.98×**); `mode="enhanced"` first cold build + 64-candidate rerank `330.8 → 183.0 ms` (**1.81×**).
 
+### End-to-End 5-Suite Retrieval Benchmark (8,096 queries / 8,019 scored)
+
+Full uncached evaluation of the current `mode="enhanced"` pipeline (`BM25 / Bekko128 / Blink-code-16M` `25/50/25` fusion with per-lane exclusive quotas, direct `fleet-reranker-19m` allocation within the exact K16 token `cap` with `0` over-cap rows, and `40/40/20` 3-lane BM25/Bekko/Blink fallback on `>512`-token `reranker_input_limit` queries). See [model package benchmarks](src/pi-session-recall/assets/models/fleet-reranker-19m/README.md) for full details.
+
+| Benchmark (metric, scored / total) | **Current Tuned (`Blink + 19M`)** | Pre-Tuning `Blink + 19M` | Legacy `Potion + 19M` | Legacy `Old 16M` | `0.6B` Teacher | Paired W / T / L (vs `Potion + 19M`) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `CodeMemo` (Turn Recall, 153 / 153) | **`40.52%`** | `40.07%` (`+0.46 pp`) | `40.39%` (`+0.13 pp`) | `39.86%` | `39.01%` (`+1.51 pp`) | `7 / 142 / 4` |
+| `LoCoMo-Conv` (Turn Recall, 6,569 / 6,581) | **`50.62%`** | `49.68%` (`+0.94 pp`) | `49.39%` (`+1.23 pp`) | `45.97%` | `53.25%` (`-2.62 pp`) | `339 / 6,013 / 217` |
+| `LongMemEval-S` (Turn Recall, 470 / 500) | **`85.30%`** | `83.83%` (`+1.48 pp`) | `84.40%` (`+0.90 pp`) | `79.45%` | `83.03%` (`+2.27 pp`) | `23 / 438 / 9` |
+| `LongMemEval-M` (Turn Recall, 470 / 500) | **`78.51%`** | `76.78%` (`+1.73 pp`) | `77.47%` (`+1.04 pp`) | `73.11%` | `77.52%` (`+0.99 pp`) | `21 / 436 / 13` |
+| `SWE-ContextBench` (Session MRR@10, 357 / 362) | **`51.05%`** | `47.02%` (`+4.03 pp`) | `46.10%` (`+4.95 pp`) | `45.07%` | `44.92%` (`+6.13 pp`) | `67 / 262 / 28` |
+| **5-Suite Macro** (**8,019 / 8,096**) | **`61.20%`** | `59.48%` (**`+1.73 pp`**) | `59.55%` (**`+1.65 pp`**) | `56.69%` (**`+4.51 pp`**) | `59.54%` (**`+1.66 pp`**) | **`457 / 7,291 / 271`** |
+
 ## Compatibility boundaries
 
 - Only verified builtin tool origins are restyled. Unknown host shapes, foreign patches and immutable prototypes retain native behavior; `/codex-ui` reports why.

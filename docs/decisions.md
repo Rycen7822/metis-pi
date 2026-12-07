@@ -79,6 +79,17 @@ Appearance 首次安装时解析并缓存终端颜色能力；编辑器边框、
 - [Bekko128](../src/local-embedding/bekko/src/lib.rs) 与 [Blink-code-16M](../src/local-embedding/blink/src/lib.rs) 共用该公共层的 `mmap`、`WordPieceTokenizer` 与单遍/批量 `AVX2 + F16C + FMA` 内核（含 `0x7c00` 指数位掩码 NaN/Inf 校验，保留标量回退以及 `Document::score` / `TextScan` / `cached_cosine` 精确契约）；`metis_semantic` 由此移除了独立的 Blink 与仅 ASCII WordPiece 副本。
 - [Recall worker](../src/pi-session-recall/native/src/main.rs) 仅在显式 `mode="enhanced"` 请求时并发预热 `Bekko128`、`Blink-code-16M` 与原生 `fleet-reranker-19m`（`FleetModel` 空闲线程阻塞于 `pthread_cond_wait`，无 CPU 自旋争抢），普通 `hybrid` 与 `refresh` 零额外线程开销。
 
+## 增强会话检索权重、预算分配与三路回退
+
+基于 67 组受控消融与五套官方基准（8,096 题 / 8,019 计分题，含 `LoCoMo-Conv` 与 `LongMemEval-M` 两套留出验证集）的无缓存端到端验证，增强会话检索采用三项极简且保持原 token 预算不变量的调优：
+
+- **初检融合改用 `25/50/25` 并保留各路独占名额**：将 `enhanced` 阶段 `BM25 / Bekko128 / Blink-code-16M` 权重由 `25/60/15` 调为 `25/50/25`，放大 Blink-code-16M 在代码与跨会话语义上的信号，同时保留每路 `.take(2)` 独占名额，防止弱势单路在 64 候选中被挤出。SQLite 原生 FTS5 `bm25(1.2, 0.75)` 与 min-max 归一化经消融证明优于自定义 BM25+/BM25TP、停用词裁剪与 RRF，予以保留。
+- **取消 `prefix=5` 会话锁定**：`fleet-reranker-19m` 精排排序显著优于初检，旧版强锁 K16 前五个会话反而挤占真实高分证据的预算；取消锁定后仍在同题 K16 渲染出的精确 token 上限 `cap`（`≤ 2,048`）内直接填充 K64 重排结果，全五集 `0` 条超预算，仅在渲染为空时回退 K16。
+- **回退路径接入三路 `40/40/20` 融合**：超 512 token 触发 `reranker_input_limit`（如 `SWE-ContextBench` 过半长查询）时，若 `blink_v1` 已完整覆盖当前 scope，回退通过 `hybrid_with_blink()` 融合 `BM25 / Bekko128 / Blink-code-16M`（`40/40/20`），否则自动退回原 `25/75` 两路；纯 `hybrid` 模式不加载 Blink、零额外开销。
+- **五套基准实测结果**：五集 Macro 由调优前 `59.48%` 提升至 **`61.20%`**（`+1.73 pp`），五集全面超越历史 `Potion + 19M`（`59.55%`，`+1.65 pp`，配对 `457` 胜 / `271` 负）与 `Old 16M`（`56.69%`，`+4.51 pp`），并整体超过 `0.6B` Teacher（`59.54%`，`+1.66 pp`）；其中 `SWE-ContextBench` 单集 `+4.03 pp`（`47.02% → 51.05%`），两套留出集 `LoCoMo-Conv` `+0.94 pp`、`LongMemEval-M` `+1.73 pp`。
+
+**实现与测试：** [`enhanced.rs`](../src/pi-session-recall/native/src/index/enhanced.rs)、[`rerank.rs`](../src/pi-session-recall/native/src/rerank.rs)、[`hybrid.rs`](../src/pi-session-recall/native/src/index/hybrid.rs)、[`main.rs`](../src/pi-session-recall/native/src/main.rs)。
+
 ## Recall Query 先保留会话首尾
 
 会话超预算时，先给开头的设置和结尾的结果预留空间，再按问题匹配挑选中段。首尾预留让模型同时看到原始约束和最终决定，关键词排名负责中段选择。首尾较大的消息按预算截段，并标记截段和遗漏；最终请求再校验预算。

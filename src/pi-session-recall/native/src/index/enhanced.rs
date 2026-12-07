@@ -21,7 +21,7 @@ const BLINK_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS blink_v1 (
     payload BLOB NOT NULL CHECK (length(payload)=512)
 ) STRICT;
 DROP TABLE IF EXISTS potion_v1;";
-const WEIGHTS: [f64; 3] = [0.25, 0.60, 0.15];
+const WEIGHTS: [f64; 3] = [0.25, 0.50, 0.25];
 
 pub struct EnhancedCenter {
     id: i64,
