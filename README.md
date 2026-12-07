@@ -76,6 +76,11 @@ Measured on the same Intel Core Ultra 7 265K (Arrow Lake-S, 20 physical cores, W
 | Peak RSS (8t / 16t) | **`100.4 MB` / `128.8 MB`** | `795.6 MB` | `1,137.7 MB` | **6.2×–7.9× lower** (**8.8×–11.3× lower**) |
 | Bundled weight size on disk | **`26.09 MiB`** (`scorer.fleetbin`) | `37.78 MiB` (FP16 ONNX) | `74.36 MiB` (FP32 ONNX) | **-31%** (**-65%**) |
 
+In addition, `metis_session_recall`'s shared `Bekko128` + `Blink-code-16M` encoders use a zero-copy `mmap` WordPiece fast path (bit-exact with lazy HuggingFace fallback), single-pass `AVX2+F16C+FMA` vector scoring, and parallel model startup on `mode="enhanced"`:
+
+- `Bekko128` cold open `42.7 → 6.4 ms` (**6.6×**), single-thread encode+FP16 (128 chunks) `4.21 → 0.12 ms` (**35.5×**), 10k-doc cosine scan `3.16 → 0.069 ms` (**46.2×**); `Blink-code-16M` cold open `37.5 → 1.75 ms` (**~21×**), 10k-doc cosine scan `1.35 → 0.18 ms` (**7.5×**).
+- End-to-end fresh worker process latency (128 chunks): `mode="hybrid"` cold index `90.3 → 40.0 ms` (**2.26×**), warm-cache query `74.3 → 37.5 ms` (**1.98×**); `mode="enhanced"` first cold build + 64-candidate rerank `330.8 → 183.0 ms` (**1.81×**).
+
 ## Compatibility boundaries
 
 - Only verified builtin tool origins are restyled. Unknown host shapes, foreign patches and immutable prototypes retain native behavior; `/codex-ui` reports why.

@@ -70,6 +70,14 @@ Appearance 首次安装时解析并缓存终端颜色能力；编辑器边框、
 
 **实现：** [`extensions/appearance.ts`](../extensions/appearance.ts)。
 
+## Recall 共享 WordPiece 快路径、SIMD 扫描与并发冷启
+
+`metis_session_recall` 按次冷启动，旧路径每次需经 `serde_json` 完整解析 200k 词条的 Bekko `tokenizer.json`（~43 ms）并逐字节标量解码 FP16 向量。共享 [WordPiece 快路径](../src/local-embedding/bekko/src/wordpiece.rs) 直接 `mmap` `tokenizer.json`，先剥离 `vocab` 主体做严格白名单校验（确认 `BertNormalizer` / `BertPreTokenizer` / `WordPiece` / 截断与 `added_tokens` 配置完全匹配），再以 8 字节紧凑槽位原地索引词表切片，避免 200k 次 `String` 堆分配。
+
+- 快路径字符集限定为安全 ASCII（不含控制字符）、CJK 基本区与扩展 A–E 以及常用中文标点，**显式排除** `BertNormalizer(strip_accents=true)` 下会发生 NFD 规范分解的 CJK 兼容汉字区（`U+F900..=U+FAFF`、`U+2F800..=U+2FA1F`）；任何安全集外字符或非白名单 `tokenizer.json` 均通过 `OnceLock` 懒加载原 `TokenizerImpl<WordPiece, ...>` 兜底，经全 128 ASCII、全 27,584 汉字及 4,860 条真实语料对拍保持 100% 比特级等价。
+- [Bekko128](../src/local-embedding/bekko/src/lib.rs) 与 [Blink-code-16M](../src/local-embedding/blink/src/lib.rs) 均复用该分词器与零拷贝权重 `mmap`，并在 x86-64 上提供运行时检测的单遍 `AVX2 + F16C + FMA` 相似度内核（含 `0x7c00` 指数位掩码 NaN/Inf 校验，同时保留标量回退与原有 `Document::score` / `TextScan` 精确契约）。
+- [Recall worker](../src/pi-session-recall/native/src/main.rs) 仅在显式 `mode="enhanced"` 请求时并发预热 `Bekko128`、`Blink-code-16M` 与原生 `fleet-reranker-19m`（`FleetModel` 空闲线程阻塞于 `pthread_cond_wait`，无 CPU 自旋争抢），普通 `hybrid` 与 `refresh` 零额外线程开销。
+
 ## Recall Query 先保留会话首尾
 
 会话超预算时，先给开头的设置和结尾的结果预留空间，再按问题匹配挑选中段。首尾预留让模型同时看到原始约束和最终决定，关键词排名负责中段选择。首尾较大的消息按预算截段，并标记截段和遗漏；最终请求再校验预算。

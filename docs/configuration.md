@@ -17,7 +17,7 @@ Metis 读取全局的 `<agentDir>/metis-pi.toml`。`agentDir` 默认为 `~/.pi/a
 | 子代理 | `[subagents]`、`[subagents.profiles]` | 后端启动时。更新前先检查[活动任务](subagents/lifecycle.md)。 |
 | 本地搜索 | `[neuralSearch]` | `/reload`；语义缓存预算和空闲超时在下一次语义请求读取。 |
 | 提问 | `[askUserQuestion]` | 工具说明在注册时读取；折叠键在每次调用时读取。 |
-| 会话检索 | `[sessionRecall]` | 每次 `query`。 |
+| 会话检索 | `[sessionRecall]`、`[sessionRecall.enhanced]` | 每次 `query` / `search`。 |
 | 网页访问 | `[webAccess]` | `/websearch`、`/curator` 保存偏好；注册相关改动需 `/reload`。 |
 | LSP | `[lsp]` | 每次工具调用或执行 `/lsp` 时。 |
 | MCP | `[mcp]` | `/mcp reload`；如需更换 MCP 提供者，重启 Pi。 |

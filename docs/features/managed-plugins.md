@@ -64,7 +64,7 @@ Blink 缓存（`blink_v1` 表）随显式增强请求按批准备，并与普通
 
 以下情况会回退到同一授权范围的普通 hybrid，并在结果中注明原因：首次调用、大范围索引待准备、模型校验或环境不兼容、单条提示对超过 512 token、工作进程失败。回退沿用普通展示额度，结果标记为普通 hybrid。取消请求会直接结束。
 
-显式增强在独立原生 worker 进程内完成重排（零拷贝 `mmap` 加载 `scorer.fleetbin`，无需 Python 或独立显卡）。字面搜索直接扫描 JSONL，普通 hybrid 使用 BM25 / Bekko128；Blink-code-16M 与内置 reranker 仅由显式增强请求加载。
+显式增强在独立原生 worker 进程内完成检索与重排：启动时并发加载 `Bekko128`、`blink-code-16M-int8` 与随包 `fleet-reranker-19m`（零拷贝 `mmap` 加载权重与词表、`AVX2+F16C+FMA` 向量扫描与三档 CPUID 重排内核，无需 Python 或独立显卡）。字面搜索直接扫描 JSONL，普通 hybrid 使用 BM25 / Bekko128；Blink-code-16M 与内置 reranker 仅由显式增强请求加载。
 
 ## BTW 旁路对话
 

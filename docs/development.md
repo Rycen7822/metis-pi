@@ -46,7 +46,7 @@ npm run prepare:pi-sdk
 | --- | --- | --- |
 | Native TUI（`metis`） | `cargo test --manifest-path native/tui/Cargo.toml --workspace --locked --offline`<br>`node native/tui/build-linux-x64.mjs`<br>`node native/tui/build-win32-x64.mjs </dev/null` | 产出 `assets/native-tools/tui/{linux,win32}-x64/` 及清单；Win32 从 WSL 构建须重定向 `</dev/null` 且清理 `D:\dev\temp`。 |
 | Exec / Helper 工具 | `cargo test --manifest-path native/tools/Cargo.toml --locked --workspace`<br>`cargo test --manifest-path native/services/crates/metis-helper/Cargo.toml --locked`<br>`node native/tools/build-linux-x64.mjs build`<br>`node native/tools/build-win32-x64.mjs build` | 产出 `metis_exec_bridge`、`metis_serve_ipc`、`metis_condense` 及清单；Linux 离线 musl 构建，Windows 用 MSVC。 |
-| Recall Worker | `npm run build:recall` | Linux x64 / glibc 2.39 / Rust 1.94.0，更新 worker、清单与许可；Bekko128 由 Semantic 独立安装。 |
+| Recall Worker | `npm run build:recall` | Linux x64 / glibc 2.39 / Rust 1.94.0，更新 worker、清单与许可（含 `src/local-embedding/{bekko,blink}` 与随包 `fleet-reranker-19m` 校验）；Bekko128 与 Blink-code-16M 均由 Semantic 独立安装共享。 |
 | Neural Engine | 见 [引擎构建说明](../src/neural-search/engine/README.md) | CI 校验重建产物与 `src/neural-search/assets/` 一致。 |
 
 随二进制提交对应 `*-manifest.json`，禁止手改散列；用 `npm run verify:native-assets` 统一校验双平台源码散列、字节数与宿主 ABI。发布文件变更后用 `npm pack --dry-run --json --ignore-scripts` 与隔离 profile 核对打包与加载（`prepack` 串联全部构建与校验）。

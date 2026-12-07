@@ -19,7 +19,7 @@ Pi 负责模型、认证、会话、工具权限与 Codemode；缺少扩展接�
 | 交互、目标与工具发现 | `src/goal/`（长任务契约/门槛/Judge）、`src/dynamic-agents/`（按模型切换全局指令）、`src/skills/`（技能入口与多技能展开）、`src/btw/`、[`src/ask-user-question/`](../src/ask-user-question/METIS.md)、`src/tool-discovery/`（`tool_search` 与压缩边界工具保留）。 |
 | 执行与原生工具 | `src/execution/` 管理 PTY 会话（`exec/`）与编辑后命令（Action Fusion）；原生进程桥位于 `native/tools/`（`exec` + `crates/codex-utils-pty`），归档与压缩辅助位于 `native/services/crates/metis-helper`（`metis_serve_ipc`、`metis_condense`）。 |
 | 上下文与压缩 | `src/condense/` 管理工具原文归档与请求投影；`src/remote-compaction/` 管理远端检查点压缩；`src/context-compaction/` 与 `extensions/compaction-policy.ts` 配置压缩策略与上限；`extensions/usage.ts` 与 `src/usage/` 提供增量会话用量扫描、洞察与 `/usage` 原生仪表盘；`extensions/context-view.ts` 与 `src/context-view/` 提供只读上下文测量、注入归因与 `/context` 原生双标签透视面板。 |
-| 搜索、LSP 与 MCP | [`src/neural-search/`](../src/neural-search/METIS.md) + `native/services/crates/metis-search-daemon`（`fff-core` 常驻检索）与本地 Semantic 引擎；[`src/pi-lsp/`](../src/pi-lsp/METIS.md) 路由语言服务器；`src/mcp/` 缓存目录并复用 Pi 认证与协议。 |
+| 搜索、LSP 与 MCP | [`src/neural-search/`](../src/neural-search/METIS.md) + `native/services/crates/metis-search-daemon`（`fff-core` 常驻检索）、本地 Semantic 引擎与共享本地向量编码器 `src/local-embedding/`（`metis-bekko` / `metis-blink`）；[`src/pi-lsp/`](../src/pi-lsp/METIS.md) 路由语言服务器；`src/mcp/` 缓存目录并复用 Pi 认证与协议。 |
 | 网页、回忆与子代理 | [`src/pi-web-access/`](../src/pi-web-access/METIS.md) + `native/services/crates/metis-web-worker`；[`src/pi-session-recall/`](../src/pi-session-recall/METIS.md)；`src/subagents/`（TS 宿主、Python 调度与账本、`native/services/crates/metis-subagent-bridge`）。 |
 
 ## 数据流与契约

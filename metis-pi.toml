@@ -417,6 +417,12 @@ backgroundIndex = false
 hnsw = "off"
 # 只管图缓存，超过时限的历史仍能从 SQLite 搜到。
 hnswRetentionDays = 15
+# mode="enhanced" 零配置开箱即用（自动复用 Semantic Search 的 blink-code-16M 与随包 fleet-reranker-19m）。
+# 仅在需要手动覆写路径或原生推理线程数时取消下面注释：
+# [sessionRecall.enhanced]
+# blinkDir = "/opt/recall-models/blink-code"
+# modelDir = "/path/to/fleet-reranker-19m"
+# threads = 16
 
 # =============================================================================
 # 8. 网页访问 / Web access
