@@ -4,6 +4,8 @@
 
 基于 Pi 构建的全功能、高性能长程工程 Coding Agent。**Metis 1.0.0 仅适配 Pi 1.8.0**，需要 Node.js **22.19.0+**。
 
+![Metis-Pi v1.0.0 系统架构](docs/assets/architecture.png)
+
 ## 安装
 
 ```bash
