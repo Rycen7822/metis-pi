@@ -130,6 +130,7 @@ class Worker:
         self.stopping = False
         self.closed = False
         self.exit_done = False
+        self.exit_wake = asyncio.Event()
         self.last_activity = now()
         self.idle_since = None
         self.events_written = 0
@@ -227,7 +228,9 @@ class Worker:
         # inherit stdout/stderr after the guard exits, so observe the reaped
         # leader directly and bound the final event drain.
         while self.proc.returncode is None:
-            await asyncio.sleep(.05)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.exit_wake.wait(), .05)
+            self.exit_wake.clear()
         code = self.proc.returncode
         readers = self.tasks[:2]
         _, pending = await asyncio.wait(readers,timeout=2)
@@ -562,6 +565,7 @@ async def terminate(directory, w):
     cleanup, attempted = await stop_owned_process(directory, w.agent, w.proc)
     if attempted:
         w.closed = True
+    w.exit_wake.set()
     return cleanup
 
 

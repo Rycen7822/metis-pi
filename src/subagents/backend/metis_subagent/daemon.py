@@ -89,6 +89,13 @@ async def serve(home: Path):
                             return await runtime.dispatch(op, params, source)
                         if params["expected_pid"] != os.getpid() or params["runtime_revision"] != RUNTIME_REVISION:
                             raise AgentError("daemon_changed", "Daemon identity changed before idle handoff")
+                        closing = [
+                            w.tasks[2]
+                            for w in runtime.workers.values()
+                            if w.closed and not w.exit_done and w.proc.returncode is not None and len(w.tasks) >= 3
+                        ]
+                        if closing:
+                            await asyncio.wait(closing, timeout=3)
                         if not runtime.can_idle_shutdown() or any(
                             task is not current and (other is None or other not in PASSIVE_OPS)
                             for task, other in clients.items()
@@ -146,10 +153,8 @@ async def serve(home: Path):
                     reservation, delivered=(not track_delivery or delivered is not None)
                 ):
                     runtime.notify()
-                try:
-                    await close_writer(writer)
-                finally:
-                    clients.pop(current, None)
+                clients.pop(current, None)
+                await close_writer(writer)
 
         server = await ipc.serve(handle, home, limit=MAX_FRAME)
         loop = asyncio.get_running_loop()
