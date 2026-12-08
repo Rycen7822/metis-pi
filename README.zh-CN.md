@@ -19,6 +19,21 @@ Metis 按完整发行目录原子切换，并保留上一版供回退。更新�
 
 先禁用冲突的同名独立提供者：`@howaboua/pi-codex-conversion`、`pi-web-access`、`pi-session-recall`、`@narumitw/pi-lsp`，以及 agent-stuff 的 BTW/commit/github/uv 资源；原文件和会话均保留。详见[内置维护扩展](docs/features/managed-plugins.md)和 [LSP](docs/features/lsp.md)。单独停用某项功能可用 Pi 包入口过滤，例如 `"extensions": ["-extensions/goal.ts"]`；完整说明见[功能手册](docs/README.md)。
 
+## 使用原生 Rust TUI（`metis`）
+
+```bash
+metis                        # 启动原生 Rust TUI 新建交互会话
+metis -r                     # 零 Node 秒开本地会话选择列表（.v1.idx）
+metis -c                     # 继续当前目录最近一次会话
+metis --model <provider/id>  # 原样支持常规 Pi 启动参数
+metis -p "解释这个仓库"      # 非交互参数自动直通底层 Pi CLI
+```
+
+- **与 `pi` CLI 无缝兼容**：在交互式终端中运行 `metis` 会启动预编译的原生 Rust 全屏界面（Linux x64 / Windows x64）并托管无头 Node 宿主；遇到非交互调用（`-p`/`--print`、`--mode rpc|json`、`--export`、`--list-models`、`-h`/`--help`、`install`/`update`/`auth`/`mcp`/`config` 等子命令或非 TTY 管道）会自动直通底层 `pi` CLI，不输出任何 TUI 控制码。
+- **零 Node 启动与 `/hibernate`**：`metis -r` 基于本地 `.v1.idx` 毫秒级渲染历史列表并在后台预热 Node 宿主；对话空闲时执行 `/hibernate` 可关闭后台 Node 宿主（释放至 `0 MiB` Node 内存）同时保持终端界面与历史可浏览，发送下一条消息时自动唤醒重连。
+- **原生面板与终端交互**：`/providers`、`/usage`、`/context`、`/goal`、`/btw`、`/mcp`、`/metis-subagents`、`/pruner settings`、后台 shell（`Alt+W`）与 `ask_user_question` 均提供原生 Rust 面板/弹窗（第三方 Pi 扩展继续通过 `ExtRenderHost` 兜底显示）；输入 `@` 直连 `metis_search_daemon` 模糊搜文件，并原生支持 LaTeX、Mermaid、Kitty 图片与全屏选区精确复制（含 GFM 表格还原）。
+- **常用操作与传统前端回退**：`/hotkeys` 查看当前快捷键、`/tree` 切换分支、`/debug` 查看原生 TUI 与会话诊断（有选区时 `Ctrl+C` 直接复制，`Ctrl+O` / `Ctrl+T` / `Ctrl+End` 分别展开工具输出、切换思考块、跳到最新消息）。如需终端原生滚动缓冲区或使用传统前端，可运行 `metis --tui-mode regular` 或直接使用 `pi`（选择 `metis-pi` 主题）。
+
 ## 功能
 
 ### 原生 Rust TUI 与界面

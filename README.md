@@ -19,6 +19,21 @@ Metis switches releases atomically and keeps the immediately previous release fo
 
 Disable conflicting standalone providers first: `@howaboua/pi-codex-conversion`, `pi-web-access`, `pi-session-recall`, `@narumitw/pi-lsp`, and agent-stuff's BTW/commit/github/uv resources. Original files and sessions are retained; see [managed extensions](docs/features/managed-plugins.md) and [LSP](docs/features/lsp.md). Individual entries can be disabled via Pi package filters, e.g. `"extensions": ["-extensions/goal.ts"]`. The [feature manual](docs/README.md) is currently in Chinese.
 
+## Usage (`metis` Native Rust TUI)
+
+```bash
+metis                        # Start a new interactive session in the Rust TUI
+metis -r                     # Open the instant local session picker (.v1.idx)
+metis -c                     # Continue the most recent session in this directory
+metis --model <provider/id>  # Pass standard Pi flags directly
+metis -p "explain this repo" # Non-interactive flags pass through to Pi CLI
+```
+
+- **Drop-in `pi` CLI routing**: Interactive TTY launches open the prebuilt Rust fullscreen TUI (`Linux x64` / `Windows x64`) over a headless Node host. Non-interactive invocations (`-p`/`--print`, `--mode rpc|json`, `--export`, `--list-models`, `-h`/`--help`, subcommands such as `install`/`update`/`auth`/`mcp`/`config`, or piped stdio) pass directly through to the paired `pi` CLI with zero TUI escape sequences.
+- **Zero-Node boot & `/hibernate`**: `metis -r` opens the local session picker in milliseconds without waiting for Node and prewarms the host in the background. Run `/hibernate` anytime to shut down the Node host (`0 MiB` idle Node RAM) while keeping the terminal UI and history open; your next message wakes and reconnects automatically.
+- **Native panels & rich terminal UX**: Built-in Rust panels power `/providers`, `/usage`, `/context`, `/goal`, `/btw`, `/mcp`, `/metis-subagents`, `/pruner settings`, background shells (`Alt+W`), and `ask_user_question` modals (third-party Pi extensions stay supported via `ExtRenderHost`). Type `@` for local fuzzy file search via `metis_search_daemon`; LaTeX, Mermaid, Kitty graphics, and exact logical-text selection copy (restoring GFM tables as Markdown) work out of the box.
+- **Shortcuts & classic fallback**: Run `/hotkeys` to view active bindings, `/tree` to switch branches, and `/debug` for native TUI/session diagnostics (`Ctrl+C` copies when a selection is active; `Ctrl+O` / `Ctrl+T` / `Ctrl+End` toggle tool output, thinking, and jump to latest). Use `metis --tui-mode regular` or run `pi` directly (with the `metis-pi` theme) if you need native terminal scrollback or the classic frontend.
+
 ## Features
 
 ### Native Rust TUI & Interface
