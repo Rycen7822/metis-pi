@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { UPDATE_PLAN_TOOL_NAME } from "./plan.ts";
 
 export type ProofKind = "real_user" | "external_fact" | "execution_output" | "delivered_output" | "goal_runtime";
@@ -108,7 +108,7 @@ function compactText(text: string, limit = MAX_EXCERPT_CHARS): string {
   return `${clean.slice(0, head)}\n…(${clean.length - head - tail} chars omitted)…\n${clean.slice(-tail)}`;
 }
 
-function extractContentText(content: unknown): string {
+export function extractContentText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content
@@ -523,4 +523,289 @@ export function renderEvidencePacket(data: {
   }
   const combined = sections.join("\n\n");
   return combined.length > MAX_PACKET_CHARS ? `${combined.slice(0, MAX_PACKET_CHARS - 24)}\n…(evidence truncated)…` : combined;
+}
+
+function nestedCallSequenceSum(callId: string): number | undefined {
+  const slash = callId.indexOf("/");
+  if (slash < 0) return undefined;
+  let sum = 0;
+  for (const part of callId.slice(slash + 1).split("/")) {
+    if (!/^[1-9]\d*$/.test(part)) return undefined;
+    sum += Number(part);
+  }
+  return sum;
+}
+
+function hasBlockedAncestor(callId: string, blocked: ReadonlySet<string>): boolean {
+  if (blocked.size === 0) return false;
+  let slash = callId.indexOf("/");
+  while (slash >= 0) {
+    const next = callId.indexOf("/", slash + 1);
+    if (next < 0) break;
+    if (blocked.has(callId.slice(0, next))) return true;
+    slash = next;
+  }
+  return false;
+}
+
+function collectNestedFields(entries: Iterable<[string, { failed: boolean; digest: string }]>): {
+  failedIds: string[];
+  digests: Record<string, string>;
+} {
+  const failedIds: string[] = [];
+  const digests: Record<string, string> = {};
+  for (const [id, item] of entries) {
+    if (item.failed) failedIds.push(id);
+    digests[id] = item.digest;
+  }
+  return { failedIds, digests };
+}
+
+/** Captures per-turn nested codemode call metadata so Judge evidence sees true inner tool outcomes. */
+export class NestedEvidenceTracker {
+  private readonly pending = new Map<string, {
+    completedCount: number;
+    blockedSubtrees: Set<string>;
+    entries: Map<string, { failed: boolean; digest: string }>;
+  }>();
+  private readonly nonCodemodeRoots = new Set<string>();
+
+  clear(): void {
+    this.pending.clear();
+    this.nonCodemodeRoots.clear();
+  }
+
+  noteToolStart(toolName: string, callId: string): void {
+    if (!callId) return;
+    if (!callId.includes("/")) {
+      if (toolName !== "codemode") this.nonCodemodeRoots.add(callId);
+      return;
+    }
+    const seqSum = nestedCallSequenceSum(callId);
+    if (seqSum !== undefined && seqSum > MAX_NESTED_CALL_METADATA) return;
+    const rootId = callId.slice(0, callId.indexOf("/"));
+    if (this.nonCodemodeRoots.has(rootId)) return;
+    const meta = this.pending.get(rootId);
+    if (meta && meta.completedCount >= MAX_NESTED_CALL_METADATA && !hasBlockedAncestor(callId, meta.blockedSubtrees)) {
+      meta.blockedSubtrees.add(callId);
+    }
+  }
+
+  attachRecordedMetadata(message: unknown): void {
+    if (!message || typeof message !== "object") return;
+    const msg = message as {
+      role?: unknown; toolName?: unknown; toolCallId?: unknown; details?: unknown;
+      nestedCalls?: { calls?: Array<{ id?: unknown }> };
+    };
+    if (msg.role !== "toolResult" || msg.toolName !== "codemode" || typeof msg.toolCallId !== "string") return;
+    const meta = this.pending.get(msg.toolCallId);
+    if (!meta) return;
+    this.pending.delete(msg.toolCallId);
+    const recordedCalls = Array.isArray(msg.nestedCalls?.calls) ? msg.nestedCalls.calls : [];
+    if (recordedCalls.length === 0) return;
+    const matched: Array<[string, { failed: boolean; digest: string }]> = [];
+    for (const call of recordedCalls) {
+      const id = typeof call?.id === "string" ? call.id : "";
+      const item = id ? meta.entries.get(id) : undefined;
+      if (item) matched.push([id, item]);
+    }
+    const { failedIds, digests } = collectNestedFields(matched);
+    if (failedIds.length === 0 && Object.keys(digests).length === 0) return;
+    msg.details = {
+      ...asRecord(msg.details),
+      ...(failedIds.length > 0 ? { goalFailedNestedIds: failedIds } : {}),
+      ...(Object.keys(digests).length > 0 ? { goalNestedResultDigests: digests } : {}),
+    };
+  }
+
+  observeToolResult(
+    toolName: string,
+    callId: string,
+    isError: boolean,
+    text: string,
+    details: unknown,
+    content: unknown,
+  ): { details: Record<string, unknown> } | undefined {
+    if (callId.includes("/")) {
+      const rootId = callId.slice(0, callId.indexOf("/"));
+      if (this.nonCodemodeRoots.has(rootId)) return undefined;
+      let meta = this.pending.get(rootId);
+      if (!meta) {
+        meta = { completedCount: 0, blockedSubtrees: new Set(), entries: new Map() };
+        this.pending.set(rootId, meta);
+      }
+      meta.completedCount += 1;
+      if (hasBlockedAncestor(callId, meta.blockedSubtrees)) return undefined;
+      const seqSum = nestedCallSequenceSum(callId);
+      if (seqSum !== undefined && seqSum > MAX_NESTED_CALL_METADATA) return undefined;
+      const failed = isToolResultFailed(toolName, isError, details, text);
+      const digest = toolResultDigest(toolName, failed, text, details, content);
+      meta.entries.set(callId, { failed, digest });
+      return undefined;
+    }
+    if (toolName !== "codemode" && callId) {
+      this.nonCodemodeRoots.delete(callId);
+      this.pending.delete(callId);
+    }
+    const hasMedia = hasNonTextContent(content);
+    const nestedEntries = toolName === "codemode" && callId ? this.pending.get(callId)?.entries : undefined;
+    const inlineNested = Boolean(nestedEntries && nestedEntries.size > 0 && nestedEntries.size <= MAX_NESTED_CALL_METADATA);
+    if (!inlineNested && !hasMedia) return undefined;
+    const nextDetails: Record<string, unknown> = { ...asRecord(details) };
+    if (inlineNested && nestedEntries) {
+      this.pending.delete(callId);
+      const { failedIds, digests } = collectNestedFields(nestedEntries);
+      if (failedIds.length > 0) nextDetails["goalFailedNestedIds"] = failedIds;
+      nextDetails["goalNestedResultDigests"] = digests;
+    }
+    if (hasMedia) {
+      const failed = isToolResultFailed(toolName, isError, details, text);
+      nextDetails["goalResultDigest"] = toolResultDigest(toolName, failed, text, details, content);
+    }
+    return { details: nextDetails };
+  }
+}
+
+export function latestBranchEntryId(ctx: ExtensionContext): string | undefined {
+  try {
+    const sm = ctx.sessionManager as unknown as {
+      getLeafId?: () => string | null;
+      getBranchMetadata?: () => ReturnType<ExtensionContext["sessionManager"]["getBranchMetadata"]>;
+    };
+    if (typeof sm.getLeafId === "function") return sm.getLeafId() ?? undefined;
+    return sm.getBranchMetadata?.().at(-1)?.id;
+  } catch {
+    return undefined;
+  }
+}
+
+function readBranchEntriesFrom(
+  ctx: ExtensionContext,
+  refs: ReturnType<ExtensionContext["sessionManager"]["getBranchMetadata"]>,
+  startIndex: number,
+): SessionEntry[] {
+  const sm = ctx.sessionManager as unknown as {
+    getEntryForScan?: (id: string) => SessionEntry | undefined;
+    getEntry?: (id: string) => SessionEntry | undefined;
+  };
+  const readEntry = typeof sm.getEntryForScan === "function"
+    ? (id: string) => sm.getEntryForScan!(id)
+    : (id: string) => sm.getEntry?.(id);
+  const entries: SessionEntry[] = [];
+  for (let i = startIndex; i < refs.length; i++) {
+    const ref = refs[i]!;
+    if (ref.type !== "message" && ref.type !== "custom_message") continue;
+    const entry = readEntry(ref.id);
+    if (entry) entries.push(entry);
+  }
+  return entries;
+}
+
+function resolveEvidenceRefs(
+  ctx: ExtensionContext,
+  evidenceCursor: string | undefined,
+  cacheLastRefId: string | undefined,
+): ReturnType<ExtensionContext["sessionManager"]["getBranchMetadata"]> {
+  const sm = ctx.sessionManager as unknown as {
+    getActiveWindowBranch?: () => {
+      path: ReturnType<ExtensionContext["sessionManager"]["getBranchMetadata"]>;
+      stoppedAtHotTail: boolean;
+    };
+  };
+  if (typeof sm.getActiveWindowBranch === "function") {
+    const win = sm.getActiveWindowBranch();
+    if (!win.stoppedAtHotTail) return win.path;
+    if (cacheLastRefId && win.path.some(ref => ref.id === cacheLastRefId)) return win.path;
+    if (evidenceCursor && win.path.some(ref => ref.id === evidenceCursor)) return win.path;
+  }
+  return ctx.sessionManager.getBranchMetadata();
+}
+
+/** Incrementally scans branch evidence after the active Goal's evidenceCursor. */
+export class EvidenceWindowReader {
+  private readonly digests = new Map<string, string>();
+  private cache: {
+    evidenceCursor: string | undefined;
+    lastRefIndex: number;
+    lastRefId: string | undefined;
+    totalTurns: number;
+    latestUserMessage?: string;
+    recentTurns: TurnEvidence[];
+    recentItems: EvidenceItem[];
+  } | undefined;
+
+  reset(): void {
+    this.digests.clear();
+    this.cache = undefined;
+  }
+
+  read(ctx: ExtensionContext, evidenceCursor?: string): EvidenceWindow {
+    try {
+      const cache = this.cache;
+      const refs = resolveEvidenceRefs(
+        ctx,
+        evidenceCursor,
+        cache && cache.evidenceCursor === evidenceCursor ? cache.lastRefId : undefined,
+      );
+      const cachedIndex = cache !== undefined && cache.evidenceCursor === evidenceCursor && cache.lastRefId
+        ? (cache.lastRefIndex >= 0 && cache.lastRefIndex < refs.length && refs[cache.lastRefIndex]?.id === cache.lastRefId
+          ? cache.lastRefIndex
+          : refs.findIndex(ref => ref.id === cache.lastRefId))
+        : -1;
+      if (cache !== undefined && cachedIndex >= 0) {
+        const deltaEntries = readBranchEntriesFrom(ctx, refs, cachedIndex + 1);
+        const firstRole = deltaEntries[0]?.type === "message"
+          ? (deltaEntries[0].message as { role?: string } | undefined)?.role
+          : undefined;
+        if (firstRole !== "toolResult") {
+          const delta = extractEvidenceWindow(deltaEntries, undefined, this.digests, cache.totalTurns);
+          const recentTurns = [...cache.recentTurns, ...delta.recentTurns].slice(-MAX_RECENT_TURNS);
+          const deltaItems = delta.items.filter(item => item.proofKind !== "goal_runtime");
+          const recentItems = [...cache.recentItems, ...deltaItems].slice(-10);
+          const latestUserMessage = delta.latestUserMessage ?? cache.latestUserMessage;
+          const latestTurn = recentTurns.at(-1);
+          const totalTurns = delta.recentTurns.length > 0 ? delta.recentTurns.at(-1)!.turnIndex : cache.totalTurns;
+          this.cache = {
+            evidenceCursor,
+            lastRefIndex: refs.length - 1,
+            lastRefId: refs.at(-1)?.id,
+            totalTurns,
+            latestUserMessage,
+            recentTurns,
+            recentItems,
+          };
+          return {
+            cursorFound: true,
+            latestEntryId: refs.at(-1)?.id,
+            latestUserMessage,
+            recentTurns,
+            latestTurn,
+            items: recentItems,
+            renderedPacket: renderEvidencePacket({ latestUserMessage, recentTurns, latestTurn, items: recentItems }),
+          };
+        }
+      }
+      let startIndex = 0;
+      if (evidenceCursor) {
+        const idx = refs.findIndex(ref => ref.id === evidenceCursor);
+        if (idx >= 0) startIndex = idx + 1;
+      }
+      const entries = readBranchEntriesFrom(ctx, refs, startIndex);
+      const full = extractEvidenceWindow(entries, undefined, this.digests);
+      const recentItems = full.items.filter(item => item.proofKind !== "goal_runtime").slice(-10);
+      this.cache = {
+        evidenceCursor,
+        lastRefIndex: refs.length - 1,
+        lastRefId: refs.at(-1)?.id,
+        totalTurns: full.recentTurns.at(-1)?.turnIndex ?? 0,
+        latestUserMessage: full.latestUserMessage,
+        recentTurns: [...full.recentTurns],
+        recentItems,
+      };
+      return full;
+    } catch {
+      this.cache = undefined;
+      return extractEvidenceWindow([], undefined, this.digests);
+    }
+  }
 }
