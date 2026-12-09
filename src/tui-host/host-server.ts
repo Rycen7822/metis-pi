@@ -228,6 +228,12 @@ interface PendingBootDecision {
 	timer?: ReturnType<typeof setTimeout>;
 }
 
+function extractErrorCode(error: unknown): string | undefined {
+	return error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+		? (error as { code: string }).code
+		: undefined;
+}
+
 /**
  * Bidirectional Node headless host server.
  * Key invariant: IPC reader, stdin EOF lease, and control handlers attach BEFORE any
@@ -619,10 +625,7 @@ export class NativeHostServer {
 			await this.dispatchSessionRequest(env, controller.signal);
 		} catch (error) {
 			if (requestId) {
-				const explicitCode =
-					error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
-						? (error as { code: string }).code
-						: undefined;
+				const explicitCode = extractErrorCode(error);
 				this.sendResponse(requestId, false, undefined, {
 					code: controller.signal.aborted ? "CANCELLED" : (explicitCode ?? "HOST_ERROR"),
 					message: error instanceof Error ? error.message : String(error),
@@ -709,10 +712,7 @@ export class NativeHostServer {
 				});
 			}
 		} catch (error) {
-			const code =
-				error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
-					? (error as { code: string }).code
-					: undefined;
+			const code = extractErrorCode(error);
 			const msg = error instanceof Error ? error.message : String(error);
 			if (code === "BOOT_CANCELLED") {
 				await this.shutdown(`boot_cancelled:${msg}`);
@@ -726,12 +726,8 @@ export class NativeHostServer {
 		}
 	}
 
-	private async bindSession(session: HeadlessSessionAdapter): Promise<void> {
-		this.unsubscribeSession?.();
-		this.unsubscribeEntryLink?.();
-		this.session = session;
-		this.sessionEpoch += 1;
-		this.activeRunId = undefined;
+	private resetActiveRunState(runId?: string): void {
+		this.activeRunId = runId;
 		this.activeRunAssistantSeq = 0;
 		this.currentAssistantLiveId = undefined;
 		this.lastStreamDeltaBlockKind = undefined;
@@ -739,6 +735,14 @@ export class NativeHostServer {
 		this.activeRunMessages = 0;
 		this.activeRunToolResults = 0;
 		this.partByteOffsets.clear();
+	}
+
+	private async bindSession(session: HeadlessSessionAdapter): Promise<void> {
+		this.unsubscribeSession?.();
+		this.unsubscribeEntryLink?.();
+		this.session = session;
+		this.sessionEpoch += 1;
+		this.resetActiveRunState();
 
 		if (!this.historyView) {
 			this.historyView = new HistoryViewService(session.sessionManager, {
@@ -830,16 +834,9 @@ export class NativeHostServer {
 					this.currentAssistantLiveId = undefined;
 					return;
 				}
-				this.activeRunId = incomingRunId;
-				this.activeRunAssistantSeq = 0;
-				this.currentAssistantLiveId = undefined;
-				this.lastStreamDeltaBlockKind = undefined;
-				this.activeRunTurns = 0;
-				this.activeRunMessages = 0;
-				this.activeRunToolResults = 0;
-				this.partByteOffsets.clear();
+				this.resetActiveRunState(incomingRunId);
 				this.emit("control", "run.started", {
-					runId: this.activeRunId,
+					runId: this.activeRunId!,
 					sessionId: this.session.sessionManager.getSessionId(),
 					streamKind: "main",
 				});
@@ -881,21 +878,7 @@ export class NativeHostServer {
 				}
 				appearanceBridge?.onStreamDelta(blockKind, delta.length);
 				const { offset, utf8Bytes } = this.partByteOffsets.advance(liveId, partId, delta);
-				if (this.binaryBlockDeltaEnabled) {
-					this.transport.sendBlockDelta(
-						this.nextSeq(),
-						runId,
-						liveId,
-						partId,
-						blockKind,
-						offset,
-						delta,
-						utf8Bytes,
-						this.historyView?.currentSnapshotKey("chat"),
-					);
-				} else {
-					this.emit("data", "block.delta", { runId, liveId, partId, blockKind, offset, delta });
-				}
+				this.emitBlockDeltaFast({ runId, liveId, partId, blockKind, offset, delta }, utf8Bytes);
 				return;
 			}
 			case "tool_args_received": {
@@ -974,99 +957,9 @@ export class NativeHostServer {
 				});
 				return;
 			}
-			case "tool_execution_end": {
-				this.activeRunToolResults += 1;
-				const runId = event.runId ?? this.activeRunId ?? "run-unknown";
-				const fusionReceipt =
-					event.result && typeof event.result === "object" && "details" in event.result
-						? (event.result as { details?: { metisActionFusion?: Record<string, unknown> } }).details?.metisActionFusion
-						: undefined;
-				const fusionCmd =
-					fusionReceipt && typeof fusionReceipt === "object" && fusionReceipt.command && typeof fusionReceipt.command === "object"
-						? (fusionReceipt.command as { command?: unknown; status?: unknown; outputBlock?: unknown; exitCode?: unknown })
-						: undefined;
-				const contentArr =
-					event.result && typeof event.result === "object" && Array.isArray((event.result as { content?: unknown }).content)
-						? ((event.result as { content: unknown[] }).content)
-						: undefined;
-				const outBlockIdx =
-					fusionCmd && typeof fusionCmd.outputBlock === "number" && fusionCmd.outputBlock >= 1
-						? Math.floor(fusionCmd.outputBlock) - 1
-						: undefined;
-				const mutationResult =
-					fusionReceipt && contentArr && outBlockIdx !== undefined
-						? { ...(event.result as Record<string, unknown>), content: contentArr.slice(0, outBlockIdx) }
-						: event.result;
-				const mutationIsError = fusionReceipt
-					? fusionReceipt.mutationStatus !== "success"
-					: Boolean(event.isError);
-				const preview = summarizeBoundedPreview(mutationResult, event.previewText, event.totalBytes);
-				const imgRes = extractBoundedToolImages(mutationResult);
-				const diffText = extractBoundedToolDiff(event.result);
-				const totalBytes = preview.totalBytes + imgRes.totalBase64Bytes;
-				const resultObj =
-					mutationResult && typeof mutationResult === "object"
-						? (mutationResult as { content?: unknown; details?: unknown })
-						: undefined;
-				const customFinished = !fusionReceipt
-					? this.session?.renderLiveTool?.({
-							toolCallId: event.toolCallId,
-							toolName: event.toolName,
-							result: resultObj,
-							isError: mutationIsError,
-							isPartial: false,
-							durationMs: event.durationMs,
-						})
-					: undefined;
-				this.emit("data", "tool.finished", {
-					runId,
-					liveId: event.liveId ?? event.toolCallId,
-					toolCallId: event.toolCallId,
-					...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
-					toolName: event.toolName,
-					isError: mutationIsError,
-					previewText: preview.previewText,
-					truncated: preview.truncated || imgRes.truncated,
-					...(totalBytes > 0
-						? { bodyRef: { entryId: event.toolCallId, totalBytes } }
-						: {}),
-					...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
-					...(imgRes.images.length > 0 ? { images: imgRes.images } : {}),
-					...(diffText ? { diff: diffText } : {}),
-					...(customFinished ? { renderedLines: customFinished.lines, renderedWidth: customFinished.width } : {}),
-				});
-				if (fusionCmd && typeof fusionCmd.command === "string" && fusionCmd.command.trim()) {
-					const fusionId = `${event.toolCallId}::fusion`;
-					const cmdBlockIdx =
-						typeof fusionCmd.outputBlock === "number" && fusionCmd.outputBlock >= 0
-							? Math.floor(fusionCmd.outputBlock)
-							: undefined;
-					const cmdContent =
-						contentArr && cmdBlockIdx !== undefined ? { content: contentArr.slice(cmdBlockIdx) } : "";
-					const cmdPreview = summarizeBoundedPreview(cmdContent);
-					const cmdFailed = fusionCmd.status !== "succeeded" && fusionCmd.status !== "running";
-					this.emit("data", "tool.started", {
-						runId,
-						liveId: fusionId,
-						toolCallId: fusionId,
-						...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
-						toolName: "bash",
-						phase: "executing",
-						argsSummary: fusionCmd.command,
-					});
-					this.emit("data", "tool.finished", {
-						runId,
-						liveId: fusionId,
-						toolCallId: fusionId,
-						...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
-						toolName: "bash",
-						isError: cmdFailed,
-						previewText: cmdPreview.previewText,
-						truncated: cmdPreview.truncated,
-					});
-				}
+			case "tool_execution_end":
+				this.handleToolExecutionEnd(event);
 				return;
-			}
 			case "queue_update": {
 				this.emit("control", "queue_update", {
 					steering: event.steering,
@@ -1113,6 +1006,97 @@ export class NativeHostServer {
 				this.scheduleControlledGc();
 				return;
 			}
+		}
+	}
+
+	private handleToolExecutionEnd(event: Extract<HeadlessSessionEvent, { type: "tool_execution_end" }>): void {
+		this.activeRunToolResults += 1;
+		const runId = event.runId ?? this.activeRunId ?? "run-unknown";
+		const fusionReceipt =
+			event.result && typeof event.result === "object" && "details" in event.result
+				? (event.result as { details?: { metisActionFusion?: Record<string, unknown> } }).details?.metisActionFusion
+				: undefined;
+		const fusionCmd =
+			fusionReceipt &&
+			typeof fusionReceipt === "object" &&
+			fusionReceipt.command &&
+			typeof fusionReceipt.command === "object"
+				? (fusionReceipt.command as { command?: unknown; status?: unknown; outputBlock?: unknown; exitCode?: unknown })
+				: undefined;
+		const contentArr =
+			event.result && typeof event.result === "object" && Array.isArray((event.result as { content?: unknown }).content)
+				? (event.result as { content: unknown[] }).content
+				: undefined;
+		const outBlockIdx =
+			fusionCmd && typeof fusionCmd.outputBlock === "number" && fusionCmd.outputBlock >= 1
+				? Math.floor(fusionCmd.outputBlock) - 1
+				: undefined;
+		const mutationResult =
+			fusionReceipt && contentArr && outBlockIdx !== undefined
+				? { ...(event.result as Record<string, unknown>), content: contentArr.slice(0, outBlockIdx) }
+				: event.result;
+		const mutationIsError = fusionReceipt ? fusionReceipt.mutationStatus !== "success" : Boolean(event.isError);
+		const preview = summarizeBoundedPreview(mutationResult, event.previewText, event.totalBytes);
+		const imgRes = extractBoundedToolImages(mutationResult);
+		const diffText = extractBoundedToolDiff(event.result);
+		const totalBytes = preview.totalBytes + imgRes.totalBase64Bytes;
+		const resultObj =
+			mutationResult && typeof mutationResult === "object"
+				? (mutationResult as { content?: unknown; details?: unknown })
+				: undefined;
+		const customFinished = !fusionReceipt
+			? this.session?.renderLiveTool?.({
+					toolCallId: event.toolCallId,
+					toolName: event.toolName,
+					result: resultObj,
+					isError: mutationIsError,
+					isPartial: false,
+					durationMs: event.durationMs,
+				})
+			: undefined;
+		this.emit("data", "tool.finished", {
+			runId,
+			liveId: event.liveId ?? event.toolCallId,
+			toolCallId: event.toolCallId,
+			...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
+			toolName: event.toolName,
+			isError: mutationIsError,
+			previewText: preview.previewText,
+			truncated: preview.truncated || imgRes.truncated,
+			...(totalBytes > 0 ? { bodyRef: { entryId: event.toolCallId, totalBytes } } : {}),
+			...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+			...(imgRes.images.length > 0 ? { images: imgRes.images } : {}),
+			...(diffText ? { diff: diffText } : {}),
+			...(customFinished ? { renderedLines: customFinished.lines, renderedWidth: customFinished.width } : {}),
+		});
+		if (fusionCmd && typeof fusionCmd.command === "string" && fusionCmd.command.trim()) {
+			const fusionId = `${event.toolCallId}::fusion`;
+			const cmdBlockIdx =
+				typeof fusionCmd.outputBlock === "number" && fusionCmd.outputBlock >= 0
+					? Math.floor(fusionCmd.outputBlock)
+					: undefined;
+			const cmdContent = contentArr && cmdBlockIdx !== undefined ? { content: contentArr.slice(cmdBlockIdx) } : "";
+			const cmdPreview = summarizeBoundedPreview(cmdContent);
+			const cmdFailed = fusionCmd.status !== "succeeded" && fusionCmd.status !== "running";
+			this.emit("data", "tool.started", {
+				runId,
+				liveId: fusionId,
+				toolCallId: fusionId,
+				...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
+				toolName: "bash",
+				phase: "executing",
+				argsSummary: fusionCmd.command,
+			});
+			this.emit("data", "tool.finished", {
+				runId,
+				liveId: fusionId,
+				toolCallId: fusionId,
+				...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
+				toolName: "bash",
+				isError: cmdFailed,
+				previewText: cmdPreview.previewText,
+				truncated: cmdPreview.truncated,
+			});
 		}
 	}
 

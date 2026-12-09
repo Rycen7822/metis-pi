@@ -13,6 +13,7 @@ import {
 	type TreeChildrenRequestPayload,
 	type TreeChildrenResultPayload,
 } from "./protocol-types.ts";
+import { findToolCallArgsInEntry } from "./stream-helpers.ts";
 
 export const DEFAULT_MAX_WALK_STEPS = 2048;
 export const DEFAULT_MAX_INLINE_ENTRY_BYTES = 64 * 1024;
@@ -567,19 +568,8 @@ export class HistoryViewService {
 		for (let i = fromIdx - 1; i >= lower; i--) {
 			const candidate = sequence[i];
 			if (!candidate || candidate.type !== "message" || candidate.message?.role !== "assistant") continue;
-			const raw = this.source.getEntryForScan(candidate.id) as { message?: { content?: unknown } } | undefined;
-			const content = raw?.message?.content;
-			if (!Array.isArray(content)) continue;
-			for (const block of content) {
-				if (
-					block &&
-					typeof block === "object" &&
-					(block as { type?: unknown }).type === "toolCall" &&
-					(block as { id?: unknown }).id === toolCallId
-				) {
-					return (block as { arguments?: unknown }).arguments ?? {};
-				}
-			}
+			const found = findToolCallArgsInEntry(this.source.getEntryForScan(candidate.id), toolCallId);
+			if (found !== undefined) return found;
 		}
 		return undefined;
 	}

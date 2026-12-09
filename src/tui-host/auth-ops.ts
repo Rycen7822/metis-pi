@@ -78,7 +78,6 @@ interface PendingLoginTx {
 	waiter?: (step: AuthStepResult | Error) => void;
 	queuedStep?: AuthStepResult | Error;
 	lastAuthUrl?: string;
-	lastInstructions?: string;
 	settled: boolean;
 }
 
@@ -252,7 +251,6 @@ export class NativeAuthController {
 		const notifyHandler = (event: PiAuthEvent): void => {
 			if (event.type === "auth_url") {
 				tx.lastAuthUrl = event.url;
-				tx.lastInstructions = event.instructions;
 				setTimeout(() => {
 					if (!tx.settled && tx.waiter && !tx.pendingPrompt) {
 						deliverStep(tx, {
