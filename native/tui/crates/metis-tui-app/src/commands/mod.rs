@@ -686,13 +686,14 @@ pub fn copy_latest_assistant(app: &mut AppState) -> Vec<AppCommand> {
 }
 
 pub fn copy_selection_or_latest_assistant(app: &mut AppState) -> Vec<AppCommand> {
-    if !app.copy_on_select && app.selection.has_selection() {
-        if let Some(text) = app.extract_transcript_selection() {
-            let chars = text.chars().count();
-            app.store
-                .push_notification(NotifyLevel::Info, format!("Copied {chars} chars"));
-            return vec![AppCommand::CopyToClipboard(text)];
-        }
+    if !app.copy_on_select
+        && app.selection.has_selection()
+        && let Some(text) = app.extract_transcript_selection()
+    {
+        let chars = text.chars().count();
+        app.store
+            .push_notification(NotifyLevel::Info, format!("Copied {chars} chars"));
+        return vec![AppCommand::CopyToClipboard(text)];
     }
     copy_latest_assistant(app)
 }
@@ -755,177 +756,161 @@ pub fn handle_selector_key_seq(
         .map_or_else(Vec::new, |wk| handle_selector_key(app, wk))
 }
 
+fn match_remapped_bindings(
+    kb: &crate::keybindings::KeybindingsConfig,
+    seq: &str,
+    ctx: metis_tui_tty::keys::KeyContext,
+    bindings: &[(&str, KeyEvent)],
+) -> Option<KeyEvent> {
+    bindings
+        .iter()
+        .find(|(action, _)| kb.is_overridden_or_non_default(action) && kb.matches(action, seq, ctx))
+        .map(|(_, ev)| *ev)
+}
+
 fn remap_selector_key(
     app: &AppState,
     seq: &str,
     ctx: metis_tui_tty::keys::KeyContext,
 ) -> Option<KeyEvent> {
+    use metis_tui_widgets::KeyModifiers;
+    const SHIFT: KeyModifiers = KeyModifiers { ctrl: false, shift: true, alt: false };
+    const CTRL_SHIFT: KeyModifiers = KeyModifiers { ctrl: true, shift: true, alt: false };
+
     let kb = &app.keybindings;
     if let Some(selector) = &app.modals.selector {
-        match selector {
-            ActiveSelector::Thinking(_) => {
-                if kb.is_overridden_or_non_default("app.thinking.save") && kb.matches("app.thinking.save", seq, ctx) {
-                    return Some(KeyEvent::ctrl('s'));
-                }
-            }
-            ActiveSelector::ScopedModels(_) => {
-                if kb.is_overridden_or_non_default("app.models.save") && kb.matches("app.models.save", seq, ctx) {
-                    return Some(KeyEvent::ctrl('s'));
-                }
-                if kb.is_overridden_or_non_default("app.models.enableAll") && kb.matches("app.models.enableAll", seq, ctx) {
-                    return Some(KeyEvent::ctrl('a'));
-                }
-                if kb.is_overridden_or_non_default("app.models.clearAll") && kb.matches("app.models.clearAll", seq, ctx) {
-                    return Some(KeyEvent::ctrl('x'));
-                }
-                if kb.is_overridden_or_non_default("app.models.toggleProvider")
-                    && kb.matches("app.models.toggleProvider", seq, ctx)
-                {
-                    return Some(KeyEvent::ctrl('p'));
-                }
-                if kb.is_overridden_or_non_default("app.models.reorderUp") && kb.matches("app.models.reorderUp", seq, ctx) {
-                    return Some(KeyEvent::new(KeyCode::Up, metis_tui_widgets::KeyModifiers::ALT));
-                }
-                if kb.is_overridden_or_non_default("app.models.reorderDown")
-                    && kb.matches("app.models.reorderDown", seq, ctx)
-                {
-                    return Some(KeyEvent::new(KeyCode::Down, metis_tui_widgets::KeyModifiers::ALT));
-                }
-            }
-            ActiveSelector::Tree(_) => {
-                if kb.is_overridden_or_non_default("app.tree.foldOrUp") && kb.matches("app.tree.foldOrUp", seq, ctx) {
-                    return Some(KeyEvent::new(KeyCode::Left, metis_tui_widgets::KeyModifiers::CTRL));
-                }
-                if kb.is_overridden_or_non_default("app.tree.unfoldOrDown")
-                    && kb.matches("app.tree.unfoldOrDown", seq, ctx)
-                {
-                    return Some(KeyEvent::new(KeyCode::Right, metis_tui_widgets::KeyModifiers::CTRL));
-                }
-                if kb.is_overridden_or_non_default("app.tree.filter.default")
-                    && kb.matches("app.tree.filter.default", seq, ctx)
-                {
-                    return Some(KeyEvent::ctrl('d'));
-                }
-                if kb.is_overridden_or_non_default("app.tree.filter.noTools")
-                    && kb.matches("app.tree.filter.noTools", seq, ctx)
-                {
-                    return Some(KeyEvent::ctrl('t'));
-                }
-                if kb.is_overridden_or_non_default("app.tree.filter.userOnly")
-                    && kb.matches("app.tree.filter.userOnly", seq, ctx)
-                {
-                    return Some(KeyEvent::ctrl('u'));
-                }
-                if kb.is_overridden_or_non_default("app.tree.filter.labeledOnly")
-                    && kb.matches("app.tree.filter.labeledOnly", seq, ctx)
-                {
-                    return Some(KeyEvent::ctrl('l'));
-                }
-                if kb.is_overridden_or_non_default("app.tree.filter.all")
-                    && kb.matches("app.tree.filter.all", seq, ctx)
-                {
-                    return Some(KeyEvent::ctrl('a'));
-                }
-                if kb.is_overridden_or_non_default("app.tree.filter.cycleForward")
-                    && kb.matches("app.tree.filter.cycleForward", seq, ctx)
-                {
-                    return Some(KeyEvent::ctrl('o'));
-                }
-                if kb.is_overridden_or_non_default("app.tree.editLabel") && kb.matches("app.tree.editLabel", seq, ctx) {
-                    return Some(KeyEvent::new(
-                        KeyCode::Char('L'),
-                        metis_tui_widgets::KeyModifiers {
-                            ctrl: false,
-                            shift: true,
-                            alt: false,
-                        },
-                    ));
-                }
-                if kb.is_overridden_or_non_default("app.tree.toggleLabelTimestamp")
-                    && kb.matches("app.tree.toggleLabelTimestamp", seq, ctx)
-                {
-                    return Some(KeyEvent::new(
-                        KeyCode::Char('T'),
-                        metis_tui_widgets::KeyModifiers {
-                            ctrl: false,
-                            shift: true,
-                            alt: false,
-                        },
-                    ));
-                }
-                if kb.is_overridden_or_non_default("app.message.copy") && kb.matches("app.message.copy", seq, ctx) {
-                    return Some(KeyEvent::ctrl('x'));
-                }
-                if kb.is_overridden_or_non_default("app.tree.filter.cycleBackward")
-                    && kb.matches("app.tree.filter.cycleBackward", seq, ctx)
-                {
-                    return Some(KeyEvent::new(
-                        KeyCode::Char('o'),
-                        metis_tui_widgets::KeyModifiers {
-                            ctrl: true,
-                            shift: true,
-                            alt: false,
-                        },
-                    ));
-                }
-            }
-            ActiveSelector::Resume(_) => {
-                if kb.is_overridden_or_non_default("app.session.togglePath")
-                    && kb.matches("app.session.togglePath", seq, ctx)
-                {
-                    return Some(KeyEvent::ctrl('p'));
-                }
-                if kb.is_overridden_or_non_default("app.session.toggleSort")
-                    && kb.matches("app.session.toggleSort", seq, ctx)
-                {
-                    return Some(KeyEvent::ctrl('s'));
-                }
-                if kb.is_overridden_or_non_default("app.session.toggleNamedFilter")
-                    && kb.matches("app.session.toggleNamedFilter", seq, ctx)
-                {
-                    return Some(KeyEvent::ctrl('n'));
-                }
-                if kb.is_overridden_or_non_default("app.session.rename")
-                    && kb.matches("app.session.rename", seq, ctx)
-                {
-                    return Some(KeyEvent::ctrl('r'));
-                }
-                if kb.is_overridden_or_non_default("app.session.deleteNoninvasive")
-                    && kb.matches("app.session.deleteNoninvasive", seq, ctx)
-                {
-                    return Some(KeyEvent::new(
-                        KeyCode::Backspace,
-                        metis_tui_widgets::KeyModifiers::CTRL,
-                    ));
-                }
-                if kb.is_overridden_or_non_default("app.session.delete")
-                    && kb.matches("app.session.delete", seq, ctx)
-                {
-                    return Some(KeyEvent::ctrl('d'));
-                }
-            }
-            _ => {}
+        let specific: &[(&str, KeyEvent)] = match selector {
+            ActiveSelector::Thinking(_) => &[("app.thinking.save", KeyEvent::ctrl('s'))],
+            ActiveSelector::ScopedModels(_) => &[
+                ("app.models.save", KeyEvent::ctrl('s')),
+                ("app.models.enableAll", KeyEvent::ctrl('a')),
+                ("app.models.clearAll", KeyEvent::ctrl('x')),
+                ("app.models.toggleProvider", KeyEvent::ctrl('p')),
+                ("app.models.reorderUp", KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)),
+                ("app.models.reorderDown", KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)),
+            ],
+            ActiveSelector::Tree(_) => &[
+                ("app.tree.foldOrUp", KeyEvent::new(KeyCode::Left, KeyModifiers::CTRL)),
+                ("app.tree.unfoldOrDown", KeyEvent::new(KeyCode::Right, KeyModifiers::CTRL)),
+                ("app.tree.filter.default", KeyEvent::ctrl('d')),
+                ("app.tree.filter.noTools", KeyEvent::ctrl('t')),
+                ("app.tree.filter.userOnly", KeyEvent::ctrl('u')),
+                ("app.tree.filter.labeledOnly", KeyEvent::ctrl('l')),
+                ("app.tree.filter.all", KeyEvent::ctrl('a')),
+                ("app.tree.filter.cycleForward", KeyEvent::ctrl('o')),
+                ("app.tree.editLabel", KeyEvent::new(KeyCode::Char('L'), SHIFT)),
+                ("app.tree.toggleLabelTimestamp", KeyEvent::new(KeyCode::Char('T'), SHIFT)),
+                ("app.message.copy", KeyEvent::ctrl('x')),
+                ("app.tree.filter.cycleBackward", KeyEvent::new(KeyCode::Char('o'), CTRL_SHIFT)),
+            ],
+            ActiveSelector::Resume(_) => &[
+                ("app.session.togglePath", KeyEvent::ctrl('p')),
+                ("app.session.toggleSort", KeyEvent::ctrl('s')),
+                ("app.session.toggleNamedFilter", KeyEvent::ctrl('n')),
+                ("app.session.rename", KeyEvent::ctrl('r')),
+                ("app.session.deleteNoninvasive", KeyEvent::new(KeyCode::Backspace, KeyModifiers::CTRL)),
+                ("app.session.delete", KeyEvent::ctrl('d')),
+            ],
+            _ => &[],
+        };
+        if let Some(ev) = match_remapped_bindings(kb, seq, ctx, specific) {
+            return Some(ev);
         }
     }
-    if kb.is_overridden_or_non_default("tui.select.up") && kb.matches("tui.select.up", seq, ctx) {
-        return Some(KeyEvent::named(KeyCode::Up));
+    match_remapped_bindings(
+        kb,
+        seq,
+        ctx,
+        &[
+            ("tui.select.up", KeyEvent::named(KeyCode::Up)),
+            ("tui.select.down", KeyEvent::named(KeyCode::Down)),
+            ("tui.select.pageUp", KeyEvent::named(KeyCode::PageUp)),
+            ("tui.select.pageDown", KeyEvent::named(KeyCode::PageDown)),
+            ("tui.select.confirm", KeyEvent::named(KeyCode::Enter)),
+            ("tui.select.cancel", KeyEvent::named(KeyCode::Esc)),
+        ],
+    )
+}
+
+fn apply_model_outcome(
+    app: &mut AppState,
+    outcome: SelectorOutcome<ModelSelectorAction>,
+    keep: &mut bool,
+    cmds: &mut Vec<AppCommand>,
+) {
+    match outcome {
+        SelectorOutcome::Closed => *keep = false,
+        SelectorOutcome::Action(ModelSelectorAction::Select {
+            provider,
+            model_id,
+            persist,
+        }) => {
+            *keep = false;
+            cmds.extend(apply_model_selection(app, provider, model_id, persist));
+        }
+        SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
     }
-    if kb.is_overridden_or_non_default("tui.select.down") && kb.matches("tui.select.down", seq, ctx) {
-        return Some(KeyEvent::named(KeyCode::Down));
+}
+
+fn apply_thinking_outcome(
+    app: &mut AppState,
+    outcome: SelectorOutcome<ThinkingSelectorAction>,
+    keep: &mut bool,
+    cmds: &mut Vec<AppCommand>,
+) {
+    match outcome {
+        SelectorOutcome::Closed => *keep = false,
+        SelectorOutcome::Action(ThinkingSelectorAction::Select { level, persist }) => {
+            *keep = false;
+            cmds.extend(send_thinking_set(app, level, persist));
+        }
+        SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
     }
-    if kb.is_overridden_or_non_default("tui.select.pageUp") && kb.matches("tui.select.pageUp", seq, ctx) {
-        return Some(KeyEvent::named(KeyCode::PageUp));
+}
+
+fn apply_scoped_models_outcome(
+    app: &mut AppState,
+    outcome: SelectorOutcome<ScopedModelsAction>,
+    close_on_save: bool,
+    keep: &mut bool,
+    cmds: &mut Vec<AppCommand>,
+) {
+    match outcome {
+        SelectorOutcome::Closed => *keep = false,
+        SelectorOutcome::Action(ScopedModelsAction::Save { models }) => {
+            if close_on_save {
+                *keep = false;
+            }
+            cmds.extend(send_control_op(
+                app,
+                "scopedset",
+                Message::ScopedModelsSet(ScopedModelsSetPayload { models }),
+                PendingControlOp::ScopedModelsSet,
+            ));
+        }
+        SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
     }
-    if kb.is_overridden_or_non_default("tui.select.pageDown") && kb.matches("tui.select.pageDown", seq, ctx) {
-        return Some(KeyEvent::named(KeyCode::PageDown));
-    }
-    if kb.is_overridden_or_non_default("tui.select.confirm") && kb.matches("tui.select.confirm", seq, ctx) {
-        return Some(KeyEvent::named(KeyCode::Enter));
-    }
-    if kb.is_overridden_or_non_default("tui.select.cancel") && kb.matches("tui.select.cancel", seq, ctx) {
-        return Some(KeyEvent::named(KeyCode::Esc));
-    }
-    None
+}
+
+fn submit_auth_login_reply(
+    app: &mut AppState,
+    modal: &mut AuthLoginModal,
+    provider: String,
+    login_id: String,
+    value: String,
+    progress_msg: impl Into<String>,
+) -> Vec<AppCommand> {
+    *modal = AuthLoginModal::progress(provider.clone(), login_id.clone(), progress_msg);
+    send_control_op(
+        app,
+        "lreply",
+        Message::AuthLoginReply(AuthLoginReplyPayload {
+            login_id,
+            value: Some(value),
+            cancelled: false,
+        }),
+        PendingControlOp::AuthLoginReply { provider },
+    )
 }
 
 pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand> {
@@ -936,38 +921,11 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
     let mut cmds = Vec::new();
 
     match &mut selector {
-        ActiveSelector::Model(m) => match m.handle_key(key) {
-            SelectorOutcome::Closed => keep = false,
-            SelectorOutcome::Action(ModelSelectorAction::Select {
-                provider,
-                model_id,
-                persist,
-            }) => {
-                keep = false;
-                cmds.extend(apply_model_selection(app, provider, model_id, persist));
-            }
-            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
-        },
-        ActiveSelector::Thinking(t) => match t.handle_key(key) {
-            SelectorOutcome::Closed => keep = false,
-            SelectorOutcome::Action(ThinkingSelectorAction::Select { level, persist }) => {
-                keep = false;
-                cmds.extend(send_thinking_set(app, level, persist));
-            }
-            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
-        },
-        ActiveSelector::ScopedModels(s) => match s.handle_key(key) {
-            SelectorOutcome::Closed => keep = false,
-            SelectorOutcome::Action(ScopedModelsAction::Save { models }) => {
-                cmds.extend(send_control_op(
-                    app,
-                    "scopedset",
-                    Message::ScopedModelsSet(ScopedModelsSetPayload { models }),
-                    PendingControlOp::ScopedModelsSet,
-                ));
-            }
-            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
-        },
+        ActiveSelector::Model(m) => apply_model_outcome(app, m.handle_key(key), &mut keep, &mut cmds),
+        ActiveSelector::Thinking(t) => apply_thinking_outcome(app, t.handle_key(key), &mut keep, &mut cmds),
+        ActiveSelector::ScopedModels(s) => {
+            apply_scoped_models_outcome(app, s.handle_key(key), false, &mut keep, &mut cmds);
+        }
         ActiveSelector::Tree(t) => match t.handle_key(key) {
             SelectorOutcome::Closed => keep = false,
             SelectorOutcome::Action(TreeSelectorAction::Navigate {
@@ -1109,21 +1067,8 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
                         );
                         return cmds;
                     };
-                    *a = AuthLoginModal::progress(
-                        provider.clone(),
-                        login_id.clone(),
-                        format!("Saving credentials for {provider}..."),
-                    );
-                    cmds.extend(send_control_op(
-                        app,
-                        "lreply",
-                        Message::AuthLoginReply(AuthLoginReplyPayload {
-                            login_id,
-                            value: Some(api_key),
-                            cancelled: false,
-                        }),
-                        PendingControlOp::AuthLoginReply { provider },
-                    ));
+                    let msg = format!("Saving credentials for {provider}...");
+                    cmds.extend(submit_auth_login_reply(app, a, provider, login_id, api_key, msg));
                 }
                 SelectorOutcome::Action(AuthLoginAction::CopyUrl(url)) => {
                     cmds.push(AppCommand::CopyToClipboard(url));
@@ -1134,20 +1079,13 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
                         metis_tui_widgets::AuthLoginPhase::OAuth { provider, .. } => provider.clone(),
                         _ => "oauth".to_string(),
                     };
-                    *a = AuthLoginModal::progress(
-                        provider.clone(),
-                        login_id.clone(),
-                        "Verifying authorization code...",
-                    );
-                    cmds.extend(send_control_op(
+                    cmds.extend(submit_auth_login_reply(
                         app,
-                        "lreply",
-                        Message::AuthLoginReply(AuthLoginReplyPayload {
-                            login_id,
-                            value: Some(code),
-                            cancelled: false,
-                        }),
-                        PendingControlOp::AuthLoginReply { provider },
+                        a,
+                        provider,
+                        login_id,
+                        code,
+                        "Verifying authorization code...",
                     ));
                 }
                 SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
@@ -1237,39 +1175,11 @@ pub fn handle_selector_mouse(app: &mut AppState, event: MouseEvent) -> Vec<AppCo
     let mut cmds = Vec::new();
 
     match &mut selector {
-        ActiveSelector::Model(m) => match m.handle_mouse(event) {
-            SelectorOutcome::Closed => keep = false,
-            SelectorOutcome::Action(ModelSelectorAction::Select {
-                provider,
-                model_id,
-                persist,
-            }) => {
-                keep = false;
-                cmds.extend(apply_model_selection(app, provider, model_id, persist));
-            }
-            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
-        },
-        ActiveSelector::Thinking(t) => match t.handle_mouse(event) {
-            SelectorOutcome::Closed => keep = false,
-            SelectorOutcome::Action(ThinkingSelectorAction::Select { level, persist }) => {
-                keep = false;
-                cmds.extend(send_thinking_set(app, level, persist));
-            }
-            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
-        },
-        ActiveSelector::ScopedModels(s) => match s.handle_mouse(event) {
-            SelectorOutcome::Closed => keep = false,
-            SelectorOutcome::Action(ScopedModelsAction::Save { models }) => {
-                keep = false;
-                cmds.extend(send_control_op(
-                    app,
-                    "scopedset",
-                    Message::ScopedModelsSet(ScopedModelsSetPayload { models }),
-                    PendingControlOp::ScopedModelsSet,
-                ));
-            }
-            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
-        },
+        ActiveSelector::Model(m) => apply_model_outcome(app, m.handle_mouse(event), &mut keep, &mut cmds),
+        ActiveSelector::Thinking(t) => apply_thinking_outcome(app, t.handle_mouse(event), &mut keep, &mut cmds),
+        ActiveSelector::ScopedModels(s) => {
+            apply_scoped_models_outcome(app, s.handle_mouse(event), true, &mut keep, &mut cmds);
+        }
         ActiveSelector::Tree(t) => {
             if t.is_browsing() {
                 let max_idx = t.visible_indices().len().saturating_sub(1);
@@ -1711,10 +1621,7 @@ fn write_debug_dump(app: &AppState, summary: &str) -> std::io::Result<std::path:
         .map(|d| d.join("debug"))
         .unwrap_or_else(std::env::temp_dir);
     std::fs::create_dir_all(&base_dir)?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let ts = crate::panels::now_epoch_ms();
     let path = base_dir.join(format!("metis-debug-{ts}.txt"));
     let mut out = String::new();
     out.push_str(summary);

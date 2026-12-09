@@ -1910,7 +1910,7 @@ enum WordClass {
     Punct,
 }
 
-fn is_cjk_char(ch: char) -> bool {
+pub(crate) fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch as u32,
         0x3040..=0x30FF

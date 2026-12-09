@@ -272,7 +272,7 @@ impl AppStore {
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.footer_snapshot.cwd.as_str());
+            .unwrap_or(self.footer_snapshot.cwd.as_str());
         match self.footer_snapshot.session_name.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(name) if !base.is_empty() => format!("π - {name} - {base}"),
             Some(name) => format!("π - {name}"),
@@ -446,7 +446,7 @@ impl AppStore {
         false
     }
 
-    pub fn mark_disconnected(&mut self, reason: String, diagnostics: String) {
+    fn reset_active_run_state(&mut self) {
         self.active_run_id = None;
         self.stopping_run = false;
         self.working.visible = false;
@@ -456,12 +456,34 @@ impl AppStore {
         self.thinking_started_at = None;
         self.accumulated_thinking_ms = 0;
         self.host_thinking_open = false;
-        self.doc.close_active_thinking(Instant::now());
         self.active_tools.clear();
         self.compacting_active = false;
         self.retrying_active = false;
         self.condense_progress.active = false;
         self.working_indicator.set_snapshot(WorkingSnapshot::default());
+    }
+
+    fn clear_live_speed_tracking(&mut self) {
+        self.has_calibrated_speed_for_run = false;
+        self.host_live_speed = None;
+        self.last_delta_live_id = None;
+        self.calibrated_live_id = None;
+    }
+
+    fn restore_working_phase(&mut self) {
+        self.working_indicator.snapshot.custom_label = None;
+        if self.compacting_active {
+            self.working_indicator.snapshot.phase = ActivityPhase::Compacting;
+        } else if self.active_run_id.is_some() {
+            self.working_indicator.snapshot.phase = ActivityPhase::Working;
+        } else {
+            self.working_indicator.set_snapshot(WorkingSnapshot::default());
+        }
+    }
+
+    pub fn mark_disconnected(&mut self, reason: String, diagnostics: String) {
+        self.reset_active_run_state();
+        self.doc.close_active_thinking(Instant::now());
         let summary = summarize_disconnect_diagnostics(&diagnostics);
         self.connection = ConnectionState::Disconnected { reason, diagnostics };
         let base = "Backend disconnected — in-flight outcome unknown (read-only; transcript remains copyable)";
@@ -505,46 +527,7 @@ impl AppStore {
                 self.boot_resume_loading = false;
                 effects.push(StoreEffect::OpenBootDecision(p));
             }
-            Message::HostReady(p) => {
-                self.boot_resume_loading = false;
-                self.session_epoch = self.session_epoch.saturating_add(1);
-                let conn_id = p.snapshot.connection_id.clone();
-                self.pending_startup_diagnostics = p
-                    .diagnostics
-                    .into_iter()
-                    .filter(|d| !d.message.trim().is_empty())
-                    .map(|d| (d.level, d.message))
-                    .collect();
-                let same_local_session = self.doc.snapshot().is_some_and(|cur| {
-                    cur.connection_id == crate::local_session::LOCAL_ZERO_NODE_CONNECTION_ID
-                        && cur.session_id == p.snapshot.session_id
-                });
-                let cancelled = if same_local_session && !self.doc.is_empty() {
-                    self.doc.prepare_seamless_reattach(p.snapshot)
-                } else {
-                    self.doc.reset_for_session(Some(p.snapshot))
-                };
-                if !cancelled.is_empty() {
-                    effects.push(StoreEffect::CancelOps(cancelled));
-                }
-                self.connection = ConnectionState::Ready {
-                    connection_id: conn_id,
-                    has_model: p.has_model,
-                    needs_login: p.needs_login,
-                    project_trusted: p.project_trusted,
-                };
-                if let Some(cwd) = p.cwd {
-                    self.set_cwd(&cwd, None);
-                    effects.push(StoreEffect::SessionCwdChanged(cwd));
-                }
-                effects.push(StoreEffect::RequestHistoryOpen {
-                    view_kind: HistoryViewKind::Chat,
-                });
-                effects.push(StoreEffect::SyncHostSettings);
-                if p.needs_login {
-                    effects.push(StoreEffect::OpenRestrictedLogin);
-                }
-            }
+            Message::HostReady(p) => self.reduce_host_ready(p, &mut effects),
             Message::HistoryPage(page) => {
                 match self.doc.apply_history_page(req_id.as_deref(), page) {
                     PageApplyOutcome::Applied { drained_live_events, .. } => {
@@ -573,151 +556,23 @@ impl AppStore {
             Message::TreeChildrenResult(tree) => {
                 effects.push(StoreEffect::HandleTreeChildren(tree));
             }
-            Message::RunStarted(p) => {
-                if self.settled_runs.iter().any(|id| id == &p.run_id) {
-                    return effects;
-                }
-                if p.stream_kind == StreamKind::Btw {
-                    if !self.btw_runs.iter().any(|id| id == &p.run_id) {
-                        if self.btw_runs.len() >= MAX_TRACKED_RUNS {
-                            self.btw_runs.pop_front();
-                        }
-                        self.btw_runs.push_back(p.run_id);
-                    }
-                    effects.push(StoreEffect::BtwStreamUpdate {
-                        delta: None,
-                        status: None,
-                        clear: true,
-                    });
-                    return effects;
-                }
-                if let Some(snap) = self.doc.snapshot()
-                    && snap.session_id != p.session_id
-                {
-                    return effects;
-                }
-                let now = Instant::now();
-                self.active_run_id = Some(p.run_id);
-                self.stopping_run = false;
-                self.working.visible = true;
-                self.run_started_at = Some(now);
-                self.thinking_started_at = None;
-                self.accumulated_thinking_ms = 0;
-                self.host_thinking_open = false;
-                self.has_calibrated_speed_for_run = false;
-                self.host_live_speed = None;
-                self.last_delta_live_id = None;
-                self.calibrated_live_id = None;
-                self.streamed_output_chars = 0;
-                self.speed_tracker.clear_samples();
-                self.active_tools.clear();
-                self.working_indicator.set_snapshot(WorkingSnapshot {
-                    active: true,
-                    phase: ActivityPhase::Working,
-                    ..WorkingSnapshot::default()
-                });
-            }
-            Message::BlockDelta(p) => {
-                let is_settled = self.settled_runs.iter().any(|id| id == &p.run_id);
-                if self.is_btw_run(&p.run_id) {
-                    if !is_settled && p.block_kind != "thinking" && !p.delta.is_empty() {
-                        effects.push(StoreEffect::BtwStreamUpdate {
-                            delta: Some(p.delta),
-                            status: None,
-                            clear: false,
-                        });
-                    }
-                    return effects;
-                }
-                if !is_settled {
-                    let now = Instant::now();
-                    if self.last_delta_live_id.as_deref() != Some(p.live_id.as_str()) {
-                        self.last_delta_live_id = Some(p.live_id.clone());
-                        if self.calibrated_live_id.as_deref() != Some(p.live_id.as_str()) {
-                            self.has_calibrated_speed_for_run = false;
-                            self.streamed_output_chars = 0;
-                            self.speed_tracker.clear_samples();
-                        }
-                    }
-                    let delta_chars = p.delta.chars().count() as u64;
-                    let is_thinking = p.block_kind == "thinking";
-                    self.streamed_output_chars = self.streamed_output_chars.saturating_add(delta_chars);
-                    let est_tokens = self.streamed_output_chars / 4;
-                    if let Some(started) = self.run_started_at {
-                        let elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
-                        if est_tokens > 0 {
-                            self.speed_tracker.record(elapsed_ms, est_tokens);
-                        }
-                        self.working_indicator.snapshot.elapsed_ms = elapsed_ms;
-                    }
-                    if is_thinking {
-                        let t_start = *self.thinking_started_at.get_or_insert(now);
-                        let live_t = now.saturating_duration_since(t_start).as_millis() as u64;
-                        self.working_indicator.snapshot.thinking_ms =
-                            self.accumulated_thinking_ms.saturating_add(live_t);
-                    } else if let Some(t_start) = self.thinking_started_at.take() {
-                        let chunk = now.saturating_duration_since(t_start).as_millis() as u64;
-                        self.accumulated_thinking_ms = self.accumulated_thinking_ms.saturating_add(chunk);
-                        self.working_indicator.snapshot.thinking_ms = self.accumulated_thinking_ms;
-                    }
-                    self.working_indicator.snapshot.thinking_open = is_thinking;
-                    self.working_indicator.snapshot.output_tokens = est_tokens;
-                    if let Some(live) = self.speed_tracker.live_sample() {
-                        self.host_live_speed = None;
-                        self.working_indicator.snapshot.tokens_per_sec = Some(live.tokens_per_sec);
-                        if !self.has_calibrated_speed_for_run {
-                            self.footer_snapshot.speed = Some(live);
-                        }
-                    } else {
-                        self.working_indicator.snapshot.tokens_per_sec = self
-                            .host_live_speed
-                            .or_else(|| self.speed_tracker.sample().map(|s| s.tokens_per_sec));
-                        if !self.has_calibrated_speed_for_run && self.footer_snapshot.speed.is_none() {
-                            self.footer_snapshot.speed = self.speed_tracker.sample();
-                        }
-                    }
-                }
-                self.doc.apply_block_delta_with_live(p, !is_settled);
-            }
-            Message::ToolStarted(p) => {
-                let is_settled = self.settled_runs.iter().any(|id| id == &p.run_id);
-                if self.is_btw_run(&p.run_id) {
-                    if !is_settled {
-                        effects.push(StoreEffect::BtwStreamUpdate {
-                            delta: None,
-                            status: Some(format!("Running tool: {}...", p.tool_name)),
-                            clear: false,
-                        });
-                    }
-                    return effects;
-                }
-                if !is_settled {
-                    let now = Instant::now();
-                    self.close_thinking_clock(now);
-                    self.doc.close_active_thinking(now);
-                    if !self.active_tools.iter().any(|t| t == &p.tool_name) {
-                        self.active_tools.push(p.tool_name.clone());
-                    }
-                    self.sync_active_tools();
-                }
-                self.doc.apply_tool_started_with_live(p, !is_settled);
-            }
+            Message::RunStarted(p) => self.reduce_run_started(p, &mut effects),
+            Message::BlockDelta(p) => self.reduce_block_delta(p, &mut effects),
+            Message::ToolStarted(p) => self.reduce_tool_started(p, &mut effects),
             Message::ToolPreview(p) => {
-                if self.is_btw_run(&p.run_id) {
-                    return effects;
+                if !self.is_btw_run(&p.run_id) {
+                    self.doc.apply_tool_preview(p);
                 }
-                self.doc.apply_tool_preview(p);
             }
             Message::ToolFinished(p) => {
-                if self.is_btw_run(&p.run_id) {
-                    return effects;
+                if !self.is_btw_run(&p.run_id) {
+                    if let Some(pos) = self.active_tools.iter().position(|t| t == &p.tool_name) {
+                        self.active_tools.remove(pos);
+                    }
+                    self.sync_active_tools();
+                    self.doc.apply_tool_finished(p);
+                    effects.push(StoreEffect::RefreshGitChanges);
                 }
-                if let Some(pos) = self.active_tools.iter().position(|t| t == &p.tool_name) {
-                    self.active_tools.remove(pos);
-                }
-                self.sync_active_tools();
-                self.doc.apply_tool_finished(p);
-                effects.push(StoreEffect::RefreshGitChanges);
             }
             Message::EntryLink(p) => {
                 let is_ext_custom = p
@@ -729,88 +584,12 @@ impl AppStore {
                     effects.push(StoreEffect::SyncExtRender);
                 }
             }
-            Message::RunSettled(p) => {
-                self.record_settled_run(&p.run_id);
-                if self.is_btw_run(&p.run_id) {
-                    self.btw_runs.retain(|id| id != &p.run_id);
-                    effects.push(StoreEffect::BtwStreamUpdate {
-                        delta: None,
-                        status: None,
-                        clear: true,
-                    });
-                    return effects;
-                }
-                if self.active_run_id.as_deref() == Some(p.run_id.as_str()) {
-                    self.active_run_id = None;
-                }
-                self.stopping_run = false;
-                self.working.visible = false;
-                let final_thinking_ms = {
-                    let mut total = self.accumulated_thinking_ms;
-                    if let Some(t_start) = self.thinking_started_at.take() {
-                        total = total.saturating_add(Instant::now().saturating_duration_since(t_start).as_millis() as u64);
-                    }
-                    (total > 0).then_some(total)
-                };
-                self.accumulated_thinking_ms = 0;
-                self.host_thinking_open = false;
-                self.host_live_speed = None;
-                self.last_delta_live_id = None;
-                self.calibrated_live_id = None;
-                if let Some(mut speed) = self.footer_snapshot.speed
-                    && speed.kind == OutputSpeedKind::Live
-                {
-                    speed.kind = OutputSpeedKind::Estimated;
-                    speed.estimated = true;
-                    self.footer_snapshot.speed = Some(speed);
-                }
-                if let Some(started) = self.run_started_at.take() {
-                    let elapsed_ms = Instant::now().saturating_duration_since(started).as_millis() as u64;
-                    let est_tokens = self.streamed_output_chars / 4;
-                    if !self.has_calibrated_speed_for_run
-                        && self
-                            .footer_snapshot
-                            .speed
-                            .is_none_or(|s| s.kind != OutputSpeedKind::Calibrated && s.kind != OutputSpeedKind::Estimated)
-                        && est_tokens > 0
-                        && elapsed_ms >= 250
-                    {
-                        let tps = (est_tokens as f64) / ((elapsed_ms as f64) / 1000.0);
-                        self.footer_snapshot.speed = Some(OutputSpeedSample {
-                            tokens_per_sec: tps,
-                            estimated: true,
-                            kind: OutputSpeedKind::Estimated,
-                            sample_count: 1,
-                        });
-                    }
-                }
-                self.active_tools.clear();
-                self.working_indicator.set_snapshot(WorkingSnapshot::default());
-                let settled_stop = p.stop_reason.clone().or_else(|| {
-                    if p.error.is_some() {
-                        Some("error".to_string())
-                    } else if p.aborted {
-                        Some("aborted".to_string())
-                    } else {
-                        None
-                    }
-                });
-                self.doc
-                    .mark_live_settled_with_outcome(settled_stop, p.error.clone(), final_thinking_ms);
-                effects.push(StoreEffect::RefreshGitChanges);
-                if let Some(err) = p.error {
-                    self.push_notification(NotifyLevel::Error, err);
-                } else if p.aborted {
-                    self.push_notification(NotifyLevel::Warning, "Run aborted");
-                }
-            }
+            Message::RunSettled(p) => self.reduce_run_settled(p, &mut effects),
             Message::QueueUpdate(p) => {
                 self.pending_steering = p.steering;
                 self.pending_follow_up = p.follow_up;
             }
-            Message::CacheNotice(p) => {
-                self.push_notification(NotifyLevel::Info, p.message);
-            }
+            Message::CacheNotice(p) => self.push_notification(NotifyLevel::Info, p.message),
             Message::ViewInvalidated(p) => {
                 let cancelled = self.doc.bump_viewport_generation();
                 if !cancelled.is_empty() {
@@ -822,63 +601,7 @@ impl AppStore {
                 });
                 effects.push(StoreEffect::SyncHostSettings);
             }
-            Message::SessionReplaced(p) => {
-                self.session_epoch = self.session_epoch.saturating_add(1);
-                self.active_run_id = None;
-                self.stopping_run = false;
-                self.working.visible = false;
-                self.working.message = None;
-                self.run_started_at = None;
-                self.working_started_at = None;
-                self.thinking_started_at = None;
-                self.accumulated_thinking_ms = 0;
-                self.host_thinking_open = false;
-                self.has_calibrated_speed_for_run = false;
-                self.last_throughput_seq = None;
-                self.last_unsequenced_throughput = None;
-                self.host_live_speed = None;
-                self.last_delta_live_id = None;
-                self.calibrated_live_id = None;
-                self.active_tools.clear();
-                self.working_indicator.set_snapshot(WorkingSnapshot::default());
-                self.pending_steering.clear();
-                self.pending_follow_up.clear();
-                self.set_session_name(None);
-                self.footer_snapshot.session_input_tokens = 0;
-                self.footer_snapshot.session_output_tokens = 0;
-                self.footer_snapshot.cache_hit_pct = None;
-                self.footer_snapshot.cost_usd = None;
-                self.footer_snapshot.context_usage = None;
-                self.footer_snapshot.speed = None;
-                self.speed_tracker.reset();
-                self.statuses.clear();
-                self.widgets_above.clear();
-                self.widgets_below.clear();
-                self.condense_progress.active = false;
-                self.transient_banner = None;
-                self.transient_banner_shown = false;
-                self.compacting_active = false;
-                self.retrying_active = false;
-                self.last_turn_summary = None;
-                self.sync_footer_statuses();
-                if let Some(trusted) = p.project_trusted
-                    && let ConnectionState::Ready { project_trusted, .. } = &mut self.connection
-                {
-                    *project_trusted = trusted;
-                }
-                if let Some(cwd) = p.cwd {
-                    self.set_cwd(&cwd, None);
-                    effects.push(StoreEffect::SessionCwdChanged(cwd));
-                }
-                let cancelled = self.doc.reset_for_session(Some(p.snapshot));
-                if !cancelled.is_empty() {
-                    effects.push(StoreEffect::CancelOps(cancelled));
-                }
-                effects.push(StoreEffect::RequestHistoryOpen {
-                    view_kind: HistoryViewKind::Chat,
-                });
-                effects.push(StoreEffect::SyncHostSettings);
-            }
+            Message::SessionReplaced(p) => self.reduce_session_replaced(p, &mut effects),
             Message::ResetRequired(p) => {
                 let cancelled = self.doc.bump_viewport_generation();
                 if !cancelled.is_empty() {
@@ -895,225 +618,23 @@ impl AppStore {
                     view_kind: HistoryViewKind::Chat,
                 });
             }
-            Message::DecisionOpen(p) => {
-                effects.push(StoreEffect::OpenDecision(p));
-            }
-            Message::DecisionDismiss(p) => {
-                effects.push(StoreEffect::CloseDecision(p));
-            }
-            Message::ViewOpen(p) => {
-                effects.push(StoreEffect::OpenView(p));
-            }
-            Message::ViewStatePatch(p) => {
-                effects.push(StoreEffect::PatchView(p));
-            }
-            Message::ViewClose(p) => {
-                effects.push(StoreEffect::CloseView(p));
-            }
-            Message::EditorReadText(p) => {
-                effects.push(StoreEffect::ReadEditorText(p));
-            }
-            Message::EditorSetText(p) => {
-                effects.push(StoreEffect::SetEditorText(p));
-            }
-            Message::CompletionResult(p) => {
-                effects.push(StoreEffect::ApplyCompletionResult(p));
-            }
-            Message::TurnAck(ack) => {
-                effects.push(StoreEffect::HandleTurnAck {
-                    request_id: req_id,
-                    ack,
-                });
-            }
-            Message::Notify(p) => {
-                self.push_notification(p.level, p.message);
-            }
-            Message::Status(p) => {
-                if p.key == "metis:telemetry" {
-                    if let Some(raw) = p.text.as_deref() {
-                        self.apply_appearance_telemetry(raw);
-                    }
-                } else if p.key == "metis:bash-chunk" {
-                    if let Some(chunk) = p.text.as_deref() {
-                        effects.push(StoreEffect::BashOutputChunk(chunk.to_string()));
-                    }
-                } else if p.key == "metis:tools-expanded" {
-                    let expanded = p.text.as_deref() == Some("1") || p.text.as_deref() == Some("true");
-                    if self.tools_expanded != expanded {
-                        self.tools_expanded = expanded;
-                        effects.push(StoreEffect::SyncExtRender);
-                    }
-                } else if p.key == "metis:compaction-active" {
-                    self.compacting_active = p.text.as_deref().is_some_and(|s| !s.is_empty());
-                    if !self.compacting_active
-                        && self.working_indicator.snapshot.phase == ActivityPhase::Compacting
-                    {
-                        self.working_indicator.snapshot.custom_label = None;
-                        if self.active_run_id.is_some() {
-                            self.working_indicator.snapshot.phase = ActivityPhase::Working;
-                        } else {
-                            self.working_indicator.set_snapshot(WorkingSnapshot::default());
-                        }
-                    }
-                } else if p.key == "metis:retry-active" {
-                    self.retrying_active = p.text.as_deref().is_some_and(|s| !s.is_empty());
-                    if !self.retrying_active
-                        && self.working_indicator.snapshot.phase == ActivityPhase::Retrying
-                    {
-                        self.working_indicator.snapshot.custom_label = None;
-                        if self.compacting_active {
-                            self.working_indicator.snapshot.phase = ActivityPhase::Compacting;
-                        } else if self.active_run_id.is_some() {
-                            self.working_indicator.snapshot.phase = ActivityPhase::Working;
-                        } else {
-                            self.working_indicator.set_snapshot(WorkingSnapshot::default());
-                        }
-                    }
-                } else if p.key == "codex-summary" {
-                    if let Some(line) = p.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                        && self.last_turn_summary.as_deref() != Some(line)
-                    {
-                        self.last_turn_summary = Some(line.to_string());
-                        let id = format!("turn-summary-{}", self.doc.len());
-                        self.doc
-                            .push_local_entry(id, EntryKind::Notice, line.to_string(), false);
-                    }
-                } else {
-                    if matches!(p.key.as_str(), "context-prune" | "metis-condense") {
-                        match p.text.as_deref() {
-                            Some(txt)
-                                if txt.trim_start().starts_with('{')
-                                    || txt.to_ascii_lowercase().contains("condensing") =>
-                            {
-                                self.condense_progress = parse_condense_progress(txt);
-                            }
-                            _ => self.condense_progress.active = false,
-                        }
-                    }
-                    upsert_keyed(&mut self.statuses, p.key, p.text);
-                    self.sync_footer_statuses();
-                }
-            }
-            Message::Widget(p) => {
-                if p.key == "metis-subagents" {
-                    self.subagent_widget.agents = p
-                        .lines
-                        .as_deref()
-                        .map(parse_subagent_widget_lines)
-                        .unwrap_or_default();
-                } else if p.key == "codex-background-bashes" || p.key == "metis-background-shells" {
-                    self.bg_shell.sessions = p
-                        .lines
-                        .as_deref()
-                        .map(parse_bg_shell_lines)
-                        .unwrap_or_default();
-                } else if matches!(
-                    p.key.as_str(),
-                    "context-prune-progress" | "metis-condense-progress" | "pruner-progress"
-                ) {
-                    match p.lines {
-                        Some(lines) if !lines.is_empty() => {
-                            self.condense_progress = parse_condense_progress(&lines.join("\n"));
-                        }
-                        _ => self.condense_progress.active = false,
-                    }
-                } else if p.key == "pruner-boot" {
-                    match p.lines.as_deref() {
-                        Some(lines) if !lines.is_empty() && !self.transient_banner_shown => {
-                            let text = lines.join(" · ");
-                            if !text.trim().is_empty() {
-                                self.transient_banner_shown = true;
-                                self.transient_banner = Some((text, Instant::now() + std::time::Duration::from_secs(4)));
-                            }
-                        }
-                        None => self.transient_banner = None,
-                        _ => {}
-                    }
-                } else if p.lines.as_ref().is_none_or(Vec::is_empty) {
-                    upsert_keyed(&mut self.widgets_above, p.key.clone(), None);
-                    upsert_keyed(&mut self.widgets_below, p.key, None);
-                } else {
-                    let target = match p.placement {
-                        WidgetPlacement::BelowEditor => &mut self.widgets_below,
-                        WidgetPlacement::AboveEditor | WidgetPlacement::Unknown(_) => {
-                            &mut self.widgets_above
-                        }
-                    };
-                    upsert_keyed(target, p.key, p.lines);
-                }
-            }
-            Message::Working(p) => {
-                let was_visible = self.working.visible;
-                self.working.visible = p.visible;
-                if p.message.is_some() {
-                    self.working.message = p.message.clone();
-                } else if !p.visible {
-                    self.working.message = None;
-                }
-                if !p.visible {
-                    if self.compacting_active || self.retrying_active {
-                        return effects;
-                    }
-                    self.working_started_at = None;
-                    if self.active_run_id.is_none() {
-                        self.working_indicator.set_snapshot(WorkingSnapshot::default());
-                    } else {
-                        let mut snap = self.working_indicator.snapshot.clone();
-                        snap.active = true;
-                        snap.custom_label = None;
-                        if matches!(snap.phase, ActivityPhase::Compacting | ActivityPhase::Retrying) {
-                            snap.phase = ActivityPhase::Working;
-                        }
-                        self.working_indicator.set_snapshot(snap);
-                    }
-                } else {
-                    if !was_visible || self.working_started_at.is_none() {
-                        self.working_started_at = Some(Instant::now());
-                    }
-                    let mut snap = if self.active_run_id.is_some() || self.compacting_active || self.retrying_active {
-                        self.working_indicator.snapshot.clone()
-                    } else {
-                        WorkingSnapshot::default()
-                    };
-                    snap.active = true;
-                    if let Some(msg) = p.message.as_deref() {
-                        let trimmed = msg.trim();
-                        let lower = trimmed.to_ascii_lowercase();
-                        let is_retry = lower.contains("retrying");
-                        let is_compact = lower.contains("compact") || lower.contains("summarizing branch");
-                        if is_retry {
-                            self.retrying_active = true;
-                            snap.phase = ActivityPhase::Retrying;
-                            snap.custom_label = Some(trimmed.to_string());
-                        } else if is_compact {
-                            self.compacting_active = true;
-                            snap.phase = ActivityPhase::Compacting;
-                            snap.custom_label = Some(trimmed.to_string());
-                        } else if self.compacting_active || self.retrying_active {
-                        } else if lower == "working"
-                            || lower.starts_with("working ·")
-                            || lower == "thinking"
-                            || lower.starts_with("thinking ·")
-                        {
-                            snap.phase = ActivityPhase::Working;
-                            snap.custom_label = None;
-                        } else if lower == "waiting for input" || lower.starts_with("waiting for input ·") {
-                            snap.phase = ActivityPhase::WaitingForInput;
-                            snap.custom_label = None;
-                        } else if lower == "writing" || lower.starts_with("writing ·") {
-                            snap.phase = ActivityPhase::Writing;
-                            snap.custom_label = None;
-                        } else if !trimmed.is_empty() {
-                            snap.phase = ActivityPhase::Working;
-                            snap.custom_label = Some(trimmed.to_string());
-                        }
-                    }
-                    self.working_indicator.set_snapshot(snap);
-                }
-            }
-            Message::Title(p) => {
-                effects.push(StoreEffect::SetTerminalTitle(p.title));
-            }
+            Message::DecisionOpen(p) => effects.push(StoreEffect::OpenDecision(p)),
+            Message::DecisionDismiss(p) => effects.push(StoreEffect::CloseDecision(p)),
+            Message::ViewOpen(p) => effects.push(StoreEffect::OpenView(p)),
+            Message::ViewStatePatch(p) => effects.push(StoreEffect::PatchView(p)),
+            Message::ViewClose(p) => effects.push(StoreEffect::CloseView(p)),
+            Message::EditorReadText(p) => effects.push(StoreEffect::ReadEditorText(p)),
+            Message::EditorSetText(p) => effects.push(StoreEffect::SetEditorText(p)),
+            Message::CompletionResult(p) => effects.push(StoreEffect::ApplyCompletionResult(p)),
+            Message::TurnAck(ack) => effects.push(StoreEffect::HandleTurnAck {
+                request_id: req_id,
+                ack,
+            }),
+            Message::Notify(p) => self.push_notification(p.level, p.message),
+            Message::Status(p) => self.reduce_status(p, &mut effects),
+            Message::Widget(p) => self.reduce_widget(p),
+            Message::Working(p) => self.reduce_working(p),
+            Message::Title(p) => effects.push(StoreEffect::SetTerminalTitle(p.title)),
             Message::HostShutdown(p) => {
                 if let Some(reason) = p.reason {
                     if let Some(msg) = reason.strip_prefix("boot_cancelled:") {
@@ -1137,6 +658,474 @@ impl AppStore {
         }
 
         effects
+    }
+
+    fn reduce_host_ready(&mut self, p: metis_tui_protocol::HostReadyPayload, effects: &mut Vec<StoreEffect>) {
+        self.boot_resume_loading = false;
+        self.session_epoch = self.session_epoch.saturating_add(1);
+        let conn_id = p.snapshot.connection_id.clone();
+        self.pending_startup_diagnostics = p
+            .diagnostics
+            .into_iter()
+            .filter(|d| !d.message.trim().is_empty())
+            .map(|d| (d.level, d.message))
+            .collect();
+        let same_local_session = self.doc.snapshot().is_some_and(|cur| {
+            cur.connection_id == crate::local_session::LOCAL_ZERO_NODE_CONNECTION_ID
+                && cur.session_id == p.snapshot.session_id
+        });
+        let cancelled = if same_local_session && !self.doc.is_empty() {
+            self.doc.prepare_seamless_reattach(p.snapshot)
+        } else {
+            self.doc.reset_for_session(Some(p.snapshot))
+        };
+        if !cancelled.is_empty() {
+            effects.push(StoreEffect::CancelOps(cancelled));
+        }
+        self.connection = ConnectionState::Ready {
+            connection_id: conn_id,
+            has_model: p.has_model,
+            needs_login: p.needs_login,
+            project_trusted: p.project_trusted,
+        };
+        if let Some(cwd) = p.cwd {
+            self.set_cwd(&cwd, None);
+            effects.push(StoreEffect::SessionCwdChanged(cwd));
+        }
+        effects.push(StoreEffect::RequestHistoryOpen {
+            view_kind: HistoryViewKind::Chat,
+        });
+        effects.push(StoreEffect::SyncHostSettings);
+        if p.needs_login {
+            effects.push(StoreEffect::OpenRestrictedLogin);
+        }
+    }
+
+    fn reduce_run_started(&mut self, p: metis_tui_protocol::RunStartedPayload, effects: &mut Vec<StoreEffect>) {
+        if self.settled_runs.iter().any(|id| id == &p.run_id) {
+            return;
+        }
+        if p.stream_kind == StreamKind::Btw {
+            if !self.btw_runs.iter().any(|id| id == &p.run_id) {
+                if self.btw_runs.len() >= MAX_TRACKED_RUNS {
+                    self.btw_runs.pop_front();
+                }
+                self.btw_runs.push_back(p.run_id);
+            }
+            effects.push(StoreEffect::BtwStreamUpdate {
+                delta: None,
+                status: None,
+                clear: true,
+            });
+            return;
+        }
+        if let Some(snap) = self.doc.snapshot()
+            && snap.session_id != p.session_id
+        {
+            return;
+        }
+        let now = Instant::now();
+        self.active_run_id = Some(p.run_id);
+        self.stopping_run = false;
+        self.working.visible = true;
+        self.run_started_at = Some(now);
+        self.thinking_started_at = None;
+        self.accumulated_thinking_ms = 0;
+        self.host_thinking_open = false;
+        self.clear_live_speed_tracking();
+        self.streamed_output_chars = 0;
+        self.speed_tracker.clear_samples();
+        self.active_tools.clear();
+        self.working_indicator.set_snapshot(WorkingSnapshot {
+            active: true,
+            phase: ActivityPhase::Working,
+            ..WorkingSnapshot::default()
+        });
+    }
+
+    fn reduce_block_delta(&mut self, p: metis_tui_protocol::BlockDeltaPayload, effects: &mut Vec<StoreEffect>) {
+        let is_settled = self.settled_runs.iter().any(|id| id == &p.run_id);
+        if self.is_btw_run(&p.run_id) {
+            if !is_settled && p.block_kind != "thinking" && !p.delta.is_empty() {
+                effects.push(StoreEffect::BtwStreamUpdate {
+                    delta: Some(p.delta),
+                    status: None,
+                    clear: false,
+                });
+            }
+            return;
+        }
+        if !is_settled {
+            let now = Instant::now();
+            if self.last_delta_live_id.as_deref() != Some(p.live_id.as_str()) {
+                self.last_delta_live_id = Some(p.live_id.clone());
+                if self.calibrated_live_id.as_deref() != Some(p.live_id.as_str()) {
+                    self.has_calibrated_speed_for_run = false;
+                    self.streamed_output_chars = 0;
+                    self.speed_tracker.clear_samples();
+                }
+            }
+            let delta_chars = p.delta.chars().count() as u64;
+            let is_thinking = p.block_kind == "thinking";
+            self.streamed_output_chars = self.streamed_output_chars.saturating_add(delta_chars);
+            let est_tokens = self.streamed_output_chars / 4;
+            if let Some(started) = self.run_started_at {
+                let elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
+                if est_tokens > 0 {
+                    self.speed_tracker.record(elapsed_ms, est_tokens);
+                }
+                self.working_indicator.snapshot.elapsed_ms = elapsed_ms;
+            }
+            if is_thinking {
+                let t_start = *self.thinking_started_at.get_or_insert(now);
+                let live_t = now.saturating_duration_since(t_start).as_millis() as u64;
+                self.working_indicator.snapshot.thinking_ms =
+                    self.accumulated_thinking_ms.saturating_add(live_t);
+            } else if let Some(t_start) = self.thinking_started_at.take() {
+                let chunk = now.saturating_duration_since(t_start).as_millis() as u64;
+                self.accumulated_thinking_ms = self.accumulated_thinking_ms.saturating_add(chunk);
+                self.working_indicator.snapshot.thinking_ms = self.accumulated_thinking_ms;
+            }
+            self.working_indicator.snapshot.thinking_open = is_thinking;
+            self.working_indicator.snapshot.output_tokens = est_tokens;
+            if let Some(live) = self.speed_tracker.live_sample() {
+                self.host_live_speed = None;
+                self.working_indicator.snapshot.tokens_per_sec = Some(live.tokens_per_sec);
+                if !self.has_calibrated_speed_for_run {
+                    self.footer_snapshot.speed = Some(live);
+                }
+            } else {
+                self.working_indicator.snapshot.tokens_per_sec = self
+                    .host_live_speed
+                    .or_else(|| self.speed_tracker.sample().map(|s| s.tokens_per_sec));
+                if !self.has_calibrated_speed_for_run && self.footer_snapshot.speed.is_none() {
+                    self.footer_snapshot.speed = self.speed_tracker.sample();
+                }
+            }
+        }
+        self.doc.apply_block_delta_with_live(p, !is_settled);
+    }
+
+    fn reduce_tool_started(&mut self, p: metis_tui_protocol::ToolStartedPayload, effects: &mut Vec<StoreEffect>) {
+        let is_settled = self.settled_runs.iter().any(|id| id == &p.run_id);
+        if self.is_btw_run(&p.run_id) {
+            if !is_settled {
+                effects.push(StoreEffect::BtwStreamUpdate {
+                    delta: None,
+                    status: Some(format!("Running tool: {}...", p.tool_name)),
+                    clear: false,
+                });
+            }
+            return;
+        }
+        if !is_settled {
+            let now = Instant::now();
+            self.close_thinking_clock(now);
+            self.doc.close_active_thinking(now);
+            if !self.active_tools.iter().any(|t| t == &p.tool_name) {
+                self.active_tools.push(p.tool_name.clone());
+            }
+            self.sync_active_tools();
+        }
+        self.doc.apply_tool_started_with_live(p, !is_settled);
+    }
+
+    fn reduce_run_settled(&mut self, p: metis_tui_protocol::RunSettledPayload, effects: &mut Vec<StoreEffect>) {
+        self.record_settled_run(&p.run_id);
+        if self.is_btw_run(&p.run_id) {
+            self.btw_runs.retain(|id| id != &p.run_id);
+            effects.push(StoreEffect::BtwStreamUpdate {
+                delta: None,
+                status: None,
+                clear: true,
+            });
+            return;
+        }
+        if self.active_run_id.as_deref() == Some(p.run_id.as_str()) {
+            self.active_run_id = None;
+        }
+        self.stopping_run = false;
+        self.working.visible = false;
+        let final_thinking_ms = {
+            let mut total = self.accumulated_thinking_ms;
+            if let Some(t_start) = self.thinking_started_at.take() {
+                total = total.saturating_add(Instant::now().saturating_duration_since(t_start).as_millis() as u64);
+            }
+            (total > 0).then_some(total)
+        };
+        self.accumulated_thinking_ms = 0;
+        self.host_thinking_open = false;
+        self.host_live_speed = None;
+        self.last_delta_live_id = None;
+        self.calibrated_live_id = None;
+        if let Some(mut speed) = self.footer_snapshot.speed
+            && speed.kind == OutputSpeedKind::Live
+        {
+            speed.kind = OutputSpeedKind::Estimated;
+            speed.estimated = true;
+            self.footer_snapshot.speed = Some(speed);
+        }
+        if let Some(started) = self.run_started_at.take() {
+            let elapsed_ms = Instant::now().saturating_duration_since(started).as_millis() as u64;
+            let est_tokens = self.streamed_output_chars / 4;
+            if !self.has_calibrated_speed_for_run
+                && self
+                    .footer_snapshot
+                    .speed
+                    .is_none_or(|s| s.kind != OutputSpeedKind::Calibrated && s.kind != OutputSpeedKind::Estimated)
+                && est_tokens > 0
+                && elapsed_ms >= 250
+            {
+                let tps = (est_tokens as f64) / ((elapsed_ms as f64) / 1000.0);
+                self.footer_snapshot.speed = Some(OutputSpeedSample {
+                    tokens_per_sec: tps,
+                    estimated: true,
+                    kind: OutputSpeedKind::Estimated,
+                    sample_count: 1,
+                });
+            }
+        }
+        self.active_tools.clear();
+        self.working_indicator.set_snapshot(WorkingSnapshot::default());
+        let settled_stop = p.stop_reason.clone().or_else(|| {
+            if p.error.is_some() {
+                Some("error".to_string())
+            } else if p.aborted {
+                Some("aborted".to_string())
+            } else {
+                None
+            }
+        });
+        self.doc
+            .mark_live_settled_with_outcome(settled_stop, p.error.clone(), final_thinking_ms);
+        effects.push(StoreEffect::RefreshGitChanges);
+        if let Some(err) = p.error {
+            self.push_notification(NotifyLevel::Error, err);
+        } else if p.aborted {
+            self.push_notification(NotifyLevel::Warning, "Run aborted");
+        }
+    }
+
+    fn reduce_session_replaced(
+        &mut self,
+        p: metis_tui_protocol::SessionReplacedPayload,
+        effects: &mut Vec<StoreEffect>,
+    ) {
+        self.session_epoch = self.session_epoch.saturating_add(1);
+        self.reset_active_run_state();
+        self.clear_live_speed_tracking();
+        self.last_throughput_seq = None;
+        self.last_unsequenced_throughput = None;
+        self.pending_steering.clear();
+        self.pending_follow_up.clear();
+        self.set_session_name(None);
+        self.footer_snapshot.session_input_tokens = 0;
+        self.footer_snapshot.session_output_tokens = 0;
+        self.footer_snapshot.cache_hit_pct = None;
+        self.footer_snapshot.cost_usd = None;
+        self.footer_snapshot.context_usage = None;
+        self.footer_snapshot.speed = None;
+        self.speed_tracker.reset();
+        self.statuses.clear();
+        self.widgets_above.clear();
+        self.widgets_below.clear();
+        self.transient_banner = None;
+        self.transient_banner_shown = false;
+        self.last_turn_summary = None;
+        self.sync_footer_statuses();
+        if let Some(trusted) = p.project_trusted
+            && let ConnectionState::Ready { project_trusted, .. } = &mut self.connection
+        {
+            *project_trusted = trusted;
+        }
+        if let Some(cwd) = p.cwd {
+            self.set_cwd(&cwd, None);
+            effects.push(StoreEffect::SessionCwdChanged(cwd));
+        }
+        let cancelled = self.doc.reset_for_session(Some(p.snapshot));
+        if !cancelled.is_empty() {
+            effects.push(StoreEffect::CancelOps(cancelled));
+        }
+        effects.push(StoreEffect::RequestHistoryOpen {
+            view_kind: HistoryViewKind::Chat,
+        });
+        effects.push(StoreEffect::SyncHostSettings);
+    }
+
+    fn reduce_status(&mut self, p: metis_tui_protocol::StatusPayload, effects: &mut Vec<StoreEffect>) {
+        match p.key.as_str() {
+            "metis:telemetry" => {
+                if let Some(raw) = p.text.as_deref() {
+                    self.apply_appearance_telemetry(raw);
+                }
+            }
+            "metis:bash-chunk" => {
+                if let Some(chunk) = p.text.as_deref() {
+                    effects.push(StoreEffect::BashOutputChunk(chunk.to_string()));
+                }
+            }
+            "metis:tools-expanded" => {
+                let expanded = matches!(p.text.as_deref(), Some("1" | "true"));
+                if self.tools_expanded != expanded {
+                    self.tools_expanded = expanded;
+                    effects.push(StoreEffect::SyncExtRender);
+                }
+            }
+            "metis:compaction-active" => {
+                self.compacting_active = p.text.as_deref().is_some_and(|s| !s.is_empty());
+                if !self.compacting_active && self.working_indicator.snapshot.phase == ActivityPhase::Compacting {
+                    self.restore_working_phase();
+                }
+            }
+            "metis:retry-active" => {
+                self.retrying_active = p.text.as_deref().is_some_and(|s| !s.is_empty());
+                if !self.retrying_active && self.working_indicator.snapshot.phase == ActivityPhase::Retrying {
+                    self.restore_working_phase();
+                }
+            }
+            "codex-summary" => {
+                if let Some(line) = p.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && self.last_turn_summary.as_deref() != Some(line)
+                {
+                    self.last_turn_summary = Some(line.to_string());
+                    let id = format!("turn-summary-{}", self.doc.len());
+                    self.doc
+                        .push_local_entry(id, EntryKind::Notice, line.to_string(), false);
+                }
+            }
+            _ => {
+                if matches!(p.key.as_str(), "context-prune" | "metis-condense") {
+                    match p.text.as_deref() {
+                        Some(txt)
+                            if txt.trim_start().starts_with('{')
+                                || txt.to_ascii_lowercase().contains("condensing") =>
+                        {
+                            self.condense_progress = parse_condense_progress(txt);
+                        }
+                        _ => self.condense_progress.active = false,
+                    }
+                }
+                upsert_keyed(&mut self.statuses, p.key, p.text);
+                self.sync_footer_statuses();
+            }
+        }
+    }
+
+    fn reduce_widget(&mut self, p: metis_tui_protocol::WidgetPayload) {
+        match p.key.as_str() {
+            "metis-subagents" => {
+                self.subagent_widget.agents = p
+                    .lines
+                    .as_deref()
+                    .map(parse_subagent_widget_lines)
+                    .unwrap_or_default();
+            }
+            "codex-background-bashes" | "metis-background-shells" => {
+                self.bg_shell.sessions = p
+                    .lines
+                    .as_deref()
+                    .map(parse_bg_shell_lines)
+                    .unwrap_or_default();
+            }
+            "context-prune-progress" | "metis-condense-progress" | "pruner-progress" => match p.lines {
+                Some(lines) if !lines.is_empty() => {
+                    self.condense_progress = parse_condense_progress(&lines.join("\n"));
+                }
+                _ => self.condense_progress.active = false,
+            },
+            "pruner-boot" => match p.lines.as_deref() {
+                Some(lines) if !lines.is_empty() && !self.transient_banner_shown => {
+                    let text = lines.join(" · ");
+                    if !text.trim().is_empty() {
+                        self.transient_banner_shown = true;
+                        self.transient_banner = Some((text, Instant::now() + std::time::Duration::from_secs(4)));
+                    }
+                }
+                None => self.transient_banner = None,
+                _ => {}
+            },
+            _ if p.lines.as_ref().is_none_or(Vec::is_empty) => {
+                upsert_keyed(&mut self.widgets_above, p.key.clone(), None);
+                upsert_keyed(&mut self.widgets_below, p.key, None);
+            }
+            _ => {
+                let target = match p.placement {
+                    WidgetPlacement::BelowEditor => &mut self.widgets_below,
+                    WidgetPlacement::AboveEditor | WidgetPlacement::Unknown(_) => &mut self.widgets_above,
+                };
+                upsert_keyed(target, p.key, p.lines);
+            }
+        }
+    }
+
+    fn reduce_working(&mut self, p: metis_tui_protocol::WorkingPayload) {
+        let was_visible = self.working.visible;
+        self.working.visible = p.visible;
+        if p.message.is_some() {
+            self.working.message = p.message.clone();
+        } else if !p.visible {
+            self.working.message = None;
+        }
+        if !p.visible {
+            if self.compacting_active || self.retrying_active {
+                return;
+            }
+            self.working_started_at = None;
+            if self.active_run_id.is_none() {
+                self.working_indicator.set_snapshot(WorkingSnapshot::default());
+            } else {
+                let mut snap = self.working_indicator.snapshot.clone();
+                snap.active = true;
+                snap.custom_label = None;
+                if matches!(snap.phase, ActivityPhase::Compacting | ActivityPhase::Retrying) {
+                    snap.phase = ActivityPhase::Working;
+                }
+                self.working_indicator.set_snapshot(snap);
+            }
+            return;
+        }
+        if !was_visible || self.working_started_at.is_none() {
+            self.working_started_at = Some(Instant::now());
+        }
+        let mut snap = if self.active_run_id.is_some() || self.compacting_active || self.retrying_active {
+            self.working_indicator.snapshot.clone()
+        } else {
+            WorkingSnapshot::default()
+        };
+        snap.active = true;
+        if let Some(msg) = p.message.as_deref() {
+            let trimmed = msg.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let is_retry = lower.contains("retrying");
+            let is_compact = lower.contains("compact") || lower.contains("summarizing branch");
+            if is_retry {
+                self.retrying_active = true;
+                snap.phase = ActivityPhase::Retrying;
+                snap.custom_label = Some(trimmed.to_string());
+            } else if is_compact {
+                self.compacting_active = true;
+                snap.phase = ActivityPhase::Compacting;
+                snap.custom_label = Some(trimmed.to_string());
+            } else if self.compacting_active || self.retrying_active {
+            } else if lower == "working"
+                || lower.starts_with("working ·")
+                || lower == "thinking"
+                || lower.starts_with("thinking ·")
+            {
+                snap.phase = ActivityPhase::Working;
+                snap.custom_label = None;
+            } else if lower == "waiting for input" || lower.starts_with("waiting for input ·") {
+                snap.phase = ActivityPhase::WaitingForInput;
+                snap.custom_label = None;
+            } else if lower == "writing" || lower.starts_with("writing ·") {
+                snap.phase = ActivityPhase::Writing;
+                snap.custom_label = None;
+            } else if !trimmed.is_empty() {
+                snap.phase = ActivityPhase::Working;
+                snap.custom_label = Some(trimmed.to_string());
+            }
+        }
+        self.working_indicator.set_snapshot(snap);
     }
 
     pub fn record_user_prompt(&mut self, id: String, text: String) {
