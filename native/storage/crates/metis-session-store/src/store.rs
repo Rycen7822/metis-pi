@@ -20,7 +20,8 @@ use crate::codec::{CODEC_ZSTD, DEFAULT_PI_DICT_ID, ZstdCodecs, default_pi_dict};
 use crate::metadata::{
     ETYPE_BRANCH_SUMMARY, ETYPE_COMPACTION, ETYPE_CONTEXT_EDIT, ETYPE_MESSAGE,
     ETYPE_THINKING_LEVEL_CHANGE, ETYPE_USAGE, FLAG_CHAT_VISIBLE, FLAG_HAS_ATTACHMENT,
-    FLAG_IS_COMPACTION, ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_TOOL_RESULT, parse_entry_meta,
+    FLAG_IS_COMPACTION, ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_TOOL_RESULT, extract_meta_extra,
+    parse_entry_meta,
 };
 use crate::safety::{
     JournalPolicy, QuickCheckOutcome, SyncMode, file_inode, is_nfs_dir, is_sqlite_file,
@@ -242,6 +243,14 @@ impl ColdBlockCache {
     }
 }
 
+struct PreparedEntryWrite {
+    meta: crate::metadata::EntryMeta,
+    attachments: Vec<crate::attachments::ExtractedAttachment>,
+    codec: i64,
+    stored_raw_len: usize,
+    compressed: Vec<u8>,
+}
+
 pub struct SessionStore {
     pub db_path: PathBuf,
     pub opts: StoreOptions,
@@ -251,6 +260,7 @@ pub struct SessionStore {
     pub conn: Connection,
     pub codecs: ZstdCodecs,
     pub max_seq: i64,
+    has_meta_extra: bool,
     id_to_seq: HashMap<String, i64>,
     cold_cache: ColdBlockCache,
 }
@@ -574,6 +584,17 @@ impl SessionStore {
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
             .map_err(|e| format!("max_seq: {e}"))?;
 
+        let mut has_meta_extra = if create {
+            true
+        } else {
+            Self::table_has_column(&conn, "entries", "meta_extra")?
+        };
+        if !has_meta_extra && !opts.read_only {
+            conn.execute_batch("ALTER TABLE entries ADD COLUMN meta_extra TEXT NOT NULL DEFAULT '';")
+                .map_err(|e| format!("migrate add meta_extra: {e}"))?;
+            has_meta_extra = true;
+        }
+
         let codecs = ZstdCodecs::new(
             opts.zstd_level,
             opts.small_inline_cutoff,
@@ -592,6 +613,7 @@ impl SessionStore {
             conn,
             codecs,
             max_seq,
+            has_meta_extra,
             id_to_seq: HashMap::new(),
             cold_cache,
         })
@@ -631,6 +653,25 @@ impl SessionStore {
         Ok(())
     }
 
+    fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, String> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|e| format!("pragma table_info({table}): {e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("query table_info({table}): {e}"))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("next table_info({table}): {e}"))?
+        {
+            let name: String = row.get(1).map_err(|e| format!("col name: {e}"))?;
+            if name == col {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn create_schema(conn: &Connection, opts: &StoreOptions) -> Result<(), String> {
         conn.execute_batch(
             "CREATE TABLE meta (
@@ -650,7 +691,8 @@ impl SessionStore {
                storage_kind INTEGER NOT NULL,
                block_id     INTEGER NOT NULL DEFAULT 0,
                block_offset INTEGER NOT NULL DEFAULT 0,
-               block_len    INTEGER NOT NULL DEFAULT 0
+               block_len    INTEGER NOT NULL DEFAULT 0,
+               meta_extra   TEXT    NOT NULL DEFAULT ''
              ) STRICT;
              CREATE UNIQUE INDEX idx_entries_id         ON entries(id);
              CREATE INDEX        idx_entries_parent_seq ON entries(parent_seq);
@@ -997,21 +1039,18 @@ impl SessionStore {
         &mut self,
         raw_line: &[u8],
         seq_index: usize,
-    ) -> Result<
-        Option<(
-            crate::metadata::EntryMeta,
-            Vec<crate::attachments::ExtractedAttachment>,
-            i64,
-            usize,
-            Vec<u8>,
-        )>,
-        String,
-    > {
+    ) -> Result<Option<PreparedEntryWrite>, String> {
         let Some(mut meta) = parse_entry_meta(raw_line, seq_index) else {
             return Ok(None);
         };
         if meta.is_header {
-            return Ok(Some((meta, Vec::new(), 0, raw_line.len(), raw_line.to_vec())));
+            return Ok(Some(PreparedEntryWrite {
+                meta,
+                attachments: Vec::new(),
+                codec: 0,
+                stored_raw_len: raw_line.len(),
+                compressed: raw_line.to_vec(),
+            }));
         }
 
         let (payload_to_store, attachments) = if self.opts.strip_base64 {
@@ -1032,18 +1071,95 @@ impl SessionStore {
             .codecs
             .compress_hot(&payload_to_store)
             .map_err(|e| format!("compress_hot: {e}"))?;
-        Ok(Some((meta, attachments, codec, stored_raw_len, compressed)))
+        Ok(Some(PreparedEntryWrite {
+            meta,
+            attachments,
+            codec,
+            stored_raw_len,
+            compressed,
+        }))
+    }
+
+    fn insert_prepared_entry(
+        conn: &Connection,
+        seq: i64,
+        parent_seq: i64,
+        raw_len: usize,
+        item: &PreparedEntryWrite,
+        mut import_stats: Option<&mut ImportStats>,
+    ) -> Result<(), String> {
+        if !item.attachments.is_empty() {
+            let mut astmt = conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO attachments(sha256, mime, raw_bytes, codec, body)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(|e| format!("prepare insert attachment: {e}"))?;
+            for att in &item.attachments {
+                let changed = astmt
+                    .execute(params![
+                        att.sha256.as_slice(),
+                        &att.mime,
+                        att.raw_bytes as i64,
+                        att.codec,
+                        att.body.as_slice()
+                    ])
+                    .map_err(|e| format!("insert attachment: {e}"))?;
+                if let Some(stats) = import_stats.as_deref_mut() {
+                    if changed > 0 {
+                        stats.attachments_stored += 1;
+                    } else {
+                        stats.attachments_dedup_hits += 1;
+                    }
+                    let b64_approx = att.raw_bytes.div_ceil(3) * 4;
+                    stats.base64_raw_bytes_saved += b64_approx.saturating_sub(att.body.len());
+                }
+            }
+        }
+        let mut estmt = conn
+            .prepare_cached(
+                "INSERT INTO entries(seq, id, parent_seq, type_code, role_code, flags, ts_ms,
+                                     raw_len, storage_kind, block_id, block_offset, block_len,
+                                     meta_extra)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, 0, ?9)",
+            )
+            .map_err(|e| format!("prepare insert entry: {e}"))?;
+        estmt
+            .execute(params![
+                seq,
+                &item.meta.id,
+                parent_seq,
+                item.meta.type_code,
+                item.meta.role_code,
+                item.meta.flags,
+                item.meta.ts_ms,
+                raw_len as i64,
+                &item.meta.meta_extra
+            ])
+            .map_err(|e| format!("insert entry: {e}"))?;
+        let mut pstmt = conn
+            .prepare_cached(
+                "INSERT INTO hot_payloads(seq, codec, raw_len, body) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(|e| format!("prepare insert hot_payload: {e}"))?;
+        pstmt
+            .execute(params![
+                seq,
+                item.codec,
+                item.stored_raw_len as i64,
+                item.compressed.as_slice()
+            ])
+            .map_err(|e| format!("insert hot_payload: {e}"))?;
+        Ok(())
     }
 
     pub fn append_raw_line(&mut self, raw_line: &[u8]) -> Result<Option<i64>, String> {
         self.ensure_writable()?;
         let seq_index = self.max_seq.max(0) as usize;
-        let Some((meta, attachments, codec, stored_raw_len, compressed)) =
-            self.prepare_entry_write(raw_line, seq_index)?
-        else {
+        let Some(item) = self.prepare_entry_write(raw_line, seq_index)? else {
             return Ok(None);
         };
-        if meta.is_header {
+        if item.meta.is_header {
             self.set_header(raw_line)?;
             return Ok(None);
         }
@@ -1057,63 +1173,9 @@ impl SessionStore {
                 .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
                 .map_err(|e| format!("read max_seq: {e}"))?;
             self.max_seq = db_max_seq;
-            let parent_seq = self.resolve_parent_seq(meta.parent_id.as_deref())?;
+            let parent_seq = self.resolve_parent_seq(item.meta.parent_id.as_deref())?;
             let seq = db_max_seq + 1;
-            if !attachments.is_empty() {
-                let mut astmt = self
-                    .conn
-                    .prepare_cached(
-                        "INSERT OR IGNORE INTO attachments(sha256, mime, raw_bytes, codec, body)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                    )
-                    .map_err(|e| format!("prepare insert attachment: {e}"))?;
-                for att in &attachments {
-                    astmt
-                        .execute(params![
-                            att.sha256.as_slice(),
-                            &att.mime,
-                            att.raw_bytes as i64,
-                            att.codec,
-                            att.body.as_slice()
-                        ])
-                        .map_err(|e| format!("insert attachment: {e}"))?;
-                }
-            }
-            let mut estmt = self
-                .conn
-                .prepare_cached(
-                    "INSERT INTO entries(seq, id, parent_seq, type_code, role_code, flags, ts_ms,
-                                         raw_len, storage_kind, block_id, block_offset, block_len)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, 0)",
-                )
-                .map_err(|e| format!("prepare insert entry: {e}"))?;
-            estmt
-                .execute(params![
-                    seq,
-                    &meta.id,
-                    parent_seq,
-                    meta.type_code,
-                    meta.role_code,
-                    meta.flags,
-                    meta.ts_ms,
-                    raw_line.len() as i64
-                ])
-                .map_err(|e| format!("insert entry: {e}"))?;
-
-            let mut pstmt = self
-                .conn
-                .prepare_cached(
-                    "INSERT INTO hot_payloads(seq, codec, raw_len, body) VALUES (?1, ?2, ?3, ?4)",
-                )
-                .map_err(|e| format!("prepare insert hot_payload: {e}"))?;
-            pstmt
-                .execute(params![
-                    seq,
-                    codec,
-                    stored_raw_len as i64,
-                    compressed.as_slice()
-                ])
-                .map_err(|e| format!("insert hot_payload: {e}"))?;
+            Self::insert_prepared_entry(&self.conn, seq, parent_seq, raw_line.len(), &item, None)?;
             Ok(seq)
         })();
 
@@ -1123,8 +1185,8 @@ impl SessionStore {
                     .execute_batch("COMMIT")
                     .map_err(|e| format!("commit: {e}"))?;
                 self.max_seq = seq;
-                if !meta.id.is_empty() {
-                    self.id_to_seq.insert(meta.id, seq);
+                if !item.meta.id.is_empty() {
+                    self.id_to_seq.insert(item.meta.id, seq);
                 }
                 Ok(Some(seq))
             }
@@ -1151,7 +1213,7 @@ impl SessionStore {
             let Some(item) = self.prepare_entry_write(line, next_seq_index)? else {
                 continue;
             };
-            if !item.0.is_header {
+            if !item.meta.is_header {
                 next_seq_index = next_seq_index.saturating_add(1);
             }
             prepared.push((line, item));
@@ -1167,8 +1229,8 @@ impl SessionStore {
                 .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
                 .map_err(|e| format!("batch read max_seq: {e}"))?;
             self.max_seq = db_max_seq;
-            for (raw_line, (meta, attachments, codec, stored_raw_len, compressed)) in prepared {
-                if meta.is_header {
+            for (raw_line, item) in prepared {
+                if item.meta.is_header {
                     self.conn
                         .execute(
                             "INSERT OR REPLACE INTO meta(k, v) VALUES ('session_header', ?1)",
@@ -1177,70 +1239,19 @@ impl SessionStore {
                         .map_err(|e| format!("batch set_header: {e}"))?;
                     continue;
                 }
-                let parent_seq = self.resolve_parent_seq(meta.parent_id.as_deref())?;
+                let parent_seq = self.resolve_parent_seq(item.meta.parent_id.as_deref())?;
                 let seq = self.max_seq + 1;
-                if !attachments.is_empty() {
-                    let mut astmt = self
-                        .conn
-                        .prepare_cached(
-                            "INSERT OR IGNORE INTO attachments(sha256, mime, raw_bytes, codec, body)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                        )
-                        .map_err(|e| format!("prepare insert attachment: {e}"))?;
-                    for att in &attachments {
-                        astmt
-                            .execute(params![
-                                att.sha256.as_slice(),
-                                &att.mime,
-                                att.raw_bytes as i64,
-                                att.codec,
-                                att.body.as_slice()
-                            ])
-                            .map_err(|e| format!("insert attachment: {e}"))?;
-                    }
-                }
-                {
-                    let mut estmt = self
-                        .conn
-                        .prepare_cached(
-                            "INSERT INTO entries(seq, id, parent_seq, type_code, role_code, flags,
-                                                 ts_ms, raw_len, storage_kind, block_id,
-                                                 block_offset, block_len)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, 0)",
-                        )
-                        .map_err(|e| format!("prepare insert entry: {e}"))?;
-                    estmt
-                        .execute(params![
-                            seq,
-                            &meta.id,
-                            parent_seq,
-                            meta.type_code,
-                            meta.role_code,
-                            meta.flags,
-                            meta.ts_ms,
-                            raw_line.len() as i64
-                        ])
-                        .map_err(|e| format!("insert entry: {e}"))?;
-
-                    let mut pstmt = self
-                        .conn
-                        .prepare_cached(
-                            "INSERT INTO hot_payloads(seq, codec, raw_len, body)
-                             VALUES (?1, ?2, ?3, ?4)",
-                        )
-                        .map_err(|e| format!("prepare insert hot_payload: {e}"))?;
-                    pstmt
-                        .execute(params![
-                            seq,
-                            codec,
-                            stored_raw_len as i64,
-                            compressed.as_slice()
-                        ])
-                        .map_err(|e| format!("insert hot_payload: {e}"))?;
-                }
+                Self::insert_prepared_entry(
+                    &self.conn,
+                    seq,
+                    parent_seq,
+                    raw_line.len(),
+                    &item,
+                    None,
+                )?;
                 self.max_seq = seq;
-                if !meta.id.is_empty() {
-                    self.id_to_seq.insert(meta.id, seq);
+                if !item.meta.id.is_empty() {
+                    self.id_to_seq.insert(item.meta.id, seq);
                 }
                 seqs.push(seq);
             }
@@ -1274,7 +1285,7 @@ impl SessionStore {
             let Some(item) = self.prepare_entry_write(line, next_seq_index)? else {
                 continue;
             };
-            if !item.0.is_header {
+            if !item.meta.is_header {
                 next_seq_index = next_seq_index.saturating_add(1);
             }
             prepared.push((line, item));
@@ -1313,8 +1324,8 @@ impl SessionStore {
                     )
                     .map_err(|e| format!("rewrite set_header: {e}"))?;
             }
-            for (raw_line, (meta, attachments, codec, stored_raw_len, compressed)) in prepared {
-                if meta.is_header {
+            for (raw_line, item) in prepared {
+                if item.meta.is_header {
                     self.conn
                         .execute(
                             "INSERT OR REPLACE INTO meta(k, v) VALUES ('session_header', ?1)",
@@ -1323,74 +1334,24 @@ impl SessionStore {
                         .map_err(|e| format!("rewrite inline header: {e}"))?;
                     continue;
                 }
-                let parent_seq = meta
+                let parent_seq = item
+                    .meta
                     .parent_id
                     .as_deref()
                     .and_then(|pid| new_id_to_seq.get(pid).copied())
                     .unwrap_or(0);
                 let seq = new_max_seq + 1;
-                if !attachments.is_empty() {
-                    let mut astmt = self
-                        .conn
-                        .prepare_cached(
-                            "INSERT OR IGNORE INTO attachments(sha256, mime, raw_bytes, codec, body)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                        )
-                        .map_err(|e| format!("prepare insert attachment: {e}"))?;
-                    for att in &attachments {
-                        astmt
-                            .execute(params![
-                                att.sha256.as_slice(),
-                                &att.mime,
-                                att.raw_bytes as i64,
-                                att.codec,
-                                att.body.as_slice()
-                            ])
-                            .map_err(|e| format!("insert attachment: {e}"))?;
-                    }
-                }
-                {
-                    let mut estmt = self
-                        .conn
-                        .prepare_cached(
-                            "INSERT INTO entries(seq, id, parent_seq, type_code, role_code, flags,
-                                                 ts_ms, raw_len, storage_kind, block_id,
-                                                 block_offset, block_len)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, 0)",
-                        )
-                        .map_err(|e| format!("prepare insert entry: {e}"))?;
-                    estmt
-                        .execute(params![
-                            seq,
-                            &meta.id,
-                            parent_seq,
-                            meta.type_code,
-                            meta.role_code,
-                            meta.flags,
-                            meta.ts_ms,
-                            raw_line.len() as i64
-                        ])
-                        .map_err(|e| format!("insert entry: {e}"))?;
-
-                    let mut pstmt = self
-                        .conn
-                        .prepare_cached(
-                            "INSERT INTO hot_payloads(seq, codec, raw_len, body)
-                             VALUES (?1, ?2, ?3, ?4)",
-                        )
-                        .map_err(|e| format!("prepare insert hot_payload: {e}"))?;
-                    pstmt
-                        .execute(params![
-                            seq,
-                            codec,
-                            stored_raw_len as i64,
-                            compressed.as_slice()
-                        ])
-                        .map_err(|e| format!("insert hot_payload: {e}"))?;
-                }
+                Self::insert_prepared_entry(
+                    &self.conn,
+                    seq,
+                    parent_seq,
+                    raw_line.len(),
+                    &item,
+                    None,
+                )?;
                 new_max_seq = seq;
-                if !meta.id.is_empty() {
-                    new_id_to_seq.insert(meta.id, seq);
+                if !item.meta.id.is_empty() {
+                    new_id_to_seq.insert(item.meta.id, seq);
                 }
                 seqs.push(seq);
             }
@@ -1446,9 +1407,7 @@ impl SessionStore {
             }
 
             let seq_index = self.max_seq.max(0) as usize;
-            let Some((meta, attachments, codec, stored_raw_len, compressed)) =
-                self.prepare_entry_write(&line_buf, seq_index)?
-            else {
+            let Some(item) = self.prepare_entry_write(&line_buf, seq_index)? else {
                 stats.skipped_lines += 1;
                 continue;
             };
@@ -1460,7 +1419,7 @@ impl SessionStore {
                 in_tx = true;
             }
 
-            if meta.is_header && !header_saved {
+            if item.meta.is_header && !header_saved {
                 self.conn
                     .execute(
                         "INSERT OR REPLACE INTO meta(k, v) VALUES ('session_header', ?1)",
@@ -1471,80 +1430,20 @@ impl SessionStore {
                 continue;
             }
 
-            let parent_seq = self.resolve_parent_seq(meta.parent_id.as_deref())?;
+            let parent_seq = self.resolve_parent_seq(item.meta.parent_id.as_deref())?;
             let seq = self.max_seq + 1;
-
-            if !attachments.is_empty() {
-                let mut astmt = self
-                    .conn
-                    .prepare_cached(
-                        "INSERT OR IGNORE INTO attachments(sha256, mime, raw_bytes, codec, body)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                    )
-                    .map_err(|e| format!("prepare insert attachment: {e}"))?;
-                for att in &attachments {
-                    let changed = astmt
-                        .execute(params![
-                            att.sha256.as_slice(),
-                            &att.mime,
-                            att.raw_bytes as i64,
-                            att.codec,
-                            att.body.as_slice()
-                        ])
-                        .map_err(|e| format!("insert attachment: {e}"))?;
-                    if changed > 0 {
-                        stats.attachments_stored += 1;
-                    } else {
-                        stats.attachments_dedup_hits += 1;
-                    }
-                    let b64_approx = att.raw_bytes.div_ceil(3) * 4;
-                    stats.base64_raw_bytes_saved += b64_approx.saturating_sub(att.body.len());
-                }
-            }
-
-            {
-                let mut estmt = self
-                    .conn
-                    .prepare_cached(
-                        "INSERT INTO entries(seq, id, parent_seq, type_code, role_code, flags,
-                                             ts_ms, raw_len, storage_kind, block_id, block_offset,
-                                             block_len)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, 0)",
-                    )
-                    .map_err(|e| format!("prepare insert entry: {e}"))?;
-                estmt
-                    .execute(params![
-                        seq,
-                        &meta.id,
-                        parent_seq,
-                        meta.type_code,
-                        meta.role_code,
-                        meta.flags,
-                        meta.ts_ms,
-                        line_buf.len() as i64
-                    ])
-                    .map_err(|e| format!("insert entry: {e}"))?;
-
-                let mut pstmt = self
-                    .conn
-                    .prepare_cached(
-                        "INSERT INTO hot_payloads(seq, codec, raw_len, body)
-                         VALUES (?1, ?2, ?3, ?4)",
-                    )
-                    .map_err(|e| format!("prepare insert hot_payload: {e}"))?;
-                pstmt
-                    .execute(params![
-                        seq,
-                        codec,
-                        stored_raw_len as i64,
-                        compressed.as_slice()
-                    ])
-                    .map_err(|e| format!("insert hot_payload: {e}"))?;
-            }
+            Self::insert_prepared_entry(
+                &self.conn,
+                seq,
+                parent_seq,
+                line_buf.len(),
+                &item,
+                Some(&mut stats),
+            )?;
 
             self.max_seq = seq;
-            if !meta.id.is_empty() {
-                self.id_to_seq.insert(meta.id, seq);
+            if !item.meta.id.is_empty() {
+                self.id_to_seq.insert(item.meta.id, seq);
             }
             stats.count += 1;
 
@@ -2095,8 +1994,60 @@ impl SessionStore {
         Ok(arc)
     }
 
+    fn row_to_entry_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRowMeta> {
+        Ok(EntryRowMeta {
+            seq: r.get(0)?,
+            id: r.get(1)?,
+            parent_seq: r.get(2)?,
+            type_code: r.get(3)?,
+            role_code: r.get(4)?,
+            flags: r.get(5)?,
+            ts_ms: r.get(6)?,
+            raw_len: r.get(7)?,
+            storage_kind: r.get(8)?,
+        })
+    }
+
     pub fn read_all_entry_rows(&self) -> Result<Vec<EntryRowMeta>, String> {
         self.read_entries_after(0)
+    }
+
+    pub fn read_all_entry_rows_with_extra(&self) -> Result<Vec<(EntryRowMeta, String)>, String> {
+        if !self.has_meta_extra {
+            return Ok(self
+                .read_entries_after(0)?
+                .into_iter()
+                .map(|r| (r, String::new()))
+                .collect());
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT seq, id, parent_seq, type_code, role_code, flags, ts_ms, raw_len,
+                        storage_kind, meta_extra
+                 FROM entries ORDER BY seq ASC",
+            )
+            .map_err(|e| format!("prepare read_all_entry_rows_with_extra: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((Self::row_to_entry_meta(r)?, r.get::<_, String>(9)?)))
+            .map_err(|e| format!("query read_all_entry_rows_with_extra: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("entry row with extra: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn read_entry_meta_extras(&mut self, seqs: &[i64]) -> Result<Vec<Option<String>>, String> {
+        let mut out = Vec::with_capacity(seqs.len());
+        for &seq in seqs {
+            let extra = match self.read_entry_by_seq(seq, false)? {
+                Some(raw) => extract_meta_extra(&raw),
+                None => None,
+            };
+            out.push(extra);
+        }
+        Ok(out)
     }
 
     pub fn read_entries_after(&self, after_seq: i64) -> Result<Vec<EntryRowMeta>, String> {
@@ -2108,19 +2059,7 @@ impl SessionStore {
             )
             .map_err(|e| format!("prepare read_entries_after: {e}"))?;
         let rows = stmt
-            .query_map(params![after_seq], |r| {
-                Ok(EntryRowMeta {
-                    seq: r.get(0)?,
-                    id: r.get(1)?,
-                    parent_seq: r.get(2)?,
-                    type_code: r.get(3)?,
-                    role_code: r.get(4)?,
-                    flags: r.get(5)?,
-                    ts_ms: r.get(6)?,
-                    raw_len: r.get(7)?,
-                    storage_kind: r.get(8)?,
-                })
-            })
+            .query_map(params![after_seq], Self::row_to_entry_meta)
             .map_err(|e| format!("query read_entries_after: {e}"))?;
         let mut out = Vec::new();
         for r in rows {
@@ -3296,6 +3235,111 @@ mod tests {
         assert_eq!(s1.read_summary().unwrap().entry_count, 3);
         drop(s2);
         drop(s1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_extra_roundtrips_and_handles_legacy_v1_schema() {
+        let dir = tmp_dir("meta-extra");
+        let db = dir.join("v2.db");
+        let mut store = SessionStore::create_new(&db, SyncMode::Normal).unwrap();
+        let hdr = br#"{"type":"session","version":3,"id":"me-1","timestamp":"2026-12-01T00:00:00.000Z","cwd":"/tmp"}"#;
+        store.set_header(hdr).unwrap();
+        let custom = concat!(
+            r#"{"type":"custom","id":"c1","parentId":null,"timestamp":"2026-12-01T00:00:01.000Z","#,
+            r#""customType":"context-prune-index","data":{"entries":[1,2,3]}}"#
+        )
+        .as_bytes();
+        let asst = concat!(
+            r#"{"type":"message","id":"a1","parentId":"c1","timestamp":"2026-12-01T00:00:02.000Z","#,
+            r#""message":{"role":"assistant","provider":"anthropic","model":"claude-4","#,
+            r#""stopReason":"stop","usage":{"input":50,"output":10},"content":[{"type":"toolCall","id":"t1"}]}}"#
+        )
+        .as_bytes();
+        store.append_raw_lines_batch(&[custom, asst]).unwrap();
+        let rows = store.read_all_entry_rows_with_extra().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].0.flags & crate::FLAG_HAS_META_EXTRA, 0);
+        assert_eq!(rows[0].1, r#"{"customType":"context-prune-index"}"#);
+        assert_ne!(rows[1].0.flags & crate::FLAG_HAS_META_EXTRA, 0);
+        assert!(rows[1].1.contains(r#""toolCallCount":1"#));
+        drop(store);
+
+        // Simulate a legacy v1 database whose entries table lacks the meta_extra column.
+        let legacy_db = dir.join("legacy-v1.db");
+        {
+            let conn = Connection::open(&legacy_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (k TEXT PRIMARY KEY, v BLOB NOT NULL) STRICT;
+                 CREATE TABLE entries (
+                   seq INTEGER PRIMARY KEY, id TEXT NOT NULL, parent_seq INTEGER NOT NULL,
+                   type_code INTEGER NOT NULL, role_code INTEGER NOT NULL, flags INTEGER NOT NULL,
+                   ts_ms INTEGER NOT NULL, raw_len INTEGER NOT NULL, storage_kind INTEGER NOT NULL,
+                   block_id INTEGER NOT NULL DEFAULT 0, block_offset INTEGER NOT NULL DEFAULT 0,
+                   block_len INTEGER NOT NULL DEFAULT 0
+                 ) STRICT;
+                 CREATE TABLE hot_payloads (
+                   seq INTEGER PRIMARY KEY, codec INTEGER NOT NULL, raw_len INTEGER NOT NULL, body BLOB NOT NULL
+                 ) STRICT;
+                 CREATE TABLE cold_blocks (
+                   block_id INTEGER PRIMARY KEY, start_seq INTEGER NOT NULL, end_seq INTEGER NOT NULL,
+                   entry_count INTEGER NOT NULL, raw_bytes INTEGER NOT NULL, codec INTEGER NOT NULL, body BLOB NOT NULL
+                 ) STRICT;
+                 CREATE TABLE attachments (
+                   sha256 BLOB PRIMARY KEY, mime TEXT NOT NULL, raw_bytes INTEGER NOT NULL,
+                   codec INTEGER NOT NULL, body BLOB NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO meta(k, v) VALUES ('format_version', ?1), ('session_header', ?2)",
+                params![b"1".as_slice(), hdr.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO entries(seq, id, parent_seq, type_code, role_code, flags, ts_ms,
+                                     raw_len, storage_kind, block_id, block_offset, block_len)
+                 VALUES (1, 'c1', 0, 7, 0, 0, 1764547201000, ?1, 0, 0, 0, 0)",
+                params![custom.len() as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO hot_payloads(seq, codec, raw_len, body) VALUES (1, 0, ?1, ?2)",
+                params![custom.len() as i64, custom],
+            )
+            .unwrap();
+        }
+        let ro_opts = StoreOptions {
+            read_only: true,
+            skip_quick_check: true,
+            ..Default::default()
+        };
+        let mut ro_store = SessionStore::open_or_create(&legacy_db, ro_opts, false).unwrap();
+        let ro_rows = ro_store.read_all_entry_rows_with_extra().unwrap();
+        assert_eq!(ro_rows.len(), 1);
+        assert_eq!(ro_rows[0].0.flags & crate::FLAG_HAS_META_EXTRA, 0);
+        assert_eq!(ro_rows[0].1, "");
+        let extras = ro_store.read_entry_meta_extras(&[1]).unwrap();
+        assert_eq!(
+            extras,
+            vec![Some(r#"{"customType":"context-prune-index"}"#.to_string())]
+        );
+        drop(ro_store);
+
+        // Opening read-write migrates the table by adding meta_extra for new rows.
+        let rw_opts = StoreOptions {
+            read_only: false,
+            skip_quick_check: true,
+            ..Default::default()
+        };
+        let mut rw_store = SessionStore::open_or_create(&legacy_db, rw_opts, false).unwrap();
+        rw_store.append_raw_line(asst).unwrap();
+        let rw_rows = rw_store.read_all_entry_rows_with_extra().unwrap();
+        assert_eq!(rw_rows.len(), 2);
+        assert_eq!(rw_rows[0].0.flags & crate::FLAG_HAS_META_EXTRA, 0);
+        assert_ne!(rw_rows[1].0.flags & crate::FLAG_HAS_META_EXTRA, 0);
+        assert!(rw_rows[1].1.contains(r#""provider":"anthropic""#));
+        drop(rw_store);
         let _ = fs::remove_dir_all(&dir);
     }
 }

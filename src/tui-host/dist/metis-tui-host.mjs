@@ -152,6 +152,9 @@ function getSessionStoreBridge() {
     appendBatch: (handle, rawLines) => JSON.parse(addon.sessionStoreAppendBatch(handle, JSON.stringify(rawLines))),
     rewrite: (handle, headerLine, rawLines) => JSON.parse(addon.sessionStoreRewrite(handle, headerLine, JSON.stringify(rawLines))),
     readMetaAll: (handle) => JSON.parse(addon.sessionStoreReadMetaAll(handle)),
+    ...typeof addon.sessionStoreReadMetaExtras === "function" ? {
+      readMetaExtras: (handle, seqs) => JSON.parse(addon.sessionStoreReadMetaExtras(handle, JSON.stringify(seqs)))
+    } : {},
     readEntryBySeq: (handle, seq, restoreAttachments = true) => addon.sessionStoreReadEntryBySeq(handle, seq, restoreAttachments ? 1 : 0),
     readEntryById: (handle, id, restoreAttachments = true) => addon.sessionStoreReadEntryById(handle, id, restoreAttachments ? 1 : 0),
     readEntriesBySeqs: (handle, seqs, restoreAttachments = true) => JSON.parse(addon.sessionStoreReadEntriesBySeqs(handle, JSON.stringify(seqs), restoreAttachments ? 1 : 0)),

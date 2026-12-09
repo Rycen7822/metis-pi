@@ -15,7 +15,7 @@ index b3f99459c..b50849633 100644
  			this.abortRetry();
  			this.abortCompaction();
 diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
-index a4cdc6684..afb0aa9f0 100644
+index a4cdc6684..4055b4dba 100644
 --- a/packages/coding-agent/src/core/session-entry-store.ts
 +++ b/packages/coding-agent/src/core/session-entry-store.ts
 @@ -1,6 +1,6 @@
@@ -26,20 +26,21 @@ index a4cdc6684..afb0aa9f0 100644
  import {
  	type BinaryIndexActiveSettings,
  	type BinaryIndexLabel,
-@@ -17,6 +17,12 @@ import {
+@@ -17,6 +17,13 @@ import {
  	writeSessionIndexCache,
  } from "./session-index-cache.ts";
  import { createSessionTreeMessagePreview, type SessionTreeMessagePreview } from "./session-tree-preview.ts";
 +import {
++	FLAG_HAS_META_EXTRA,
 +	isSqliteSessionPath,
 +	resolveSessionStoreBridge,
++	rowMetaToSessionEntryMetadata,
 +	SqliteSessionHandle,
-+	thinRowToMetadata,
 +} from "./session-sqlite-store.ts";
  import type { FileEntry, SessionEntry, SessionHeader } from "./session-types.ts";
  
  // Serialized UTF-8 bytes, not a JS heap limit; the measured active context is about 4.4 MiB.
-@@ -37,6 +43,7 @@ interface StoredSessionEntry {
+@@ -37,6 +45,7 @@ interface StoredSessionEntry {
  	body?: SessionEntry;
  	offset?: number;
  	length?: number;
@@ -47,7 +48,7 @@ index a4cdc6684..afb0aa9f0 100644
  }
  
  type StoredRecord = StoredSessionEntry | { kind: "header"; header: SessionHeader };
-@@ -87,6 +94,8 @@ export class SessionEntryStore {
+@@ -87,6 +96,8 @@ export class SessionEntryStore {
  	private retainTreePreviews = true;
  	private sourceIsCurrent?: () => boolean;
  	private binaryIdx?: BinarySessionIndex;
@@ -56,7 +57,7 @@ index a4cdc6684..afb0aa9f0 100644
  	private _preTailCount = 0;
  	private hotTailOnly = false;
  	private postIndexRecords: StoredSessionEntry[] = [];
-@@ -102,6 +111,10 @@ export class SessionEntryStore {
+@@ -102,6 +113,10 @@ export class SessionEntryStore {
  	static open(path: string, options?: SessionEntryStoreOpenOptions): SessionEntryStore {
  		const retainTreePreviews = options?.retainTreePreviews ?? true;
  		const store = new SessionEntryStore([], path, { retainTreePreviews });
@@ -67,7 +68,7 @@ index a4cdc6684..afb0aa9f0 100644
  		if (!retainTreePreviews) {
  			const binIdx = BinarySessionIndex.open(path);
  			if (binIdx) {
-@@ -134,6 +147,86 @@ export class SessionEntryStore {
+@@ -134,6 +148,127 @@ export class SessionEntryStore {
  		return store;
  	}
  
@@ -88,21 +89,69 @@ index a4cdc6684..afb0aa9f0 100644
 +
 +		const seqToId = new Map<number, string>();
 +		for (const row of rows) seqToId.set(row.seq, row.id);
++		const toRecord = (row: (typeof rows)[number], metadata: StoredSessionEntry["metadata"]): StoredSessionEntry => ({
++			kind: "entry",
++			metadata,
++			length: row.rawLen,
++			sqliteSeq: row.seq,
++		});
++
++		const pendingIndices: number[] = [];
++		const records: StoredSessionEntry[] = new Array(rows.length);
++		for (let i = 0; i < rows.length; i++) {
++			const row = rows[i]!;
++			if ((row.flags & FLAG_HAS_META_EXTRA) !== 0) {
++				records[i] = toRecord(row, rowMetaToSessionEntryMetadata(row, seqToId, row.metaExtra));
++			} else {
++				pendingIndices.push(i);
++			}
++		}
++
++		// Legacy v1 DB rows or rare >4 KiB meta_extra rows: prefer Rust-side metadata extraction
++		// so full payloads never cross N-API or enter V8 JSON.parse.
++		const rawHydrateIndices: number[] = [];
++		if (pendingIndices.length > 0) {
++			if (handle.hasReadMetaExtras) {
++				const batchSize = 1024;
++				for (let i = 0; i < pendingIndices.length; i += batchSize) {
++					const idxBatch = pendingIndices.slice(i, i + batchSize);
++					const seqs = idxBatch.map((idx) => rows[idx]!.seq);
++					let extras: (Record<string, unknown> | null)[] | undefined;
++					try {
++						extras = handle.readMetaExtras(seqs);
++					} catch {
++						extras = undefined;
++					}
++					for (let k = 0; k < idxBatch.length; k++) {
++						const rowIdx = idxBatch[k]!;
++						const row = rows[rowIdx]!;
++						const extra = extras?.[k];
++						if (extra !== null && extra !== undefined) {
++							records[rowIdx] = toRecord(row, rowMetaToSessionEntryMetadata(row, seqToId, extra));
++						} else {
++							rawHydrateIndices.push(rowIdx);
++						}
++					}
++				}
++			} else {
++				rawHydrateIndices.push(...pendingIndices);
++			}
++		}
 +
 +		const MAX_HYDRATE_ROW_BYTES = 16 * 1024 * 1024;
 +		const chunkSize = 512;
-+		for (let i = 0; i < rows.length; i += chunkSize) {
-+			const rowChunk = rows.slice(i, i + chunkSize);
-+			const eligibleIndices: number[] = [];
++		for (let i = 0; i < rawHydrateIndices.length; i += chunkSize) {
++			const idxChunk = rawHydrateIndices.slice(i, i + chunkSize);
++			const eligiblePos: number[] = [];
 +			const eligibleSeqs: number[] = [];
-+			for (let j = 0; j < rowChunk.length; j++) {
-+				const row = rowChunk[j]!;
++			for (let j = 0; j < idxChunk.length; j++) {
++				const row = rows[idxChunk[j]!]!;
 +				if (row.rawLen <= MAX_HYDRATE_ROW_BYTES) {
-+					eligibleIndices.push(j);
++					eligiblePos.push(j);
 +					eligibleSeqs.push(row.seq);
 +				}
 +			}
-+			const lines: (string | null)[] = new Array(rowChunk.length).fill(null);
++			const lines: (string | null)[] = new Array(idxChunk.length).fill(null);
 +			if (eligibleSeqs.length > 0) {
 +				let batchLines: (string | null)[];
 +				try {
@@ -116,12 +165,13 @@ index a4cdc6684..afb0aa9f0 100644
 +						}
 +					});
 +				}
-+				for (let k = 0; k < eligibleIndices.length; k++) {
-+					lines[eligibleIndices[k]!] = batchLines[k] ?? null;
++				for (let k = 0; k < eligiblePos.length; k++) {
++					lines[eligiblePos[k]!] = batchLines[k] ?? null;
 +				}
 +			}
-+			for (let j = 0; j < rowChunk.length; j++) {
-+				const row = rowChunk[j]!;
++			for (let j = 0; j < idxChunk.length; j++) {
++				const rowIdx = idxChunk[j]!;
++				const row = rows[rowIdx]!;
 +				const raw = lines[j];
 +				let parsed: SessionEntry | undefined;
 +				if (raw) {
@@ -131,30 +181,22 @@ index a4cdc6684..afb0aa9f0 100644
 +						// Keep thin metadata if entry contains malformed JSON.
 +					}
 +				}
-+				const treePreview =
-+					this.retainTreePreviews && parsed?.type === "message"
-+						? createSessionTreeMessagePreview(parsed.message)
-+						: undefined;
-+				const metadata = parsed
-+					? toSessionEntryMetadata(parsed, treePreview?.toolCalls.length)
-+					: thinRowToMetadata(row, seqToId);
-+				const record: StoredSessionEntry = {
-+					kind: "entry",
-+					metadata,
-+					...(treePreview ? { treePreview } : {}),
-+					length: row.rawLen,
-+					sqliteSeq: row.seq,
-+				};
-+				this.records.push(record);
-+				this.byId.set(metadata.id, record);
++				const metadata = parsed ? toSessionEntryMetadata(parsed) : rowMetaToSessionEntryMetadata(row, seqToId);
++				records[rowIdx] = toRecord(row, metadata);
 +			}
++		}
++
++		for (let i = 0; i < records.length; i++) {
++			const record = records[i]!;
++			this.records.push(record);
++			this.byId.set(record.metadata.id, record);
 +		}
 +	}
 +
  	private loadFromBinaryIndex(binIdx: BinarySessionIndex): void {
  		this.binaryIdx = binIdx;
  		this._preTailCount = binIdx.header.hotTailStartIdx;
-@@ -408,6 +501,10 @@ export class SessionEntryStore {
+@@ -408,6 +553,10 @@ export class SessionEntryStore {
  	/** A non-persistent branch fork keeps locations and currently cached bodies, not the complete history. */
  	createBranchPreview(branch: readonly SessionEntryMetadata[], sourceCurrent?: () => boolean): SessionEntryStore {
  		const preview = new SessionEntryStore([], this.path);
@@ -165,7 +207,7 @@ index a4cdc6684..afb0aa9f0 100644
  		const epoch = this.rewriteEpoch;
  		preview.sourceIsCurrent = () =>
  			epoch === this.rewriteEpoch &&
-@@ -450,7 +547,21 @@ export class SessionEntryStore {
+@@ -450,7 +599,21 @@ export class SessionEntryStore {
  		maxBytes: number,
  	): { bytes: Buffer; totalBytes: number; eof: boolean } | undefined {
  		const record = this.resolveRecord(id);
@@ -188,7 +230,7 @@ index a4cdc6684..afb0aa9f0 100644
  		this.assertReadableSource();
  		const totalBytes = record.length;
  		const start = Math.max(0, Math.min(Math.floor(byteOffset), totalBytes));
-@@ -639,7 +750,14 @@ export class SessionEntryStore {
+@@ -639,7 +802,14 @@ export class SessionEntryStore {
  				if (!record) throw new Error(`Session entry not found: ${reference.id}`);
  				const cached = this.cachedEntry(record);
  				if (cached) entries.push(cached);
@@ -204,7 +246,7 @@ index a4cdc6684..afb0aa9f0 100644
  					if (!this.path || record.offset === undefined || record.length === undefined)
  						throw new Error(`Session entry has no body: ${record.metadata.id}`);
  					const offset = record.offset;
-@@ -763,6 +881,18 @@ export class SessionEntryStore {
+@@ -763,6 +933,18 @@ export class SessionEntryStore {
  	close(): void {
  		this.closeReadFd();
  		this.binaryIdx?.close();
@@ -223,7 +265,7 @@ index a4cdc6684..afb0aa9f0 100644
  	}
  
  	closeReadFd(): void {
-@@ -814,6 +944,12 @@ export class SessionEntryStore {
+@@ -814,6 +996,12 @@ export class SessionEntryStore {
  		const cached = this.cachedEntry(record);
  		if (cached) return cached;
  		this.assertReadableSource();
@@ -236,7 +278,7 @@ index a4cdc6684..afb0aa9f0 100644
  		if (!this.path || record.offset === undefined || record.length === undefined) {
  			throw new Error(`Session entry has no body: ${record.metadata.id}`);
  		}
-@@ -896,6 +1032,64 @@ export class SessionEntryStore {
+@@ -896,6 +1084,64 @@ export class SessionEntryStore {
  		);
  		this.rewriteEpoch++;
  		this.closeReadFd();
@@ -301,7 +343,7 @@ index a4cdc6684..afb0aa9f0 100644
  		const written: { record: StoredSessionEntry; entry: SessionEntry; offset: number; length: number }[] = [];
  		let offset = 0;
  		const fd = openSync(path, flag);
-@@ -930,6 +1124,26 @@ export class SessionEntryStore {
+@@ -930,6 +1176,26 @@ export class SessionEntryStore {
  	appendToFile(entry: SessionEntry): void {
  		const record = this.byId.get(entry.id);
  		if (!this.path || !record) throw new Error(`Session entry is not ready to persist: ${entry.id}`);
@@ -504,10 +546,10 @@ index cce576857..d012d0b8e 100644
  					}
 diff --git a/packages/coding-agent/src/core/session-sqlite-store.ts b/packages/coding-agent/src/core/session-sqlite-store.ts
 new file mode 100644
-index 000000000..a4338892a
+index 000000000..58e757d74
 --- /dev/null
 +++ b/packages/coding-agent/src/core/session-sqlite-store.ts
-@@ -0,0 +1,858 @@
+@@ -0,0 +1,968 @@
 +import { existsSync, readFileSync, type Stats, statSync } from "node:fs";
 +import { createRequire } from "node:module";
 +import { homedir } from "node:os";
@@ -516,6 +558,8 @@ index 000000000..a4338892a
 +import { getAgentDir } from "../config.ts";
 +import { type SessionEntryMetadata, toSessionEntryMetadata } from "./session-entry-metadata.ts";
 +import type { FileEntry, SessionEntry, SessionHeader, SessionInfo, SessionMessageEntry } from "./session-types.ts";
++
++export const FLAG_HAS_META_EXTRA = 1 << 4;
 +
 +export interface NativeSessionStoreEntryRowMeta {
 +	seq: number;
@@ -527,6 +571,7 @@ index 000000000..a4338892a
 +	tsMs: number;
 +	rawLen: number;
 +	storageKind: number;
++	metaExtra?: Record<string, unknown>;
 +}
 +
 +export interface NativeSessionStoreSummary {
@@ -557,6 +602,7 @@ index 000000000..a4338892a
 +	appendBatch(handle: number, rawLines: string[]): number[];
 +	rewrite(handle: number, headerLine: string, rawLines: string[]): number[];
 +	readMetaAll(handle: number): NativeSessionStoreEntryRowMeta[];
++	readMetaExtras?(handle: number, seqs: number[]): (Record<string, unknown> | null)[];
 +	readEntryBySeq(handle: number, seq: number, restoreAttachments?: boolean): string | null;
 +	readEntryById(handle: number, id: string, restoreAttachments?: boolean): string | null;
 +	readEntriesBySeqs(handle: number, seqs: number[], restoreAttachments?: boolean): (string | null)[];
@@ -579,6 +625,7 @@ index 000000000..a4338892a
 +	sessionStoreAppendBatch?: (handle: number, rawLinesJson: string) => string;
 +	sessionStoreRewrite?: (handle: number, headerLine: string, rawLinesJson: string) => string;
 +	sessionStoreReadMetaAll?: (handle: number) => string;
++	sessionStoreReadMetaExtras?: (handle: number, seqsJson: string) => string;
 +	sessionStoreReadEntryBySeq?: (handle: number, seq: number, restoreAttachments: number) => string | null;
 +	sessionStoreReadEntryById?: (handle: number, id: string, restoreAttachments: number) => string | null;
 +	sessionStoreReadEntriesBySeqs?: (handle: number, seqsJson: string, restoreAttachments: number) => string;
@@ -851,6 +898,12 @@ index 000000000..a4338892a
 +		appendBatch: (h, lines) => JSON.parse(a.sessionStoreAppendBatch(h, JSON.stringify(lines))) as number[],
 +		rewrite: (h, hdr, lines) => JSON.parse(a.sessionStoreRewrite(h, hdr, JSON.stringify(lines))) as number[],
 +		readMetaAll: (h) => JSON.parse(a.sessionStoreReadMetaAll(h)) as NativeSessionStoreEntryRowMeta[],
++		...(typeof a.sessionStoreReadMetaExtras === "function"
++			? {
++					readMetaExtras: (h: number, seqs: number[]) =>
++						JSON.parse(a.sessionStoreReadMetaExtras!(h, JSON.stringify(seqs))) as (Record<string, unknown> | null)[],
++				}
++			: {}),
 +		readEntryBySeq: (h, seq, restore = true) => a.sessionStoreReadEntryBySeq(h, seq, restore ? 1 : 0),
 +		readEntryById: (h, id, restore = true) => a.sessionStoreReadEntryById(h, id, restore ? 1 : 0),
 +		readEntriesBySeqs: (h, seqs, restore = true) =>
@@ -1035,6 +1088,15 @@ index 000000000..a4338892a
 +		return this.bridge.readMetaAll(this.handle);
 +	}
 +
++	get hasReadMetaExtras(): boolean {
++		return typeof this.bridge.readMetaExtras === "function";
++	}
++
++	readMetaExtras(seqs: number[]): (Record<string, unknown> | null)[] {
++		if (this.closed || !this.bridge.readMetaExtras) return seqs.map(() => null);
++		return this.bridge.readMetaExtras(this.handle, seqs);
++	}
++
 +	readEntryBySeq(seq: number, restoreAttachments = true): string | null {
 +		if (this.closed) return null;
 +		return this.bridge.readEntryBySeq(this.handle, seq, restoreAttachments);
@@ -1163,26 +1225,116 @@ index 000000000..a4338892a
 +	6: "custom",
 +};
 +
-+export function thinRowToMetadata(
++export function rowMetaToSessionEntryMetadata(
 +	row: NativeSessionStoreEntryRowMeta,
 +	seqToId: Map<number, string>,
++	extra?: Record<string, unknown>,
 +): SessionEntryMetadata {
 +	const parentId = row.parentSeq > 0 ? (seqToId.get(row.parentSeq) ?? null) : null;
-+	const timestamp = row.tsMs > 0 ? new Date(row.tsMs).toISOString() : new Date(0).toISOString();
++	const timestamp =
++		typeof extra?.rawTimestamp === "string"
++			? extra.rawTimestamp
++			: row.tsMs > 0
++				? new Date(row.tsMs).toISOString()
++				: new Date(0).toISOString();
 +	const base = { id: row.id, parentId, timestamp };
 +	const typeName = ETYPE_TO_STR[row.typeCode];
-+	if (typeName === "message") {
-+		const role = (ROLE_TO_STR[row.roleCode] ?? "user") as "user" | "assistant" | "toolResult" | "system";
-+		return {
-+			...base,
-+			type: "message",
-+			message: { role, timestamp: row.tsMs, toolCallCount: 0 } as never,
-+		};
++	switch (typeName) {
++		case "message": {
++			const role = typeof extra?.role === "string" ? extra.role : (ROLE_TO_STR[row.roleCode] ?? "user");
++			if (role === "assistant") {
++				return {
++					...base,
++					type: "message",
++					message: {
++						role: "assistant",
++						api: extra?.api,
++						provider: extra?.provider,
++						model: extra?.model,
++						responseModel: extra?.responseModel,
++						responseId: extra?.responseId,
++						toolCallCount: typeof extra?.toolCallCount === "number" ? extra.toolCallCount : 0,
++						usage: extra?.usage,
++						stopReason: extra?.stopReason,
++						timestamp: extra?.timestamp,
++					} as never,
++				};
++			}
++			if (role === "toolResult") {
++				return {
++					...base,
++					type: "message",
++					message: { role: "toolResult", usage: extra?.usage } as never,
++				};
++			}
++			return { ...base, type: "message", message: { role } as never };
++		}
++		case "thinking_level_change":
++			return { ...base, type: "thinking_level_change", thinkingLevel: extra?.thinkingLevel as never };
++		case "model_change":
++			return {
++				...base,
++				type: "model_change",
++				provider: extra?.provider as never,
++				modelId: extra?.modelId as never,
++			};
++		case "usage":
++			return {
++				...base,
++				type: "usage",
++				kind: extra?.kind as never,
++				provider: extra?.provider as never,
++				model: extra?.model as never,
++				usage: extra?.usage as never,
++			};
++		case "compaction":
++			return {
++				...base,
++				type: "compaction",
++				firstKeptEntryId: extra?.firstKeptEntryId as never,
++				tokensBefore: extra?.tokensBefore as never,
++				usage: extra?.usage as never,
++				fromHook: extra?.fromHook as never,
++			};
++		case "branch_summary":
++			return {
++				...base,
++				type: "branch_summary",
++				fromId: extra?.fromId as never,
++				usage: extra?.usage as never,
++				fromHook: extra?.fromHook as never,
++			};
++		case "custom":
++			return {
++				...base,
++				type: "custom",
++				customType: typeof extra?.customType === "string" ? extra.customType : "",
++			};
++		case "custom_message":
++			return {
++				...base,
++				type: "custom_message",
++				customType: typeof extra?.customType === "string" ? extra.customType : "",
++				display: typeof extra?.display === "boolean" ? extra.display : undefined,
++			} as SessionEntryMetadata;
++		case "context_edit":
++			return { ...base, type: "context_edit", targetId: extra?.targetId as never };
++		case "label":
++			return {
++				...base,
++				type: "label",
++				targetId: extra?.targetId as never,
++				label: extra?.label as never,
++			};
++		case "session_info":
++			return { ...base, type: "session_info", name: extra?.name as never };
++		default:
++			return {
++				...base,
++				type: "unknown",
++				sourceType: typeof extra?.sourceType === "string" ? extra.sourceType : (typeName ?? "unknown"),
++			};
 +	}
-+	if (typeName === "custom") {
-+		return { ...base, type: "custom", customType: "" };
-+	}
-+	return { ...base, type: "unknown", sourceType: typeName ?? "unknown" };
 +}
 +
 +export function readSqliteSessionHeader(filePath: string): SessionHeader | null {

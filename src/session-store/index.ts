@@ -18,6 +18,7 @@ export interface SessionStoreEntryRowMeta {
   tsMs: number;
   rawLen: number;
   storageKind: number;
+  metaExtra?: Record<string, unknown>;
 }
 
 export interface SessionStoreSummary {
@@ -64,6 +65,7 @@ export interface SessionStoreBridge {
   appendBatch(handle: number, rawLines: string[]): number[];
   rewrite(handle: number, headerLine: string, rawLines: string[]): number[];
   readMetaAll(handle: number): SessionStoreEntryRowMeta[];
+  readMetaExtras?(handle: number, seqs: number[]): (Record<string, unknown> | null)[];
   readEntryBySeq(handle: number, seq: number, restoreAttachments?: boolean): string | null;
   readEntryById(handle: number, id: string, restoreAttachments?: boolean): string | null;
   readEntriesBySeqs(handle: number, seqs: number[], restoreAttachments?: boolean): (string | null)[];
@@ -113,6 +115,12 @@ export function getSessionStoreBridge(): SessionStoreBridge | undefined {
     rewrite: (handle, headerLine, rawLines) =>
       JSON.parse(addon.sessionStoreRewrite(handle, headerLine, JSON.stringify(rawLines))) as number[],
     readMetaAll: (handle) => JSON.parse(addon.sessionStoreReadMetaAll(handle)) as SessionStoreEntryRowMeta[],
+    ...(typeof addon.sessionStoreReadMetaExtras === "function"
+      ? {
+          readMetaExtras: (handle: number, seqs: number[]) =>
+            JSON.parse(addon.sessionStoreReadMetaExtras!(handle, JSON.stringify(seqs))) as (Record<string, unknown> | null)[],
+        }
+      : {}),
     readEntryBySeq: (handle, seq, restoreAttachments = true) =>
       addon.sessionStoreReadEntryBySeq(handle, seq, restoreAttachments ? 1 : 0),
     readEntryById: (handle, id, restoreAttachments = true) =>

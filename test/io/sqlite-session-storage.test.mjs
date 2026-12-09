@@ -124,9 +124,38 @@ test("SQLite session storage round-trips through SessionManager, export, recall 
 		const reopened = SessionManager.open(dbFile, sessionsDir);
 		assert.equal(reopened.getSessionName(), "SQLite Trial");
 		assert.equal(reopened.getEntries().length, 6);
-		const customMeta = reopened.getEntriesMetadata().find((e) => e.type === "custom");
+		const allMeta = reopened.getEntriesMetadata();
+		const customMeta = allMeta.find((e) => e.type === "custom");
 		assert.equal(customMeta?.customType, "condense-meta");
+		const customMsgMeta = allMeta.find((e) => e.type === "custom_message");
+		assert.equal(customMsgMeta?.customType, "notice");
+		assert.equal(customMsgMeta?.display, true);
+		const assistantMetas = allMeta.filter((e) => e.type === "message" && e.message.role === "assistant");
+		assert.equal(assistantMetas.length, 2);
+		assert.equal(assistantMetas[0]?.message.provider, "anthropic");
+		assert.equal(assistantMetas[0]?.message.model, "claude-sonnet-4");
+		assert.equal(assistantMetas[0]?.message.usage?.input, 120);
+		assert.equal(assistantMetas[0]?.message.stopReason, "stop");
 		reopened.close();
+
+		// Verify SessionManager.open hydrates rich metadata from entries.meta_extra with zero payload reads.
+		const origReadEntriesBySeqs = bridge.readEntriesBySeqs;
+		let payloadBatchCalls = 0;
+		bridge.readEntriesBySeqs = (...args) => {
+			payloadBatchCalls++;
+			return origReadEntriesBySeqs(...args);
+		};
+		try {
+			const fastReopen = SessionManager.open(dbFile, sessionsDir);
+			assert.equal(payloadBatchCalls, 0, "opening v2 SQLite DB must not call readEntriesBySeqs");
+			const meta = fastReopen.getEntriesMetadata();
+			assert.equal(meta.length, 6);
+			assert.equal(meta.find((e) => e.type === "custom")?.customType, "condense-meta");
+			assert.equal(meta.find((e) => e.type === "session_info")?.name, "SQLite Trial");
+			fastReopen.close();
+		} finally {
+			bridge.readEntriesBySeqs = origReadEntriesBySeqs;
+		}
 
 		await renameSessionFileOnDisk(dbFile, "Renamed SQLite Trial");
 		const afterRename = SessionManager.open(dbFile, sessionsDir);

@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use metis_session_store::{SessionStore, StoreOptions, SyncMode};
+use metis_session_store::{FLAG_HAS_META_EXTRA, SessionStore, StoreOptions, SyncMode};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
@@ -116,8 +118,61 @@ pub fn handle_rewrite(handle: i64, header: &str, lines_json: &str) -> Result<Str
     to_json(&with_store(handle, |s| s.rewrite_all(header.as_bytes(), &slices))?)
 }
 
+fn is_valid_json_object(raw: &str) -> bool {
+    raw.starts_with('{') && raw.ends_with('}') && serde_json::from_str::<IgnoredAny>(raw).is_ok()
+}
+
 pub fn handle_read_meta_all(handle: i64) -> Result<String, String> {
-    to_json(&with_store(handle, |s| s.read_all_entry_rows())?)
+    let rows = with_store(handle, |s| s.read_all_entry_rows_with_extra())?;
+    let mut out = String::with_capacity(rows.len().saturating_mul(140) + 2);
+    out.push('[');
+    for (idx, (row, extra)) in rows.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let mut flags = row.flags;
+        let valid_extra = if extra.is_empty() {
+            None
+        } else if is_valid_json_object(extra) {
+            Some(extra.as_str())
+        } else {
+            flags &= !FLAG_HAS_META_EXTRA;
+            None
+        };
+        let id_json = serde_json::to_string(&row.id).map_err(|e| e.to_string())?;
+        let _ = write!(
+            out,
+            r#"{{"seq":{},"id":{},"parentSeq":{},"typeCode":{},"roleCode":{},"flags":{},"tsMs":{},"rawLen":{},"storageKind":{}"#,
+            row.seq, id_json, row.parent_seq, row.type_code, row.role_code, flags, row.ts_ms,
+            row.raw_len, row.storage_kind
+        );
+        if let Some(raw_obj) = valid_extra {
+            out.push_str(r#","metaExtra":"#);
+            out.push_str(raw_obj);
+        }
+        out.push('}');
+    }
+    out.push(']');
+    Ok(out)
+}
+
+pub fn handle_read_meta_extras(handle: i64, seqs_json: &str) -> Result<String, String> {
+    let seqs: Vec<i64> = serde_json::from_str(seqs_json).map_err(|e| format!("seqs json: {e}"))?;
+    let extras = with_store(handle, |s| s.read_entry_meta_extras(&seqs))?;
+    let mut out = String::with_capacity(extras.len().saturating_mul(64) + 2);
+    out.push('[');
+    for (idx, item) in extras.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        match item {
+            Some(s) if s.is_empty() => out.push_str("{}"),
+            Some(s) if is_valid_json_object(s) => out.push_str(s),
+            _ => out.push_str("null"),
+        }
+    }
+    out.push(']');
+    Ok(out)
 }
 
 pub fn handle_read_entry_by_seq(handle: i64, seq: i64, restore: bool) -> Result<Option<String>, String> {

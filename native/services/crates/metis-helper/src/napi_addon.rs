@@ -411,6 +411,9 @@ napi_fn!(fn_ss_append, "sessionStoreAppend", (h: i64, line: String) => ss::handl
 napi_fn!(fn_ss_append_batch, "sessionStoreAppendBatch", (h: i64, lines: String) => ss::handle_append_batch(h, &lines));
 napi_fn!(fn_ss_rewrite, "sessionStoreRewrite", (h: i64, hdr: String, lines: String) => ss::handle_rewrite(h, &hdr, &lines));
 napi_fn!(fn_ss_read_meta_all, "sessionStoreReadMetaAll", (h: i64) => ss::handle_read_meta_all(h));
+napi_fn!(fn_ss_read_meta_extras, "sessionStoreReadMetaExtras", (h: i64, seqs: String) => {
+    ss::handle_read_meta_extras(h, &seqs)
+});
 napi_fn!(fn_ss_read_entry_by_seq, "sessionStoreReadEntryBySeq", (h: i64, seq: i64, rest: bool) => ss::handle_read_entry_by_seq(h, seq, rest));
 napi_fn!(fn_ss_read_entry_by_id, "sessionStoreReadEntryById", (h: i64, id: String, rest: bool) => ss::handle_read_entry_by_id(h, &id, rest));
 napi_fn!(fn_ss_read_entries_by_seqs, "sessionStoreReadEntriesBySeqs", (h: i64, seqs: String, rest: bool) => {
@@ -473,6 +476,7 @@ pub unsafe extern "C" fn napi_register_module_v1(
         (c"sessionStoreAppendBatch", fn_ss_append_batch),
         (c"sessionStoreRewrite", fn_ss_rewrite),
         (c"sessionStoreReadMetaAll", fn_ss_read_meta_all),
+        (c"sessionStoreReadMetaExtras", fn_ss_read_meta_extras),
         (c"sessionStoreReadEntryBySeq", fn_ss_read_entry_by_seq),
         (c"sessionStoreReadEntryById", fn_ss_read_entry_by_id),
         (c"sessionStoreReadEntriesBySeqs", fn_ss_read_entries_by_seqs),

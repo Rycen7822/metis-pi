@@ -18,6 +18,7 @@ export interface NativeAddon {
 	sessionStoreAppendBatch?: (handle: number, rawLinesJson: string) => string;
 	sessionStoreRewrite?: (handle: number, headerLine: string, rawLinesJson: string) => string;
 	sessionStoreReadMetaAll?: (handle: number) => string;
+	sessionStoreReadMetaExtras?: (handle: number, seqsJson: string) => string;
 	sessionStoreReadEntryBySeq?: (handle: number, seq: number, restoreAttachments: number) => string | null;
 	sessionStoreReadEntryById?: (handle: number, id: string, restoreAttachments: number) => string | null;
 	sessionStoreReadEntriesBySeqs?: (handle: number, seqsJson: string, restoreAttachments: number) => string;
