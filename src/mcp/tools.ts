@@ -3,7 +3,13 @@ import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { toLlmContent, type CallToolResult, type ContentBlock } from "@earendil-works/pi-mcp";
+import {
+  isMcpInputSchemaDeclarable,
+  mcpServerSummary,
+  toLlmContent,
+  type CallToolResult,
+  type ContentBlock,
+} from "@earendil-works/pi-mcp";
 import type { ImageContent, TextContent, JsonValue } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
@@ -178,8 +184,13 @@ function relocateSchema(schema: unknown, pointer: string): unknown {
     return [key, relocateSchema(value, pointer)];
   }));
 }
+const MAX_SERVER_DESCRIPTION_CHARS = 250;
+const truncateSummary = (text: string | undefined): string | undefined => {
+  if (!text) return undefined;
+  return text.length <= MAX_SERVER_DESCRIPTION_CHARS ? text : `${text.slice(0, MAX_SERVER_DESCRIPTION_CHARS - 1).trimEnd()}…`;
+};
 const resultSchema = (schema?: Record<string, unknown>): TSchema => ({ type: "object", properties: {
-  content: { type: "array", items: { type: "object", properties: {
+  content: { type: "array", items: { title: "McpContent", type: "object", properties: {
     type: { enum: ["text", "image", "audio", "resource_link", "resource"] },
     text: { type: "string" }, data: { type: "string" }, mimeType: { type: "string" },
     uri: { type: "string" }, name: { type: "string" }, title: { type: "string" }, description: { type: "string" },
@@ -197,9 +208,14 @@ const shortenedName = (server: string, tool: string, conflict: boolean) => {
   if (name.length <= 64 && !conflict) return name;
   return `${name.slice(0, 55)}_${createHash("sha256").update(`${server}\0${tool}`).digest("hex").slice(0, 8)}`;
 };
-export function syncTools(pi: ExtensionAPI, servers: Iterable<McpServerSession>, owned: Map<string, ToolDefinition>) {
+export function syncTools(
+  pi: ExtensionAPI,
+  servers: Iterable<McpServerSession>,
+  owned: Map<string, ToolDefinition>,
+): { demoted: Array<{ server: string; tool: string }> } {
   const owners = [...servers].filter((server) => !server.closed);
   const definitions = new Map<string, ToolDefinition>();
+  const demoted: Array<{ server: string; tool: string }> = [];
   const candidates = owners.flatMap((server) =>
     server.catalog.tools.map((tool) => ({ server, tool, plain: shortenedName(server.entry.name, tool.name, false) })),
   );
@@ -214,24 +230,27 @@ export function syncTools(pi: ExtensionAPI, servers: Iterable<McpServerSession>,
   for (const { server, tool, plain } of candidates) {
     const name = shortenedName(server.entry.name, tool.name, (counts.get(plain) ?? 0) > 1 || others.has(plain));
     if (others.has(name) || definitions.has(name)) throw new Error(`MCP tool name collision: ${name}`);
-    const exposure = getMcpToolExposure(server.entry.config, tool.name),
+    const configured = getMcpToolExposure(server.entry.config, tool.name),
       scope = server.scope;
+    const isDemoted = configured === "direct" && !isMcpInputSchemaDeclarable(tool.inputSchema);
+    if (isDemoted) demoted.push({ server: server.entry.name, tool: tool.name });
     const parameters = {
       ...tool.inputSchema,
       type: tool.inputSchema.type ?? "object",
       properties: tool.inputSchema.properties ?? {},
     } as TSchema;
+    const description = truncateSummary(mcpServerSummary(server.entry.config.description, server.catalog.instructions));
     definitions.set(name, {
       name,
       label: `${server.entry.name}/${tool.name}`,
       description: tool.description?.trim() || tool.title || `MCP tool ${tool.name}`,
       parameters,
       outputSchema: resultSchema(tool.outputSchema),
-      exposure: exposure === "codemode" ? "deferred" : exposure,
+      exposure: isDemoted ? "codemode" : configured === "codemode" ? "deferred" : configured,
       namespace: {
         name: mcpNamespace(server.entry.name),
         aliases: [server.entry.name],
-        description: server.entry.config.description,
+        ...(description ? { description } : {}),
         instructions: server.catalog.instructions,
       },
       annotations: server.cached ? undefined : tool.annotations,
@@ -279,6 +298,7 @@ export function syncTools(pi: ExtensionAPI, servers: Iterable<McpServerSession>,
   if (inactive.size) pi.setActiveTools(pi.getActiveTools().filter((name) => !inactive.has(name)));
   for (const [name, old] of owned) if (!definitions.has(name)) owned.set(name, { ...old, exposure: "hidden" });
   for (const pair of definitions) owned.set(...pair);
+  return { demoted };
 }
 function resourceTools(servers: () => McpServerSession[], exposure: "direct" | "deferred"): ToolDefinition[] {
   const string = { type: "string" },

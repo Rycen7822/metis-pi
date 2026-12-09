@@ -93,3 +93,21 @@ test("only previously declared or described parameter changes are announced, and
   properties.value.type = "number";
   assert.equal(f.notice(), undefined, "another session did not see this deferred definition");
 });
+
+test("tool_search stays model-only and refuses to activate tools with undeclarable parameter names", async () => {
+  const f = fixture();
+  assert.equal(f.tools.get("tool_search").exposure, "model-only");
+  f.tools.set("mcp__a__bad_param", {
+    name: "mcp__a__bad_param",
+    exposure: "deferred",
+    description: "Tool with provider-rejected parameter name",
+    parameters: { type: "object", properties: { $vectorSearch: { type: "string" } } },
+    outputSchema: { type: "object", properties: { ok: { type: "boolean" } } },
+    sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY },
+  });
+  const described = await f.call({ action: "describe", name: "mcp__a__bad_param" });
+  assert.deepEqual(described.activated, []);
+  assert.equal(described.matches[0].active, false);
+  assert.match(described.message, /codemode scripts/);
+  assert.ok(!f.active().includes("mcp__a__bad_param"));
+});

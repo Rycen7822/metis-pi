@@ -5,13 +5,13 @@ import { ASK_USER_QUESTION_TOOL_NAME, registerAskUserQuestionTool } from "./ask-
 import { type AskUserQuestionConfig, loadConfig } from "./config.ts";
 
 const ownerPath = fileURLToPath(new URL("../../extensions/ask-user-question.ts", import.meta.url));
-const guidance = "For a user decision, discover ask_user_question with codemode " +
-	"describeTool('ask_user_question'), then await tools.ask_user_question(args).";
+const guidance = "For a user decision, inspect ask_user_question in codemode with " +
+	"api('ask_user_question'), then await tools.ask_user_question(args).";
 const nativeSearchGuidance = "For a user decision, use tool_search to load ask_user_question if not already active, " +
 	"then call it with the declared parameters.";
 const searchGuidance = "For a user decision, inspect ask_user_question with tool_search " +
 	"(action=describe, name=ask_user_question), even if already loaded, then call it with the current parameters. " +
-	"In codemode use tools.tool_search(args).";
+	"In codemode scripts, use api('ask_user_question').";
 
 /** Deferred availability follows UI/config; discovery never auto-activates the questionnaire. */
 export function registerAskUserQuestionReconciler(pi: ExtensionAPI): void {

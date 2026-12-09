@@ -263,19 +263,18 @@ test("first native codemode discovery waits for late stdio tools and sees reloca
   assert.doesNotMatch(events, /resources\/list|resources\/templates\/list/);
 });
 
-test("one gateway describes late MCP tools identically in Codemode and direct calls", { timeout: 15000 }, async t => {
+test("codemode uses Pi 1.9.0 api() while direct tool_search remains model-only for late MCP tools", { timeout: 15000 }, async t => {
   const search = { namespace: "late-docs" };
   const describe = { action: "describe", name: "mcp__late_docs__echo" };
   const code = [
-    'if ([typeof searchTools, typeof describeTool, typeof describeNamespace].some(type => type !== "undefined"))',
-    '  throw Error("Native discovery duplicates are still bound");',
+    'if ("tool_search" in tools) throw Error("model-only tool_search must not be bound in codemode");',
+    'if (typeof api !== "function") throw Error("native api() discovery helper is missing");',
     'if (!ALL_TOOLS.some(tool => tool.name === "mcp__late_docs__echo")) throw Error("missing script binding");',
-    `return [await tools.tool_search(${JSON.stringify(search)}), await tools.tool_search(${JSON.stringify(describe)})];`,
+    'return await api("late-docs", "mcp__late_docs__echo");',
   ].join("\n");
   const { session, reach, gate, errors, log } = await lateNativeSession(t, code, {}, ["late-docs"], true);
   const codemode = session.agent.state.tools.find(tool => tool.name === "codemode");
-  assert.match(codemode.description, /tools\.tool_search/);
-  assert.doesNotMatch(codemode.description, /searchTools\(|describeTool\(|describeNamespace\(/);
+  assert.match(codemode.description, /api\(/);
   const running = session.prompt("Discover tools without calling them");
   await reach;
   writeFileSync(gate, "ready");
@@ -284,14 +283,15 @@ test("one gateway describes late MCP tools identically in Codemode and direct ca
   assert.deepEqual(errors, []);
   const result = session.state.messages.find(message => message.role === "toolResult" && message.toolCallId === "late-cell");
   assert.equal(result.isError, false, JSON.stringify(result));
-  const [listed, described] = JSON.parse(result.content.at(-1).text);
+  assert.match(result.content.at(-1).text, /mcp__late_docs__echo/);
+  assert.match(result.content.at(-1).text, /token: string/);
+  const gateway = session.agent.state.tools.find(tool => tool.name === "tool_search");
+  const listed = (await gateway.execute("direct-list", search)).structuredContent;
   assert.equal(listed.namespaces[0].name, "mcp__late_docs");
   assert.deepEqual(listed.activated, []);
+  const described = (await gateway.execute("direct-describe", describe)).structuredContent;
+  assert.deepEqual(described.activated, [describe.name]);
   assert.match(described.matches[0].signature, /Promise<[\s\S]*token: string/);
-  session.setActiveToolsByName(session.getActiveToolNames().filter(name => name !== describe.name));
-  const gateway = session.agent.state.tools.find(tool => tool.name === "tool_search");
-  assert.deepEqual((await gateway.execute("direct-list", search)).structuredContent, listed);
-  assert.deepEqual((await gateway.execute("direct-describe", describe)).structuredContent, described);
   assert.doesNotMatch(readFileSync(log, "utf8"), /call:/);
 });
 

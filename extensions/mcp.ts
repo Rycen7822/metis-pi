@@ -183,7 +183,7 @@ export default function mcp(pi: ExtensionAPI) {
   }
   function sync() {
     if (!runtime) return;
-    runtime.syncTools(pi, servers.values(), owned);
+    const { demoted } = runtime.syncTools(pi, servers.values(), owned);
     const exposures = config?.policy.enabled
       ? config.servers
           .filter((entry) => isServerEnabled(entry))
@@ -202,8 +202,19 @@ export default function mcp(pi: ExtensionAPI) {
         );
       }
     };
-    if (config?.autoEnableCodemode && exposures.includes("codemode")) activate("codemode");
+    if (config?.autoEnableCodemode && (exposures.includes("codemode") || demoted.length > 0)) activate("codemode");
     if (exposures.includes("deferred")) activate("tool_search");
+    if (demoted.length > 0) {
+      const key = `demoted:${demoted.map((item) => `${item.server}/${item.tool}`).sort().join(",")}`;
+      if (!warnings.has(key)) {
+        warnings.add(key);
+        const list = demoted.map((item) => `${item.server}/${item.tool}`).join(", ");
+        current.ui.notify(
+          `Metis MCP demoted ${list} to codemode (parameter names providers reject).`,
+          "warning",
+        );
+      }
+    }
     pi.setActiveTools(active);
     void nativeMcpBridge?.refresh();
   }
@@ -277,13 +288,15 @@ export default function mcp(pi: ExtensionAPI) {
     if (!runtime || reach === undefined) return;
     const names = [...servers.keys()];
     const targets = reach === "all" ? names : [...new Set(reach.flatMap(word => {
-      const namespace = owned.get(word)?.namespace;
+      const normalized = word.replace(/^tools__/i, "");
+      const namespace = owned.get(word)?.namespace ?? owned.get(normalized)?.namespace;
       if (namespace) return names.filter(name => namespace.name === mcpNamespace(name) || namespace.aliases?.includes(name));
-      const exact = names.filter(name => word === name || word === mcpNamespace(name));
+      const lower = normalized.toLowerCase();
+      const exact = names.filter(name => word === name || lower === name.toLowerCase() || lower === mcpNamespace(name).toLowerCase());
       if (exact.length) return exact;
       // An unregistered literal tool still names its namespace. Prefer the most specific
       // namespace when server names themselves contain the tool separator.
-      return names.filter(name => word.startsWith(`${mcpNamespace(name)}__`))
+      return names.filter(name => lower.startsWith(`${mcpNamespace(name).toLowerCase()}__`))
         .sort((left, right) => mcpNamespace(right).length - mcpNamespace(left).length).slice(0, 1);
     }))];
     const pending = targets.map(name => ready.get(name)).filter(promise => promise !== undefined);
