@@ -1,21 +1,12 @@
-import { redactSearchFailure } from "./search-error-redaction.ts";
-import { SearchHttpError, SearchUnsupportedFilterError } from "./search-types.ts";
-import { normalizeDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
-import { webFetch as fetch } from "./proxy-transport.ts";
-import { loadWebAccessConfig } from "./config.ts";
-import { activityMonitor } from "./activity.ts";
-import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
-import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import type { ExtractedContent } from "./content.ts";
-import type { SearchOptions, SearchResponse } from "./search-types.ts";
-import { redactCredential, resolveCredential } from "./credential-source.ts";
+import { matchesDomainFilter, normalizeDomainFilters } from "./domain-filter-normalization.ts";
+import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
+import { createProviderCredential, fetchProviderJson } from "./search-http.ts";
+import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
+import { SearchUnsupportedFilterError, type SearchOptions, type SearchResponse } from "./search-types.ts";
 
 const ANYSEARCH_API_URL = "https://api.anysearch.com/v1/search";
 const SEARCH_TIMEOUT_MS = 30_000;
-
-interface WebSearchConfig {
-	anysearchApiKey?: unknown;
-}
 
 interface AnySearchResult {
 	title: string;
@@ -28,21 +19,11 @@ interface AnySearchSearchOptions extends SearchOptions {
 	includeContent?: boolean;
 }
 
-
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "AnySearch",
-		configuredValue: loadConfig().anysearchApiKey,
-		environmentValue: process.env.ANYSEARCH_API_KEY,
-		signal,
-	});
-}
+const credentials = createProviderCredential({
+	provider: "AnySearch",
+	configKey: "anysearchApiKey",
+	envVar: "ANYSEARCH_API_KEY",
+});
 
 function invalidResponse(message: string): Error {
 	return new Error(`AnySearch API returned invalid response: ${message}`);
@@ -89,57 +70,27 @@ export function isAnySearchAvailable(): boolean {
 
 export async function searchWithAnySearch(query: string, options: AnySearchSearchOptions = {}): Promise<SearchResponse> {
 	if (options.recencyFilter) throw new SearchUnsupportedFilterError("AnySearch search adapter does not support recencyFilter");
-	const apiKey = await getApiKey(options.signal);
+	const apiKey = await credentials.resolveKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const filters = normalizeDomainFilters(options.domainFilter);
 	const hasDomains = filters.include.length > 0 || filters.exclude.length > 0;
-	const body = { query, max_results: hasDomains ? 20 : numResults };
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	let response: Response;
-
-	try {
-		response = await fetch(ANYSEARCH_API_URL, {
+	const data = await fetchProviderJson({
+		query,
+		url: ANYSEARCH_API_URL,
+		init: {
 			method: "POST",
 			headers: {
 				...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
 				"Content-Type": "application/json",
 			},
-			body: JSON.stringify(body),
-			signal: options.signal
-				? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS), options.signal])
-				: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
-		});
-	} catch (err) {
-		const failure = redactSearchFailure(err, apiKey);
-		if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, failure.message);
-		throw failure.error;
-	}
-
-	if (!response.ok) {
-		activityMonitor.logComplete(activityId, response.status);
-		const errorText = redactCredential(await response.text(), apiKey);
-		throw new SearchHttpError(response.status, `AnySearch API error ${response.status}: ${errorText.slice(0, 300)}`);
-	}
-
-	let rawData: unknown;
-	try {
-		rawData = await response.json();
-	} catch (err) {
-		activityMonitor.logComplete(activityId, response.status);
-		if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-		throw new Error("AnySearch API returned invalid JSON");
-	}
-
-	let data: AnySearchResult[];
-	try {
-		data = parseResponse(rawData);
-	} catch (err) {
-		activityMonitor.logComplete(activityId, response.status);
-		throw err;
-	}
-
-	activityMonitor.logComplete(activityId, response.status);
+			body: JSON.stringify({ query, max_results: hasDomains ? 20 : numResults }),
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "AnySearch API",
+		parse: parseResponse,
+	});
 	const retained = data.filter(result => matchesDomainFilter(result.url, filters)).slice(0, numResults);
 	const results = retained.map((result) => ({
 		title: result.title,

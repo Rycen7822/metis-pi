@@ -1,18 +1,11 @@
-import { redactSearchFailure } from "./search-error-redaction.ts";
-import { withTimeout } from "./utils.ts";
-import { SearchHttpError } from "./search-types.ts";
-import { webFetch as fetch } from "./proxy-transport.ts";
-import { normalizeDomainFilters, matchesDomainFilter, type DomainFilters } from "./domain-filter-normalization.ts";
-import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { activityMonitor } from "./activity.ts";
 import type { ExtractedContent } from "./content.ts";
-import type { SearchOptions, SearchResponse } from "./search-types.ts";
+import { matchesDomainFilter, normalizeDomainFilters, type DomainFilters } from "./domain-filter-normalization.ts";
+import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
+import { createProviderCredential, fetchProviderJson } from "./search-http.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { hasCredentialSource, redactCredential, resolveCredential, requireProviderCredential } from "./credential-source.ts";
+import type { SearchOptions, SearchResponse } from "./search-types.ts";
 
 const SERPDIVE_API_URL = "https://api.serpdive.com/v1/search";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
 
 // Retrieval depth. The default is deliberately the free tier: this provider
@@ -25,11 +18,6 @@ const SEARCH_TIMEOUT_MS = 60_000;
 const MODELS = ["krill", "mako", "moby"] as const;
 type SerpdiveModel = (typeof MODELS)[number];
 const DEFAULT_MODEL: SerpdiveModel = "krill";
-
-interface WebSearchConfig {
-	serpdiveApiKey?: unknown;
-	serpdiveModel?: unknown;
-}
 
 interface SerpdiveResult {
 	url?: string;
@@ -49,33 +37,17 @@ interface SerpdiveSearchOptions extends SearchOptions {
 	includeContent?: boolean;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "SERPdive",
-		configuredValue: loadConfig().serpdiveApiKey,
-		environmentValue: process.env.SERPDIVE_API_KEY,
-		signal,
-	});
-}
-
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	return requireProviderCredential(await getApiKey(signal), {
-		provider: "SERPdive", configPath: CONFIG_PATH,
-		configKey: "serpdiveApiKey", envVar: "SERPDIVE_API_KEY",
-		keyInstructions: "Get a key at https://serpdive.com/dashboard/keys",
-	});
-}
+const credentials = createProviderCredential<{ serpdiveApiKey?: unknown; serpdiveModel?: unknown }>({
+	provider: "SERPdive",
+	configKey: "serpdiveApiKey",
+	envVar: "SERPDIVE_API_KEY",
+	keyInstructions: "Get a key at https://serpdive.com/dashboard/keys",
+});
 
 // An unknown value falls back to the free default rather than failing: a typo
 // in a config file must not cost the user money, and must not break search.
 function resolveModel(): SerpdiveModel {
-	const raw = process.env.SERPDIVE_MODEL ?? loadConfig().serpdiveModel;
+	const raw = process.env.SERPDIVE_MODEL ?? credentials.loadConfig().serpdiveModel;
 	if (typeof raw !== "string") return DEFAULT_MODEL;
 	const value = raw.trim().toLowerCase();
 	return (MODELS as readonly string[]).includes(value) ? value as SerpdiveModel : DEFAULT_MODEL;
@@ -96,7 +68,6 @@ function applyRecencyHint(query: string, recencyFilter: SearchOptions["recencyFi
 	const hint = hints[recencyFilter];
 	return hint ? `${query} ${hint}` : query;
 }
-
 
 // SERPdive has no domain parameter; local filtering can only narrow the results.
 function mapResults(
@@ -142,64 +113,40 @@ function buildAnswer(apiAnswer: string | null | undefined, results: SearchRespon
 }
 
 export function isSerpdiveAvailable(): boolean {
-	return hasCredentialSource({
-		provider: "SERPdive",
-		configuredValue: loadConfig().serpdiveApiKey,
-		environmentValue: process.env.SERPDIVE_API_KEY,
-	});
+	return credentials.hasKey();
 }
 
 export async function searchWithSerpdive(query: string, options: SerpdiveSearchOptions = {}): Promise<SearchResponse> {
-	const apiKey = await requireApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults, { max: 10 });
 	const filters = normalizeDomainFilters(options.domainFilter);
 	const model = resolveModel();
-	const body: Record<string, unknown> = {
-		query: applyRecencyHint(query, options.recencyFilter),
-		model,
-		// max_results is a CAP, never a minimum: the engine returns what it
-		// judges relevant, up to this many. Asking for more does not produce more.
-		max_results: numResults,
-		// krill has no answer synthesis — asking for one there is silently ignored
-		// by the API, so it is not asked for at all.
-		...(model === "krill" ? {} : { answer: true }),
-	};
-
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	let response: Response;
-	try {
-		response = await fetch(SERPDIVE_API_URL, {
+	const data = await fetchProviderJson({
+		query,
+		url: SERPDIVE_API_URL,
+		init: {
 			method: "POST",
 			headers: {
-				"Authorization": `Bearer ${apiKey}`,
+				Authorization: `Bearer ${apiKey}`,
 				"Content-Type": "application/json",
 			},
-			body: JSON.stringify(body),
-			signal: withTimeout(options.signal, SEARCH_TIMEOUT_MS),
-		});
-	} catch (err) {
-		const failure = redactSearchFailure(err, apiKey);
-		if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, failure.message);
-		throw failure.error;
-	}
-
-	if (!response.ok) {
-		activityMonitor.logComplete(activityId, response.status);
-		const errorText = redactCredential(await response.text(), apiKey);
-		throw new SearchHttpError(response.status, `SERPdive API error ${response.status}: ${errorText.slice(0, 300)}`);
-	}
-
-	let data: SerpdiveResponse;
-	try {
-		data = await response.json() as SerpdiveResponse;
-	} catch (err) {
-		activityMonitor.logComplete(activityId, response.status);
-		if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-		throw new Error("SERPdive API returned invalid JSON");
-	}
-
-	activityMonitor.logComplete(activityId, response.status);
+			body: JSON.stringify({
+				query: applyRecencyHint(query, options.recencyFilter),
+				model,
+				// max_results is a CAP, never a minimum: the engine returns what it
+				// judges relevant, up to this many. Asking for more does not produce more.
+				max_results: numResults,
+				// krill has no answer synthesis — asking for one there is silently ignored
+				// by the API, so it is not asked for at all.
+				...(model === "krill" ? {} : { answer: true }),
+			}),
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "SERPdive API",
+		parse: (rawData) => rawData as SerpdiveResponse,
+	});
 	const results = mapResults(data.results, numResults, filters);
 	const result: SearchResponse = {
 		answer: buildAnswer(data.answer, results),

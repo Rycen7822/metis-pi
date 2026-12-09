@@ -1,22 +1,12 @@
-import { redactSearchFailure } from "./search-error-redaction.ts";
-import { SearchHttpError } from "./search-types.ts";
-import { normalizeDomainFilters, matchesDomainFilter, buildSiteFilteredQuery } from "./domain-filter-normalization.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { GOOGLE_RECENCY_TBS, fetchWithCredentialRedirects } from "./utils.ts";
-import { activityMonitor } from "./activity.ts";
-import type { SearchOptions, SearchResponse } from "./search-types.ts";
+import { buildSiteFilteredQuery, matchesDomainFilter, normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
+import { createProviderCredential, fetchProviderJson } from "./search-http.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { hasCredentialSource, redactCredential, resolveCredential, requireProviderCredential } from "./credential-source.ts";
+import type { SearchOptions, SearchResponse } from "./search-types.ts";
+import { GOOGLE_RECENCY_TBS } from "./utils.ts";
 
 const SERPER_SEARCH_URL = "https://google.serper.dev/search";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
-
-
-interface WebSearchConfig {
-	serperApiKey?: unknown;
-}
 
 interface SerperResult {
 	title?: unknown;
@@ -24,28 +14,12 @@ interface SerperResult {
 	snippet?: unknown;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "Serper",
-		configuredValue: loadConfig().serperApiKey,
-		environmentValue: process.env.SERPER_API_KEY,
-		signal,
-	});
-}
-
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	return requireProviderCredential(await getApiKey(signal), {
-		provider: "Serper", configPath: CONFIG_PATH,
-		configKey: "serperApiKey", envVar: "SERPER_API_KEY",
-		keyInstructions: "Get a key at https://serper.dev",
-	});
-}
+const credentials = createProviderCredential({
+	provider: "Serper",
+	configKey: "serperApiKey",
+	envVar: "SERPER_API_KEY",
+	keyInstructions: "Get a key at https://serper.dev",
+});
 
 function invalidResponse(message: string): Error {
 	return new Error(`Serper API returned invalid response: ${message}`);
@@ -59,18 +33,18 @@ function parseResponse(value: unknown): SerperResult[] {
 }
 
 export function isSerperAvailable(): boolean {
-	return hasCredentialSource({ provider: "Serper", configuredValue: loadConfig().serperApiKey, environmentValue: process.env.SERPER_API_KEY });
+	return credentials.hasKey();
 }
 
 export async function searchWithSerper(query: string, options: SearchOptions = {}): Promise<SearchResponse> {
-	const apiKey = await requireApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const filters = normalizeDomainFilters(options.domainFilter);
 	const requestCount = options.domainFilter?.length ? Math.min(20, numResults + 5) : numResults;
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	let response: Response;
-	try {
-		response = await fetchWithCredentialRedirects(SERPER_SEARCH_URL, {
+	const entries = await fetchProviderJson({
+		query,
+		url: SERPER_SEARCH_URL,
+		init: {
 			method: "POST",
 			headers: { "X-API-KEY": apiKey, "Content-Type": "application/json", Accept: "application/json" },
 			body: JSON.stringify({
@@ -78,35 +52,14 @@ export async function searchWithSerper(query: string, options: SearchOptions = {
 				num: requestCount,
 				...(options.recencyFilter ? { tbs: GOOGLE_RECENCY_TBS[options.recencyFilter] } : {}),
 			}),
-			signal: options.signal ? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS), options.signal]) : AbortSignal.timeout(SEARCH_TIMEOUT_MS),
-		}, ["X-API-KEY"]);
-	} catch (err) {
-		const failure = redactSearchFailure(err, apiKey);
-		if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, failure.message);
-		throw failure.error;
-	}
-	if (!response.ok) {
-		activityMonitor.logComplete(activityId, response.status);
-		const errorText = redactCredential(await response.text(), apiKey);
-		throw new SearchHttpError(response.status, `Serper API error ${response.status}: ${errorText.slice(0, 300)}`);
-	}
-	let rawData: unknown;
-	try {
-		rawData = await response.json();
-	} catch (err) {
-		activityMonitor.logComplete(activityId, response.status);
-		if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-		throw new Error("Serper API returned invalid JSON");
-	}
-	let entries: SerperResult[];
-	try {
-		entries = parseResponse(rawData);
-	} catch (err) {
-		activityMonitor.logComplete(activityId, response.status);
-		throw err;
-	}
-	activityMonitor.logComplete(activityId, response.status);
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "Serper API",
+		credentialRedirects: { headers: ["X-API-KEY"] },
+		parse: parseResponse,
+	});
 	const results: SearchResponse["results"] = [];
 	for (const entry of entries) {
 		if (!entry || typeof entry !== "object") continue;

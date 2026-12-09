@@ -1,25 +1,26 @@
 import { activityMonitor } from "./activity.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { hasCredentialSource, requireProviderCredential, resolveCredential } from "./credential-source.ts";
 import { matchesDomainFilter, normalizeDomainFilters, type DomainFilters } from "./domain-filter-normalization.ts";
 import { webFetch } from "./proxy-transport.ts";
 import { formatSearchResultAsAnswer, normalizeSearchText } from "./search-answer-formatting.ts";
 import { redactSearchFailure } from "./search-error-redaction.ts";
+import { createProviderCredential, recencyToStartDate } from "./search-http.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import { SearchHttpError, type SearchOptions, type SearchResponse } from "./search-types.ts";
 
 const SEARCH_URL = "https://api.deepseek.com/v1/tools/search";
 const TIMEOUT_SECONDS = 60;
-const RECENCY_DAYS = { day: 1, week: 7, month: 30, year: 365 } as const;
 type DeepSeekSearchOptions = SearchOptions & { includeContent?: boolean };
 
-function credentialOptions() {
-	const { deepseekApiKey } = loadWebAccessConfig();
-	return { provider: "DeepSeek", configuredValue: deepseekApiKey, environmentValue: process.env.DEEPSEEK_API_KEY };
-}
+const credentials = createProviderCredential({
+	provider: "DeepSeek",
+	configKey: "deepseekApiKey",
+	envVar: "DEEPSEEK_API_KEY",
+	keyInstructions: "Get a key at https://platform.deepseek.com/api_keys",
+	cacheConfig: false,
+});
 
 export function isDeepSeekAvailable(): boolean {
-	return hasCredentialSource(credentialOptions());
+	return credentials.hasKey();
 }
 
 function buildQuery(query: string, filters: DomainFilters, recency: SearchOptions["recencyFilter"]): string {
@@ -28,10 +29,8 @@ function buildQuery(query: string, filters: DomainFilters, recency: SearchOption
 	const parts = [terms];
 	if (filters.include.length) parts.push(filters.include.map(domain => `site:${domain}`).join(" OR "));
 	for (const domain of filters.exclude) parts.push(`-site:${domain}`);
-	if (recency) {
-		const cutoff = new Date(Date.now() - RECENCY_DAYS[recency] * 86_400_000).toISOString().slice(0, 10);
-		parts.push(`after:${cutoff}`);
-	}
+	const cutoff = recencyToStartDate(recency);
+	if (cutoff) parts.push(`after:${cutoff}`);
 	const filteredQuery = parts.join(" ");
 	if ([...filteredQuery].length > 128) throw new Error("DeepSeek invalid request: query including filters exceeds 128 Unicode characters");
 	return filteredQuery;
@@ -70,10 +69,7 @@ export async function searchWithDeepSeek(query: string, options: DeepSeekSearchO
 	const wireQuery = buildQuery(query, filters, options.recencyFilter);
 	const count = normalizeSearchResultCount(options.numResults);
 	const includeContent = options.includeContent === true;
-	const apiKey = requireProviderCredential(await resolveCredential({ ...credentialOptions(), signal: options.signal }), {
-		provider: "DeepSeek", configPath: webCredentialsPath(), configKey: "deepseekApiKey", envVar: "DEEPSEEK_API_KEY",
-		keyInstructions: "Get a key at https://platform.deepseek.com/api_keys",
-	});
+	const apiKey = await credentials.requireKey(options.signal);
 	const timeout = AbortSignal.timeout(TIMEOUT_SECONDS * 1000);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
 	const activity = activityMonitor.logStart({ type: "api", query });

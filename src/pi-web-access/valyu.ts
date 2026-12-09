@@ -1,24 +1,14 @@
-import { redactSearchFailure } from "./search-error-redaction.ts";
-import { SearchHttpError } from "./search-types.ts";
-import { normalizeDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { fetchWithCredentialRedirects } from "./utils.ts";
-import { activityMonitor } from "./activity.ts";
 import type { ExtractedContent } from "./content.ts";
-import type { SearchOptions, SearchResponse } from "./search-types.ts";
+import { matchesDomainFilter, normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { formatSearchResultsAsAnswer, normalizeSearchText } from "./search-answer-formatting.ts";
+import { createProviderCredential, fetchProviderJson, recencyToStartDate } from "./search-http.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { hasCredentialSource, redactCredential, resolveCredential, requireProviderCredential } from "./credential-source.ts";
+import type { SearchOptions, SearchResponse } from "./search-types.ts";
 
 const VALYU_SEARCH_URL = "https://api.valyu.ai/v1/search";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
 const MAX_SNIPPET_CHARS = 2_500;
 const MAX_CONTENT_CHARS = 4_000;
-
-interface WebSearchConfig {
-	valyuApiKey?: unknown;
-}
 
 interface ValyuResult {
 	title?: unknown;
@@ -27,28 +17,12 @@ interface ValyuResult {
 	content?: unknown;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "Valyu",
-		configuredValue: loadConfig().valyuApiKey,
-		environmentValue: process.env.VALYU_API_KEY,
-		signal,
-	});
-}
-
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	return requireProviderCredential(await getApiKey(signal), {
-		provider: "Valyu", configPath: CONFIG_PATH,
-		configKey: "valyuApiKey", envVar: "VALYU_API_KEY",
-		keyInstructions: "Get a key at https://platform.valyu.ai",
-	});
-}
+const credentials = createProviderCredential({
+	provider: "Valyu",
+	configKey: "valyuApiKey",
+	envVar: "VALYU_API_KEY",
+	keyInstructions: "Get a key at https://platform.valyu.ai",
+});
 
 function mapDomainFilter(domains: ReturnType<typeof normalizeDomainFilters>): { included_sources?: string[]; excluded_sources?: string[] } {
 	const { include: included_sources, exclude: excluded_sources } = domains;
@@ -56,12 +30,6 @@ function mapDomainFilter(domains: ReturnType<typeof normalizeDomainFilters>): { 
 		...(included_sources.length > 0 ? { included_sources } : {}),
 		...(excluded_sources.length > 0 ? { excluded_sources } : {}),
 	};
-}
-
-function recencyToStartDate(filter: SearchOptions["recencyFilter"]): string | undefined {
-	if (!filter) return undefined;
-	const days = { day: 1, week: 7, month: 30, year: 365 }[filter];
-	return days ? new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10) : undefined;
 }
 
 function invalidResponse(message: string): Error {
@@ -77,50 +45,29 @@ function parseResponse(value: unknown): ValyuResult[] {
 }
 
 export function isValyuAvailable(): boolean {
-	return hasCredentialSource({ provider: "Valyu", configuredValue: loadConfig().valyuApiKey, environmentValue: process.env.VALYU_API_KEY });
+	return credentials.hasKey();
 }
 
 export async function searchWithValyu(query: string, options: SearchOptions & { includeContent?: boolean } = {}): Promise<SearchResponse> {
-	const apiKey = await requireApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const domains = normalizeDomainFilters(options.domainFilter);
 	const startDate = recencyToStartDate(options.recencyFilter);
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	let response: Response;
-	try {
-		response = await fetchWithCredentialRedirects(VALYU_SEARCH_URL, {
+	const entries = await fetchProviderJson({
+		query,
+		url: VALYU_SEARCH_URL,
+		init: {
 			method: "POST",
 			headers: { "x-api-key": apiKey, "Content-Type": "application/json", Accept: "application/json" },
 			body: JSON.stringify({ query, max_num_results: numResults, ...mapDomainFilter(domains), ...(startDate ? { start_date: startDate } : {}) }),
-			signal: options.signal ? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS), options.signal]) : AbortSignal.timeout(SEARCH_TIMEOUT_MS),
-		}, ["x-api-key"]);
-	} catch (err) {
-		const failure = redactSearchFailure(err, apiKey);
-		if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, failure.message);
-		throw failure.error;
-	}
-	if (!response.ok) {
-		activityMonitor.logComplete(activityId, response.status);
-		const errorText = redactCredential(await response.text(), apiKey);
-		throw new SearchHttpError(response.status, `Valyu API error ${response.status}: ${errorText.slice(0, 300)}`);
-	}
-	let rawData: unknown;
-	try {
-		rawData = await response.json();
-	} catch (err) {
-		activityMonitor.logComplete(activityId, response.status);
-		if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-		throw new Error("Valyu API returned invalid JSON");
-	}
-	let entries: ValyuResult[];
-	try {
-		entries = parseResponse(rawData);
-	} catch (err) {
-		activityMonitor.logComplete(activityId, response.status);
-		throw err;
-	}
-	activityMonitor.logComplete(activityId, response.status);
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "Valyu API",
+		credentialRedirects: { headers: ["x-api-key"] },
+		parse: parseResponse,
+	});
 	const results: SearchResponse["results"] = [];
 	const inlineContent: ExtractedContent[] = [];
 	for (const entry of entries) {

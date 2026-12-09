@@ -1,12 +1,11 @@
-import { SearchHttpError } from "./search-types.ts";
-import { webFetch as fetch } from "./proxy-transport.ts";
-import { normalizeDomain, matchesDomainFilter } from "./domain-filter-normalization.ts";
-import { loadWebAccessConfig, webPreferencesPath } from "./config.ts";
-import { activityMonitor } from "./activity.ts";
-import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
-import type { SearchOptions, SearchResponse } from "./search-types.ts";
+import { webPreferencesPath } from "./config.ts";
+import { hasCredentialSource, resolveCredential } from "./credential-source.ts";
+import { matchesDomainFilter, normalizeDomain } from "./domain-filter-normalization.ts";
+import { runMcpSearch } from "./mcp-search.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
+import { createProviderCredential, parseHttpUrl } from "./search-http.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
+import type { SearchOptions, SearchResponse } from "./search-types.ts";
 
 // GLM Coding Plan keys are issued per site, so the user picks the matching endpoint.
 const MCP_URLS = {
@@ -16,13 +15,12 @@ const MCP_URLS = {
 const RECENCY = { day: "oneDay", week: "oneWeek", month: "oneMonth", year: "oneYear" } as const;
 const SEARCH_TIMEOUT_MS = 60_000;
 
-function loadConfig(): Record<string, unknown> {
-	return loadWebAccessConfig();
-}
-
-function credentialOptions(config: Record<string, unknown>) {
-	return { provider: "Z.ai", configuredValue: config.zaiApiKey, environmentValue: process.env.ZAI_API_KEY };
-}
+const credentials = createProviderCredential({
+	provider: "Z.ai",
+	configKey: "zaiApiKey",
+	envVar: "ZAI_API_KEY",
+	cacheConfig: false,
+});
 
 function endpointUrl(config: Record<string, unknown>): string {
 	const endpoint = config.zaiEndpoint ?? "global";
@@ -33,7 +31,7 @@ function endpointUrl(config: Record<string, unknown>): string {
 }
 
 export function isZaiAvailable(): boolean {
-	return hasCredentialSource(credentialOptions(loadConfig()));
+	return hasCredentialSource({ provider: "Z.ai", configuredValue: credentials.loadConfig().zaiApiKey, environmentValue: process.env.ZAI_API_KEY });
 }
 
 function searchArguments(query: string, options: SearchOptions): Record<string, unknown> {
@@ -61,16 +59,9 @@ function parseResults(text: string, limit: number, domain: string | undefined): 
 	for (const entry of value) {
 		if (!entry || typeof entry !== "object") continue;
 		const { link, title, content } = entry as Record<string, unknown>;
-		if (typeof link !== "string") continue;
-		let url: URL;
-		try {
-			url = new URL(link);
-		} catch {
-			continue;
-		}
-		if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+		const url = parseHttpUrl(link);
 		// The remote filter is undocumented, so enforce it locally too.
-		if (!matchesDomainFilter(url, filters)) continue;
+		if (!url || !matchesDomainFilter(url, filters)) continue;
 		results.push({
 			title: typeof title === "string" && title.trim() ? title.trim() : `Source ${results.length + 1}`,
 			url: url.href,
@@ -82,73 +73,38 @@ function parseResults(text: string, limit: number, domain: string | undefined): 
 }
 
 export async function searchWithZai(query: string, options: SearchOptions = {}): Promise<SearchResponse> {
-	const config = loadConfig();
+	const config = credentials.loadConfig();
 	const mcpUrl = endpointUrl(config);
 	const args = searchArguments(query, options);
 	const limit = normalizeSearchResultCount(options.numResults);
-	const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-	const signal = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;
-	if (signal.aborted) throw new Error("Aborted");
-	const apiKey = await resolveCredential({ ...credentialOptions(config), signal });
-	if (!apiKey) throw new Error("Z.ai API key not found. Set ZAI_API_KEY or zaiApiKey in web-search.json with a GLM Coding Plan key.");
-	let headers: Headers;
-	try { headers = new Headers({ Authorization: `Bearer ${apiKey}` }); }
-	catch { throw new Error("Z.ai credential resolution failed: invalid-header-value"); }
-	const [{ Client }, { StreamableHTTPClientTransport }] = await Promise.all([
-		import("@modelcontextprotocol/sdk/client/index.js"),
-		import("@modelcontextprotocol/sdk/client/streamableHttp.js"),
-	]);
-	let cleaningUp = false;
-	const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
-		requestInit: { headers },
-		fetch: async (url, init) => {
-			// Fixed endpoint, no redirects: neither credentials nor session IDs can
-			// be forwarded to another origin (including MCP discovery redirects).
-			if (String(url) !== mcpUrl) throw new Error("Z.ai endpoint changed unexpectedly");
-			const requestSignal = cleaningUp ? AbortSignal.timeout(1_500) : signal;
-			return fetch(url, { ...init, redirect: "error", signal: !cleaningUp && init?.signal ? AbortSignal.any([init.signal, requestSignal]) : requestSignal });
+	return runMcpSearch({
+		provider: "Z.ai",
+		clientName: "pi-web-access-zai",
+		mcpUrl,
+		query,
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		redactErrorLog: true,
+		async resolveApiKey(signal) {
+			const apiKey = await resolveCredential({ provider: "Z.ai", configuredValue: config.zaiApiKey, environmentValue: process.env.ZAI_API_KEY, signal });
+			if (!apiKey) throw new Error("Z.ai API key not found. Set ZAI_API_KEY or zaiApiKey in web-search.json with a GLM Coding Plan key.");
+			return apiKey;
 		},
-		reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1_000, maxReconnectionDelay: 1_000, reconnectionDelayGrowFactor: 1 },
+		httpErrorMessage: (code) => `Z.ai HTTP ${code} request failed; check your GLM Coding Plan key, zaiEndpoint and plan quota`,
+		defaultErrorMessage: "Z.ai MCP request failed; check your connection and GLM Coding Plan key",
+		passthroughErrorPattern: /^Z\.ai (search tool returned an error|returned invalid response:)/,
+		async run(client, { signal, timeout }) {
+			// The live China server lists `web_search_prime` while both sites document
+			// `webSearchPrime`, so call whichever name this server exposes.
+			const { tools } = await client.listTools(undefined, { signal, timeout });
+			const toolName = tools.find((tool) => tool.name === "web_search_prime" || tool.name === "webSearchPrime")?.name;
+			if (!toolName) throw new Error("Z.ai returned invalid response: web search tool not listed");
+			const result = await client.callTool({ name: toolName, arguments: args }, undefined, { signal, timeout });
+			if (result.isError) throw new Error("Z.ai search tool returned an error");
+			const text = (Array.isArray(result.content) ? result.content : []).find((item) => item.type === "text" && typeof item.text === "string");
+			if (!text) throw new Error("Z.ai returned invalid response: no search text");
+			const results = parseResults(text.text as string, limit, args.search_domain_filter as string | undefined);
+			return { answer: formatSearchResultsAsAnswer(results), results };
+		},
 	});
-	const client = new Client({ name: "pi-web-access-zai", version: "1.0.0" });
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	try {
-		await client.connect(transport, { signal, timeout: SEARCH_TIMEOUT_MS });
-		// The live China server lists `web_search_prime` while both sites document
-		// `webSearchPrime`, so call whichever name this server exposes.
-		const { tools } = await client.listTools(undefined, { signal, timeout: SEARCH_TIMEOUT_MS });
-		const toolName = tools.find((tool) => tool.name === "web_search_prime" || tool.name === "webSearchPrime")?.name;
-		if (!toolName) throw new Error("Z.ai returned invalid response: web search tool not listed");
-		const result = await client.callTool({ name: toolName, arguments: args }, undefined, { signal, timeout: SEARCH_TIMEOUT_MS });
-		if (result.isError) throw new Error("Z.ai search tool returned an error");
-		const text = (Array.isArray(result.content) ? result.content : []).find((item) => item.type === "text" && typeof item.text === "string");
-		if (!text) throw new Error("Z.ai returned invalid response: no search text");
-		const results = parseResults(text.text as string, limit, args.search_domain_filter as string | undefined);
-		activityMonitor.logComplete(activityId, 200);
-		return { answer: formatSearchResultsAsAnswer(results), results };
-	} catch (err) {
-		let message: string;
-		let httpStatus: number | undefined;
-		if (options.signal?.aborted) message = "Aborted";
-		else if (timeoutSignal.aborted) message = "Z.ai request timed out after 60s";
-		else {
-			const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
-			if (typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599) httpStatus = code;
-			// Never expose remote HTTP/JSON-RPC bodies or nested SDK errors: they
-			// can echo credentials in plain, encoded or transformed form.
-			message = typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599
-				? `Z.ai HTTP ${code} request failed; check your GLM Coding Plan key, zaiEndpoint and plan quota`
-				: err instanceof TypeError ? "Z.ai network request failed"
-				: err instanceof SyntaxError || code === -32700 || code === -32602 ? "Z.ai returned invalid response"
-				: err instanceof Error && /^Z\.ai (search tool returned an error|returned invalid response:)/.test(err.message) ? err.message
-				: "Z.ai MCP request failed; check your connection and GLM Coding Plan key";
-		}
-		activityMonitor.logError(activityId, redactCredential(message, apiKey));
-		throw httpStatus === undefined ? new Error(message) : new SearchHttpError(httpStatus, message);
-	} finally {
-		cleaningUp = true;
-		// Best effort, separately bounded DELETE; always close the local streams.
-		try { await transport.terminateSession(); } catch { /* Server may not support DELETE. */ }
-		await client.close();
-	}
 }

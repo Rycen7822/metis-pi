@@ -1,5 +1,4 @@
 import { errorMessage } from "./search-error-redaction.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
 import { fetchWithCredentialRedirects, withTimeout } from "./utils.ts";
 import { activityMonitor } from "./activity.ts";
 import { normalizeDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
@@ -7,19 +6,15 @@ import type { ExtractedContent, ExtractOptions } from "./content.ts";
 import { SearchHttpError, type SearchOptions, type SearchResponse } from "./search-types.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
+import { redactCredential } from "./credential-source.ts";
+import { createProviderCredential } from "./search-http.ts";
 
 const TINYFISH_SEARCH_URL = "https://api.search.tinyfish.ai";
 const TINYFISH_FETCH_URL = "https://api.fetch.tinyfish.ai";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
 const FETCH_TIMEOUT_MS = 150_000;
 const MAX_FETCH_URLS = 10;
 const MAX_FETCH_PER_URL_TIMEOUT_MS = 110_000;
-
-interface WebSearchConfig {
-	tinyfishApiKey?: unknown;
-}
 
 interface TinyFishSearchResult {
 	position?: number;
@@ -61,36 +56,17 @@ interface TinyFishSearchOptions extends SearchOptions {
 	includeContent?: boolean;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
+const credentials = createProviderCredential({
+	provider: "TinyFish",
+	configKey: "tinyfishApiKey",
+	envVar: "TINYFISH_API_KEY",
+	keyInstructions: "Get a key at https://agent.tinyfish.ai/api-keys",
+});
 
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string> {
-	const key = await resolveCredential({
-		provider: "TinyFish",
-		configuredValue: loadConfig().tinyfishApiKey,
-		environmentValue: process.env.TINYFISH_API_KEY,
-		signal,
-	});
-	if (!key) {
-		throw new Error(
-			"TinyFish API key not found. Either:\n" +
-			`  1. Create ${CONFIG_PATH} with { "tinyfishApiKey": "your-key" }\n` +
-			"  2. Set TINYFISH_API_KEY environment variable\n" +
-			"Get a key at https://agent.tinyfish.ai/api-keys",
-		);
-	}
-	return key;
-}
+const getApiKey = (signal?: AbortSignal) => credentials.requireKey(signal);
 
 export function isTinyFishAvailable(): boolean {
-	return hasCredentialSource({
-		provider: "TinyFish",
-		configuredValue: loadConfig().tinyfishApiKey,
-		environmentValue: process.env.TINYFISH_API_KEY,
-	});
+	return credentials.hasKey();
 }
 
 

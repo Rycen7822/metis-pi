@@ -2,43 +2,30 @@ import { redactSearchFailure } from "./search-error-redaction.ts";
 import { SearchHttpError } from "./search-types.ts";
 import { normalizeDomainFilters, matchesDomainFilter, type DomainFilters } from "./domain-filter-normalization.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
+import { webCredentialsPath } from "./config.ts";
 import { fetchWithCredentialRedirects, resolveApiBaseUrl } from "./utils.ts";
 import { activityMonitor } from "./activity.ts";
 import { BraveRateLimitCoordinator } from "./brave-rate-limit.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import type { SearchOptions, SearchResult, SearchResponse } from "./search-types.ts";
-import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
+import { redactCredential } from "./credential-source.ts";
+import { createProviderCredential } from "./search-http.ts";
 
 const BRAVE_API_BASE_URL = "https://api.search.brave.com/res/v1";
 const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 30_000;
 const braveRateLimit = new BraveRateLimitCoordinator();
 
-interface WebSearchConfig {
-	braveApiKey?: unknown;
-	braveBaseUrl?: unknown;
-}
-
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "Brave",
-		configuredValue: loadConfig().braveApiKey,
-		environmentValue: process.env.BRAVE_API_KEY,
-		signal,
-	});
-}
+const credentials = createProviderCredential<{ braveApiKey?: unknown; braveBaseUrl?: unknown }>({
+	provider: "Brave",
+	configKey: "braveApiKey",
+	envVar: "BRAVE_API_KEY",
+});
 
 function getApiUrl(): string {
 	return `${resolveApiBaseUrl({
 		configKey: "braveBaseUrl",
-		configuredValue: loadConfig().braveBaseUrl,
+		configuredValue: credentials.loadConfig().braveBaseUrl,
 		defaultValue: BRAVE_API_BASE_URL,
 		environmentKey: "BRAVE_BASE_URL",
 		environmentValue: process.env.BRAVE_BASE_URL,
@@ -62,11 +49,7 @@ function buildBraveQuery(query: string, filters: DomainFilters): string {
 }
 
 export function isBraveAvailable(): boolean {
-	return hasCredentialSource({
-		provider: "Brave",
-		configuredValue: loadConfig().braveApiKey,
-		environmentValue: process.env.BRAVE_API_KEY,
-	});
+	return credentials.hasKey();
 }
 
 export async function searchWithBrave(
@@ -74,7 +57,7 @@ export async function searchWithBrave(
 	options: SearchOptions = {},
 ): Promise<SearchResponse> {
 	const apiUrl = getApiUrl();
-	const apiKey = await getApiKey(options.signal);
+	const apiKey = await credentials.resolveKey(options.signal);
 	if (!apiKey) {
 		throw new Error(
 			"Brave Search API key not found. Either:\n" +
