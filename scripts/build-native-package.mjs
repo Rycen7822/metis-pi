@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileHash } from "./lib/native-assets.mjs";
 import { ROOT, STATIC_RUST_FLAGS, windowsPeAbi, wslCargoOverride } from "./lib/native-build.mjs";
@@ -99,8 +99,14 @@ if (!skipSearch && (withSearch || hasZig())) {
     rustFlags: platform === "linux" ? ["-Ctarget-cpu=x86-64"] : STATIC_RUST_FLAGS,
     extraStageDirs: ["native/core", "src/neural-search/engine"],
   });
-} else if (!skipSearch) {
-  console.log("Skipping metis_search_daemon (zig not found; pass --with-search after installing zig).");
+} else {
+  const staleSearchExe = join(binDir, platform === "win32" ? "metis_search_daemon.exe" : "metis_search_daemon");
+  if (existsSync(staleSearchExe)) {
+    rmSync(staleSearchExe, { force: true });
+  }
+  if (!skipSearch) {
+    console.log("Skipping metis_search_daemon (zig not found; pass --with-search after installing zig).");
+  }
 }
 
 const pkgJson = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));

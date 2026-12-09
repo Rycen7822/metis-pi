@@ -20,7 +20,7 @@ const MAX_FRAGMENT_CHARS: usize = 512;
 const PREFIX_FULL_HASH_LIMIT: u64 = 16 * 1024;
 const PREFIX_SAMPLE_BYTES: usize = 4096;
 const PREFIX_DIGEST_DOMAIN: &[u8] = b"metis-recall-prefix-v2\0";
-const SQLITE_PREFIX_DIGEST_DOMAIN: &[u8] = b"metis-recall-sqlite-v1\0";
+const SQLITE_PREFIX_DIGEST_DOMAIN: &[u8] = b"metis-recall-sqlite-v2\0";
 
 #[derive(Debug, Deserialize)]
 pub struct Header {
@@ -154,19 +154,21 @@ fn compute_sqlite_prefix_digest(
     header_id: &str,
     seq: i64,
 ) -> Result<[u8; 32]> {
+    let (rewrite_gen, count, sum_raw_len, last_id) =
+        store.read_prefix_stats(seq).map_err(io::Error::other)?;
     let mut hash = Sha256::new();
     hash.update(SQLITE_PREFIX_DIGEST_DOMAIN);
     hash.update(header_id.as_bytes());
     hash.update(b"\0");
+    hash.update(rewrite_gen.to_le_bytes());
     hash.update(seq.to_le_bytes());
+    hash.update(count.to_le_bytes());
+    hash.update(sum_raw_len.to_le_bytes());
     if seq > 0 {
-        let Some(meta) = store
-            .read_entry_meta_by_seq(seq)
-            .map_err(io::Error::other)?
-        else {
+        let Some(id) = last_id else {
             return Err("SQLite session prefix seq missing".into());
         };
-        hash.update(meta.id.as_bytes());
+        hash.update(id.as_bytes());
     }
     Ok(hash.finalize().into())
 }
@@ -396,8 +398,13 @@ impl SessionReader {
             ReaderBackend::Sqlite(state) => {
                 let store = state.store.borrow();
                 let seq = state.last_read_seq;
+                let exclusive_cursor = if seq > 0 {
+                    seq.saturating_add(1) as u64
+                } else {
+                    0
+                };
                 Ok(Prefix {
-                    end: seq as u64,
+                    end: exclusive_cursor,
                     digest: compute_sqlite_prefix_digest(&store, &self.header.id, seq)?,
                 })
             }
@@ -426,7 +433,11 @@ impl SessionReader {
                 Ok(true)
             }
             ReaderBackend::Sqlite(state) => {
-                let target_seq = prefix.end as i64;
+                let target_seq = if prefix.end == 0 {
+                    0
+                } else {
+                    (prefix.end - 1) as i64
+                };
                 if target_seq < 0 || target_seq > state.max_seq {
                     return Ok(false);
                 }

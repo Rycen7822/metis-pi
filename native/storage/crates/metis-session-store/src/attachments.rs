@@ -245,20 +245,34 @@ where
     let mut cache: HashMap<String, Vec<u8>> = HashMap::new();
     let mut out = Vec::with_capacity(stored_json.len());
     let mut cursor = 0usize;
+    let mut i = 0usize;
 
-    while let Some(rel) = memmem::find(&stored_json[cursor..], needle) {
-        let start = cursor + rel;
-        out.extend_from_slice(&stored_json[cursor..start]);
+    while i < stored_json.len() {
+        if stored_json[i] == b'"' {
+            if let Some(end) = find_json_string_end(stored_json, i) {
+                i = end + 1;
+                continue;
+            }
+            break;
+        }
+        if !stored_json[i..].starts_with(needle) {
+            i += 1;
+            continue;
+        }
 
+        let start = i;
         let mut j = start + 1;
         let mut depth = 1usize;
+        let mut terminated = true;
         while j < stored_json.len() && depth > 0 {
             match stored_json[j] {
                 b'"' => {
-                    let end = find_json_string_end(stored_json, j)
-                        .ok_or_else(|| "unterminated string in $metis_bin marker".to_string())?;
-                    j = end + 1;
-                    continue;
+                    if let Some(end) = find_json_string_end(stored_json, j) {
+                        j = end + 1;
+                        continue;
+                    }
+                    terminated = false;
+                    break;
                 }
                 b'{' => depth += 1,
                 b'}' => depth -= 1,
@@ -266,39 +280,55 @@ where
             }
             j += 1;
         }
-        if depth != 0 {
-            return Err("unterminated $metis_bin marker object".into());
+        if !terminated || depth != 0 {
+            i = start + 1;
+            continue;
         }
-        let marker_slice = &stored_json[start..j];
-        let v: serde_json::Value =
-            serde_json::from_slice(marker_slice).map_err(|e| format!("parse $metis_bin: {e}"))?;
-        let hex = v
-            .get("$metis_bin")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "missing $metis_bin hex".to_string())?;
-        let enc = v
-            .get("orig_enc")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("base64");
 
-        let raw = if let Some(hit) = cache.get(hex) {
-            hit.clone()
+        let marker_slice = &stored_json[start..j];
+        let resolved: Option<(Vec<u8>, Option<String>)> = (|| {
+            let v: serde_json::Value = serde_json::from_slice(marker_slice).ok()?;
+            let obj = v.as_object()?;
+            let hex = obj.get("$metis_bin")?.as_str()?;
+            let enc = obj
+                .get("orig_enc")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("base64");
+            if enc != "base64" && enc != "data_uri" {
+                return None;
+            }
+            let prefix = if enc == "data_uri" {
+                obj.get("prefix")
+                    .and_then(serde_json::Value::as_str)
+                    .map(String::from)
+            } else {
+                None
+            };
+            let raw = if let Some(hit) = cache.get(hex) {
+                hit.clone()
+            } else {
+                let digest = hex_decode_32(hex).ok()?;
+                let bytes = resolver(&digest).ok()?;
+                cache.insert(hex.to_string(), bytes.clone());
+                bytes
+            };
+            Some((raw, prefix))
+        })();
+
+        if let Some((raw, prefix)) = resolved {
+            out.extend_from_slice(&stored_json[cursor..start]);
+            let b64 = STANDARD.encode(&raw);
+            out.push(b'"');
+            if let Some(prefix) = prefix {
+                out.extend_from_slice(prefix.as_bytes());
+            }
+            out.extend_from_slice(b64.as_bytes());
+            out.push(b'"');
+            cursor = j;
+            i = j;
         } else {
-            let digest = hex_decode_32(hex)?;
-            let bytes = resolver(&digest)?;
-            cache.insert(hex.to_string(), bytes.clone());
-            bytes
-        };
-        let b64 = STANDARD.encode(&raw);
-        out.push(b'"');
-        if enc == "data_uri"
-            && let Some(prefix) = v.get("prefix").and_then(serde_json::Value::as_str)
-        {
-            out.extend_from_slice(prefix.as_bytes());
+            i = start + 1;
         }
-        out.extend_from_slice(b64.as_bytes());
-        out.push(b'"');
-        cursor = j;
     }
     out.extend_from_slice(&stored_json[cursor..]);
     Ok(out)
@@ -334,5 +364,35 @@ fn from_hex_digit(b: u8) -> Result<u8, String> {
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => Err(format!("invalid hex byte: {b}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_marker_text_and_unresolvable_object_do_not_break_restore() {
+        let digest = [0xab; 32];
+        let valid_hex = hex_encode(&digest);
+        let input = format!(
+            concat!(
+                r#"{{"note":"literal {{\"$metis_bin\":\"bad\"}}","#,
+                r#""fake":{{"$metis_bin":"not-a-hex","orig_enc":"base64"}},"#,
+                r#""real":{{"$metis_bin":"{valid_hex}","mime":"image/png","orig_enc":"base64"}}}}"#
+            ),
+            valid_hex = valid_hex,
+        );
+        let restored = restore_base64_attachments(input.as_bytes(), |d| {
+            if d == &digest {
+                Ok(b"PNGDATA".to_vec())
+            } else {
+                Err("missing".into())
+            }
+        })
+        .unwrap();
+        let text = String::from_utf8(restored).unwrap();
+        assert!(text.contains(r#""fake":{"$metis_bin":"not-a-hex","orig_enc":"base64"}"#));
+        assert!(text.contains(&format!(r#""real":"{}""#, STANDARD.encode(b"PNGDATA"))));
     }
 }

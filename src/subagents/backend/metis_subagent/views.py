@@ -5,7 +5,6 @@ import asyncio
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import subprocess
 import time
 
 from .common import TERMINAL, TERMINAL_SQL, DEFAULT_WAIT_SECONDS, AgentError, crop, dumps, identifier, integer, label
@@ -80,24 +79,41 @@ def _append_message_entry(result: dict, line: bytes | str) -> None:
     result["messages"].append({"id": entry.get("id"), "message": display})
 
 
-def _read_sqlite_conversation(session_path: Path, after: int | None, limit: int, result: dict) -> dict:
+async def _read_sqlite_conversation(session_path: Path, after: int | None, limit: int, result: dict) -> dict:
     if not session_path.is_file():
         return result
     metis_bin = resolve_native_binary("metis")
     if metis_bin is None:
-        return result
+        raise AgentError("sqlite_reader_unavailable", "Native metis binary is unavailable to read SQLite session")
     cmd = [str(metis_bin), "session", "page", str(session_path), "--max-bytes", str(limit)]
     if after is not None:
         cmd.extend(["--after-seq", str(after)])
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
-    if proc.returncode != 0:
-        return result
     try:
-        page = json.loads(proc.stdout)
-    except ValueError:
-        return result
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise AgentError("sqlite_read_failed", f"Failed to start metis session reader: {exc}") from exc
+    try:
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=15)
+    except asyncio.TimeoutError as exc:
+        try:
+            proc.kill()
+            await proc.wait()
+        except ProcessLookupError:
+            pass
+        raise AgentError("sqlite_read_timeout", "Timed out reading SQLite session page") from exc
+    if proc.returncode != 0:
+        detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+        raise AgentError("sqlite_read_failed", f"Failed to read SQLite session (exit {proc.returncode}): {detail or 'unknown error'}")
+    try:
+        page = json.loads(stdout_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise AgentError("sqlite_read_failed", f"Invalid JSON from metis session reader: {exc}") from exc
     if not isinstance(page, dict):
-        return result
+        raise AgentError("sqlite_read_failed", "Unexpected non-object payload from metis session reader")
     if page.get("reset"):
         result.update(reset=True, next_cursor=0)
         return result
@@ -112,7 +128,7 @@ def _read_sqlite_conversation(session_path: Path, after: int | None, limit: int,
     return result
 
 
-def conversation(store, worker_for, p):
+async def conversation(store, worker_for, p):
     """Private Pi transcript: no cursor opens the tail; an explicit cursor reads forward."""
     a = store.resolve_agent(p["scope"], label(p.get("agent_id"), "agent_id"))
     after = integer(p["after"], "after", 0, 2**53 - 1) if "after" in p else None
@@ -133,7 +149,7 @@ def conversation(store, worker_for, p):
     limit = VIEW_TAIL_BYTES if latest else VIEW_PAGE_BYTES
     session_path = Path(a["session_file"])
     if session_path.suffix.lower() == ".db":
-        return _read_sqlite_conversation(session_path, after, limit, result)
+        return await _read_sqlite_conversation(session_path, after, limit, result)
     try:
         with session_path.open("rb") as stream:
             size = stream.seek(0, 2)

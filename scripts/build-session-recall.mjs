@@ -15,7 +15,7 @@ const bundledReranker = "src/pi-session-recall/assets/models/fleet-reranker-19m"
 const worker = "bin/metis_session_recall";
 const notice = "THIRD_PARTY_NOTICES.txt";
 const platform = "x86_64-unknown-linux-gnu";
-const glibcBaseline = [2, 39];
+const glibcBaseline = [2, 35];
 const minimumGlibc = glibcBaseline.join(".");
 const linux = process.platform === "linux" && process.arch === "x64";
 const command = (file, args, options) => execFileSync(file, args, { cwd: root, encoding: "utf8", ...options });

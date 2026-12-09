@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::attachments::{
@@ -23,12 +23,13 @@ use crate::metadata::{
     FLAG_IS_COMPACTION, ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_TOOL_RESULT, parse_entry_meta,
 };
 use crate::safety::{
-    JournalPolicy, QuickCheckOutcome, SyncMode, is_nfs_dir, quick_check_budgeted,
-    restrict_db_permissions,
+    JournalPolicy, QuickCheckOutcome, SyncMode, file_inode, is_nfs_dir, is_sqlite_file,
+    quick_check_budgeted, restrict_db_permissions,
 };
 
 pub const STORAGE_HOT_SINGLE: i64 = 0;
 pub const STORAGE_COLD_BLOCK: i64 = 1;
+const MAX_DECOMPRESS_BYTES: usize = 128 * 1024 * 1024;
 
 pub const DEFAULT_HOT_TAIL_KEEP: i64 = 256;
 pub const DEFAULT_DICT_MAX_BYTES: usize = 8192;
@@ -131,6 +132,7 @@ pub struct UsageScanBatch {
 #[serde(rename_all = "camelCase")]
 pub struct ImportStats {
     pub count: i64,
+    pub skipped_lines: usize,
     pub attachments_stored: usize,
     pub attachments_dedup_hits: usize,
     pub base64_raw_bytes_saved: usize,
@@ -273,6 +275,46 @@ fn backup_corrupt_db(db_path: &Path) {
     }
 }
 
+fn checked_decompress_len(raw_len: i64, label: &str) -> Result<usize, String> {
+    let n = usize::try_from(raw_len)
+        .map_err(|_| format!("invalid negative {label}: {raw_len}"))?;
+    if n > MAX_DECOMPRESS_BYTES {
+        return Err(format!(
+            "{label} ({n} bytes) exceeds maximum allowed ({MAX_DECOMPRESS_BYTES} bytes)"
+        ));
+    }
+    Ok(n)
+}
+
+fn remove_sqlite_sidecars(db_path: &Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = db_path.as_os_str().to_os_string();
+        s.push(suffix);
+        let _ = fs::remove_file(Path::new(&s));
+    }
+}
+
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if let (Ok(ia), Ok(ib)) = (file_inode(a), file_inode(b))
+            && ia != (0, 0)
+            && ia == ib
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn spawn_async_quick_check(
     db_path: PathBuf,
     budget: Duration,
@@ -282,13 +324,26 @@ fn spawn_async_quick_check(
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let outcome = match Connection::open_with_flags(&db_path, flags) {
             Ok(conn) => {
+                let _ = conn.busy_timeout(budget);
                 let _ = conn.execute_batch("PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY;");
                 match quick_check_budgeted(&conn, &db_path, budget, false) {
                     Ok(o) => o,
-                    Err(_) => QuickCheckOutcome::Corrupted,
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if err.code == ErrorCode::DatabaseCorrupt
+                            || err.code == ErrorCode::NotADatabase =>
+                    {
+                        QuickCheckOutcome::Corrupted
+                    }
+                    Err(_) => QuickCheckOutcome::Incomplete,
                 }
             }
-            Err(_) => QuickCheckOutcome::Corrupted,
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == ErrorCode::DatabaseCorrupt
+                    || err.code == ErrorCode::NotADatabase =>
+            {
+                QuickCheckOutcome::Corrupted
+            }
+            Err(_) => QuickCheckOutcome::Incomplete,
         };
         if outcome == QuickCheckOutcome::Corrupted {
             backup_corrupt_db(&db_path);
@@ -321,11 +376,7 @@ impl SessionStore {
     ) -> Result<Self, String> {
         if create {
             let _ = fs::remove_file(db_path);
-            for suffix in ["-wal", "-shm"] {
-                let mut s = db_path.as_os_str().to_os_string();
-                s.push(suffix);
-                let _ = fs::remove_file(Path::new(&s));
-            }
+            remove_sqlite_sidecars(db_path);
             if let Some(parent) = db_path.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -392,9 +443,17 @@ impl SessionStore {
                     .map_err(|e| format!("pragma wal init: {e}"))?;
                 }
                 JournalPolicy::DeleteNfs => {
+                    let mode: String = conn
+                        .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+                        .map_err(|e| format!("pragma nfs delete init: {e}"))?;
+                    if !mode.eq_ignore_ascii_case("delete") {
+                        return Err(format!(
+                            "NFS safety requires journal_mode=DELETE, got {mode} for {}",
+                            db_path.display()
+                        ));
+                    }
                     conn.execute_batch(
-                        "PRAGMA journal_mode = DELETE;
-                         PRAGMA synchronous = EXTRA;
+                        "PRAGMA synchronous = EXTRA;
                          PRAGMA mmap_size = 0;
                          PRAGMA temp_store = MEMORY;",
                     )
@@ -409,10 +468,17 @@ impl SessionStore {
             if !opts.read_only {
                 match journal_policy {
                     JournalPolicy::DeleteNfs => {
-                        conn.execute_batch(
-                            "PRAGMA journal_mode = DELETE; PRAGMA synchronous = EXTRA;",
-                        )
-                        .map_err(|e| format!("pragma nfs delete open: {e}"))?;
+                        let mode: String = conn
+                            .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+                            .map_err(|e| format!("pragma nfs delete open: {e}"))?;
+                        if !mode.eq_ignore_ascii_case("delete") {
+                            return Err(format!(
+                                "NFS safety requires journal_mode=DELETE, got {mode} for {}",
+                                db_path.display()
+                            ));
+                        }
+                        conn.execute_batch("PRAGMA synchronous = EXTRA;")
+                            .map_err(|e| format!("pragma nfs delete extra: {e}"))?;
                     }
                     JournalPolicy::Wal => {
                         let cur_journal: String = conn
@@ -644,6 +710,57 @@ impl SessionStore {
             .map_err(|e| format!("get_header: {e}"))
     }
 
+    pub fn rewrite_generation(&self) -> i64 {
+        self.conn
+            .query_row("SELECT v FROM meta WHERE k = 'rewrite_gen'", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn read_prefix_stats(
+        &self,
+        through_seq: i64,
+    ) -> Result<(i64, i64, i64, Option<String>), String> {
+        let rewrite_gen = self.rewrite_generation();
+        if through_seq <= 0 {
+            return Ok((rewrite_gen, 0, 0, None));
+        }
+        let (cnt, sum_len): (i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(raw_len), 0) FROM entries WHERE seq <= ?1",
+                params![through_seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| format!("read_prefix_stats: {e}"))?;
+        let last_id = self
+            .read_entry_meta_by_seq(through_seq)?
+            .map(|m| m.id);
+        Ok((rewrite_gen, cnt, sum_len, last_id))
+    }
+
+    pub fn read_latest_entry_by_type(&mut self, type_code: i64) -> Result<Option<Vec<u8>>, String> {
+        let seq: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT seq FROM entries WHERE type_code = ?1 ORDER BY seq DESC LIMIT 1",
+                params![type_code],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("read_latest_entry_by_type: {e}"))?;
+        match seq {
+            Some(s) => self.read_entry_by_seq(s, false),
+            None => Ok(None),
+        }
+    }
+
     pub fn read_summary(&self) -> Result<SessionSummary, String> {
         let header_line = self
             .get_header()?
@@ -744,6 +861,7 @@ impl SessionStore {
     fn prepare_entry_write(
         &mut self,
         raw_line: &[u8],
+        seq_index: usize,
     ) -> Result<
         Option<(
             crate::metadata::EntryMeta,
@@ -754,7 +872,7 @@ impl SessionStore {
         )>,
         String,
     > {
-        let Some(mut meta) = parse_entry_meta(raw_line, self.max_seq as usize) else {
+        let Some(mut meta) = parse_entry_meta(raw_line, seq_index) else {
             return Ok(None);
         };
         if meta.is_header {
@@ -784,8 +902,9 @@ impl SessionStore {
 
     pub fn append_raw_line(&mut self, raw_line: &[u8]) -> Result<Option<i64>, String> {
         self.ensure_writable()?;
+        let seq_index = self.max_seq.max(0) as usize;
         let Some((meta, attachments, codec, stored_raw_len, compressed)) =
-            self.prepare_entry_write(raw_line)?
+            self.prepare_entry_write(raw_line, seq_index)?
         else {
             return Ok(None);
         };
@@ -883,10 +1002,14 @@ impl SessionStore {
             return Ok(Vec::new());
         }
         let mut prepared = Vec::with_capacity(raw_lines.len());
+        let mut next_seq_index = self.max_seq.max(0) as usize;
         for &line in raw_lines {
-            let Some(item) = self.prepare_entry_write(line)? else {
+            let Some(item) = self.prepare_entry_write(line, next_seq_index)? else {
                 continue;
             };
+            if !item.0.is_header {
+                next_seq_index = next_seq_index.saturating_add(1);
+            }
             prepared.push((line, item));
         }
 
@@ -996,24 +1119,152 @@ impl SessionStore {
 
     pub fn rewrite_all(&mut self, header_line: &[u8], raw_lines: &[&[u8]]) -> Result<Vec<i64>, String> {
         self.ensure_writable()?;
+        let mut prepared = Vec::with_capacity(raw_lines.len());
+        let mut next_seq_index = 0usize;
+        for &line in raw_lines {
+            let Some(item) = self.prepare_entry_write(line, next_seq_index)? else {
+                continue;
+            };
+            if !item.0.is_header {
+                next_seq_index = next_seq_index.saturating_add(1);
+            }
+            prepared.push((line, item));
+        }
+
+        let prev_max_seq = self.max_seq;
+        let next_gen = self.rewrite_generation().saturating_add(1);
+        let mut new_id_to_seq: HashMap<String, i64> = HashMap::with_capacity(prepared.len());
+        let mut new_max_seq = 0i64;
+        let mut seqs = Vec::with_capacity(prepared.len());
+
         self.conn
-            .execute_batch(
-                "BEGIN IMMEDIATE;
-                 DELETE FROM entries;
-                 DELETE FROM hot_payloads;
-                 DELETE FROM cold_blocks;
-                 DELETE FROM attachments;
-                 INSERT OR REPLACE INTO meta(k, v) VALUES ('sealed_through_seq', X'30');
-                 COMMIT;",
-            )
-            .map_err(|e| format!("rewrite reset: {e}"))?;
-        self.max_seq = 0;
-        self.id_to_seq.clear();
-        self.cold_cache = ColdBlockCache::new(self.opts.cold_lru_bytes);
-        self.set_header(header_line)?;
-        let seqs = self.append_raw_lines_batch(raw_lines)?;
-        let _ = self.incremental_vacuum(0);
-        Ok(seqs)
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("rewrite begin: {e}"))?;
+        let res: Result<(), String> = (|| {
+            self.conn
+                .execute_batch(
+                    "DELETE FROM entries;
+                     DELETE FROM hot_payloads;
+                     DELETE FROM cold_blocks;
+                     DELETE FROM attachments;
+                     INSERT OR REPLACE INTO meta(k, v) VALUES ('sealed_through_seq', X'30');",
+                )
+                .map_err(|e| format!("rewrite reset: {e}"))?;
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO meta(k, v) VALUES ('rewrite_gen', ?1)",
+                    params![next_gen.to_string().as_bytes()],
+                )
+                .map_err(|e| format!("rewrite gen: {e}"))?;
+            if !header_line.is_empty() {
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO meta(k, v) VALUES ('session_header', ?1)",
+                        params![header_line],
+                    )
+                    .map_err(|e| format!("rewrite set_header: {e}"))?;
+            }
+            for (raw_line, (meta, attachments, codec, stored_raw_len, compressed)) in prepared {
+                if meta.is_header {
+                    self.conn
+                        .execute(
+                            "INSERT OR REPLACE INTO meta(k, v) VALUES ('session_header', ?1)",
+                            params![raw_line],
+                        )
+                        .map_err(|e| format!("rewrite inline header: {e}"))?;
+                    continue;
+                }
+                let parent_seq = meta
+                    .parent_id
+                    .as_deref()
+                    .and_then(|pid| new_id_to_seq.get(pid).copied())
+                    .unwrap_or(0);
+                let seq = new_max_seq + 1;
+                if !attachments.is_empty() {
+                    let mut astmt = self
+                        .conn
+                        .prepare_cached(
+                            "INSERT OR IGNORE INTO attachments(sha256, mime, raw_bytes, codec, body)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                        )
+                        .map_err(|e| format!("prepare insert attachment: {e}"))?;
+                    for att in &attachments {
+                        astmt
+                            .execute(params![
+                                att.sha256.as_slice(),
+                                &att.mime,
+                                att.raw_bytes as i64,
+                                att.codec,
+                                att.body.as_slice()
+                            ])
+                            .map_err(|e| format!("insert attachment: {e}"))?;
+                    }
+                }
+                {
+                    let mut estmt = self
+                        .conn
+                        .prepare_cached(
+                            "INSERT INTO entries(seq, id, parent_seq, type_code, role_code, flags,
+                                                 ts_ms, raw_len, storage_kind, block_id,
+                                                 block_offset, block_len)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, 0)",
+                        )
+                        .map_err(|e| format!("prepare insert entry: {e}"))?;
+                    estmt
+                        .execute(params![
+                            seq,
+                            &meta.id,
+                            parent_seq,
+                            meta.type_code,
+                            meta.role_code,
+                            meta.flags,
+                            meta.ts_ms,
+                            raw_line.len() as i64
+                        ])
+                        .map_err(|e| format!("insert entry: {e}"))?;
+
+                    let mut pstmt = self
+                        .conn
+                        .prepare_cached(
+                            "INSERT INTO hot_payloads(seq, codec, raw_len, body)
+                             VALUES (?1, ?2, ?3, ?4)",
+                        )
+                        .map_err(|e| format!("prepare insert hot_payload: {e}"))?;
+                    pstmt
+                        .execute(params![
+                            seq,
+                            codec,
+                            stored_raw_len as i64,
+                            compressed.as_slice()
+                        ])
+                        .map_err(|e| format!("insert hot_payload: {e}"))?;
+                }
+                new_max_seq = seq;
+                if !meta.id.is_empty() {
+                    new_id_to_seq.insert(meta.id, seq);
+                }
+                seqs.push(seq);
+            }
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| format!("rewrite commit: {e}"))?;
+                self.max_seq = new_max_seq;
+                self.id_to_seq = new_id_to_seq;
+                self.cold_cache = ColdBlockCache::new(self.opts.cold_lru_bytes);
+                let _ = self.incremental_vacuum(0);
+                Ok(seqs)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                self.max_seq = prev_max_seq;
+                Err(e)
+            }
+        }
     }
 
     pub fn import_from_jsonl(
@@ -1045,9 +1296,11 @@ impl SessionStore {
                 continue;
             }
 
+            let seq_index = self.max_seq.max(0) as usize;
             let Some((meta, attachments, codec, stored_raw_len, compressed)) =
-                self.prepare_entry_write(&line_buf)?
+                self.prepare_entry_write(&line_buf, seq_index)?
             else {
+                stats.skipped_lines += 1;
                 continue;
             };
 
@@ -1224,44 +1477,78 @@ impl SessionStore {
         sync_mode: SyncMode,
         keep_backup: bool,
     ) -> Result<MigrateStats, String> {
+        if is_sqlite_file(jsonl_path) {
+            return Err(format!(
+                "refusing to migrate SQLite file as JSONL source: {}",
+                jsonl_path.display()
+            ));
+        }
+        if same_existing_file(jsonl_path, db_path) {
+            return Err(format!(
+                "refusing to migrate source onto itself: {}",
+                jsonl_path.display()
+            ));
+        }
         let source_bytes = fs::metadata(jsonl_path)
             .map_err(|e| format!("stat {}: {e}", jsonl_path.display()))?
             .len();
-        let tmp_db = db_path.with_extension(format!("db.tmp-{}", std::process::id()));
-        let opts = StoreOptions {
-            sync_mode,
-            ..Default::default()
-        };
-        let mut store = Self::open_or_create(&tmp_db, opts, true)?;
-        let import = store.import_from_jsonl(jsonl_path, 2000)?;
-        let mut total_seal = SealStats::default();
-        loop {
-            let step = store.seal_cold_blocks(64, false)?;
-            total_seal.blocks_created += step.blocks_created;
-            total_seal.entries_sealed += step.entries_sealed;
-            total_seal.raw_bytes_sealed += step.raw_bytes_sealed;
-            total_seal.compressed_bytes_sealed += step.compressed_bytes_sealed;
-            total_seal.skipped_oversized += step.skipped_oversized;
-            total_seal.sealed_through_seq = step.sealed_through_seq;
-            if step.blocks_created == 0 {
-                break;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let nonce = EXPORT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base_name = db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("session.db");
+        let tmp_db = db_path.with_file_name(format!(
+            ".{base_name}.tmp-{}-{nanos}-{nonce}",
+            std::process::id()
+        ));
+        let build_res: Result<(ImportStats, SealStats), String> = (|| {
+            let opts = StoreOptions {
+                sync_mode,
+                ..Default::default()
+            };
+            let mut store = Self::open_or_create(&tmp_db, opts, true)?;
+            let import = store.import_from_jsonl(jsonl_path, 2000)?;
+            let mut total_seal = SealStats::default();
+            loop {
+                let step = store.seal_cold_blocks(64, false)?;
+                total_seal.blocks_created += step.blocks_created;
+                total_seal.entries_sealed += step.entries_sealed;
+                total_seal.raw_bytes_sealed += step.raw_bytes_sealed;
+                total_seal.compressed_bytes_sealed += step.compressed_bytes_sealed;
+                total_seal.skipped_oversized += step.skipped_oversized;
+                total_seal.sealed_through_seq = step.sealed_through_seq;
+                if step.blocks_created == 0 {
+                    break;
+                }
             }
-        }
-        store.incremental_vacuum(0)?;
-        store.checkpoint("TRUNCATE")?;
-        drop(store);
-        for suffix in ["-wal", "-shm"] {
-            let mut s = tmp_db.as_os_str().to_os_string();
-            s.push(suffix);
-            let _ = fs::remove_file(Path::new(&s));
-        }
+            store.incremental_vacuum(0)?;
+            store.checkpoint("TRUNCATE")?;
+            drop(store);
+            Ok((import, total_seal))
+        })();
+        let (import, total_seal) = match build_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_db);
+                remove_sqlite_sidecars(&tmp_db);
+                return Err(e);
+            }
+        };
+        remove_sqlite_sidecars(&tmp_db);
+        remove_sqlite_sidecars(db_path);
         fs::rename(&tmp_db, db_path).map_err(|e| {
             let _ = fs::remove_file(&tmp_db);
+            remove_sqlite_sidecars(&tmp_db);
             format!("rename migrated db: {e}")
         })?;
         let _ = restrict_db_permissions(db_path, false);
         let target_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
-        if !keep_backup {
+        let backup_preserved = keep_backup || import.skipped_lines > 0;
+        if !backup_preserved {
             let _ = fs::remove_file(jsonl_path);
         }
         Ok(MigrateStats {
@@ -1269,7 +1556,7 @@ impl SessionStore {
             seal: total_seal,
             source_bytes,
             target_bytes,
-            backup_preserved: keep_backup,
+            backup_preserved,
         })
     }
 
@@ -1342,14 +1629,17 @@ impl SessionStore {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)? as usize,
+                        r.get::<_, i64>(2)?,
                         r.get::<_, Vec<u8>>(3)?,
                     ))
                 })
                 .map_err(|e| format!("query seal scan: {e}"))?;
             let mut v = Vec::new();
             for row in rows {
-                v.push(row.map_err(|e| format!("seal row: {e}"))?);
+                let (seq, codec, raw_len_i64, body) =
+                    row.map_err(|e| format!("seal row: {e}"))?;
+                let raw_len = checked_decompress_len(raw_len_i64, "hot raw_len")?;
+                v.push((seq, codec, raw_len, body));
             }
             v
         };
@@ -1602,16 +1892,17 @@ impl SessionStore {
     }
 
     pub fn read_attachment_raw(&mut self, sha256: &[u8; 32]) -> Result<Vec<u8>, String> {
-        let (raw_bytes, codec, body): (usize, i64, Vec<u8>) = {
+        let (raw_bytes_i64, codec, body): (i64, i64, Vec<u8>) = {
             let mut stmt = self
                 .conn
                 .prepare_cached("SELECT raw_bytes, codec, body FROM attachments WHERE sha256 = ?1")
                 .map_err(|e| format!("prepare read_attachment: {e}"))?;
             stmt.query_row(params![sha256.as_slice()], |r| {
-                Ok((r.get::<_, i64>(0)? as usize, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .map_err(|e| format!("read_attachment: {e}"))?
         };
+        let raw_bytes = checked_decompress_len(raw_bytes_i64, "attachment raw_bytes")?;
         match codec {
             CODEC_ATTACH_RAW => Ok(body),
             CODEC_ATTACH_ZSTD => self
@@ -1631,16 +1922,15 @@ impl SessionStore {
         if let Some(hit) = self.cold_cache.get(block_id) {
             return Ok(hit);
         }
-        let (raw_bytes, body): (usize, Vec<u8>) = {
+        let (raw_bytes_i64, body): (i64, Vec<u8>) = {
             let mut stmt = self
                 .conn
                 .prepare_cached("SELECT raw_bytes, body FROM cold_blocks WHERE block_id = ?1")
                 .map_err(|e| format!("prepare load_cold_block: {e}"))?;
-            stmt.query_row(params![block_id], |r| {
-                Ok((r.get::<_, i64>(0)? as usize, r.get(1)?))
-            })
-            .map_err(|e| format!("load_cold_block({block_id}): {e}"))?
+            stmt.query_row(params![block_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| format!("load_cold_block({block_id}): {e}"))?
         };
+        let raw_bytes = checked_decompress_len(raw_bytes_i64, "cold_block raw_bytes")?;
         let decompressed = self
             .codecs
             .decompress_cold_block(&body, raw_bytes)
@@ -1778,31 +2068,34 @@ impl SessionStore {
             return Ok(None);
         };
         let stored_bytes = if storage_kind == STORAGE_HOT_SINGLE {
-            let (codec, raw_len, body): (i64, usize, Vec<u8>) = {
+            let (codec, raw_len_i64, body): (i64, i64, Vec<u8>) = {
                 let mut stmt = self
                     .conn
                     .prepare_cached("SELECT codec, raw_len, body FROM hot_payloads WHERE seq = ?1")
                     .map_err(|e| format!("prepare hot payload: {e}"))?;
-                stmt.query_row(params![seq], |r| {
-                    Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get(2)?))
-                })
-                .map_err(|e| format!("query hot payload seq={seq}: {e}"))?
+                stmt.query_row(params![seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(|e| format!("query hot payload seq={seq}: {e}"))?
             };
+            let raw_len = checked_decompress_len(raw_len_i64, "hot raw_len")?;
             self.codecs
                 .decompress(codec, &body, raw_len)
                 .map_err(|e| format!("decompress hot seq={seq}: {e}"))?
         } else {
             let block = self.load_cold_block(block_id)?;
-            let off = block_offset as usize;
-            let len = block_len as usize;
-            if off + len > block.len() {
+            let off = usize::try_from(block_offset)
+                .map_err(|_| format!("invalid cold block offset: seq={seq} offset={block_offset}"))?;
+            let len = usize::try_from(block_len)
+                .map_err(|_| format!("invalid cold block len: seq={seq} len={block_len}"))?;
+            let end = off.checked_add(len).ok_or_else(|| {
+                format!("cold block slice overflow: seq={seq} block={block_id} {off}+{len}")
+            })?;
+            if end > block.len() {
                 return Err(format!(
-                    "cold block slice out of bounds: seq={seq} block={block_id} {off}..{} > {}",
-                    off + len,
+                    "cold block slice out of bounds: seq={seq} block={block_id} {off}..{end} > {}",
                     block.len()
                 ));
             }
-            block[off..off + len].to_vec()
+            block[off..end].to_vec()
         };
 
         if restore_attachments && (flags & FLAG_HAS_ATTACHMENT) != 0 {
@@ -2011,12 +2304,14 @@ impl SessionStore {
         if leaf_seq == 0 {
             return Ok(Vec::new());
         }
+        let max_steps = self.max_seq.max(1) as usize + 1;
         let mut seqs = Vec::new();
         let mut cur = leaf_seq;
         let mut first_kept_id: Option<String> = None;
         let mut comp_parent = 0i64;
+        let mut steps = 0usize;
 
-        while cur > 0 {
+        while cur > 0 && steps < max_steps {
             let row: Option<(i64, i64)> = {
                 let mut stmt = self
                     .conn
@@ -2039,14 +2334,18 @@ impl SessionStore {
                 }
                 break;
             }
+            if parent_seq == cur {
+                break;
+            }
             cur = parent_seq;
+            steps += 1;
         }
 
         if let Some(fk_id) = first_kept_id
             && let Some(kept_seq) = self.lookup_seq_by_id(&fk_id)?
         {
             let mut walk = comp_parent;
-            while walk >= kept_seq && walk > 0 {
+            while walk >= kept_seq && walk > 0 && steps < max_steps {
                 let parent_seq: Option<i64> = {
                     let mut stmt = self
                         .conn
@@ -2060,10 +2359,11 @@ impl SessionStore {
                     break;
                 };
                 seqs.push(walk);
-                if walk == kept_seq {
+                if walk == kept_seq || p == walk {
                     break;
                 }
                 walk = p;
+                steps += 1;
             }
         }
 
@@ -2698,7 +2998,7 @@ mod tests {
         store.append_raw_lines_batch(entries).unwrap();
         let summary = store.read_summary().unwrap();
         assert_eq!(summary.message_count, 5);
-        assert_eq!(summary.visible_count, 7);
+        assert_eq!(summary.visible_count, 6);
 
         let branch = store.read_compaction_aware_branch_meta(Some("u2")).unwrap();
         let ids: Vec<&str> = branch.iter().map(|r| r.id.as_str()).collect();
@@ -2739,6 +3039,64 @@ mod tests {
         };
         assert!(SessionStore::open_or_create(&db, opts_sync.clone(), false).is_err());
         assert!(SessionStore::open_or_create(&db, opts_sync, false).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrite_all_is_atomic_on_error_and_bumps_generation() {
+        let dir = tmp_dir("rewrite-atomic");
+        let db = dir.join("sess.db");
+        let mut store = SessionStore::create_new(&db, SyncMode::Normal).unwrap();
+        let hdr = br#"{"type":"session","version":3,"id":"rw-1","timestamp":"2026-12-01T00:00:00.000Z","cwd":"/tmp"}"#;
+        let m1 = br#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-01T00:00:01.000Z","message":{"role":"user","content":"keep"}}"#;
+        store.set_header(hdr).unwrap();
+        store.append_raw_line(m1).unwrap();
+        assert_eq!(store.rewrite_generation(), 0);
+
+        // Duplicate entry id causes UNIQUE constraint failure mid-transaction -> must roll back.
+        let dup_res = store.rewrite_all(hdr, &[m1, m1]);
+        assert!(dup_res.is_err());
+        assert_eq!(store.read_summary().unwrap().entry_count, 1);
+        assert_eq!(store.rewrite_generation(), 0);
+
+        let m2 = concat!(
+            r#"{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-01T00:00:02.000Z","#,
+            r#""message":{"role":"assistant","content":"ok"}}"#
+        )
+        .as_bytes();
+        store.rewrite_all(hdr, &[m1, m2]).unwrap();
+        assert_eq!(store.read_summary().unwrap().entry_count, 2);
+        assert_eq!(store.rewrite_generation(), 1);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_rejects_sqlite_source_and_preserves_backup_on_skipped_lines() {
+        let dir = tmp_dir("migrate-safety");
+        let jsonl = dir.join("bad.jsonl");
+        let db = dir.join("bad.db");
+        let content = concat!(
+            r#"{"type":"session","version":3,"id":"m1","timestamp":"2026-12-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            "\n",
+            "NOT VALID JSON LINE\n",
+            r#"{"type":"message","id":"e1","parentId":null,"timestamp":"2026-12-01T00:00:01.000Z","message":{"role":"user","content":"hi"}}"#,
+            "\n"
+        );
+        fs::write(&jsonl, content).unwrap();
+        // Plant a stale destination -wal to ensure migrate removes it before rename.
+        let stale_wal = dir.join("bad.db-wal");
+        fs::write(&stale_wal, b"stale wal junk").unwrap();
+
+        let stats = SessionStore::migrate_jsonl_to_sqlite(&jsonl, &db, SyncMode::Normal, false).unwrap();
+        assert_eq!(stats.import.count, 1);
+        assert_eq!(stats.import.skipped_lines, 1);
+        assert!(stats.backup_preserved, "must keep backup when lines were skipped");
+        assert!(jsonl.exists());
+        assert!(!stale_wal.exists());
+
+        // Migrating a .db as JSONL source must fail.
+        assert!(SessionStore::migrate_jsonl_to_sqlite(&db, &dir.join("out.db"), SyncMode::Normal, true).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

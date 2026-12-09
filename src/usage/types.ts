@@ -169,6 +169,7 @@ export interface ParsedSessionFile {
   toolUsages: ToolUsageRecord[];
   tailThinkingLevel: string;
   tailContextChangePending: boolean;
+  sqliteMaxSeq?: number;
 }
 
 export interface CachedFileState {
@@ -176,6 +177,7 @@ export interface CachedFileState {
   mtimeMs: number;
   walSize?: number;
   walMtimeMs?: number;
+  sqliteMaxSeq?: number;
   parsed: ParsedSessionFile;
 }
 

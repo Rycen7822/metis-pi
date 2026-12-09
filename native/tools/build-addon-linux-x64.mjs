@@ -29,6 +29,7 @@ runNativeAssetTarget({
   outputs: [{ builtName: "libmetis_helper.so", packagedName: "metis_native.node" }],
   checkExecutable: false,
   inspectAbi: path => inspectDynamicAddonElfAbi(path, {
+    glibcMax: [2, 35],
     requiredExports: ["parseBashPlainCommands", "jsonEscapedLength", "sessionStoreOpen"],
   }),
 });

@@ -28,11 +28,44 @@ pub fn resolve_agent_dir() -> Option<PathBuf> {
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder.create(dir)?;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing non-directory or symlink private dir: {}", dir.display()),
+            ));
+        }
+        let euid = unsafe { geteuid() };
+        if meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "private dir {} is owned by uid {}, expected {}",
+                    dir.display(),
+                    meta.uid(),
+                    euid
+                ),
+            ));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let final_meta = fs::symlink_metadata(dir)?;
+        if final_meta.file_type().is_symlink()
+            || !final_meta.is_dir()
+            || final_meta.uid() != euid
+            || (final_meta.mode() & 0o077) != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("private dir {} failed permission verification", dir.display()),
+            ));
+        }
         Ok(())
     }
     #[cfg(not(unix))]

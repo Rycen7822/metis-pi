@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, platform: linux, pkg: metis-native-linux-x64 }
+          - { os: ubuntu-22.04, platform: linux, pkg: metis-native-linux-x64 }
           - { os: windows-latest, platform: win32, pkg: metis-native-win32-x64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -93,10 +93,23 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
         run: |
-          for dir in ./packages/metis-native-linux-x64 ./packages/metis-native-win32-x64 .; do
+          for dir in ./packages/metis-native-linux-x64 ./packages/metis-native-win32-x64; do
             if [ "$DRY_RUN" = "true" ]; then
               npm pack --dry-run --ignore-scripts "$dir"
             else
               npm publish --provenance --access public --ignore-scripts "$dir"
             fi
           done
+          cp package.json package.json.release-bak
+          trap 'mv -f package.json.release-bak package.json' EXIT
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.optionalDependencies = { ...(pkg.optionalDependencies ?? {}), ...(pkg.metisNativePackages ?? {}) };
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+          if [ "$DRY_RUN" = "true" ]; then
+            npm pack --dry-run --ignore-scripts .
+          else
+            npm publish --provenance --access public --ignore-scripts .
+          fi

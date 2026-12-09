@@ -93,7 +93,7 @@ export async function searchWithOllama(query: string, options: OllamaSearchOptio
 		signal: options.signal,
 		apiKey,
 		errorLabel: "Ollama API",
-		invalidJsonError: (err) => new Error(`Ollama API returned invalid JSON: ${errorMessage(err)}`),
+		invalidJsonError: (err) => new Error(`Ollama API returned invalid JSON: ${redactCredential(errorMessage(err), apiKey)}`),
 		logErrorsAsActivityError: true,
 		parse: parseSearchResponse,
 	});
@@ -155,7 +155,7 @@ export async function extractWithOllama(url: string, signal?: AbortSignal, optio
 		rawData = await response.json();
 	} catch (err) {
 		activityMonitor.logComplete(activityId, response.status);
-		throw new Error(`Ollama Web Fetch returned invalid JSON: ${errorMessage(err)}`);
+		throw new Error(`Ollama Web Fetch returned invalid JSON: ${redactCredential(errorMessage(err), apiKey)}`);
 	}
 	let data: OllamaFetchResponse;
 	try {

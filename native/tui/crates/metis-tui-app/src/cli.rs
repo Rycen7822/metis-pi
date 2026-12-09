@@ -269,13 +269,17 @@ fn parse_session_cli_args(args: &[OsString]) -> Option<SessionCliCommand> {
     };
     match sub {
         "dump" => {
-            let db = args.get(2)?;
+            let Some(db) = args.get(2) else {
+                return Some(SessionCliCommand::Help);
+            };
             Some(SessionCliCommand::Dump {
                 db_path: PathBuf::from(db),
             })
         }
         "page" => {
-            let db = args.get(2)?;
+            let Some(db) = args.get(2) else {
+                return Some(SessionCliCommand::Help);
+            };
             let mut after_seq: Option<i64> = None;
             let mut max_bytes: usize = 512 * 1024;
             let mut i = 3usize;
@@ -318,15 +322,19 @@ fn parse_session_cli_args(args: &[OsString]) -> Option<SessionCliCommand> {
             })
         }
         "export" => {
-            let db = args.get(2)?;
-            let out = args.get(3)?;
+            let (Some(db), Some(out)) = (args.get(2), args.get(3)) else {
+                return Some(SessionCliCommand::Help);
+            };
             Some(SessionCliCommand::Export {
                 db_path: PathBuf::from(db),
                 out_path: PathBuf::from(out),
             })
         }
         "migrate" => {
-            let src = PathBuf::from(args.get(2)?);
+            let Some(src_arg) = args.get(2) else {
+                return Some(SessionCliCommand::Help);
+            };
+            let src = PathBuf::from(src_arg);
             let mut out_path = src.with_extension("db");
             let mut sync_full = false;
             let mut keep_backup = true;
@@ -400,127 +408,17 @@ pub fn run_session_cli(cmd: SessionCliCommand) -> Result<i32, String> {
             after_seq,
             max_bytes,
         } => {
-            let opts = StoreOptions {
-                read_only: true,
-                skip_quick_check: true,
-                ..Default::default()
-            };
-            let mut store = SessionStore::open_or_create(&db_path, opts, false)?;
-            let max_seq = store.max_seq;
-            if let Some(after) = after_seq {
-                if after > max_seq {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "lines": [],
-                            "nextCursor": 0,
-                            "hasMore": false,
-                            "historyPruned": false,
-                            "reset": true,
-                        })
-                    );
-                    return Ok(0);
-                }
-                let mut selected = Vec::new();
-                let mut used = 0usize;
-                let mut last_seq = after;
-                let mut pruned = false;
-                {
-                    let mut stmt = store
-                        .conn
-                        .prepare("SELECT seq, raw_len FROM entries WHERE seq > ?1 ORDER BY seq ASC")
-                        .map_err(|e| format!("prepare page fwd: {e}"))?;
-                    let rows = stmt
-                        .query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
-                        .map_err(|e| format!("query page fwd: {e}"))?;
-                    for row in rows {
-                        let (seq, raw_len) = row.map_err(|e| format!("row page fwd: {e}"))?;
-                        let len = raw_len.max(0) as usize + 1;
-                        if len > max_bytes {
-                            if selected.is_empty() {
-                                pruned = true;
-                                last_seq = seq;
-                            }
-                            break;
-                        }
-                        if !selected.is_empty() && used.saturating_add(len) > max_bytes {
-                            break;
-                        }
-                        used = used.saturating_add(len);
-                        selected.push(seq);
-                        last_seq = seq;
-                    }
-                }
-                let mut lines = Vec::with_capacity(selected.len());
-                for seq in selected {
-                    if let Some(raw) = store.read_entry_by_seq(seq, false)?
-                        && let Ok(text) = String::from_utf8(raw)
-                    {
-                        lines.push(text);
-                    }
-                }
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "lines": lines,
-                        "nextCursor": last_seq,
-                        "hasMore": last_seq < max_seq,
-                        "historyPruned": pruned,
-                        "reset": false,
-                    })
-                );
-                return Ok(0);
-            }
-
-            let mut selected_rev = Vec::new();
-            let mut used = 0usize;
-            let mut pruned = false;
-            let mut earliest_seq = max_seq.saturating_add(1);
-            {
-                let mut stmt = store
-                    .conn
-                    .prepare("SELECT seq, raw_len FROM entries ORDER BY seq DESC")
-                    .map_err(|e| format!("prepare page tail: {e}"))?;
-                let rows = stmt
-                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
-                    .map_err(|e| format!("query page tail: {e}"))?;
-                for row in rows {
-                    let (seq, raw_len) = row.map_err(|e| format!("row page tail: {e}"))?;
-                    let len = raw_len.max(0) as usize + 1;
-                    if len > max_bytes || (!selected_rev.is_empty() && used.saturating_add(len) > max_bytes) {
-                        pruned = true;
-                        break;
-                    }
-                    used = used.saturating_add(len);
-                    selected_rev.push(seq);
-                    earliest_seq = seq;
-                }
-            }
-            if earliest_seq > 1 && max_seq > 0 {
-                pruned = true;
-            }
-            selected_rev.reverse();
-            let mut lines = Vec::with_capacity(selected_rev.len());
-            for seq in selected_rev {
-                if let Some(raw) = store.read_entry_by_seq(seq, false)?
-                    && let Ok(text) = String::from_utf8(raw)
-                {
-                    lines.push(text);
-                }
-            }
-            println!(
-                "{}",
-                serde_json::json!({
-                    "lines": lines,
-                    "nextCursor": max_seq,
-                    "hasMore": false,
-                    "historyPruned": pruned,
-                    "reset": false,
-                })
-            );
+            let page = build_session_page_json(&db_path, after_seq, max_bytes)?;
+            println!("{page}");
             Ok(0)
         }
         SessionCliCommand::Export { db_path, out_path } => {
+            if paths_match_or_sidecar(&db_path, &out_path) {
+                return Err(format!(
+                    "refusing to overwrite source SQLite database or sidecar: {}",
+                    out_path.display()
+                ));
+            }
             let opts = StoreOptions {
                 read_only: true,
                 skip_quick_check: true,
@@ -537,6 +435,18 @@ pub fn run_session_cli(cmd: SessionCliCommand) -> Result<i32, String> {
             sync_full,
             keep_backup,
         } => {
+            if metis_session_store::is_sqlite_file(&jsonl_path) {
+                return Err(format!(
+                    "refusing to migrate SQLite file as JSONL: {}",
+                    jsonl_path.display()
+                ));
+            }
+            if paths_match_or_sidecar(&jsonl_path, &out_path) {
+                return Err(format!(
+                    "refusing to migrate source onto itself: {}",
+                    out_path.display()
+                ));
+            }
             let sync = if sync_full {
                 SyncMode::Full
             } else {
@@ -544,6 +454,12 @@ pub fn run_session_cli(cmd: SessionCliCommand) -> Result<i32, String> {
             };
             let stats =
                 SessionStore::migrate_jsonl_to_sqlite(&jsonl_path, &out_path, sync, keep_backup)?;
+            if stats.import.skipped_lines > 0 {
+                eprintln!(
+                    "Warning: skipped {} unparseable JSONL line(s); source backup preserved",
+                    stats.import.skipped_lines
+                );
+            }
             eprintln!(
                 "Migrated {} entries: {} ({} bytes) -> {} ({} bytes), backup={}",
                 stats.import.count,
@@ -556,6 +472,145 @@ pub fn run_session_cli(cmd: SessionCliCommand) -> Result<i32, String> {
             Ok(0)
         }
     }
+}
+
+fn build_session_page_json(
+    db_path: &Path,
+    after_seq: Option<i64>,
+    max_bytes: usize,
+) -> Result<serde_json::Value, String> {
+    use metis_session_store::{SessionStore, StoreOptions};
+
+    let opts = StoreOptions {
+        read_only: true,
+        skip_quick_check: true,
+        ..Default::default()
+    };
+    let mut store = SessionStore::open_or_create(db_path, opts, false)?;
+    let max_seq = store.max_seq;
+    if let Some(after) = after_seq {
+        if after > max_seq {
+            return Ok(serde_json::json!({
+                "lines": [],
+                "nextCursor": 0,
+                "hasMore": false,
+                "historyPruned": false,
+                "reset": true,
+            }));
+        }
+        let mut selected = Vec::new();
+        let mut used = 0usize;
+        let mut last_seq = after;
+        let mut pruned = false;
+        {
+            let mut stmt = store
+                .conn
+                .prepare("SELECT seq, raw_len FROM entries WHERE seq > ?1 ORDER BY seq ASC")
+                .map_err(|e| format!("prepare page fwd: {e}"))?;
+            let rows = stmt
+                .query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(|e| format!("query page fwd: {e}"))?;
+            for row in rows {
+                let (seq, raw_len) = row.map_err(|e| format!("row page fwd: {e}"))?;
+                let len = raw_len.max(0) as usize + 1;
+                if len > max_bytes {
+                    if selected.is_empty() {
+                        pruned = true;
+                        last_seq = seq;
+                    }
+                    break;
+                }
+                if !selected.is_empty() && used.saturating_add(len) > max_bytes {
+                    break;
+                }
+                used = used.saturating_add(len);
+                selected.push(seq);
+                last_seq = seq;
+            }
+        }
+        let mut lines = Vec::with_capacity(selected.len());
+        for seq in selected {
+            if let Some(raw) = store.read_entry_by_seq(seq, false)?
+                && let Ok(text) = String::from_utf8(raw)
+            {
+                lines.push(text);
+            }
+        }
+        return Ok(serde_json::json!({
+            "lines": lines,
+            "nextCursor": last_seq,
+            "hasMore": last_seq < max_seq,
+            "historyPruned": pruned,
+            "reset": false,
+        }));
+    }
+
+    let mut selected_rev = Vec::new();
+    let mut used = 0usize;
+    let mut pruned = false;
+    let mut earliest_seq = max_seq.saturating_add(1);
+    {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT seq, raw_len FROM entries ORDER BY seq DESC")
+            .map_err(|e| format!("prepare page tail: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| format!("query page tail: {e}"))?;
+        for row in rows {
+            let (seq, raw_len) = row.map_err(|e| format!("row page tail: {e}"))?;
+            let len = raw_len.max(0) as usize + 1;
+            if len > max_bytes || (!selected_rev.is_empty() && used.saturating_add(len) > max_bytes) {
+                pruned = true;
+                break;
+            }
+            used = used.saturating_add(len);
+            selected_rev.push(seq);
+            earliest_seq = seq;
+        }
+    }
+    if earliest_seq > 1 && max_seq > 0 {
+        pruned = true;
+    }
+    selected_rev.reverse();
+    let mut lines = Vec::with_capacity(selected_rev.len());
+    for seq in selected_rev {
+        if let Some(raw) = store.read_entry_by_seq(seq, false)?
+            && let Ok(text) = String::from_utf8(raw)
+        {
+            lines.push(text);
+        }
+    }
+    Ok(serde_json::json!({
+        "lines": lines,
+        "nextCursor": max_seq,
+        "hasMore": false,
+        "historyPruned": pruned,
+        "reset": false,
+    }))
+}
+
+fn paths_match_or_sidecar(base: &Path, target: &Path) -> bool {
+    let same = |a: &Path, b: &Path| {
+        if a == b {
+            return true;
+        }
+        matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(ca), Ok(cb)) if ca == cb
+        )
+    };
+    if same(base, target) {
+        return true;
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = base.as_os_str().to_os_string();
+        s.push(suffix);
+        if same(Path::new(&s), target) {
+            return true;
+        }
+    }
+    false
 }
 
 fn takes_separate_value(flag: &str) -> bool {
@@ -1024,6 +1079,85 @@ mod tests {
             false,
         );
         assert!(matches!(dump_route, CliRoute::Session(SessionCliCommand::Dump { .. })));
+
+        assert_eq!(
+            classify_cli_args(&os_vec(&["session", "page"]), false, false),
+            CliRoute::Session(SessionCliCommand::Help)
+        );
+        assert!(run_session_cli(SessionCliCommand::Export {
+            db_path: db.clone(),
+            out_path: db.clone(),
+        })
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_page_handles_tail_forward_reset_and_oversized_entries() {
+        use metis_session_store::{SessionStore, SyncMode};
+
+        let dir = unique_temp_dir("metis-session-page-test");
+        let db = dir.join("paged.db");
+        {
+            let mut store = SessionStore::create_new(&db, SyncMode::Normal).unwrap();
+            let hdr = concat!(
+                r#"{"type":"session","version":3,"id":"pg-1","#,
+                r#""timestamp":"2026-12-01T00:00:00.000Z","cwd":"/tmp"}"#
+            );
+            store.set_header(hdr.as_bytes()).unwrap();
+            let big = "x".repeat(2048);
+            let lines = [
+                concat!(
+                    r#"{"type":"message","id":"e1","parentId":null,"#,
+                    r#""timestamp":"2026-12-01T00:00:01.000Z","message":{"role":"user","content":"one"}}"#
+                )
+                .to_string(),
+                format!(
+                    concat!(
+                        r#"{{"type":"message","id":"e2","parentId":"e1","#,
+                        r#""timestamp":"2026-12-01T00:00:02.000Z","message":{{"role":"assistant","content":"{big}"}}}}"#
+                    ),
+                    big = big
+                ),
+                concat!(
+                    r#"{"type":"message","id":"e3","parentId":"e2","#,
+                    r#""timestamp":"2026-12-01T00:00:03.000Z","message":{"role":"user","content":"three"}}"#
+                )
+                .to_string(),
+            ];
+            for l in &lines {
+                store.append_raw_line(l.as_bytes()).unwrap();
+            }
+            store.checkpoint("TRUNCATE").unwrap();
+        }
+
+        let tail = build_session_page_json(&db, None, 1024).unwrap();
+        assert_eq!(tail["lines"].as_array().unwrap().len(), 1);
+        assert!(tail["lines"][0].as_str().unwrap().contains("\"e3\""));
+        assert_eq!(tail["nextCursor"], 3);
+        assert_eq!(tail["historyPruned"], true);
+        assert_eq!(tail["reset"], false);
+
+        let fwd1 = build_session_page_json(&db, Some(0), 1024).unwrap();
+        assert_eq!(fwd1["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(fwd1["nextCursor"], 1);
+        assert_eq!(fwd1["hasMore"], true);
+
+        let fwd2 = build_session_page_json(&db, Some(1), 1024).unwrap();
+        assert_eq!(fwd2["lines"].as_array().unwrap().len(), 0);
+        assert_eq!(fwd2["nextCursor"], 2);
+        assert_eq!(fwd2["historyPruned"], true);
+        assert_eq!(fwd2["hasMore"], true);
+
+        let fwd3 = build_session_page_json(&db, Some(2), 1024).unwrap();
+        assert_eq!(fwd3["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(fwd3["nextCursor"], 3);
+        assert_eq!(fwd3["hasMore"], false);
+
+        let reset = build_session_page_json(&db, Some(99), 1024).unwrap();
+        assert_eq!(reset["reset"], true);
+        assert_eq!(reset["nextCursor"], 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

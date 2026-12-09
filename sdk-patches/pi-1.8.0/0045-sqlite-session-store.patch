@@ -1,5 +1,5 @@
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index b3f9945..b508496 100644
+index b3f99459c..b50849633 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -1657,6 +1657,11 @@ export class AgentSession {
@@ -15,7 +15,7 @@ index b3f9945..b508496 100644
  			this.abortRetry();
  			this.abortCompaction();
 diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
-index a4cdc66..6eba641 100644
+index a4cdc6684..5d13bbeb8 100644
 --- a/packages/coding-agent/src/core/session-entry-store.ts
 +++ b/packages/coding-agent/src/core/session-entry-store.ts
 @@ -1,6 +1,6 @@
@@ -26,12 +26,11 @@ index a4cdc66..6eba641 100644
  import {
  	type BinaryIndexActiveSettings,
  	type BinaryIndexLabel,
-@@ -17,6 +17,13 @@ import {
+@@ -17,6 +17,12 @@ import {
  	writeSessionIndexCache,
  } from "./session-index-cache.ts";
  import { createSessionTreeMessagePreview, type SessionTreeMessagePreview } from "./session-tree-preview.ts";
 +import {
-+	isMetadataHydrationRequired,
 +	isSqliteSessionPath,
 +	resolveSessionStoreBridge,
 +	SqliteSessionHandle,
@@ -40,7 +39,7 @@ index a4cdc66..6eba641 100644
  import type { FileEntry, SessionEntry, SessionHeader } from "./session-types.ts";
  
  // Serialized UTF-8 bytes, not a JS heap limit; the measured active context is about 4.4 MiB.
-@@ -37,6 +44,7 @@ interface StoredSessionEntry {
+@@ -37,6 +43,7 @@ interface StoredSessionEntry {
  	body?: SessionEntry;
  	offset?: number;
  	length?: number;
@@ -48,7 +47,7 @@ index a4cdc66..6eba641 100644
  }
  
  type StoredRecord = StoredSessionEntry | { kind: "header"; header: SessionHeader };
-@@ -87,6 +95,8 @@ export class SessionEntryStore {
+@@ -87,6 +94,8 @@ export class SessionEntryStore {
  	private retainTreePreviews = true;
  	private sourceIsCurrent?: () => boolean;
  	private binaryIdx?: BinarySessionIndex;
@@ -57,7 +56,7 @@ index a4cdc66..6eba641 100644
  	private _preTailCount = 0;
  	private hotTailOnly = false;
  	private postIndexRecords: StoredSessionEntry[] = [];
-@@ -102,6 +112,10 @@ export class SessionEntryStore {
+@@ -102,6 +111,10 @@ export class SessionEntryStore {
  	static open(path: string, options?: SessionEntryStoreOpenOptions): SessionEntryStore {
  		const retainTreePreviews = options?.retainTreePreviews ?? true;
  		const store = new SessionEntryStore([], path, { retainTreePreviews });
@@ -68,7 +67,7 @@ index a4cdc66..6eba641 100644
  		if (!retainTreePreviews) {
  			const binIdx = BinarySessionIndex.open(path);
  			if (binIdx) {
-@@ -134,6 +148,71 @@ export class SessionEntryStore {
+@@ -134,6 +147,60 @@ export class SessionEntryStore {
  		return store;
  	}
  
@@ -77,7 +76,7 @@ index a4cdc66..6eba641 100644
 +		if (!bridge) {
 +			throw new Error(`Native SQLite session bridge unavailable for ${path}`);
 +		}
-+		const handle = new SqliteSessionHandle(bridge, path, { create: false, readOnly: false });
++		const handle = new SqliteSessionHandle(bridge, path, { create: false, readOnly: true });
 +		this.sqlite = handle;
 +		this.sqliteOwner = true;
 +		const header = handle.getHeader();
@@ -90,57 +89,46 @@ index a4cdc66..6eba641 100644
 +		const seqToId = new Map<number, string>();
 +		for (const row of rows) seqToId.set(row.seq, row.id);
 +
-+		const hydrateAll = rows.length <= 4096;
-+		const hotTailStart = Math.max(0, rows.length - 512);
-+		const seqsToHydrate: number[] = [];
-+		for (let i = 0; i < rows.length; i++) {
-+			const row = rows[i]!;
-+			if (hydrateAll || i >= hotTailStart || isMetadataHydrationRequired(row.typeCode)) {
-+				seqsToHydrate.push(row.seq);
-+			}
-+		}
-+
-+		const hydratedBySeq = new Map<number, SessionEntry>();
 +		const chunkSize = 512;
-+		for (let i = 0; i < seqsToHydrate.length; i += chunkSize) {
-+			const chunk = seqsToHydrate.slice(i, i + chunkSize);
-+			const lines = handle.readEntriesBySeqs(chunk, false);
-+			for (let j = 0; j < chunk.length; j++) {
++		for (let i = 0; i < rows.length; i += chunkSize) {
++			const rowChunk = rows.slice(i, i + chunkSize);
++			const seqChunk = rowChunk.map((r) => r.seq);
++			const lines = handle.readEntriesBySeqs(seqChunk, false);
++			for (let j = 0; j < rowChunk.length; j++) {
++				const row = rowChunk[j]!;
 +				const raw = lines[j];
-+				if (!raw) continue;
-+				try {
-+					hydratedBySeq.set(chunk[j]!, JSON.parse(raw) as SessionEntry);
-+				} catch {
-+					// Keep thin metadata if entry contains malformed JSON.
++				let parsed: SessionEntry | undefined;
++				if (raw) {
++					try {
++						parsed = JSON.parse(raw) as SessionEntry;
++					} catch {
++						// Keep thin metadata if entry contains malformed JSON.
++					}
 +				}
++				const treePreview =
++					this.retainTreePreviews && parsed?.type === "message"
++						? createSessionTreeMessagePreview(parsed.message)
++						: undefined;
++				const metadata = parsed
++					? toSessionEntryMetadata(parsed, treePreview?.toolCalls.length)
++					: thinRowToMetadata(row, seqToId);
++				const record: StoredSessionEntry = {
++					kind: "entry",
++					metadata,
++					...(treePreview ? { treePreview } : {}),
++					length: row.rawLen,
++					sqliteSeq: row.seq,
++				};
++				this.records.push(record);
++				this.byId.set(metadata.id, record);
 +			}
-+		}
-+
-+		for (const row of rows) {
-+			const parsed = hydratedBySeq.get(row.seq);
-+			const treePreview =
-+				this.retainTreePreviews && parsed?.type === "message"
-+					? createSessionTreeMessagePreview(parsed.message)
-+					: undefined;
-+			const metadata = parsed
-+				? toSessionEntryMetadata(parsed, treePreview?.toolCalls.length)
-+				: thinRowToMetadata(row, seqToId);
-+			const record: StoredSessionEntry = {
-+				kind: "entry",
-+				metadata,
-+				...(treePreview ? { treePreview } : {}),
-+				length: row.rawLen,
-+				sqliteSeq: row.seq,
-+			};
-+			this.records.push(record);
-+			this.byId.set(metadata.id, record);
 +		}
 +	}
 +
  	private loadFromBinaryIndex(binIdx: BinarySessionIndex): void {
  		this.binaryIdx = binIdx;
  		this._preTailCount = binIdx.header.hotTailStartIdx;
-@@ -408,6 +487,10 @@ export class SessionEntryStore {
+@@ -408,6 +475,10 @@ export class SessionEntryStore {
  	/** A non-persistent branch fork keeps locations and currently cached bodies, not the complete history. */
  	createBranchPreview(branch: readonly SessionEntryMetadata[], sourceCurrent?: () => boolean): SessionEntryStore {
  		const preview = new SessionEntryStore([], this.path);
@@ -151,7 +139,7 @@ index a4cdc66..6eba641 100644
  		const epoch = this.rewriteEpoch;
  		preview.sourceIsCurrent = () =>
  			epoch === this.rewriteEpoch &&
-@@ -450,7 +533,21 @@ export class SessionEntryStore {
+@@ -450,7 +521,21 @@ export class SessionEntryStore {
  		maxBytes: number,
  	): { bytes: Buffer; totalBytes: number; eof: boolean } | undefined {
  		const record = this.resolveRecord(id);
@@ -174,7 +162,7 @@ index a4cdc66..6eba641 100644
  		this.assertReadableSource();
  		const totalBytes = record.length;
  		const start = Math.max(0, Math.min(Math.floor(byteOffset), totalBytes));
-@@ -639,7 +736,14 @@ export class SessionEntryStore {
+@@ -639,7 +724,14 @@ export class SessionEntryStore {
  				if (!record) throw new Error(`Session entry not found: ${reference.id}`);
  				const cached = this.cachedEntry(record);
  				if (cached) entries.push(cached);
@@ -190,7 +178,7 @@ index a4cdc66..6eba641 100644
  					if (!this.path || record.offset === undefined || record.length === undefined)
  						throw new Error(`Session entry has no body: ${record.metadata.id}`);
  					const offset = record.offset;
-@@ -763,6 +867,18 @@ export class SessionEntryStore {
+@@ -763,6 +855,18 @@ export class SessionEntryStore {
  	close(): void {
  		this.closeReadFd();
  		this.binaryIdx?.close();
@@ -209,7 +197,7 @@ index a4cdc66..6eba641 100644
  	}
  
  	closeReadFd(): void {
-@@ -814,6 +930,12 @@ export class SessionEntryStore {
+@@ -814,6 +918,12 @@ export class SessionEntryStore {
  		const cached = this.cachedEntry(record);
  		if (cached) return cached;
  		this.assertReadableSource();
@@ -222,29 +210,54 @@ index a4cdc66..6eba641 100644
  		if (!this.path || record.offset === undefined || record.length === undefined) {
  			throw new Error(`Session entry has no body: ${record.metadata.id}`);
  		}
-@@ -896,6 +1018,39 @@ export class SessionEntryStore {
+@@ -896,6 +1006,64 @@ export class SessionEntryStore {
  		);
  		this.rewriteEpoch++;
  		this.closeReadFd();
 +		if (isSqliteSessionPath(path)) {
-+			if (flag === "wx" && existsSync(path)) {
++			const existed = existsSync(path);
++			if (flag === "wx" && existed) {
 +				const err = new Error(`EEXIST: file already exists, open '${path}'`) as NodeJS.ErrnoException;
 +				err.code = "EEXIST";
 +				throw err;
 +			}
 +			const bridge = resolveSessionStoreBridge();
 +			if (!bridge) throw new Error(`Native SQLite session bridge unavailable for ${path}`);
-+			if (this.sqlite && this.sqliteOwner) this.sqlite.close(false);
-+			const handle = new SqliteSessionHandle(bridge, path, { create: true, readOnly: false });
-+			this.sqlite = handle;
-+			this.sqliteOwner = true;
 +			const headerFile = files.find((f) => f.kind === "header");
 +			const headerLine = headerFile ? JSON.stringify(headerFile.entry) : "";
 +			const entryFiles = files.filter(
 +				(f): f is { kind: "entry"; record: StoredSessionEntry; entry: SessionEntry } => f.kind === "entry",
 +			);
 +			const entryLines = entryFiles.map((f) => JSON.stringify(f.entry));
-+			const seqs = handle.rewrite(headerLine, entryLines);
++			const prevSqlite = this.sqlite;
++			const prevOwner = this.sqliteOwner;
++			const samePath = this.path === path;
++			let handle: SqliteSessionHandle;
++			let reusedHandle = false;
++			if (samePath && prevSqlite && !prevSqlite.isClosed && !prevSqlite.readOnly && prevOwner) {
++				handle = prevSqlite;
++				reusedHandle = true;
++			} else {
++				if (samePath && prevSqlite && prevOwner && prevSqlite.readOnly) {
++					prevSqlite.close(false);
++					this.sqlite = undefined;
++				}
++				handle = new SqliteSessionHandle(bridge, path, { create: !existed, readOnly: false });
++			}
++			let seqs: number[];
++			try {
++				seqs = handle.rewrite(headerLine, entryLines);
++			} catch (err) {
++				if (!reusedHandle) {
++					handle.close(false);
++				}
++				throw err;
++			}
++			if (!reusedHandle && prevSqlite && prevOwner && !prevSqlite.isClosed) {
++				prevSqlite.close(false);
++			}
++			this.sqlite = handle;
++			this.sqliteOwner = true;
 +			this.path = path;
 +			this.cache.clear();
 +			this.cachedBytes = 0;
@@ -262,14 +275,17 @@ index a4cdc66..6eba641 100644
  		const written: { record: StoredSessionEntry; entry: SessionEntry; offset: number; length: number }[] = [];
  		let offset = 0;
  		const fd = openSync(path, flag);
-@@ -930,6 +1085,23 @@ export class SessionEntryStore {
+@@ -930,6 +1098,26 @@ export class SessionEntryStore {
  	appendToFile(entry: SessionEntry): void {
  		const record = this.byId.get(entry.id);
  		if (!this.path || !record) throw new Error(`Session entry is not ready to persist: ${entry.id}`);
 +		if (this.sqlite || isSqliteSessionPath(this.path)) {
-+			if (!this.sqlite) {
++			if (!this.sqlite || this.sqlite.readOnly || this.sqlite.isClosed) {
 +				const bridge = resolveSessionStoreBridge();
 +				if (!bridge) throw new Error(`Native SQLite session bridge unavailable for ${this.path}`);
++				if (this.sqlite && this.sqliteOwner && !this.sqlite.isClosed) {
++					this.sqlite.close(false);
++				}
 +				this.sqlite = new SqliteSessionHandle(bridge, this.path, { create: !existsSync(this.path), readOnly: false });
 +				this.sqliteOwner = true;
 +			}
@@ -287,7 +303,7 @@ index a4cdc66..6eba641 100644
  		const offset = statSync(this.path).size;
  		appendFileSync(this.path, bytes);
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index cce5768..dfe91b2 100644
+index cce576857..dfe91b2e2 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -45,6 +45,16 @@ import {
@@ -459,10 +475,10 @@ index cce5768..dfe91b2 100644
  					}
 diff --git a/packages/coding-agent/src/core/session-sqlite-store.ts b/packages/coding-agent/src/core/session-sqlite-store.ts
 new file mode 100644
-index 0000000..08deae3
+index 000000000..69caefd68
 --- /dev/null
 +++ b/packages/coding-agent/src/core/session-sqlite-store.ts
-@@ -0,0 +1,839 @@
+@@ -0,0 +1,844 @@
 +import { existsSync, readFileSync, type Stats, statSync } from "node:fs";
 +import { createRequire } from "node:module";
 +import { homedir } from "node:os";
@@ -1128,7 +1144,11 @@ index 0000000..08deae3
 +	const typeName = ETYPE_TO_STR[row.typeCode];
 +	if (typeName === "message") {
 +		const role = (ROLE_TO_STR[row.roleCode] ?? "user") as "user" | "assistant" | "toolResult" | "system";
-+		return { ...base, type: "message", message: { role } as never };
++		return {
++			...base,
++			type: "message",
++			message: { role, timestamp: row.tsMs, toolCallCount: 0 } as never,
++		};
 +	}
 +	if (typeName === "custom") {
 +		return { ...base, type: "custom", customType: "" };
@@ -1275,7 +1295,8 @@ index 0000000..08deae3
 +	entries: readonly SessionEntry[],
 +	flag: "w" | "wx",
 +): void {
-+	if (flag === "wx" && existsSync(filePath)) {
++	const existed = existsSync(filePath);
++	if (flag === "wx" && existed) {
 +		const err = new Error(`EEXIST: file already exists, open '${filePath}'`) as NodeJS.ErrnoException;
 +		err.code = "EEXIST";
 +		throw err;
@@ -1284,7 +1305,7 @@ index 0000000..08deae3
 +	if (!bridge) {
 +		throw new Error(`Native SQLite session bridge unavailable for ${filePath}`);
 +	}
-+	const handle = new SqliteSessionHandle(bridge, filePath, { create: true, readOnly: false });
++	const handle = new SqliteSessionHandle(bridge, filePath, { create: !existed, readOnly: false });
 +	try {
 +		const headerLine = JSON.stringify(header);
 +		const entryLines = entries.map((e) => JSON.stringify(e));

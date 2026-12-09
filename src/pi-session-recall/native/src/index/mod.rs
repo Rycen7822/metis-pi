@@ -245,14 +245,31 @@ mod sqlite_tests {
 
         let wal_only_line = concat!(
             r#"{"type":"message","id":"m81","parentId":"m80","timestamp":"2026-12-09T00:03:00.000Z","#,
-            r#""message":{"role":"user","content":"Uncheckpointed wal_only_pulsar_marker"}}"#
+            r#""message":{"role":"user","content":"Uncheckpointed walonlypulsarbeacon"}}"#
         );
         store.append_raw_line(wal_only_line.as_bytes()).unwrap();
         idx.refresh(&mut || Ok(())).unwrap();
         let wal_hits = idx
-            .search("wal_only_pulsar_marker", Scope::All, 10, &mut || Ok(()))
+            .search("walonlypulsarbeacon", Scope::All, 10, &mut || Ok(()))
             .unwrap();
         assert_eq!(wal_hits.hits.len(), 1);
         assert_eq!(wal_hits.stale_candidates, 0);
+
+        // Boundary entry (m80) must survive incremental refresh when m81 is appended.
+        let boundary_still_ok = idx
+            .search("nebula_tail_marker", Scope::All, 10, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(boundary_still_ok.hits.len(), 1);
+        assert_eq!(boundary_still_ok.stale_candidates, 0);
+
+        // Sibling .jsonl next to migrated .db must be skipped to avoid duplicate hits.
+        let sibling_jsonl = proj.join("2026-12-09T00-00-00-000Z_sql-recall-1.jsonl");
+        let hdr = r#"{"type":"session","version":3,"id":"sql-recall-1","timestamp":"2026-12-09T00:00:00.000Z","cwd":"/tmp/ws"}"#;
+        std::fs::write(&sibling_jsonl, format!("{hdr}\n{new_line}\n")).unwrap();
+        idx.refresh(&mut || Ok(())).unwrap();
+        let dedup_hits = idx
+            .search("nebula_tail_marker", Scope::All, 10, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(dedup_hits.hits.len(), 1);
     }
 }

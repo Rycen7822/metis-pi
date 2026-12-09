@@ -2,6 +2,7 @@
 use crate::Result;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     fs::File,
     os::unix::ffi::OsStrExt,
@@ -80,6 +81,17 @@ impl Tree {
             {
                 files.push(child);
             }
+        }
+        let db_stems: HashSet<PathBuf> = files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "db"))
+            .map(|p| p.with_extension(""))
+            .collect();
+        if !db_stems.is_empty() {
+            files.retain(|p| {
+                !p.extension().is_some_and(|e| e == "jsonl")
+                    || !db_stems.contains(&p.with_extension(""))
+            });
         }
         files.sort_unstable();
         Ok(files)

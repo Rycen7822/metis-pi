@@ -268,14 +268,20 @@ impl SessionCatalog {
             } else {
                 stats.cold_scans += 1;
             }
-            dirty = true;
-            match outcome.entry {
-                Some(entry) => {
+            match outcome.status {
+                ScanEntryStatus::Found(entry) => {
+                    dirty = true;
                     self.entries.insert(outcome.key, entry.clone());
                     hits.push(entry);
                 }
-                None => {
+                ScanEntryStatus::Invalid => {
+                    dirty = true;
                     self.entries.remove(&outcome.key);
+                }
+                ScanEntryStatus::Transient => {
+                    if let Some(prev) = self.entries.get(&outcome.key) {
+                        hits.push(prev.clone());
+                    }
                 }
             }
         }
@@ -383,7 +389,8 @@ fn discover_jsonl_with_meta(dir: &Path) -> Vec<DiscoveredFile> {
         .filter_map(|entry| {
             let path = entry.path();
             let ext = path.extension().and_then(|e| e.to_str());
-            if ext != Some("jsonl") && ext != Some("db") {
+            let is_db = cfg!(feature = "sqlite") && ext == Some("db");
+            if ext != Some("jsonl") && !is_db {
                 return None;
             }
             let meta = entry.metadata().ok()?;
@@ -392,7 +399,7 @@ fn discover_jsonl_with_meta(dir: &Path) -> Vec<DiscoveredFile> {
             }
             let mut file_size = meta.len();
             let mut mtime_ns = metadata_mtime_ns(&meta);
-            if ext == Some("db") {
+            if is_db {
                 let mut wal = path.as_os_str().to_os_string();
                 wal.push("-wal");
                 if let Ok(wal_meta) = fs::metadata(Path::new(&wal))
@@ -502,9 +509,16 @@ struct ScanWorkItem {
     prev: Option<SessionCatalogEntry>,
 }
 
+enum ScanEntryStatus {
+    Found(SessionCatalogEntry),
+    Invalid,
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    Transient,
+}
+
 struct ScannedWorkOutcome {
     key: String,
-    entry: Option<SessionCatalogEntry>,
+    status: ScanEntryStatus,
     was_delta: bool,
     scanned_bytes: u64,
 }
@@ -545,27 +559,27 @@ fn indexed_crc_state(file: &File, file_size: u64, ends_with_nl: bool) -> (u64, u
 }
 
 fn scan_work_item(item: &ScanWorkItem, threads: usize) -> ScannedWorkOutcome {
-    let empty = || ScannedWorkOutcome {
+    let invalid = || ScannedWorkOutcome {
         key: item.key.clone(),
-        entry: None,
+        status: ScanEntryStatus::Invalid,
         was_delta: false,
         scanned_bytes: 0,
     };
     if item.file_size == 0 {
-        return empty();
+        return invalid();
     }
     #[cfg(feature = "sqlite")]
     if is_sqlite_session_path(&item.path) {
-        let entry = scan_sqlite_file(&item.path, item.file_size, item.mtime_ns);
+        let status = scan_sqlite_file(&item.path, item.file_size, item.mtime_ns);
         return ScannedWorkOutcome {
             key: item.key.clone(),
-            entry,
+            status,
             was_delta: false,
             scanned_bytes: 0,
         };
     }
     let Ok(file) = File::open(&item.path) else {
-        return empty();
+        return invalid();
     };
 
     if let Some(prev) = item.prev.as_ref()
@@ -598,36 +612,64 @@ fn scan_work_item(item: &ScanWorkItem, threads: usize) -> ScannedWorkOutcome {
             indexed_crc_state(&file, item.file_size, ends_with_nl);
         return ScannedWorkOutcome {
             key: item.key.clone(),
-            entry: Some(next),
+            status: ScanEntryStatus::Found(next),
             was_delta: true,
             scanned_bytes: item.file_size - prev.indexed_bytes,
         };
     }
 
-    let entry = scan_full_file(&file, &item.path, item.file_size, item.mtime_ns, threads);
+    let status = match scan_full_file(&file, &item.path, item.file_size, item.mtime_ns, threads) {
+        Some(e) => ScanEntryStatus::Found(e),
+        None => ScanEntryStatus::Invalid,
+    };
     ScannedWorkOutcome {
         key: item.key.clone(),
-        entry,
+        status,
         was_delta: false,
         scanned_bytes: item.file_size,
     }
 }
 
 #[cfg(feature = "sqlite")]
-fn scan_sqlite_file(path: &Path, file_size: u64, mtime_ns: u64) -> Option<SessionCatalogEntry> {
+fn scan_sqlite_file(path: &Path, file_size: u64, mtime_ns: u64) -> ScanEntryStatus {
     let opts = StoreOptions {
         read_only: true,
         skip_quick_check: true,
         ..Default::default()
     };
-    let mut store = SessionStore::open_or_create(path, opts, false).ok()?;
-    let summary = store.read_summary().ok()?;
-    let header_raw = summary.header_line?;
-    let val: Value = serde_json::from_str(&header_raw).ok()?;
+    let mut store = match SessionStore::open_or_create(path, opts, false) {
+        Ok(s) => s,
+        Err(msg) => {
+            if msg.contains("not a database") || msg.contains("malformed") {
+                return ScanEntryStatus::Invalid;
+            }
+            return ScanEntryStatus::Transient;
+        }
+    };
+    let summary = match store.read_summary() {
+        Ok(s) => s,
+        Err(msg) => {
+            if msg.contains("no such table")
+                || msg.contains("not a database")
+                || msg.contains("malformed")
+            {
+                return ScanEntryStatus::Invalid;
+            }
+            return ScanEntryStatus::Transient;
+        }
+    };
+    let Some(header_raw) = summary.header_line else {
+        return ScanEntryStatus::Invalid;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&header_raw) else {
+        return ScanEntryStatus::Invalid;
+    };
     if val.get("type").and_then(Value::as_str) != Some("session") {
-        return None;
+        return ScanEntryStatus::Invalid;
     }
-    let id = val.get("id").and_then(Value::as_str)?.to_string();
+    let Some(id) = val.get("id").and_then(Value::as_str).map(String::from) else {
+        return ScanEntryStatus::Invalid;
+    };
     let cwd = val.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
     let parent_session_path = val
         .get("parentSession")
@@ -677,7 +719,7 @@ fn scan_sqlite_file(path: &Path, file_size: u64, mtime_ns: u64) -> Option<Sessio
     let modified_ms = resolve_modified_ms(last_activity_ms, created_ms, mtime_ms);
     let has_first_message = first_msg.is_some();
     let first_message = first_msg.unwrap_or_else(|| "(no messages)".to_string());
-    Some(SessionCatalogEntry {
+    ScanEntryStatus::Found(SessionCatalogEntry {
         path: path.to_path_buf(),
         id,
         cwd,

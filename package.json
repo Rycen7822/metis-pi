@@ -65,7 +65,7 @@
     "test:plugins": "npm run test:web-access",
     "check:plugins": "node node_modules/tsc-native/bin/tsc -p src/pi-web-access && node node_modules/tsc-native/bin/tsc -p src/pi-session-recall"
   },
-  "optionalDependencies": {
+  "metisNativePackages": {
     "@rycen7822/metis-native-linux-x64": "1.0.0",
     "@rycen7822/metis-native-win32-x64": "1.0.0"
   },

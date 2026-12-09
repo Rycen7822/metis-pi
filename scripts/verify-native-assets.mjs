@@ -14,7 +14,7 @@ for (const [platform, arch] of [["linux", "x64"], ["win32", "x64"]]) {
   const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
   assert.equal(pkg.name, pkgName, `${pkgPath}: unexpected package name`);
   assert.equal(pkg.version, rootPkg.version, `${pkgPath}: version must match root package.json (${rootPkg.version})`);
-  assert.equal(rootPkg.optionalDependencies?.[pkgName], rootPkg.version, `root optionalDependencies missing ${pkgName}`);
+  assert.equal(rootPkg.metisNativePackages?.[pkgName], rootPkg.version, `root metisNativePackages missing ${pkgName}`);
   assert.deepEqual(pkg.os, [platform], `${pkgPath}: os mismatch`);
   assert.deepEqual(pkg.cpu, [arch], `${pkgPath}: cpu mismatch`);
 }

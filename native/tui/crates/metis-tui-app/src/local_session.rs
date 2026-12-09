@@ -13,7 +13,10 @@ use metis_session_idx::{
     session_cwd_matches, trim_incomplete_utf8_tail,
 };
 use metis_session_store::{
-    ETYPE_CUSTOM as SS_ETYPE_CUSTOM, EntryRowMeta, FLAG_CHAT_VISIBLE, SessionStore, StoreOptions,
+    ETYPE_COMPACTION as SS_ETYPE_COMPACTION, ETYPE_CUSTOM as SS_ETYPE_CUSTOM,
+    ETYPE_MODEL_CHANGE as SS_ETYPE_MODEL_CHANGE, ETYPE_SESSION_INFO as SS_ETYPE_SESSION_INFO,
+    ETYPE_THINKING_LEVEL_CHANGE as SS_ETYPE_THINKING_LEVEL_CHANGE, EntryRowMeta,
+    FLAG_CHAT_VISIBLE, FLAG_IS_COMPACTION as SS_FLAG_IS_COMPACTION, SessionStore, StoreOptions,
     entry_type_str as ss_entry_type_str, is_sqlite_session_path, role_str as ss_role_str,
 };
 use metis_tui_protocol::{
@@ -543,7 +546,7 @@ pub fn resolve_session_file_by_id(
 
 fn find_latest_jsonl(dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut candidates: Vec<(std::time::SystemTime, bool, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let ext = path.extension().and_then(|e| e.to_str());
@@ -556,12 +559,38 @@ fn find_latest_jsonl(dir: &Path) -> Option<PathBuf> {
         if !meta.is_file() {
             continue;
         }
-        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
-            best = Some((mtime, path));
+        let mut mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let is_db = ext == Some("db");
+        if is_db {
+            let mut wal = path.as_os_str().to_os_string();
+            wal.push("-wal");
+            if let Ok(wm) = fs::metadata(Path::new(&wal))
+                && wm.is_file()
+                && let Ok(wt) = wm.modified()
+            {
+                mtime = mtime.max(wt);
+            }
+        }
+        candidates.push((mtime, is_db, path));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, is_db, path) in candidates {
+        if !is_db {
+            return Some(path);
+        }
+        let opts = StoreOptions {
+            read_only: true,
+            skip_quick_check: true,
+            ..Default::default()
+        };
+        if let Ok(store) = SessionStore::open_or_create(&path, opts, false)
+            && let Ok(Some(hdr_bytes)) = store.get_header()
+            && parse_session_header_bytes(&hdr_bytes).0.is_some()
+        {
+            return Some(path);
         }
     }
-    best.map(|(_, p)| p)
+    None
 }
 
 pub fn build_wake_passthrough_args(
@@ -745,6 +774,13 @@ pub fn delete_session_file_local(session_path: &Path, agent_dir: Option<&Path>) 
         .is_ok_and(|s| s.success());
     if !trashed && session_path.exists() {
         fs::remove_file(session_path)?;
+    }
+    if is_sqlite_session_path(session_path) {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut s = session_path.as_os_str().to_os_string();
+            s.push(suffix);
+            let _ = fs::remove_file(Path::new(&s));
+        }
     }
     if let Some(ad) = agent_dir {
         let cache_path = catalog_cache_path(ad);
@@ -1016,7 +1052,7 @@ impl LocalSessionReader {
         path: PathBuf,
         defaults: &LocalChromeDefaults,
     ) -> io::Result<LocalSessionBootstrap> {
-        let store = SessionStore::open_read_only(&path).map_err(io::Error::other)?;
+        let mut store = SessionStore::open_read_only(&path).map_err(io::Error::other)?;
         let summary = store.read_summary().map_err(io::Error::other)?;
         let (header_session_id, header_cwd) = summary
             .header_line
@@ -1032,6 +1068,18 @@ impl LocalSessionReader {
         } else {
             None
         };
+        let mut base_chrome = ChromeOverlay::default();
+        for type_code in [
+            SS_ETYPE_MODEL_CHANGE,
+            SS_ETYPE_THINKING_LEVEL_CHANGE,
+            SS_ETYPE_SESSION_INFO,
+        ] {
+            if let Ok(Some(raw)) = store.read_latest_entry_by_type(type_code)
+                && let Some(entry) = parse_entry_line(&raw, 0, raw.len())
+            {
+                update_chrome_from_entry(&mut base_chrome, &entry);
+            }
+        }
         drop(store);
 
         let mut reader = Self {
@@ -1062,10 +1110,19 @@ impl LocalSessionReader {
             session_id: reader.session_id.clone(),
             leaf_id,
             cwd: header_cwd,
-            provider: chrome.provider.or_else(|| defaults.provider.clone()),
-            model_id: chrome.model_id.or_else(|| defaults.model_id.clone()),
-            thinking_level: chrome.thinking_level.or_else(|| defaults.thinking_level.clone()),
-            session_name: chrome.session_name,
+            provider: chrome
+                .provider
+                .or(base_chrome.provider)
+                .or_else(|| defaults.provider.clone()),
+            model_id: chrome
+                .model_id
+                .or(base_chrome.model_id)
+                .or_else(|| defaults.model_id.clone()),
+            thinking_level: chrome
+                .thinking_level
+                .or(base_chrome.thinking_level)
+                .or_else(|| defaults.thinking_level.clone()),
+            session_name: chrome.session_name.or(base_chrome.session_name),
             context_tokens: chrome.context_tokens,
             context_window: defaults.context_window,
             initial_page,
@@ -1089,10 +1146,17 @@ impl LocalSessionReader {
         let mut store =
             SessionStore::open_or_create(&self.path, opts, false).map_err(io::Error::other)?;
         if self.cached_sqlite_sequence.is_none() {
-            let branch = store
+            let mut branch = store
                 .read_compaction_aware_branch_meta(self.leaf_id.as_deref())
                 .map_err(io::Error::other)?;
-            self.cached_sqlite_sequence = Some(branch);
+            if branch.is_empty() && self.leaf_id.is_some() {
+                branch = store
+                    .read_compaction_aware_branch_meta(None)
+                    .map_err(io::Error::other)?;
+            }
+            if !branch.is_empty() || store.max_seq == 0 {
+                self.cached_sqlite_sequence = Some(branch);
+            }
         }
         let seq_rows = self.cached_sqlite_sequence.as_deref().unwrap_or(&[]);
         if seq_rows.is_empty() {
@@ -1114,7 +1178,19 @@ impl LocalSessionReader {
             let row = &seq_rows[pos];
             let maybe_visible_custom =
                 row.type_code == SS_ETYPE_CUSTOM && row.raw_len <= 4096;
-            if (row.flags & FLAG_CHAT_VISIBLE) == 0 && !maybe_visible_custom {
+            let is_branch_compaction = pos == 0
+                && (row.type_code == SS_ETYPE_COMPACTION
+                    || (row.flags & SS_FLAG_IS_COMPACTION) != 0);
+            let is_chrome_meta = chrome.is_some()
+                && matches!(
+                    row.type_code,
+                    SS_ETYPE_MODEL_CHANGE | SS_ETYPE_THINKING_LEVEL_CHANGE | SS_ETYPE_SESSION_INFO
+                );
+            if (row.flags & FLAG_CHAT_VISIBLE) == 0
+                && !maybe_visible_custom
+                && !is_branch_compaction
+                && !is_chrome_meta
+            {
                 skipped_hidden = skipped_hidden.saturating_add(1);
                 cursor -= 1;
                 continue;
@@ -1130,6 +1206,9 @@ impl LocalSessionReader {
                 cursor -= 1;
                 continue;
             };
+            if let Some(ch) = chrome.as_deref_mut() {
+                update_chrome_from_entry(ch, &entry);
+            }
             if !entry.is_chat_visible {
                 skipped_hidden = skipped_hidden.saturating_add(1);
                 cursor -= 1;
@@ -1137,9 +1216,6 @@ impl LocalSessionReader {
             }
             if let Some(ref mut body) = entry.body {
                 tag_metis_bin_markers(body, &db_path_str);
-            }
-            if let Some(ch) = chrome.as_deref_mut() {
-                update_chrome_from_entry(ch, &entry);
             }
             let est_bytes = entry.estimated_wire_bytes;
             if !items_rev.is_empty() && used_bytes + est_bytes > max_bytes {
@@ -1273,7 +1349,9 @@ impl LocalSessionReader {
         let max_bytes = (req.max_bytes as usize).clamp(4096, DEFAULT_MAX_PAGE_BYTES as usize);
         if is_sqlite_session_path(&self.path) {
             let Some(seq_pos) = decode_sqlite_cursor(&req.cursor) else {
-                return Ok(self.empty_page(req.viewport_generation));
+                let mut page = self.empty_page(req.viewport_generation);
+                page.stale = true;
+                return Ok(page);
             };
             return self.read_sqlite_page(
                 Some(seq_pos),
@@ -1767,7 +1845,7 @@ fn decode_sqlite_cursor(token: &str) -> Option<usize> {
 fn tag_metis_bin_markers(val: &mut Value, db_path: &str) {
     match val {
         Value::Object(map) => {
-            if map.contains_key("$metis_bin") && !map.contains_key("$metis_db") {
+            if map.contains_key("$metis_bin") {
                 map.insert("$metis_db".to_string(), Value::String(db_path.to_string()));
                 return;
             }
@@ -1794,12 +1872,65 @@ fn read_sqlite_tree_children(
         ..Default::default()
     };
     let mut store = SessionStore::open_or_create(path, opts, false).map_err(io::Error::other)?;
+    let max_items = (req.max_items as usize).max(1);
+    if req.window == Some(true) {
+        let rows = store.read_tree_window(max_items).map_err(io::Error::other)?;
+        let mut seq_to_id: HashMap<i64, String> = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            seq_to_id.insert(row.seq, row.id.clone());
+        }
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let parent_id = if row.parent_seq > 0 {
+                if let Some(pid) = seq_to_id.get(&row.parent_seq) {
+                    Some(pid.clone())
+                } else {
+                    let fetched = store
+                        .read_entry_meta_by_seq(row.parent_seq)
+                        .ok()
+                        .flatten()
+                        .map(|m| m.id);
+                    if let Some(ref pid) = fetched {
+                        seq_to_id.insert(row.parent_seq, pid.clone());
+                    }
+                    fetched
+                }
+            } else {
+                None
+            };
+            let raw = store.read_entry_by_seq(row.seq, false).ok().flatten();
+            let preview = raw
+                .as_deref()
+                .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                .and_then(|v| extract_preview_and_tool_ids(&v).0);
+            let child_count = store
+                .read_children_page(row.seq, 0, 256)
+                .map(|c| c.len() as u32)
+                .unwrap_or(0);
+            items.push(TreeChildItem {
+                entry_id: row.id,
+                parent_id,
+                entry_type: ss_entry_type_str(row.type_code).to_string(),
+                role: ss_role_str(row.role_code).map(String::from),
+                timestamp: metis_session_idx::format_iso8601_ms(row.ts_ms),
+                label: None,
+                preview,
+                child_count,
+            });
+        }
+        return Ok(TreeChildrenResultPayload {
+            snapshot: req.snapshot.clone(),
+            items,
+            next_cursor: None,
+            has_more: false,
+            window_complete: Some(true),
+        });
+    }
     let offset = req
         .cursor
         .as_deref()
         .and_then(|c| c.parse::<usize>().ok())
         .unwrap_or(0);
-    let max_items = (req.max_items as usize).max(1);
     let parent_seq = match req.parent_id.as_deref() {
         Some(pid) => store
             .lookup_seq_by_id(pid)
@@ -1840,7 +1971,7 @@ fn read_sqlite_tree_children(
     Ok(TreeChildrenResultPayload {
         snapshot: req.snapshot.clone(),
         items,
-        next_cursor: has_more.then(|| (offset + max_items).to_string()),
+        next_cursor: has_more.then(|| offset.saturating_add(max_items).to_string()),
         has_more,
         window_complete: None,
     })
