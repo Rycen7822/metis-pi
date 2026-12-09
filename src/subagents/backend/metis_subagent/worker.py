@@ -369,9 +369,17 @@ def resolve_subagent_bridge_bin() -> Path | None:
         return candidate if candidate.is_file() and (IS_WINDOWS or os.access(candidate, os.X_OK)) else None
     plat_dir = 'win32-x64' if IS_WINDOWS else 'linux-x64'
     exe = 'metis_subagent_bridge.exe' if IS_WINDOWS else 'metis_subagent_bridge'
-    bundled = PACKAGE_DIR / 'assets' / 'native-tools' / 'subagent' / plat_dir / exe
-    if bundled.is_file() and (IS_WINDOWS or os.access(bundled, os.X_OK)):
-        return bundled
+    candidates: list[Path] = []
+    env_dir = os.environ.get('METIS_NATIVE_BIN_DIR', '').strip()
+    if env_dir:
+        candidates.append(Path(env_dir) / exe)
+    pkg_name = f'metis-native-{plat_dir}'
+    for base in (PACKAGE_DIR, *PACKAGE_DIR.parents[:4]):
+        candidates.append(base / 'node_modules' / '@rycen7822' / pkg_name / 'bin' / exe)
+        candidates.append(base / 'packages' / pkg_name / 'bin' / exe)
+    for candidate in candidates:
+        if candidate.is_file() and (IS_WINDOWS or os.access(candidate, os.X_OK)):
+            return candidate
     return None
 
 

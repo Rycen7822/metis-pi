@@ -9,7 +9,8 @@ import { fileHash, hash, sourceInputs } from "./lib/native-assets.mjs";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const native = "src/pi-session-recall/native";
 const cargoManifest = `${native}/Cargo.toml`;
-const packaged = "src/pi-session-recall/assets/linux-x64";
+const packaged = "packages/metis-native-linux-x64";
+const manifestFile = "bin/.manifests/recall.json";
 const bundledReranker = "src/pi-session-recall/assets/models/fleet-reranker-19m";
 const worker = "bin/metis_session_recall";
 const notice = "THIRD_PARTY_NOTICES.txt";
@@ -84,7 +85,7 @@ function verifyBundledReranker(directory) {
 }
 
 function verify(directory) {
-  const manifest = JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8"));
+  const manifest = JSON.parse(readFileSync(join(directory, manifestFile), "utf8"));
   assert.equal(manifest.target, platform);
   assert.equal(manifest.minimumGlibc, minimumGlibc);
   assert.equal(manifest.sourceSha256, sourceDigest(), "Recall worker source changed; run npm run build:recall");
@@ -121,7 +122,8 @@ function build(directory) {
   } finally { rmSync(incoming, { force: true }); }
   writeFileSync(join(directory, notice), notices);
   const manifest = { target: platform, minimumGlibc, sourceSha256, rust, files: payload(directory) };
-  writeFileSync(join(directory, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+  mkdirSync(dirname(join(directory, manifestFile)), { recursive: true });
+  writeFileSync(join(directory, manifestFile), JSON.stringify(manifest, null, 2) + "\n");
   console.log(`Staged Recall worker: ${executable}`);
 }
 

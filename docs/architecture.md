@@ -33,4 +33,4 @@ Pi 负责模型、认证、会话、工具权限与 Codemode；缺少扩展接�
 ## 持久化与交付
 
 - 配置、会话归档、子代理账本与渲染缓存各自隔离；已接受的子代理任务在父端退出后继续运行，见 [生命周期](subagents/lifecycle.md)。
-- 根目录 `package.json` 的 `files` 与 `pi` 字段定义发布清单（含扩展分包、主题、`skills/`、双平台 `assets/native-tools/`、`assets/pi-sdk/` 与 `sdk-patches/`）；测试与源码构建脚本留在仓库，构建与验证见 [开发与验证](development.md)。
+- 根目录 `package.json` 的 `files`、`optionalDependencies` 与 `pi` 字段定义发布清单（含扩展分包、主题、`skills/`、`assets/pi-sdk/`、`sdk-patches/` 与随包 `fleet-reranker-19m` 权重）；各平台 Rust 预编译二进制统一由 `packages/metis-native-{linux,win32}-x64`（`optionalDependencies`，`src/native-bin/resolve.mjs` 解析）随发版构建分发，不进 Git；本地构建与验证见 [开发与验证](development.md)。

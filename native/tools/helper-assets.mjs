@@ -43,10 +43,11 @@ export function runHelperAssets({ platform, target, targetDirectory, cargoOption
   if (process.argv.length > 3 || !["build", "verify"].includes(mode)) {
     throw new Error(`Usage: node native/tools/build-${platform}-x64.mjs [build|verify]`);
   }
-  const manifestPath = join(root, `assets/native-tools/${platform}-x64-manifest.json`);
-  const helpers = crates.flatMap(({ bins, folder }) => bins.map(bin => {
+  const pkgRel = `packages/metis-native-${platform}-x64`;
+  const manifestPath = join(root, `${pkgRel}/bin/.manifests/helper.json`);
+  const helpers = crates.flatMap(({ bins }) => bins.map(bin => {
     const name = platform === "win32" ? `${bin}.exe` : bin;
-    return { name, path: `assets/native-tools/${folder}/${platform}-x64/${name}` };
+    return { name, path: `${pkgRel}/bin/${name}` };
   }));
   const inputs = collectInputs();
   const sourceDigest = hash(JSON.stringify(inputs));
@@ -122,6 +123,7 @@ export function runHelperAssets({ platform, target, targetDirectory, cargoOption
         if (platform === "linux") chmodSync(file, 0o755);
       });
     }
+    mkdirSync(dirname(manifestPath), { recursive: true });
     publish(manifestPath, file => writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`));
     verify(manifest);
   } finally {

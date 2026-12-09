@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { digest } from "./artifact.mjs";
+import { resolveNativeBinary, resolveNativeManifestPath } from "../native-bin/resolve.mjs";
 
 export const METIS_LAUNCHER_MARKER = "metis-managed-launcher-v1";
 export const metisVersion = "1.0.0";
@@ -25,19 +26,10 @@ export function unsupportedPlatformMessage(platform = process.platform, arch = p
 }
 
 export function packagedMetisAsset(platform = process.platform, arch = process.arch) {
-	if (platform === "linux" && arch === "x64") {
-		return {
-			binName: "metis",
-			assetPath: fileURLToPath(new URL("../../assets/native-tools/tui/linux-x64/metis", import.meta.url)),
-		};
-	}
-	if (platform === "win32" && arch === "x64") {
-		return {
-			binName: "metis.exe",
-			assetPath: fileURLToPath(new URL("../../assets/native-tools/tui/win32-x64/metis.exe", import.meta.url)),
-		};
-	}
-	return undefined;
+	if (arch !== "x64" || (platform !== "linux" && platform !== "win32")) return undefined;
+	const binName = platform === "win32" ? "metis.exe" : "metis";
+	const assetPath = resolveNativeBinary(binName, { platform, arch, fromUrl: import.meta.url });
+	return assetPath ? { binName, assetPath } : undefined;
 }
 
 export function packagedMetisRoot() {
@@ -67,12 +59,13 @@ export async function metisReleasePayloadHash({ platform = process.platform, arc
 	const stat = await assertPhysicalFile(asset.assetPath, "Metis native binary");
 	let binHash;
 	try {
-		const manifestPath = fileURLToPath(
-			new URL(`../../assets/native-tools/tui/${platform}-${arch}-manifest.json`, import.meta.url),
-		);
-		const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-		if (manifest?.asset?.bytes === stat.size && typeof manifest?.asset?.sha256 === "string") {
-			binHash = manifest.asset.sha256;
+		const manifestPath = resolveNativeManifestPath({ platform, arch, fromUrl: import.meta.url });
+		if (manifestPath) {
+			const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+			const entry = manifest?.binaries?.[asset.binName] ?? manifest?.asset;
+			if (entry?.bytes === stat.size && typeof entry?.sha256 === "string") {
+				binHash = entry.sha256;
+			}
 		}
 	} catch {}
 	binHash ??= digest(await readFile(asset.assetPath));

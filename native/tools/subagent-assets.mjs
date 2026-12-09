@@ -40,8 +40,9 @@ export function runSubagentAssets({ platform, target, targetDirectory, cargoOpti
     throw new Error(`Usage: node native/tools/build-subagent-${platform}-x64.mjs [build|verify]`);
   }
   const binName = platform === "win32" ? "metis_subagent_bridge.exe" : "metis_subagent_bridge";
-  const assetPath = `assets/native-tools/subagent/${platform}-x64/${binName}`;
-  const manifestPath = join(root, `assets/native-tools/subagent/${platform}-x64-manifest.json`);
+  const pkgRel = `packages/metis-native-${platform}-x64`;
+  const assetPath = `${pkgRel}/bin/${binName}`;
+  const manifestPath = join(root, `${pkgRel}/bin/.manifests/subagent.json`);
   const inputs = collectSubagentInputs();
   const sourceDigest = hash(JSON.stringify(inputs));
 
@@ -123,6 +124,7 @@ export function runSubagentAssets({ platform, target, targetDirectory, cargoOpti
       copyFileSync(builtPath, file);
       if (platform === "linux") chmodSync(file, 0o755);
     });
+    mkdirSync(dirname(manifestPath), { recursive: true });
     publish(manifestPath, file => writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`));
     verify(manifest);
   } finally {

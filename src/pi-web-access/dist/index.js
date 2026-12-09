@@ -284,7 +284,7 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
   const signal = init.signal ?? null;
   let stdout;
   try {
-    stdout = await new Promise((resolve3, reject) => {
+    stdout = await new Promise((resolve4, reject) => {
       if (signal?.aborted) {
         reject(new DOMException("The operation was aborted.", "AbortError"));
         return;
@@ -321,7 +321,7 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
           const pinHint = addresses?.length && ["http:", "https:"].includes(new URL(proxyUrl).protocol) && /CONNECT/i.test(stderr) ? ". Strict DNS pinning requires CONNECT support; for an operator-controlled remote-DNS proxy, set ssrf.trustEnvProxy=true." : "";
           return reject(new CurlTransportError(`curl exited with code ${code ?? "unknown"} via ${redactProxyUrl(proxyUrl)}${stderr.trim() ? `: ${stderr.trim()}` : ""}${pinHint}`));
         }
-        resolve3(out);
+        resolve4(out);
       });
       child.stdin?.end(`${config.join("\n")}
 `);
@@ -548,11 +548,11 @@ var init_activity = __esm({
 import { execFile } from "node:child_process";
 async function checkGhAvailable(signal) {
   if (ghAvailable !== null) return ghAvailable;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile("gh", ["--version"], { timeout: 5e3, ...signal ? { signal } : {} }, (err) => {
       const available = !err;
       if (!signal?.aborted) ghAvailable = available;
-      resolve3(available);
+      resolve4(available);
     });
   });
 }
@@ -564,50 +564,50 @@ function showGhHint() {
 }
 async function checkRepoSize(owner, repo) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile("gh", ["api", `repos/${owner}/${repo}`, "--jq", ".size"], { timeout: 1e4 }, (err, stdout) => {
       if (err) {
-        resolve3(null);
+        resolve4(null);
         return;
       }
       const kb = parseInt(stdout.trim(), 10);
-      resolve3(Number.isNaN(kb) ? null : kb);
+      resolve4(Number.isNaN(kb) ? null : kb);
     });
   });
 }
 async function getDefaultBranch(owner, repo) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile("gh", ["api", `repos/${owner}/${repo}`, "--jq", ".default_branch"], { timeout: 1e4 }, (err, stdout) => {
       if (err) {
-        resolve3(null);
+        resolve4(null);
         return;
       }
       const branch = stdout.trim();
-      resolve3(branch || null);
+      resolve4(branch || null);
     });
   });
 }
 async function fetchTreeViaApi(owner, repo, ref) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile(
       "gh",
       ["api", `repos/${owner}/${repo}/git/trees/${ref}?recursive=1`, "--jq", ".tree[].path"],
       { timeout: 15e3, maxBuffer: 5 * 1024 * 1024 },
       (err, stdout) => {
         if (err) {
-          resolve3(null);
+          resolve4(null);
           return;
         }
         const paths = stdout.trim().split("\n").filter(Boolean);
         if (paths.length === 0) {
-          resolve3(null);
+          resolve4(null);
           return;
         }
         const truncated = paths.length > MAX_TREE_ENTRIES;
         const display = paths.slice(0, MAX_TREE_ENTRIES).join("\n");
-        resolve3(truncated ? display + `
+        resolve4(truncated ? display + `
 ... (${paths.length} total entries)` : display);
       }
     );
@@ -615,21 +615,21 @@ async function fetchTreeViaApi(owner, repo, ref) {
 }
 async function fetchReadmeViaApi(owner, repo, ref) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile(
       "gh",
       ["api", `repos/${owner}/${repo}/readme?ref=${ref}`, "--jq", ".content"],
       { timeout: 1e4 },
       (err, stdout) => {
         if (err) {
-          resolve3(null);
+          resolve4(null);
           return;
         }
         try {
           const decoded = Buffer.from(stdout.trim(), "base64").toString("utf-8");
-          resolve3(decoded.length > 8192 ? decoded.slice(0, 8192) + "\n\n[README truncated at 8K chars]" : decoded);
+          resolve4(decoded.length > 8192 ? decoded.slice(0, 8192) + "\n\n[README truncated at 8K chars]" : decoded);
         } catch {
-          resolve3(null);
+          resolve4(null);
         }
       }
     );
@@ -637,20 +637,20 @@ async function fetchReadmeViaApi(owner, repo, ref) {
 }
 async function fetchFileViaApi(owner, repo, path, ref) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile(
       "gh",
       ["api", `repos/${owner}/${repo}/contents/${path}?ref=${ref}`, "--jq", ".content"],
       { timeout: 1e4, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout) => {
         if (err) {
-          resolve3(null);
+          resolve4(null);
           return;
         }
         try {
-          resolve3(Buffer.from(stdout.trim(), "base64").toString("utf-8"));
+          resolve4(Buffer.from(stdout.trim(), "base64").toString("utf-8"));
         } catch {
-          resolve3(null);
+          resolve4(null);
         }
       }
     );
@@ -1098,7 +1098,7 @@ function terminateProcessTree(child) {
   forceKill.unref();
 }
 function execClone(args, destination, timeoutMs, signal) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     const { localPath } = destination;
     let settled = false;
     let timeout;
@@ -1110,10 +1110,10 @@ function execClone(args, destination, timeoutMs, signal) {
       if (signal && onAbort) signal.removeEventListener("abort", onAbort);
       if (!success) {
         removeCloneDestination(destination);
-        resolve3(null);
+        resolve4(null);
         return;
       }
-      resolve3(localPath);
+      resolve4(localPath);
     };
     const child = spawn2(args[0], args.slice(1), {
       detached: process.platform !== "win32",
@@ -2881,36 +2881,36 @@ async function readWindowsEncryptionKey(config, home) {
   }
 }
 function unprotectWindowsData(protectedData) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     const script = "Add-Type -AssemblyName System.Security;$data=[Convert]::FromBase64String($env:PIWA_PROTECTED);$clear=[System.Security.Cryptography.ProtectedData]::Unprotect($data,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);[Console]::Write([Convert]::ToBase64String($clear))";
     const encoded = Buffer.from(script, "utf16le").toString("base64");
     execFile3("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { timeout: 5e3, maxBuffer: 1024 * 1024, env: { ...process.env, PIWA_PROTECTED: protectedData.toString("base64") } }, (err, stdout) => {
       if (err) {
-        resolve3(null);
+        resolve4(null);
         return;
       }
       try {
-        resolve3(Buffer.from(stdout.trim(), "base64"));
+        resolve4(Buffer.from(stdout.trim(), "base64"));
       } catch {
-        resolve3(null);
+        resolve4(null);
       }
     });
   });
 }
 function readKeychainPassword(account, service) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile3("security", ["find-generic-password", "-w", "-a", account, "-s", service], { timeout: 5e3 }, (err, stdout) => {
       if (err) {
-        resolve3(null);
+        resolve4(null);
         return;
       }
-      resolve3(stdout.trim() || null);
+      resolve4(stdout.trim() || null);
     });
   });
 }
 function readLinuxCommandPassword(command, args) {
-  return new Promise((resolve3) => {
-    execFile3(command, args, { timeout: 5e3 }, (err, stdout) => resolve3({ value: err ? null : stdout.trim() || null, failed: Boolean(err) }));
+  return new Promise((resolve4) => {
+    execFile3(command, args, { timeout: 5e3 }, (err, stdout) => resolve4({ value: err ? null : stdout.trim() || null, failed: Boolean(err) }));
   });
 }
 function isKdeSession() {
@@ -2977,34 +2977,34 @@ async function runSqliteQuery(dbPath, sql) {
   return { status: "failure", failure: queryFailed ? "query" : "unavailable" };
 }
 function runSqliteCli(dbPath, sql) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile3("sqlite3", ["-readonly", "-json", dbPath, sql], { timeout: 5e3, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err) {
-        resolve3({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
+        resolve4({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
         return;
       }
       try {
         const parsed = JSON.parse(stdout || "[]");
-        resolve3(Array.isArray(parsed) ? { status: "success", rows: parsed } : { status: "failure", failure: "query" });
+        resolve4(Array.isArray(parsed) ? { status: "success", rows: parsed } : { status: "failure", failure: "query" });
       } catch {
-        resolve3({ status: "failure", failure: "query" });
+        resolve4({ status: "failure", failure: "query" });
       }
     });
   });
 }
 function runPythonSqlite(dbPath, sql) {
   const script = "import json,sqlite3,sys\ntry:\n c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)\n c.row_factory=sqlite3.Row\n print(json.dumps([dict(r) for r in c.execute(sys.argv[2]).fetchall()]))\nexcept Exception:\n sys.exit(1)";
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile3("python3", ["-c", script, dbPath, sql], { timeout: 5e3, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err) {
-        resolve3({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
+        resolve4({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
         return;
       }
       try {
         const parsed = JSON.parse(stdout || "[]");
-        resolve3(Array.isArray(parsed) ? { status: "success", rows: parsed } : { status: "failure", failure: "query" });
+        resolve4(Array.isArray(parsed) ? { status: "success", rows: parsed } : { status: "failure", failure: "query" });
       } catch {
-        resolve3({ status: "failure", failure: "query" });
+        resolve4({ status: "failure", failure: "query" });
       }
     });
   });
@@ -5913,6 +5913,80 @@ var init_ollama = __esm({
   }
 });
 
+// src/native-bin/resolve.mjs
+import { accessSync, constants, statSync as statSync2 } from "node:fs";
+import { createRequire as createRequire2 } from "node:module";
+import { dirname as dirname2, join as join6, resolve } from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+function nativePlatformKey(platform2 = process.platform, arch = process.arch) {
+  const key = `${platform2}-${arch}`;
+  return SUPPORTED_PLATFORMS.has(key) ? key : void 0;
+}
+function nativeExeName(stem, platform2 = process.platform) {
+  if (stem.endsWith(".node") || stem.endsWith(".exe")) return stem;
+  return platform2 === "win32" ? `${stem}.exe` : stem;
+}
+function isUsableFile(filePath, executable, platform2) {
+  try {
+    if (!statSync2(filePath).isFile()) return false;
+    if (executable && platform2 !== "win32") accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function ancestorDirs(startDir, maxLevels = 6) {
+  const dirs = [];
+  let cur = resolve(startDir);
+  for (let i = 0; i < maxLevels; i++) {
+    dirs.push(cur);
+    const parent = dirname2(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return dirs;
+}
+function resolveNativeBinary(stemOrFile, {
+  platform: platform2 = process.platform,
+  arch = process.arch,
+  fromUrl = import.meta.url,
+  executable = false
+} = {}) {
+  const fileName = nativeExeName(stemOrFile, platform2);
+  const envDir = process.env["METIS_NATIVE_BIN_DIR"]?.trim();
+  if (envDir) {
+    const candidate = join6(resolve(envDir), fileName);
+    if (isUsableFile(candidate, executable, platform2)) return candidate;
+  }
+  const key = nativePlatformKey(platform2, arch);
+  if (!key) return void 0;
+  const pkgName = `@rycen7822/metis-native-${key}`;
+  try {
+    const req = createRequire2(fromUrl);
+    const pkgDir = dirname2(req.resolve(`${pkgName}/package.json`));
+    const candidate = join6(pkgDir, "bin", fileName);
+    if (isUsableFile(candidate, executable, platform2)) return candidate;
+  } catch {
+  }
+  const startDir = dirname2(fileURLToPath2(fromUrl));
+  const localSub = join6("packages", `metis-native-${key}`, "bin", fileName);
+  const nmSub = join6("node_modules", "@rycen7822", `metis-native-${key}`, "bin", fileName);
+  for (const base of ancestorDirs(startDir, 7)) {
+    const nmCandidate = join6(base, nmSub);
+    if (isUsableFile(nmCandidate, executable, platform2)) return nmCandidate;
+    const localCandidate = join6(base, localSub);
+    if (isUsableFile(localCandidate, executable, platform2)) return localCandidate;
+  }
+  return void 0;
+}
+var SUPPORTED_PLATFORMS;
+var init_resolve = __esm({
+  "src/native-bin/resolve.mjs"() {
+    "use strict";
+    SUPPORTED_PLATFORMS = /* @__PURE__ */ new Set(["linux-x64", "win32-x64"]);
+  }
+});
+
 // src/pi-web-access/native-worker.ts
 var native_worker_exports = {};
 __export(native_worker_exports, {
@@ -5930,30 +6004,20 @@ __export(native_worker_exports, {
 });
 import { spawn as spawn3 } from "node:child_process";
 import { createHash as createHash2, randomBytes } from "node:crypto";
-import { accessSync, constants as fsConstants2, existsSync as existsSync5, statSync as statSync2, unlinkSync as unlinkSync2 } from "node:fs";
+import { accessSync as accessSync2, constants as fsConstants2, existsSync as existsSync5, statSync as statSync3, unlinkSync as unlinkSync2 } from "node:fs";
 import { unlink, writeFile as writeFile2 } from "node:fs/promises";
 import net2 from "node:net";
 import { tmpdir as tmpdir3, userInfo } from "node:os";
-import { join as join6 } from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { join as join7 } from "node:path";
 function isExecutableFile(path) {
   if (!existsSync5(path)) return false;
   if (process.platform === "win32") return true;
   try {
-    accessSync(path, fsConstants2.X_OK);
+    accessSync2(path, fsConstants2.X_OK);
     return true;
   } catch {
     return false;
   }
-}
-function bundledBinaryCandidates() {
-  const platformDir = `${process.platform}-${process.arch}`;
-  const binName = process.platform === "win32" ? "metis_web_worker.exe" : "metis_web_worker";
-  const rel = `assets/native-tools/web/${platformDir}/${binName}`;
-  return [
-    fileURLToPath2(new URL(`../../${rel}`, import.meta.url)),
-    fileURLToPath2(new URL(`../../../${rel}`, import.meta.url))
-  ];
 }
 function resolveNativeWebWorkerBin() {
   const envValue = process.env.METIS_WEB_WORKER_BIN;
@@ -5962,10 +6026,7 @@ function resolveNativeWebWorkerBin() {
     if (DISABLED_ENV_VALUES.has(trimmed.toLowerCase())) return null;
     return isExecutableFile(trimmed) ? trimmed : null;
   }
-  for (const candidate of bundledBinaryCandidates()) {
-    if (isExecutableFile(candidate)) return candidate;
-  }
-  return null;
+  return resolveNativeBinary("metis_web_worker", { fromUrl: import.meta.url, executable: true }) ?? null;
 }
 function isNativeWebWorkerAvailable() {
   return resolveNativeWebWorkerBin() !== null;
@@ -6021,7 +6082,7 @@ async function sweepDiscardedSpillPaths(worker) {
   })));
 }
 function waitWorkerExitBounded(worker, timeoutMs) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     let done = false;
     setHandleRef(worker.child, true);
     const finish = (exited) => {
@@ -6029,7 +6090,7 @@ function waitWorkerExitBounded(worker, timeoutMs) {
       done = true;
       clearTimeout(timer);
       setHandleRef(worker.child, false);
-      resolve3(exited);
+      resolve4(exited);
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
     void worker.exitPromise.then(() => finish(true), () => finish(true));
@@ -6186,8 +6247,8 @@ function spawnWorker(binPath, idleMs) {
     windowsHide: true
   });
   let resolveExit;
-  const exitPromise = new Promise((resolve3) => {
-    resolveExit = resolve3;
+  const exitPromise = new Promise((resolve4) => {
+    resolveExit = resolve4;
   });
   const worker = {
     binPath,
@@ -6255,7 +6316,7 @@ async function sendWorkerRequest(op, payload, options) {
     (_key, value) => typeof value === "string" && /[\uD800-\uDFFF]/.test(value) ? Buffer.from(value, "utf8").toString("utf8") : value
   )}
 `;
-  return await new Promise((resolve3, reject) => {
+  return await new Promise((resolve4, reject) => {
     let settled = false;
     let timeoutTimer = null;
     const cleanup = () => {
@@ -6303,7 +6364,7 @@ async function sendWorkerRequest(op, payload, options) {
       resolve: (val) => {
         if (settled) return;
         settled = true;
-        resolve3(val);
+        resolve4(val);
       },
       reject: (err) => {
         if (settled) return;
@@ -6398,7 +6459,7 @@ async function extractPdfWithNativeWorker(buffer, maxPages, options) {
     if (buffer.byteLength <= PDF_INLINE_MAX_BYTES) {
       payload.bytes_base64 = Buffer.from(buffer).toString("base64");
     } else {
-      tempPath = join6(tmpdir3(), `metis-pdf-${process.pid}-${randomBytes(12).toString("hex")}.pdf`);
+      tempPath = join7(tmpdir3(), `metis-pdf-${process.pid}-${randomBytes(12).toString("hex")}.pdf`);
       await writeFile2(tempPath, new Uint8Array(buffer), { mode: 384 });
       if (options?.signal?.aborted) throw createAbortError();
       payload.path = tempPath;
@@ -6463,7 +6524,7 @@ async function checkSsrfIpWithNativeWorker(ip, allowRanges, options) {
 async function fetchAndExtractWithNativeWorker(params, options) {
   if (options?.signal?.aborted) throw createAbortError();
   const wantsSpill = (params.pdfMaxBytes ?? 0) > 0 || (params.imageMaxBytes ?? 0) > 0;
-  const spillPath = wantsSpill ? join6(tmpdir3(), `metis-web-spill-${process.pid}-${randomBytes(12).toString("hex")}.bin`) : void 0;
+  const spillPath = wantsSpill ? join7(tmpdir3(), `metis-web-spill-${process.pid}-${randomBytes(12).toString("hex")}.bin`) : void 0;
   try {
     const payload = {
       url: params.url,
@@ -6536,7 +6597,7 @@ async function fetchAndExtractWithNativeWorker(params, options) {
 function resolveSharedWebWorkerEndpoint(binPath) {
   let fingerprint = binPath;
   try {
-    const st = statSync2(binPath);
+    const st = statSync3(binPath);
     fingerprint = `${binPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
   } catch {
   }
@@ -6546,10 +6607,10 @@ function resolveSharedWebWorkerEndpoint(binPath) {
     return `\\\\.\\pipe\\metis-web-${user}-${hash}`;
   }
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : userInfo().username;
-  return join6(tmpdir3(), `metis-web-${uid}`, `worker-${hash}.sock`);
+  return join7(tmpdir3(), `metis-web-${uid}`, `worker-${hash}.sock`);
 }
 async function pingSharedWebWorker(endpoint, timeoutMs = 1500) {
-  return await new Promise((resolve3) => {
+  return await new Promise((resolve4) => {
     const socket = net2.createConnection(endpoint);
     let buf = "";
     let done = false;
@@ -6558,7 +6619,7 @@ async function pingSharedWebWorker(endpoint, timeoutMs = 1500) {
       done = true;
       clearTimeout(timer);
       socket.destroy();
-      resolve3(val);
+      resolve4(val);
     };
     const timer = setTimeout(() => finish(null), timeoutMs);
     timer.unref();
@@ -6598,6 +6659,7 @@ async function shutdownNativeWebWorker() {
 var DEFAULT_IDLE_MS, MIN_IDLE_MS, MAX_IDLE_MS, MAX_RESPONSE_LINE_BYTES, MAX_STDERR_BYTES, PDF_INLINE_MAX_BYTES, DISABLED_ENV_VALUES, activeWorker, liveWorkers, nextRequestId, exitHookRegistered;
 var init_native_worker = __esm({
   "src/pi-web-access/native-worker.ts"() {
+    init_resolve();
     DEFAULT_IDLE_MS = 6e4;
     MIN_IDLE_MS = 25;
     MAX_IDLE_MS = 6e5;
@@ -6791,9 +6853,9 @@ var init_feature_config = __esm({
 // src/pi-web-access/video-extract.ts
 import { execFile as execFile4 } from "node:child_process";
 import { promisify as promisify2 } from "node:util";
-import { existsSync as existsSync7, readdirSync as readdirSync4, statSync as statSync3 } from "node:fs";
+import { existsSync as existsSync7, readdirSync as readdirSync4, statSync as statSync4 } from "node:fs";
 import { readFile as readFile2 } from "node:fs/promises";
-import { resolve as resolve2, extname as extname2, basename as basename3, join as join9, dirname as dirname2, isAbsolute as isAbsolute2 } from "node:path";
+import { resolve as resolve3, extname as extname2, basename as basename3, join as join10, dirname as dirname3, isAbsolute as isAbsolute2 } from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 function shouldRethrow(err) {
   const message = err instanceof Error ? err.message : String(err);
@@ -6842,7 +6904,7 @@ function isVideoFile(input) {
   if (!absolutePath) return null;
   let stat;
   try {
-    stat = statSync3(absolutePath);
+    stat = statSync4(absolutePath);
   } catch {
     return null;
   }
@@ -6857,15 +6919,15 @@ function isVideoFile(input) {
   };
 }
 function resolveFilePath(filePath) {
-  const absolutePath = resolve2(filePath);
+  const absolutePath = resolve3(filePath);
   if (existsSync7(absolutePath)) return absolutePath;
-  const dir = dirname2(absolutePath);
+  const dir = dirname3(absolutePath);
   const base = basename3(absolutePath);
   if (!existsSync7(dir)) return null;
   try {
     const normalizedBase = normalizeSpaces(base);
     const match = readdirSync4(dir).find((f) => normalizeSpaces(f) === normalizedBase);
-    return match ? join9(dir, match) : null;
+    return match ? join10(dir, match) : null;
   } catch {
     return null;
   }
@@ -8039,12 +8101,12 @@ function remaining(deadline) {
   return Math.max(1, deadline - Date.now());
 }
 function sleep(ms, signal) {
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve4, reject) => {
     let timer;
     const cleanup = () => signal?.removeEventListener("abort", onAbort);
     const onTimeout = () => {
       cleanup();
-      resolve3();
+      resolve4();
     };
     const onAbort = () => {
       clearTimeout(timer);
@@ -8243,7 +8305,7 @@ var init_gemini_pdf_extract = __esm({
 // src/pi-web-access/pdf-extract.ts
 import { writeFile as writeFile3, mkdir } from "node:fs/promises";
 import { createHash as createHash4 } from "node:crypto";
-import { join as join10, basename as basename4 } from "node:path";
+import { join as join11, basename as basename4 } from "node:path";
 import { tmpdir as tmpdir4 } from "node:os";
 function loadPDFConfig() {
   const root = loadWebAccessConfig();
@@ -8375,7 +8437,7 @@ async function writeMarkdownResult(options) {
   }
   const content = lines.join("\n");
   const outputFilename = options.filename || `${sanitizeFilename(options.title)}-${createHash4("sha256").update(JSON.stringify([options.url, content])).digest("hex")}.md`;
-  const outputPath = join10(options.outputDir, outputFilename);
+  const outputPath = join11(options.outputDir, outputFilename);
   await mkdir(options.outputDir, { recursive: true });
   await writeFile3(outputPath, content, "utf-8");
   return {
@@ -8445,7 +8507,7 @@ var init_pdf_extract = __esm({
     MAX_PDF_MAX_SIZE_MB = 50;
     MAX_DATALAB_TIMEOUT_MS = 3e5;
     DEFAULT_MAX_PAGES = 100;
-    DEFAULT_OUTPUT_DIR = join10(tmpdir4(), "pi-web-pdf");
+    DEFAULT_OUTPUT_DIR = join11(tmpdir4(), "pi-web-pdf");
     PAGE_MARKER_PATTERN2 = /^<!-- Page (\d+) -->$/gm;
   }
 });
@@ -8504,7 +8566,7 @@ function parseGitHubIssuePrUrl(url) {
   return { owner, repo, kind: route === "pull" ? "pull" : "issue", number, ...anchor ? { anchor } : {} };
 }
 function runGh(args, timeoutMs = GH_TIMEOUT_MS, signal) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile6("gh", args, {
       timeout: timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
@@ -8512,7 +8574,7 @@ function runGh(args, timeoutMs = GH_TIMEOUT_MS, signal) {
       env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" }
     }, (err, stdout, stderr) => {
       const nodeErr = err;
-      resolve3({
+      resolve4({
         ok: !err,
         stdout,
         stderr,
@@ -14772,7 +14834,7 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 function parseJSONBody(req) {
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve4, reject) => {
     let body = "";
     let size = 0;
     req.on("data", (chunk) => {
@@ -14786,7 +14848,7 @@ function parseJSONBody(req) {
     });
     req.on("end", () => {
       try {
-        resolve3(JSON.parse(body));
+        resolve4(JSON.parse(body));
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         reject(new Error(`Invalid JSON: ${message}`));
@@ -15305,7 +15367,7 @@ data: ${JSON.stringify(data)}
       else sendJson(res, 500, { ok: false, error: error.message });
     });
   });
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve4, reject) => {
     const onError = (err) => {
       reject(new Error(`Curator server failed to start: ${err.message}`));
     };
@@ -15339,7 +15401,7 @@ data: ${JSON.stringify(data)}
         if (!markCompleted()) return;
         setImmediate(() => callbacks.onCancel(staleReason));
       }, WATCHDOG_INTERVAL_MS);
-      resolve3({
+      resolve4({
         server,
         url,
         close: () => {
@@ -16503,11 +16565,11 @@ function exhaustedBuckets(headers) {
 }
 function defaultSleep(ms, signal) {
   if (signal?.aborted) return Promise.reject(new Error("Aborted"));
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve4, reject) => {
     const cleanup = () => signal?.removeEventListener("abort", onAbort);
     const timer = setTimeout(() => {
       cleanup();
-      resolve3();
+      resolve4();
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
@@ -16547,10 +16609,10 @@ var BraveRateLimitCoordinator = class {
     this.queue = scheduled.then(() => void 0, () => void 0);
     if (!signal) return scheduled;
     if (signal.aborted) return Promise.reject(new Error("Aborted"));
-    return new Promise((resolve3, reject) => {
+    return new Promise((resolve4, reject) => {
       const onAbort = () => reject(new Error("Aborted"));
       signal.addEventListener("abort", onAbort, { once: true });
-      scheduled.then(resolve3, reject).finally(() => signal.removeEventListener("abort", onAbort));
+      scheduled.then(resolve4, reject).finally(() => signal.removeEventListener("abort", onAbort));
     });
   }
   observe(headers) {
@@ -21490,7 +21552,7 @@ async function search(query, options = {}) {
 // src/pi-web-access/storage.ts
 import {
   closeSync as closeSync2,
-  constants,
+  constants as constants2,
   fchmodSync,
   fstatSync,
   fsyncSync,
@@ -21504,7 +21566,7 @@ import {
   writeFileSync as writeFileSync2
 } from "node:fs";
 import { randomBytes as randomBytes2 } from "node:crypto";
-import { join as join7, resolve } from "node:path";
+import { join as join8, resolve as resolve2 } from "node:path";
 
 // src/session-history.ts
 function* readHistoryEntries(reader, scope, select, options) {
@@ -21535,8 +21597,8 @@ var DEFAULT_CACHE_LIMITS = { maxEntries: 128, maxBytes: 128 * 1024 * 1024 };
 var MIN_NATIVE_PAGE_BODY_CHARS = 512 * 1024;
 var MAX_NATIVE_PAGE_FILE_BYTES = 32 * 1024 * 1024;
 var NATIVE_PAGE_TIMEOUT_MS = 500;
-var O_DIRECTORY = process.platform === "win32" ? 0 : constants.O_DIRECTORY ?? 0;
-var O_NOFOLLOW = process.platform === "win32" ? 0 : constants.O_NOFOLLOW ?? 0;
+var O_DIRECTORY = process.platform === "win32" ? 0 : constants2.O_DIRECTORY ?? 0;
+var O_NOFOLLOW = process.platform === "win32" ? 0 : constants2.O_NOFOLLOW ?? 0;
 var storedResults = /* @__PURE__ */ new Map();
 var resultHolders = /* @__PURE__ */ new Map();
 function generateId() {
@@ -21547,11 +21609,11 @@ function getFetchCacheDir() {
   if (configured !== void 0 && (typeof configured !== "string" || !configured.trim())) {
     throw new Error("webAccess.cacheRoot must be a non-empty directory path");
   }
-  return join7(configured || webAccessAgentDir3(), FETCH_CACHE_DIR);
+  return join8(configured || webAccessAgentDir3(), FETCH_CACHE_DIR);
 }
 function fetchCachePath(key) {
   if (!CACHE_KEY_PATTERN.test(key)) return null;
-  return join7(getFetchCacheDir(), key);
+  return join8(getFetchCacheDir(), key);
 }
 function cacheKeyForId(id) {
   if (!CACHE_ID_PATTERN.test(id)) {
@@ -21623,7 +21685,7 @@ function safeFetchCacheDir(create) {
     throw new Error("Fetched content cache path is not a safe directory");
   }
   if (process.platform !== "win32") {
-    const fd = openSync2(dir, constants.O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    const fd = openSync2(dir, constants2.O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     try {
       const opened = fstatSync(fd);
       if (!opened.isDirectory() || opened.dev !== before.dev || opened.ino !== before.ino) {
@@ -21643,7 +21705,7 @@ function safeFetchCacheDir(create) {
 function openRegularFile(path) {
   const before = lstatSync2(path);
   if (before.isSymbolicLink() || !before.isFile()) throw new Error("Fetched content cache entry is not a regular file");
-  const fd = openSync2(path, constants.O_RDONLY | O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
+  const fd = openSync2(path, constants2.O_RDONLY | O_NOFOLLOW | (constants2.O_NONBLOCK ?? 0));
   try {
     const info = fstatSync(fd);
     if (!info.isFile() || info.dev !== before.dev || info.ino !== before.ino) {
@@ -21663,7 +21725,7 @@ function unlinkCacheFile(dir, file) {
     return false;
   }
   try {
-    const path = join7(dir, file.name);
+    const path = join8(dir, file.name);
     const current = lstatSync2(path);
     if (current.isSymbolicLink() || !current.isFile() || current.dev !== file.dev || current.ino !== file.ino) return false;
     unlinkSync3(path);
@@ -21691,7 +21753,7 @@ function pruneFetchCache(now, limits, preferredKey, reservation) {
     if (!CACHE_KEY_PATTERN.test(entry) && !CACHE_TMP_PATTERN.test(entry)) continue;
     let info;
     try {
-      const opened = openRegularFile(join7(dir, entry));
+      const opened = openRegularFile(join8(dir, entry));
       info = opened.info;
       try {
         enforceMode(opened.fd, 384);
@@ -21738,14 +21800,14 @@ function writeFetchCache(data) {
   if (!pruneFetchCache(Date.now(), limits, key, { key, bytes: size })) {
     throw new Error("Fetched content cache could not reserve space for a new entry");
   }
-  const finalPath = join7(dir, key);
+  const finalPath = join8(dir, key);
   const tmpName = `${key}.${process.pid}.${Date.now()}.${randomBytes2(16).toString("hex")}.tmp`;
-  const tmpPath = join7(dir, tmpName);
+  const tmpPath = join8(dir, tmpName);
   let fd = null;
   let tmpFile = null;
   let renamed = false;
   try {
-    fd = openSync2(tmpPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | O_NOFOLLOW, 384);
+    fd = openSync2(tmpPath, constants2.O_CREAT | constants2.O_EXCL | constants2.O_WRONLY | O_NOFOLLOW, 384);
     const tmpInfo = fstatSync(fd);
     tmpFile = { dev: tmpInfo.dev, ino: tmpInfo.ino };
     enforceMode(fd, 384);
@@ -21914,10 +21976,10 @@ async function readCachedFetchPage(data, ref, meta, selection, signal) {
   try {
     const cacheDir = safeFetchCacheDir(false);
     if (!cacheDir) return null;
-    const dir = resolve(cacheDir);
+    const dir = resolve2(cacheDir);
     const directory = lstatSync2(dir, { bigint: true });
     if (!directory.isDirectory()) return null;
-    const path = join7(dir, ref.key);
+    const path = join8(dir, ref.key);
     const opened = openRegularFile(path);
     fd = opened.fd;
     if (opened.info.size > MAX_NATIVE_PAGE_FILE_BYTES || opened.info.size < meta.contentLength) return null;
@@ -21934,7 +21996,7 @@ async function readCachedFetchPage(data, ref, meta, selection, signal) {
       limit: selection.limit
     }, { signal, timeoutMs: NATIVE_PAGE_TIMEOUT_MS });
     signal?.throwIfAborted();
-    if (!page || page.url !== meta.url || page.contentLength !== meta.contentLength || Date.now() - data.timestamp >= CACHE_TTL_MS || storedResults.get(data.id) !== data || resolve(getFetchCacheDir()) !== dir) return null;
+    if (!page || page.url !== meta.url || page.contentLength !== meta.contentLength || Date.now() - data.timestamp >= CACHE_TTL_MS || storedResults.get(data.id) !== data || resolve2(getFetchCacheDir()) !== dir) return null;
     const currentDir = lstatSync2(dir, { bigint: true });
     if (!currentDir.isDirectory() || currentDir.dev !== directory.dev || currentDir.ino !== directory.ino || !sameCacheFile(info, lstatSync2(path, { bigint: true }))) return null;
     return page;
@@ -22314,10 +22376,10 @@ async function generateSummaryDraft(results, ctx, signal, modelOverride, feedbac
   const deadlineController = new AbortController();
   const deadlineMarker = /* @__PURE__ */ Symbol("summary-generation-deadline");
   let deadlineTimer;
-  const deadlinePromise = new Promise((resolve3) => {
+  const deadlinePromise = new Promise((resolve4) => {
     deadlineTimer = setTimeout(() => {
       deadlineController.abort();
-      resolve3(deadlineMarker);
+      resolve4(deadlineMarker);
     }, deadlineMs);
   });
   let callerAbortListener;
@@ -22762,10 +22824,10 @@ function indexedCuratorEntryToQueryResult(entry) {
 init_config();
 init_curator_network();
 import { execFileSync, spawn as spawn4 } from "node:child_process";
-import { createRequire as createRequire2 } from "node:module";
+import { createRequire as createRequire3 } from "node:module";
 import { platform } from "node:os";
 import { existsSync as existsSync6 } from "node:fs";
-import { join as join8 } from "node:path";
+import { join as join9 } from "node:path";
 function shouldAutoOpenCuratorBrowser(config = loadWebAccessConfig()) {
   if (config.autoOpenBrowser === false) return false;
   if (resolveCuratorNetworkConfig().enabled && config.autoOpenBrowser !== true) return false;
@@ -22774,16 +22836,16 @@ function shouldAutoOpenCuratorBrowser(config = loadWebAccessConfig()) {
 async function openInBrowser(pi, url) {
   const plat = platform();
   if (plat !== "darwin" && plat !== "win32") {
-    await new Promise((resolve3, reject) => {
+    await new Promise((resolve4, reject) => {
       const child = spawn4("xdg-open", [url], { detached: true, stdio: "ignore" });
-      const timer = setTimeout(resolve3, 100);
+      const timer = setTimeout(resolve4, 100);
       child.once("error", (err) => {
         clearTimeout(timer);
         reject(err);
       });
       child.once("exit", (code) => {
         clearTimeout(timer);
-        if (code === 0) resolve3();
+        if (code === 0) resolve4();
         else reject(new Error(`Failed to open browser (exit code ${code ?? "unknown"})`));
       });
       child.unref();
@@ -22798,13 +22860,13 @@ async function openInBrowser(pi, url) {
 var glimpseOpen;
 function findGlimpseMjs() {
   try {
-    const req = createRequire2(import.meta.url);
+    const req = createRequire3(import.meta.url);
     return req.resolve("glimpseui");
   } catch {
   }
   try {
     const globalRoot = execFileSync("npm", ["root", "-g"], { encoding: "utf-8" }).trim();
-    const entry = join8(globalRoot, "glimpseui", "src", "glimpse.mjs");
+    const entry = join9(globalRoot, "glimpseui", "src", "glimpse.mjs");
     if (existsSync6(entry)) return entry;
   } catch {
   }
@@ -25407,8 +25469,8 @@ Open manually: ${handle.url}` }],
           closeCurator(callId);
           let resolvePromise = () => {
           };
-          const promise = new Promise((resolve3) => {
-            resolvePromise = resolve3;
+          const promise = new Promise((resolve4) => {
+            resolvePromise = resolve4;
           });
           const includeContent = params.includeContent ?? false;
           const searchResults = /* @__PURE__ */ new Map();

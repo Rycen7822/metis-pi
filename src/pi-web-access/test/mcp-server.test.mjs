@@ -199,9 +199,11 @@ async function prepareBin() {
 	for (const name of ["metis-pi.toml", "metis-pi-config.md"]) {
 		await copyFile(join(repoRoot, name), join(root, name));
 	}
-	await cp(join(repoRoot, "assets", "native-tools", "web"), join(root, "assets", "native-tools", "web"), {
-		recursive: true,
-	});
+	const platPkg = `metis-native-${process.platform}-${process.arch}`;
+	const platSrc = join(repoRoot, "packages", platPkg);
+	if (existsSync(platSrc)) {
+		await cp(platSrc, join(root, "node_modules", "@rycen7822", platPkg), { recursive: true });
+	}
 	await writeFile(join(dir, "mock-fetch.mjs"), fetchMock);
 	// Use only installed runtime packages from the lock, preserving each nested
 	// package path while ruling out resolution to the developer checkout.

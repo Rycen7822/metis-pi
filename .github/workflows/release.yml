@@ -1,0 +1,102 @@
+name: release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run npm pack --dry-run instead of publishing to npm'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-native:
+    name: Build native package · ${{ matrix.pkg }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, platform: linux, pkg: metis-native-linux-x64 }
+          - { os: windows-latest, platform: win32, pkg: metis-native-win32-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.94.0'
+          targets: ${{ matrix.platform == 'linux' && 'x86_64-unknown-linux-musl' || '' }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.16.0'
+      - name: Install musl-tools on Linux
+        if: matrix.platform == 'linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+      - name: Build and verify native package payload
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/.work/cargo-target
+        run: npm run build:native -- --platform ${{ matrix.platform }} --with-search && npm run verify:native-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.pkg }}
+          path: |
+            packages/${{ matrix.pkg }}/bin/
+            packages/${{ matrix.pkg }}/manifest.json
+            packages/${{ matrix.pkg }}/THIRD_PARTY_NOTICES.txt
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: Publish platform packages and @rycen7822/metis-pi
+    needs: build-native
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/download-artifact@v4
+        with:
+          name: metis-native-linux-x64
+          path: packages/metis-native-linux-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: metis-native-win32-x64
+          path: packages/metis-native-win32-x64
+      - name: Restore Linux executable permissions
+        run: chmod +x packages/metis-native-linux-x64/bin/*
+      - run: npm ci --ignore-scripts --bin-links=false --no-audit --no-fund
+      - name: Verify release package parity and build bundles
+        run: >-
+          npm run verify:pi-sdk && npm run verify:native-assets &&
+          npm run build:tui-host && npm run build:web-access &&
+          npm run prepare:subagents && npm run build:extensions
+      - name: Pack or publish packages in dependency order
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: |
+          for dir in ./packages/metis-native-linux-x64 ./packages/metis-native-win32-x64 .; do
+            if [ "$DRY_RUN" = "true" ]; then
+              npm pack --dry-run --ignore-scripts "$dir"
+            else
+              npm publish --provenance --access public --ignore-scripts "$dir"
+            fi
+          done

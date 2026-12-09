@@ -13,8 +13,8 @@ import {
 
 const platform = "win32";
 const target = "x86_64-pc-windows-msvc";
-const assetPath = "assets/native-tools/tui/win32-x64/metis.exe";
-const manifestPath = join(root, "assets/native-tools/tui/win32-x64-manifest.json");
+const assetPath = "packages/metis-native-win32-x64/bin/metis.exe";
+const manifestPath = join(root, "packages/metis-native-win32-x64/bin/.manifests/tui.json");
 
 const peAbi = (binaryPath) => windowsPeAbi(binaryPath);
 

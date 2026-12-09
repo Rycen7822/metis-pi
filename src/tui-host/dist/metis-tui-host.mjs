@@ -47,20 +47,87 @@ function matchSkillContext(beforeCursor) {
 
 // src/native-helper/addon.ts
 import { existsSync } from "node:fs";
+import { createRequire as createRequire2 } from "node:module";
+
+// src/native-bin/resolve.mjs
+import { accessSync, constants, statSync } from "node:fs";
 import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-var require2 = createRequire(import.meta.url);
+var SUPPORTED_PLATFORMS = /* @__PURE__ */ new Set(["linux-x64", "win32-x64"]);
+function nativePlatformKey(platform = process.platform, arch = process.arch) {
+  const key = `${platform}-${arch}`;
+  return SUPPORTED_PLATFORMS.has(key) ? key : void 0;
+}
+function nativeExeName(stem, platform = process.platform) {
+  if (stem.endsWith(".node") || stem.endsWith(".exe")) return stem;
+  return platform === "win32" ? `${stem}.exe` : stem;
+}
+function isUsableFile(filePath, executable, platform) {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    if (executable && platform !== "win32") accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function ancestorDirs(startDir, maxLevels = 6) {
+  const dirs = [];
+  let cur = resolve(startDir);
+  for (let i = 0; i < maxLevels; i++) {
+    dirs.push(cur);
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return dirs;
+}
+function resolveNativeBinary(stemOrFile, {
+  platform = process.platform,
+  arch = process.arch,
+  fromUrl = import.meta.url,
+  executable = false
+} = {}) {
+  const fileName = nativeExeName(stemOrFile, platform);
+  const envDir = process.env["METIS_NATIVE_BIN_DIR"]?.trim();
+  if (envDir) {
+    const candidate = join(resolve(envDir), fileName);
+    if (isUsableFile(candidate, executable, platform)) return candidate;
+  }
+  const key = nativePlatformKey(platform, arch);
+  if (!key) return void 0;
+  const pkgName = `@rycen7822/metis-native-${key}`;
+  try {
+    const req = createRequire(fromUrl);
+    const pkgDir = dirname(req.resolve(`${pkgName}/package.json`));
+    const candidate = join(pkgDir, "bin", fileName);
+    if (isUsableFile(candidate, executable, platform)) return candidate;
+  } catch {
+  }
+  const startDir = dirname(fileURLToPath(fromUrl));
+  const localSub = join("packages", `metis-native-${key}`, "bin", fileName);
+  const nmSub = join("node_modules", "@rycen7822", `metis-native-${key}`, "bin", fileName);
+  for (const base of ancestorDirs(startDir, 7)) {
+    const nmCandidate = join(base, nmSub);
+    if (isUsableFile(nmCandidate, executable, platform)) return nmCandidate;
+    const localCandidate = join(base, localSub);
+    if (isUsableFile(localCandidate, executable, platform)) return localCandidate;
+  }
+  return void 0;
+}
+
+// src/native-helper/addon.ts
+var require2 = createRequire2(import.meta.url);
 var cachedPath;
 var cachedAddon = null;
 var cachedEnvKey;
 var cachedResolvedPath;
-var BUNDLED_ADDON_PATH = fileURLToPath(
-  new URL(`../../assets/native-tools/addon/${process.platform}-${process.arch}/metis_native.node`, import.meta.url)
-);
 function resolveAddonPath() {
   if (process.env["METIS_DISABLE_NATIVE_ADDON"] === "1") return void 0;
   const override = process.env["METIS_NATIVE_ADDON_PATH"];
-  const envKey = override === void 0 ? "__default__" : `override:${override}`;
+  const binDir = process.env["METIS_NATIVE_BIN_DIR"];
+  const envKey = `${override ?? "__default__"}|${binDir ?? ""}`;
   if (cachedEnvKey === envKey) return cachedResolvedPath;
   cachedEnvKey = envKey;
   if (override !== void 0) {
@@ -68,7 +135,7 @@ function resolveAddonPath() {
     cachedResolvedPath = trimmed && existsSync(trimmed) ? trimmed : void 0;
     return cachedResolvedPath;
   }
-  cachedResolvedPath = existsSync(BUNDLED_ADDON_PATH) ? BUNDLED_ADDON_PATH : void 0;
+  cachedResolvedPath = resolveNativeBinary("metis_native.node", { fromUrl: import.meta.url });
   return cachedResolvedPath;
 }
 function loadNativeAddon(respectHelperOverride = true) {
@@ -165,10 +232,10 @@ function waitForNextStep(tx) {
     tx.queuedStep = void 0;
     return next instanceof Error ? Promise.reject(next) : Promise.resolve(next);
   }
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve2, reject) => {
     tx.waiter = (step) => {
       if (step instanceof Error) reject(step);
-      else resolve(step);
+      else resolve2(step);
     };
   });
 }
@@ -247,7 +314,7 @@ var NativeAuthController = class {
         if (!match) throw new Error("Login cancelled");
         return match.id;
       }
-      return new Promise((resolve, reject) => {
+      return new Promise((resolve2, reject) => {
         const onAbort = () => {
           tx.pendingPrompt = void 0;
           reject(new Error("Login cancelled"));
@@ -265,7 +332,7 @@ var NativeAuthController = class {
         tx.pendingPrompt = {
           resolve: (val) => {
             cleanup();
-            resolve(val);
+            resolve2(val);
           },
           reject: (err) => {
             cleanup();
@@ -969,15 +1036,15 @@ function parseColorSpec(spec) {
 }
 function resolveColorMap(rawColors, vars) {
   const out = /* @__PURE__ */ new Map();
-  const resolve = (val, depth = 0) => {
+  const resolve2 = (val, depth = 0) => {
     if (depth > 8) return "";
     if (typeof val === "string" && Object.hasOwn(vars, val)) {
-      return resolve(vars[val], depth + 1);
+      return resolve2(vars[val], depth + 1);
     }
     return parseColorSpec(val);
   };
   for (const [key, val] of Object.entries(rawColors)) {
-    const code = resolve(val);
+    const code = resolve2(val);
     if (code) out.set(key, code);
   }
   return out;
@@ -1513,7 +1580,7 @@ var ExtensionRenderHost = class {
   openCustomOverlay(factory, options) {
     const viewId = `ext-custom-${randomUUID2().slice(0, 8)}`;
     const overlay = Boolean(options?.overlay);
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve2, reject) => {
       let settled = false;
       const mounted = {
         viewId,
@@ -1533,7 +1600,7 @@ var ExtensionRenderHost = class {
           } catch {
           }
           this.opts.ui.closeView(viewId, "done");
-          resolve(value);
+          resolve2(value);
         }
       };
       const renderNow = () => {
@@ -3382,8 +3449,8 @@ var NativeUiController = class {
       requestId,
       ...deadlineMs !== void 0 ? { deadlineMs } : {}
     };
-    return new Promise((resolve) => {
-      const entry = { resolve };
+    return new Promise((resolve2) => {
+      const entry = { resolve: resolve2 };
       if (opts?.timeout && opts.timeout > 0) {
         entry.timer = setTimeout(() => {
           if (!this.pendingDecisions.delete(requestId)) return;
@@ -3391,7 +3458,7 @@ var NativeUiController = class {
           if (this.bridge.isConnected()) {
             this.bridge.sendDecisionDismiss({ requestId, reason: "timeout" });
           }
-          resolve({ requestId, timedOut: true, cancelled: true, confirmed: false });
+          resolve2({ requestId, timedOut: true, cancelled: true, confirmed: false });
         }, opts.timeout);
       }
       if (opts?.signal) {
@@ -3401,7 +3468,7 @@ var NativeUiController = class {
           if (this.bridge.isConnected()) {
             this.bridge.sendDecisionDismiss({ requestId, reason: "aborted" });
           }
-          resolve({ requestId, cancelled: true, confirmed: false });
+          resolve2({ requestId, cancelled: true, confirmed: false });
         };
         opts.signal.addEventListener("abort", onAbort, { once: true });
         entry.cleanup = () => opts.signal?.removeEventListener("abort", onAbort);
@@ -3415,12 +3482,12 @@ var NativeUiController = class {
     if (!this.bridge.isConnected() || signal?.aborted) {
       return Promise.resolve({ requestId, draftRev: 0, text: "", cancelled: true });
     }
-    return new Promise((resolve) => {
-      const entry = { resolve };
+    return new Promise((resolve2) => {
+      const entry = { resolve: resolve2 };
       if (signal) {
         const onAbort = () => {
           if (!this.pendingEditorReads.delete(requestId)) return;
-          resolve({ requestId, draftRev: 0, text: "", cancelled: true });
+          resolve2({ requestId, draftRev: 0, text: "", cancelled: true });
         };
         signal.addEventListener("abort", onAbort, { once: true });
         entry.cleanup = () => signal.removeEventListener("abort", onAbort);
@@ -3823,20 +3890,20 @@ var NativeHostServer = class {
       return Promise.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "disconnected" });
     }
     const deadlineMs = req.deadlineMs ?? (req.timeoutMs ? Date.now() + req.timeoutMs : void 0);
-    return new Promise((resolve) => {
+    return new Promise((resolve2) => {
       const entry = {
         requestId,
         bootId: this.bootId,
         kind: req.kind,
         canonicalCwd,
         allowedChoiceIds: new Set(req.options.map((opt) => opt.id)),
-        resolve
+        resolve: resolve2
       };
       if (req.timeoutMs && req.timeoutMs > 0) {
         entry.timer = setTimeout(() => {
           if (!this.pendingBootDecisions.delete(requestId)) return;
           this.consumedBootRequestIds.add(requestId);
-          resolve({ accepted: false, cancelled: true, timedOut: true, reason: "timeout" });
+          resolve2({ accepted: false, cancelled: true, timedOut: true, reason: "timeout" });
         }, req.timeoutMs);
       }
       this.pendingBootDecisions.set(requestId, entry);
@@ -5249,11 +5316,11 @@ var NativeHostTransport = class {
       this.attachStream(socket);
     });
     this.server = server;
-    await new Promise((resolve, reject) => {
+    await new Promise((resolve2, reject) => {
       server.once("error", reject);
       server.listen(endpoint, () => {
         server.off("error", reject);
-        resolve();
+        resolve2();
       });
     });
     if (!isWinPipe && process.platform !== "win32") {
@@ -5448,8 +5515,8 @@ var NativeHostTransport = class {
     const server = this.server;
     this.server = void 0;
     if (server) {
-      await new Promise((resolve) => {
-        server.close(() => resolve());
+      await new Promise((resolve2) => {
+        server.close(() => resolve2());
       });
     }
     if (this.socketPath && existsSync4(this.socketPath)) {
@@ -6270,8 +6337,8 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       pendingClientPrompts.push({ liveId: submitLiveId, text });
     }
     let resolveAck;
-    const ack = new Promise((resolve) => {
-      resolveAck = resolve;
+    const ack = new Promise((resolve2) => {
+      resolveAck = resolve2;
     });
     const finishPreflight = (result) => {
       if (settled) return;

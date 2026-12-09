@@ -54,12 +54,7 @@ test("package exposes extensions, themes and portable skills with their referenc
     "skills/ast-grep/SKILL.md", "skills/ast-grep/references/rule_reference.md",
     "skills/commit/SKILL.md", "skills/github/SKILL.md", "skills/uv/SKILL.md",
     "skills/subagent-delegation/SKILL.md", "src/subagents/skills/README.md", "src/btw/runtime.ts",
-    "assets/native-tools/exec/linux-x64/metis_exec_bridge",
-    "assets/native-tools/exec/win32-x64/metis_exec_bridge.exe", "assets/native-tools/win32-x64-manifest.json",
-    "assets/native-tools/helper/linux-x64/metis_serve_ipc", "assets/native-tools/helper/win32-x64/metis_serve_ipc.exe",
-    "assets/native-tools/helper/linux-x64/metis_condense", "assets/native-tools/helper/win32-x64/metis_condense.exe",
-    "assets/native-tools/tui/linux-x64/metis", "assets/native-tools/tui/win32-x64/metis.exe",
-    "assets/native-tools/tui/linux-x64-manifest.json", "assets/native-tools/tui/win32-x64-manifest.json",
+    "src/native-bin/resolve.mjs", "src/native-bin/resolve.d.mts",
     "src/tui-host/dist/metis-tui-host.mjs", "src/pi-sdk/metis-launcher.mjs",
     "docs/provenance/execution/LICENSE", "docs/provenance/execution/README.md", "docs/provenance/condense/LICENSE",
     "src/pi-web-access/index.ts", "src/pi-web-access/dist/index.js", "src/pi-web-access/dist/mcp-cli.js",
@@ -71,8 +66,6 @@ test("package exposes extensions, themes and portable skills with their referenc
     "src/pi-sdk/distribution.json", sdkArchive,
     "src/presentation/host-patch.ts", "src/extension-paths.ts",
     "src/pi-web-access/LICENSE", "src/pi-session-recall/session-recall.ts", "src/pi-session-recall/LICENSE",
-    "src/pi-session-recall/assets/linux-x64/bin/metis_session_recall",
-    "src/pi-session-recall/assets/linux-x64/manifest.json", "src/pi-session-recall/assets/linux-x64/THIRD_PARTY_NOTICES.txt",
     "src/pi-session-recall/assets/models/fleet-reranker-19m/manifest.json",
     "src/pi-session-recall/assets/models/fleet-reranker-19m/scorer.fleetbin",
     "src/pi-session-recall/assets/models/fleet-reranker-19m/tokenizer.json",
@@ -90,6 +83,11 @@ test("package exposes extensions, themes and portable skills with their referenc
     "src/neural-search/runtime/catalog.mjs", "src/neural-search/runtime/catalog.d.mts",
   ]) assert.ok(files.has(path), path);
   assert.deepEqual([...files].filter(path => /^assets\/pi-sdk\/.*\.tgz$/.test(path)), [sdkArchive]);
+  assert.deepEqual([...files].filter(path => path.startsWith("assets/native-tools/")), [], "native binaries live in platform optionalDependencies");
+  assert.ok(!files.has("src/pi-session-recall/assets/linux-x64/bin/metis_session_recall"), "recall worker lives in platform optionalDependency");
+  const rootPkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(rootPkg.optionalDependencies?.["@rycen7822/metis-native-linux-x64"], rootPkg.version);
+  assert.equal(rootPkg.optionalDependencies?.["@rycen7822/metis-native-win32-x64"], rootPkg.version);
   assert.ok([...files].filter(path => path.startsWith("sdk-patches/")).every(path => path.startsWith(`sdk-patches/pi-${sdkVersion}/`)),
     "only the supported SDK patch release is distributed");
   assert.ok([...files].every((path) => !path.startsWith("references/")));

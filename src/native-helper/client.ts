@@ -5,7 +5,7 @@ import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
+import { resolveNativeBinary } from "../native-bin/resolve.mjs";
 
 type HelperChildProcess = ChildProcessByStdio<Writable, Readable, null>;
 
@@ -71,10 +71,7 @@ function resolveBundledHelper(name: "metis_condense" | "metis_serve_ipc", overri
 		const path = override.trim();
 		return path && existsSync(path) ? path : undefined;
 	}
-	const { platform, arch } = process;
-	const exe = platform === "win32" ? `${name}.exe` : name;
-	const path = fileURLToPath(new URL(`../../assets/native-tools/helper/${platform}-${arch}/${exe}`, import.meta.url));
-	return existsSync(path) ? path : undefined;
+	return resolveNativeBinary(name, { fromUrl: import.meta.url });
 }
 
 export function resolveServeIpcBinary(): string | undefined {

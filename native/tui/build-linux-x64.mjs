@@ -17,8 +17,8 @@ if (process.platform !== "linux" || process.arch !== "x64") {
 
 const platform = "linux";
 const target = "x86_64-unknown-linux-musl";
-const assetPath = "assets/native-tools/tui/linux-x64/metis";
-const manifestPath = join(root, "assets/native-tools/tui/linux-x64-manifest.json");
+const assetPath = "packages/metis-native-linux-x64/bin/metis";
+const manifestPath = join(root, "packages/metis-native-linux-x64/bin/.manifests/tui.json");
 
 function staticPieAbi(binaryPath) {
 	const elf = checkoutCommand("readelf", ["-W", "-h", "-l", "-d", "-V", binaryPath]);

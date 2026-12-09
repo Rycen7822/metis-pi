@@ -60,9 +60,63 @@ jobs:
           appendFileSync(process.env.GITHUB_OUTPUT, `run=${!duplicate}\n`);
           console.log(duplicate ? 'Matching mergeable PR covers this push; skipping duplicate tests.' : 'Full push validation required.');
           NODE
+  build-native:
+    name: Build native binaries · ${{ matrix.os }}
+    needs: admission
+    if: ${{ always() && !cancelled() && needs.admission.outputs.run != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, platform: linux, pkg: metis-native-linux-x64 }
+          - { os: windows-latest, platform: win32, pkg: metis-native-win32-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.94.0'
+          targets: ${{ matrix.platform == 'linux' && 'x86_64-unknown-linux-musl' || '' }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.16.0'
+      - name: Install musl-tools on Linux
+        if: matrix.platform == 'linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native/core -> .work/cargo-target
+            native/storage -> .work/cargo-target
+            native/tools -> .work/cargo-target
+            native/tui -> .work/cargo-target
+            native/services/crates/metis-helper -> .work/cargo-target
+            native/services/crates/metis-subagent-bridge -> .work/cargo-target
+            native/services/crates/metis-web-worker -> .work/cargo-target
+            native/services/crates/metis-search-daemon -> .work/cargo-target
+            src/pi-session-recall/native -> .work/cargo-target
+          cache-all-crates: true
+      - name: Build and verify host platform binaries
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/.work/cargo-target
+        run: npm run build:native -- --platform ${{ matrix.platform }} --with-search && npm run verify:native-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.pkg }}
+          path: |
+            packages/${{ matrix.pkg }}/bin/
+            packages/${{ matrix.pkg }}/manifest.json
+            packages/${{ matrix.pkg }}/THIRD_PARTY_NOTICES.txt
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
   validation:
     name: Pi SDK validation · ${{ matrix.os }} · ${{ matrix.lane.name }}
-    needs: admission
+    needs: [admission, build-native]
     if: ${{ always() && !cancelled() && needs.admission.outputs.run != 'false' }}
     strategy:
       fail-fast: false
@@ -82,6 +136,14 @@ jobs:
       NODE_COMPILE_CACHE: ${{ github.workspace }}/.work/node-compile-cache
     steps:
       - uses: actions/checkout@v4
+      - name: Download built host native binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ runner.os == 'Linux' && 'metis-native-linux-x64' || 'metis-native-win32-x64' }}
+          path: packages/${{ runner.os == 'Linux' && 'metis-native-linux-x64' || 'metis-native-win32-x64' }}
+      - name: Restore executable permissions on Linux native binaries
+        if: runner.os == 'Linux'
+        run: chmod +x packages/metis-native-linux-x64/bin/*
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

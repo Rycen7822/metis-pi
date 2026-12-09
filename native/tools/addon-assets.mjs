@@ -43,8 +43,9 @@ export function runAddonAssets({ platform, target, rustFlags, targetDirectory, a
   if (process.argv.length > 3 || !["build", "verify"].includes(mode)) {
     throw new Error(`Usage: node native/tools/build-addon-${platform}-x64.mjs [build|verify]`);
   }
-  const assetPath = `assets/native-tools/addon/${platform}-x64/metis_native.node`;
-  const manifestPath = join(root, `assets/native-tools/addon/${platform}-x64-manifest.json`);
+  const pkgRel = `packages/metis-native-${platform}-x64`;
+  const assetPath = `${pkgRel}/bin/metis_native.node`;
+  const manifestPath = join(root, `${pkgRel}/bin/.manifests/addon.json`);
   const inputs = collectAddonInputs();
   const sourceDigest = hash(JSON.stringify(inputs));
 
@@ -121,6 +122,7 @@ export function runAddonAssets({ platform, target, rustFlags, targetDirectory, a
       copyFileSync(builtPath, file);
       if (platform === "linux") chmodSync(file, 0o755);
     });
+    mkdirSync(dirname(manifestPath), { recursive: true });
     publish(manifestPath, file => writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`));
     verify(manifest);
   } finally {

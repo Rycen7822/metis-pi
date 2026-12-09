@@ -5,7 +5,7 @@ import { statSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolveNativeBinary } from "../../native-bin/resolve.mjs";
 import {
   err,
   type GrepOptions,
@@ -138,14 +138,8 @@ export function resolveDaemonBinaryPath(): string | null {
     return isExistingFile(resolved) ? resolved : null;
   }
   if (process.arch !== "x64") return null;
-  const relative = process.platform === "linux"
-    ? "../../../assets/native-tools/search/linux-x64/metis_search_daemon"
-    : process.platform === "win32"
-      ? "../../../assets/native-tools/search/win32-x64/metis_search_daemon.exe"
-      : null;
-  if (!relative) return null;
-  const candidate = fileURLToPath(new URL(relative, import.meta.url));
-  return isExistingFile(candidate) ? candidate : null;
+  if (process.platform !== "linux" && process.platform !== "win32") return null;
+  return resolveNativeBinary("metis_search_daemon", { fromUrl: import.meta.url }) ?? null;
 }
 
 /** Computes a per-user, version-hash-isolated IPC endpoint for the shared `metis_search_daemon`. */

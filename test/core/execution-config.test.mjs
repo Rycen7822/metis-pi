@@ -33,7 +33,7 @@ test("execution is global only and section writes preserve other values", t => {
 
 test("bundled helper resolution returns an absolute path without mutating PATH", () => {
   const pathBefore = process.env.PATH;
-  const resolved = getBundledToolBinaryPath("metis_exec_bridge", { platform: "linux", arch: "x64" });
+  const resolved = getBundledToolBinaryPath("metis_exec_bridge", { platform: process.platform, arch: process.arch });
   assert.ok(resolved && isAbsolute(resolved), "bundled helper must resolve to an absolute path");
   assert.equal(process.env.PATH, pathBefore, "helper resolution must never inject directories into PATH");
   const source = readFileSync(new URL("../../src/execution/native/binary.ts", import.meta.url), "utf8");
