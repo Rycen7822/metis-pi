@@ -299,6 +299,9 @@ function startPrunerWidget(
       }
     });
 
+  let pushNative: ((immediate: boolean) => void) | undefined;
+  let clearDeferred: (() => void) | undefined;
+
   if (isNativeUiMode(ctx)) {
     let lastPushAt = 0;
     let deferredPush: ReturnType<typeof setTimeout> | undefined;
@@ -307,61 +310,41 @@ function startPrunerWidget(
       lastPushAt = Date.now();
       ctx.ui.setWidget(PROGRESS_WIDGET_ID, formatRows(), { placement: "aboveEditor" });
     };
-    const schedulePush = () => {
+    pushNative = (immediate) => {
       const elapsed = Date.now() - lastPushAt;
-      if (elapsed >= 50) { pushLines(); return; }
+      if (immediate || elapsed >= 50) { pushLines(); return; }
       if (!deferredPush) {
         deferredPush = setTimeout(() => { deferredPush = undefined; pushLines(); }, 50 - elapsed);
         deferredPush.unref?.();
       }
     };
+    clearDeferred = () => { if (deferredPush) { clearTimeout(deferredPush); deferredPush = undefined; } };
     requestRender = pushLines;
     pushLines();
     syncAnimationLoop();
-    return {
-      updateRow(index: number, status: RowStatus, chars?: number) {
-        if (index >= 0 && index < rows.length) {
-          const statusChanged = rows[index].status !== status;
-          rows[index].status = status;
-          if (chars !== undefined) rows[index].receivedChars = chars;
-          syncAnimationLoop();
-          if (statusChanged) pushLines();
-          else schedulePush();
-        }
+  } else {
+    ctx.ui.setWidget(
+      PROGRESS_WIDGET_ID,
+      (tui, _theme) => {
+        requestRender = () => tui.requestRender();
+        syncAnimationLoop();
+        return { invalidate() {}, render: () => formatRows() };
       },
-      clearWidget() {
-        if (deferredPush) { clearTimeout(deferredPush); deferredPush = undefined; }
-        stopAnimationLoop();
-        requestRender = undefined;
-        ctx.ui.setWidget(PROGRESS_WIDGET_ID, undefined);
-      },
-    };
+      { placement: "aboveEditor" },
+    );
   }
-
-  ctx.ui.setWidget(
-    PROGRESS_WIDGET_ID,
-    (tui, _theme) => {
-      requestRender = () => tui.requestRender();
-      syncAnimationLoop();
-      return {
-        invalidate() {},
-        render(_width: number): string[] {
-          return formatRows();
-        },
-      };
-    },
-    { placement: "aboveEditor" },
-  );
 
   return {
     updateRow(index: number, status: RowStatus, chars?: number) {
-      if (index >= 0 && index < rows.length) {
-        rows[index].status = status;
-        if (chars !== undefined) rows[index].receivedChars = chars;
-        syncAnimationLoop();
-      }
+      if (index < 0 || index >= rows.length) return;
+      const statusChanged = rows[index]!.status !== status;
+      rows[index]!.status = status;
+      if (chars !== undefined) rows[index]!.receivedChars = chars;
+      syncAnimationLoop();
+      pushNative?.(statusChanged);
     },
     clearWidget() {
+      clearDeferred?.();
       stopAnimationLoop();
       requestRender = undefined;
       ctx.ui.setWidget(PROGRESS_WIDGET_ID, undefined);
@@ -435,55 +418,29 @@ export function registerCommands(
           const cfg = currentConfig.value;
           const mode = optionLabel("pruneOn", cfg.pruneOn);
           const s = getStats();
-          const statsLine =
-            s.callCount > 0
-              ? "\n  --- summarizer ---\n  completed usage records: " +
-                `${s.callCount}` +
-                "\n  input:       " +
-                `${formatTokens(s.totalInputTokens)}` +
-                " tokens\n  output:      " +
-                `${formatTokens(s.totalOutputTokens)}` +
-                " tokens"
-              : "\n  (no completed summarizer usage yet)";
+          const statsLine = s.callCount > 0
+            ? `\n  --- summarizer ---\n  completed usage records: ${s.callCount}`
+              + `\n  input:       ${formatTokens(s.totalInputTokens)} tokens`
+              + `\n  output:      ${formatTokens(s.totalOutputTokens)} tokens`
+            : "\n  (no completed summarizer usage yet)";
           const fmtTimeout = (ms: number) => (ms === 0 ? "disabled" : ms < 1000 ? `${ms}ms` : `${ms / 1000}s`);
           const m = await getContextMetrics?.(ctx);
           const contextLine = m
-            ? "\n  --- context ---\n  thinking:     " +
-              `${formatTokens(m.openCycleThinkingTokens)}` +
-              " tokens (open segment)\n  chain share:  " +
-              `${m.largestChainSharePct}` +
-              "%\n  frontier gap: " +
-              `${formatTokens(m.frontierGapTokens)}` +
-              " tokens" +
-              `${getRearmed?.() ? "\n  rearmed:      yes" : ""}`
+            ? `\n  --- context ---\n  thinking:     ${formatTokens(m.openCycleThinkingTokens)} tokens (open segment)`
+              + `\n  chain share:  ${m.largestChainSharePct}%`
+              + `\n  frontier gap: ${formatTokens(m.frontierGapTokens)} tokens`
+              + `${getRearmed?.() ? "\n  rearmed:      yes" : ""}`
             : "";
           ctx.ui.notify(
-            "pruner status:\n  enabled:  " +
-              `${cfg.enabled}` +
-              "\n  model:    " +
-              `${cfg.summarizerModel}` +
-              "\n  thinking: " +
-              `${optionLabel("summarizerThinking", cfg.summarizerThinking)}` +
-              " (" +
-              `${cfg.summarizerThinking}` +
-              ")\n  native summary limit: " +
-              `${cfg.compactionSummaryMaxTokens || "Pi default"}` +
-              "\n  idle to:  " +
-              `${fmtTimeout(cfg.summarizerIdleTimeoutMs)}` +
-              "\n  max to:   " +
-              `${fmtTimeout(cfg.summarizerMaxTimeoutMs)}` +
-              "\n  trigger:  " +
-              `${mode}` +
-              "\n  batching: " +
-              `${optionLabel("batchingMode", cfg.batchingMode)}` +
-              " (" +
-              `${cfg.batchingMode}` +
-              ")\n  dedup:    " +
-              `${cfg.dedupByContentHash ? "on" : "off"}` +
-              "\n  status:   " +
-              `${cfg.showPruneStatusLine ? "on" : "off"}` +
-              `${statsLine}` +
-              `${contextLine}`,
+            `pruner status:\n  enabled:  ${cfg.enabled}\n  model:    ${cfg.summarizerModel}`
+              + `\n  thinking: ${optionLabel("summarizerThinking", cfg.summarizerThinking)} (${cfg.summarizerThinking})`
+              + `\n  native summary limit: ${cfg.compactionSummaryMaxTokens || "Pi default"}`
+              + `\n  idle to:  ${fmtTimeout(cfg.summarizerIdleTimeoutMs)}`
+              + `\n  max to:   ${fmtTimeout(cfg.summarizerMaxTimeoutMs)}`
+              + `\n  trigger:  ${mode}`
+              + `\n  batching: ${optionLabel("batchingMode", cfg.batchingMode)} (${cfg.batchingMode})`
+              + `\n  dedup:    ${cfg.dedupByContentHash ? "on" : "off"}`
+              + `\n  status:   ${cfg.showPruneStatusLine ? "on" : "off"}${statsLine}${contextLine}`,
           );
           break;
         }
@@ -495,14 +452,9 @@ export function registerCommands(
           } else {
             const chainsLine = s.chainsCompressed > 0 ? `\n  chains:      ${s.chainsCompressed} compressed` : "";
             ctx.ui.notify(
-              "pruner stats:\n  completed usage records: " +
-                `${s.callCount}` +
-                "\n  input:       " +
-                `${formatTokens(s.totalInputTokens)}` +
-                " tokens\n  output:      " +
-                `${formatTokens(s.totalOutputTokens)}` +
-                " tokens" +
-                `${chainsLine}`,
+              `pruner stats:\n  completed usage records: ${s.callCount}`
+                + `\n  input:       ${formatTokens(s.totalInputTokens)} tokens`
+                + `\n  output:      ${formatTokens(s.totalOutputTokens)} tokens${chainsLine}`,
             );
           }
           break;
@@ -512,13 +464,9 @@ export function registerCommands(
           const modelArg = subArgs[0];
           if (!modelArg) {
             ctx.ui.notify(
-              "Current summarizer model: " +
-                `${currentConfig.value.summarizerModel}` +
-                "\nCurrent summarizer thinking: " +
-                `${optionLabel("summarizerThinking", currentConfig.value.summarizerThinking)}` +
-                " (" +
-                `${currentConfig.value.summarizerThinking}` +
-                ")",
+              `Current summarizer model: ${currentConfig.value.summarizerModel}\n`
+                + `Current summarizer thinking: ${optionLabel("summarizerThinking", currentConfig.value.summarizerThinking)} `
+                + `(${currentConfig.value.summarizerThinking})`,
             );
           } else {
             const parsed = parseModelAndThinkingArg(modelArg);
@@ -548,11 +496,8 @@ export function registerCommands(
           if (!raw) {
             if (thinking) {
               ctx.ui.notify(
-                "Current summarizer thinking: " +
-                  `${optionLabel(row.id, currentConfig.value.summarizerThinking)}` +
-                  " (" +
-                  `${currentConfig.value.summarizerThinking}` +
-                  ")",
+                `Current summarizer thinking: ${optionLabel(row.id, currentConfig.value.summarizerThinking)} `
+                  + `(${currentConfig.value.summarizerThinking})`,
               );
               return;
             }
@@ -688,15 +633,9 @@ export function registerCommands(
 
           if (result.reason === "skipped-trivial") {
             ctx.ui.notify(
-              "pruner: skipped " +
-                `${result.toolCallCount}` +
-                " trivial tool call" +
-                `${result.toolCallCount === 1 ? "" : "s"}` +
-                " — " +
-                `${result.rawCharCount}` +
-                " total raw chars retained; summary candidates below minBatchChars=" +
-                `${currentConfig.value.minBatchChars}` +
-                "; no LLM call made; frontier advanced past this range",
+              `pruner: skipped ${result.toolCallCount} trivial tool call${result.toolCallCount === 1 ? "" : "s"} — `
+                + `${result.rawCharCount} total raw chars retained; summary candidates below `
+                + `minBatchChars=${currentConfig.value.minBatchChars}; no LLM call made; frontier advanced past this range`,
               "info",
             );
             break;
@@ -705,33 +644,18 @@ export function registerCommands(
           if (result.reason === "skipped-deduped") {
             const n = result.dedupedCount ?? result.toolCallCount;
             ctx.ui.notify(
-              "pruner: deduplicated " +
-                `${n}` +
-                " tool call" +
-                `${n === 1 ? "" : "s"}` +
-                " (" +
-                `${result.dedupedRawCharCount ?? result.rawCharCount}` +
-                " raw chars) against earlier prunes; no LLM call made; frontier advanced past " +
-                "this range",
+              `pruner: deduplicated ${n} tool call${n === 1 ? "" : "s"} `
+                + `(${result.dedupedRawCharCount ?? result.rawCharCount} raw chars) against earlier prunes; `
+                + "no LLM call made; frontier advanced past this range",
               "info",
             );
             break;
           }
 
           ctx.ui.notify(
-            "pruner: pruned " +
-              `${result.toolCallCount}` +
-              " tool call" +
-              `${result.toolCallCount === 1 ? "" : "s"}` +
-              " from " +
-              `${result.batchCount}` +
-              " batch" +
-              `${result.batchCount === 1 ? "" : "es"}` +
-              " — summary " +
-              `${result.summaryCharCount}` +
-              " chars vs " +
-              `${result.rawCharCount}` +
-              " raw chars",
+            `pruner: pruned ${result.toolCallCount} tool call${result.toolCallCount === 1 ? "" : "s"} `
+              + `from ${result.batchCount} batch${result.batchCount === 1 ? "" : "es"} — `
+              + `summary ${result.summaryCharCount} chars vs ${result.rawCharCount} raw chars`,
             "info",
           );
           break;

@@ -40,11 +40,8 @@ const COST_RATIO = { input: 1, output: 5, cacheRead: 0.1 };
 const nativeTarget = (tokens: number) =>
   tokens === 0
     ? undefined
-    : "Aim for at most " +
-      `${tokens}` +
-      " output text tokens. This is a soft target, not a truncation instruction: " +
-      "preserve required facts, uncertainties and complete statements. It does not " +
-      "change the provider's output/reasoning ceiling.";
+    : `Aim for at most ${tokens} output text tokens. This is a soft target, not a truncation instruction: `
+      + "preserve required facts, uncertainties and complete statements. It does not change the provider's output/reasoning ceiling.";
 
 type Phase = "normal" | "waiting" | "hold";
 interface MaintenanceState {
@@ -88,6 +85,13 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
   const showStatus = (ctx: ExtensionContext, status?: string) => {
     try { ctx.ui.setStatus("metis-occ", config.value.showOccStatusLine && status ? `OCC: ${status}` : undefined); }
     catch { /* UI teardown must not affect compaction or goal continuation. */ }
+  };
+  const notifyWarning = (ctx: ExtensionContext, message: string) => {
+    try { ctx.ui.notify(message, "warning"); } catch { /* UI is optional. */ }
+  };
+  const recordSpentRequest = (req: string | undefined) => {
+    state.spentRequest = req;
+    if (req) spentRequests.add(req);
   };
   const jsonSizes = createJsonSizeMeasurer();
   const persist = () => pi.appendEntry(STATE, { ...state });
@@ -341,8 +345,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       const modelMessages = request.messages.filter((m) => !isDerived(m));
       const summaryOutput = summaryLimit(selectedModel.maxTokens);
       if (!Number.isFinite(summaryOutput)) {
-        try { ctx.ui.notify("OCC kept original context: model output limit is unknown; set an explicit summary token limit.", "warning"); }
-        catch { /* Diagnostics cannot authorize an unprotected fallback. */ }
+        notifyWarning(ctx, "OCC kept original context: model output limit is unknown; set an explicit summary token limit.");
         return reject("unknown-output-limit");
       }
       const upperAfter = protection.length + 4 * summaryOutput;
@@ -386,8 +389,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       // Persist the attempt before any provider await; failed attempts consume the
       // same request quota and enter hold rather than switching compressors.
       state.attemptedSource = source;
-      state.spentRequest = state.request;
-      if (state.request) spentRequests.add(state.request);
+      recordSpentRequest(state.request);
       await rewrite(ctx);
       if (version !== lifecycle || event.signal.aborted) return reject("cancelled-or-source-changed");
 
@@ -460,14 +462,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       };
     } catch (error) {
       if (version !== lifecycle) return { cancel: true as const };
-      try {
-        ctx.ui.notify(
-          `OCC kept original context: ${error instanceof Error ? error.message : String(error)}`,
-          "warning",
-        );
-      } catch {
-        /* UI is optional. */
-      }
+      notifyWarning(ctx, `OCC kept original context: ${error instanceof Error ? error.message : String(error)}`);
       return reject("preparation-failed");
     }
   }
@@ -566,8 +561,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
         outputLimiter.limit(event.signal, limit);
       }
       catch (error) {
-        try { ctx.ui.notify(`Compaction kept original context: ${error instanceof Error ? error.message : String(error)}`, "warning"); }
-        catch { /* A closing UI must not make the runner fall through to an unlimited request. */ }
+        notifyWarning(ctx, `Compaction kept original context: ${error instanceof Error ? error.message : String(error)}`);
         return { cancel: true };
       }
     }
@@ -582,8 +576,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       cancelled ||= compactionSignal ? compactionSignal.aborted : event.aborted;
       ready = false;
       boundaryTokens = undefined;
-      state.spentRequest = externalRequest(ctx);
-      if (state.spentRequest) spentRequests.add(state.spentRequest);
+      recordSpentRequest(externalRequest(ctx));
       await rewrite(ctx);
     }
     compactionSignal = undefined;
@@ -605,8 +598,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       if (version !== lifecycle) return;
       state.lastOutcome = completed ? "compacted" : cancelled ? "cancelled" : "not compacted";
       showStatus(ctx, state.lastOutcome);
-      state.spentRequest = state.request;
-      if (state.request) spentRequests.add(state.request);
+      recordSpentRequest(state.request);
       try {
         await rewrite(ctx);
       } finally {

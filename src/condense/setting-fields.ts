@@ -42,226 +42,13 @@ export interface ScalarRow {
 
 const PRUNE_MODE_GUIDANCE: Record<ContextPruneConfig["pruneOn"], string> = {
   "agent-message":
-    "Recommended default. Evaluate closed work at each complete visible text message, including text with tool calls; " +
-    "paid summaries also require pressure and a complete-message net-benefit budget. " +
-    "Deferred work retries on a later request.",
+    "Recommended default. Evaluate closed work at each complete visible text message, including text with tool calls; "
+    + "paid summaries also require pressure and a complete-message net-benefit budget. Deferred work retries on a later request.",
   "on-demand":
     "Ordinary summaries are manual unless a budget trigger is enabled. Zero-call old-chain maintenance remains independent.",
 };
 
-function pruneTriggerDescription(config: ContextPruneConfig): string {
-  const mode = config.pruneOn;
-  const guidance =
-    PRUNE_MODE_GUIDANCE[mode] ?? "Controls when summarized tool outputs replace raw tool results in future context.";
-  return (
-    "When to summarize tool outputs. Current mode: " +
-    `${optionLabel("pruneOn", mode)}` +
-    " (" +
-    `${mode}` +
-    ") — " +
-    `${guidance}` +
-    " Press Enter/Space to cycle through modes."
-  );
-}
-
-function summarizerThinkingDescription(config: ContextPruneConfig): string {
-  const level = config.summarizerThinking;
-  if (level === "default") {
-    return "Preserve old behavior: send no explicit thinking option for summarizer calls.";
-  }
-  if (level === "off") {
-    return "Request no summarizer reasoning where the provider adapter supports it; some providers may fall back to their default.";
-  }
-  return `Request ${level} thinking/reasoning for summarizer calls where supported.`;
-}
-
-function batchingModeDescription(config: ContextPruneConfig): string {
-  if (config.batchingMode === "turn") {
-    return "Per request (default): keep main-model tool rounds separate; split oversized requests to fit the input budget.";
-  }
-  return "Per text group: merge requests between visible assistant checkpoints; user/goal boundaries also split groups.";
-}
-
-function pruneStatusLineDescription(config: ContextPruneConfig): string {
-  const base = config.showPruneStatusLine ? "ON" : "OFF";
-  if (config.showPruneStatusLine) {
-    return `Show the prune footer status line and queued turn notifications. Currently ${base}.`;
-  }
-  return `Hide the prune footer status line and queued turn notifications. Currently ${base}.`;
-}
-
-function quietOversizedSkipsDescription(config: ContextPruneConfig): string {
-  const base = config.quietOversizedSkips ? "ON" : "OFF";
-  if (config.quietOversizedSkips) {
-    return (
-      "Suppress non-error skip/deferral notifications. Trivial batches may advance the " +
-      "frontier; budget-deferred work stays pending and blocks advancement across its " +
-      "gap. Currently " +
-      `${base}` +
-      "."
-    );
-  }
-  return (
-    "Show non-error character-guard and token-budget deferral notifications. Budget " +
-    "rejection retains raw evidence and pending work. Currently " +
-    `${base}` +
-    "."
-  );
-}
-
-function minBatchCharsDescription(config: ContextPruneConfig): string {
-  if (config.minBatchChars === 0) {
-    return (
-      "Currently 0 — character guard disabled. This never forces a model request: paid " +
-      "summaries still need pressure and at least both " +
-      `${config.summaryBudget.minGainTokens}` +
-      " tokens and " +
-      `${Math.round(config.summaryBudget.minGainFraction * 100)}` +
-      "% local proxy gain; deterministic pruning is checked separately."
-    );
-  }
-  return (
-    "Currently " +
-    `${config.minBatchChars}` +
-    " chars. Skip remaining semantic batches below that size without a model call. " +
-    "Default 5000; 0 disables only this guard. Paid pressure/token budgets still " +
-    "apply; profitable deterministic candidates bypass it. Pending gaps prevent " +
-    "frontier advancement."
-  );
-}
-
-function recoveryGraceDescription(config: ContextPruneConfig): string {
-  if (config.recoveryGraceTurns === 0) {
-    return (
-      "context_tree_query output is stubbed immediately (grace disabled). Set to a " +
-      "positive integer to keep recovered output verbatim for that many " +
-      "user-turn-groups."
-    );
-  }
-  return (
-    "context_tree_query (recovery) output stays verbatim for " +
-    `${config.recoveryGraceTurns}` +
-    " user-turn-group(s) after recovery, then reverts to the stub. Bounds the " +
-    "recover->re-stub->re-query loop. Currently " +
-    `${config.recoveryGraceTurns}` +
-    ". Set to 0 to disable."
-  );
-}
-
-function idleTimeoutDescription(config: ContextPruneConfig): string {
-  if (config.summarizerIdleTimeoutMs === 0) {
-    return "Summarizer idle timeout DISABLED - a stalled stream is only bounded by the ceiling (or not at all if that is 0 too).";
-  }
-  return (
-    "Abort a summarizer call after " +
-    `${Math.round(config.summarizerIdleTimeoutMs / 1000)}` +
-    "s of silence (no stream event). Resets on every event, so it never aborts a " +
-    "flowing generation; a timeout feeds the same outage-fallback retry as a " +
-    "provider error. Set 0 to disable."
-  );
-}
-
-function maxTimeoutDescription(config: ContextPruneConfig): string {
-  if (config.summarizerMaxTimeoutMs === 0) {
-    return "Summarizer total-duration ceiling DISABLED - only the idle timeout bounds a call.";
-  }
-  return (
-    "Hard ceiling on total duration of a single summarizer call: " +
-    `${Math.round(config.summarizerMaxTimeoutMs / 1000)}` +
-    "s. Backstop for a stream that dribbles forever without going idle. Set 0 to " +
-    "disable."
-  );
-}
-
-function autoBudgetThresholdDescription(config: ContextPruneConfig): string {
-  const cap = `${config.summaryBudget.maxBudgetWindowTokens / 1000}k`;
-  if (config.autoBudgetThreshold == null) {
-    return (
-      "Automatic paid summaries disabled in both modes. Mechanical work, manual " +
-      "requests and Pi's native capacity rescue remain available. Pick a percentage to " +
-      "enable pressure admission."
-    );
-  }
-  const pct = Math.round(config.autoBudgetThreshold * 100);
-  return (
-    "Admit automatic paid summaries at " +
-    `${pct}` +
-    "% of the window, " +
-    `${cap}` +
-    " tokens, or native capacity minus " +
-    `${config.summaryBudget.growthHeadroomTokens}` +
-    " growth headroom, whichever comes first. Subject to OCC coordination and " +
-    "net-benefit budgets. Agent-message waits for the final reply; Off disables paid " +
-    "automatic work."
-  );
-}
-
-function dedupByContentHashDescription(config: ContextPruneConfig): string {
-  if (config.dedupByContentHash) {
-    return (
-      "Pre-flush content-hash dedup. When a captured tool call's (toolName, exact " +
-      "resultText) matches a record already in the indexer, the duplicate is " +
-      "registered as an alias of the original — no summarizer LLM call. Currently ON."
-    );
-  }
-  return `Pre-flush content-hash dedup. Currently OFF. Identical re-reads will be sent to the summarizer like any other tool call.`;
-}
-
-function chainCompressionEnabledDescription(config: ContextPruneConfig): string {
-  return (
-    "Compact closed text groups outside the working set, including groups within an open user task (references=" +
-    `${config.chainCompression.rollingWindow}` +
-    "). Drops middle assistant turns + tool results, injects a synthetic summary. " +
-    "Currently " +
-    `${config.chainCompression.enabled ? "ON" : "OFF"}` +
-    "."
-  );
-}
-
-function chainWindowDescription(config: ContextPruneConfig): string {
-  return "Closed text-group references share the raw-tail budget with the open group; work/token protection still applies. " +
-    `Currently ${config.chainCompression.rollingWindow}.`;
-}
-
-function stripThinkingDescription(config: ContextPruneConfig): string {
-  return (
-    "Strip thinking at the retained compression boundary, preserving visible text. " +
-    "Leave the next group untouched. Currently " +
-    `${config.chainCompression.stripFinalAssistantThinking ? "ON" : "OFF"}` +
-    "."
-  );
-}
-
-function fuseRangeDescription(config: ContextPruneConfig): string {
-  return (
-    "Allow one paid fusion during manual /pruner compact only when the full chain " +
-    "message earns the " +
-    `${config.summaryBudget.minGainTokens}` +
-    "-token / " +
-    `${Math.round(config.summaryBudget.minGainFraction * 100)}` +
-    "% proxy gain over mechanical concatenation. Automatic maintenance makes no " +
-    "fusion calls; rejection keeps concatenation. Currently " +
-    `${config.chainCompression.fuseRangeSummary ? "ON" : "OFF"}` +
-    "."
-  );
-}
-
-function purgeErrorsEnabledDescription(config: ContextPruneConfig): string {
-  return (
-    "Replace failed toolCall argument bodies with compact stubs after a cooldown. " +
-    "Reclaims context from large write/edit args that will never succeed. Currently " +
-    `${config.purgeErrors.enabled ? "ON" : "OFF"}` +
-    "."
-  );
-}
-
-function purgeCooldownDescription(config: ContextPruneConfig): string {
-  return `Wait this many turns after a tool error before purging its argument body. Currently ${config.purgeErrors.cooldownTurns}.`;
-}
-
-function purgeMinArgCharsDescription(config: ContextPruneConfig): string {
-  return `Only purge arg bodies at least this many chars. Currently ${config.purgeErrors.minArgChars}.`;
-}
+const onOff = (flag: boolean) => (flag ? "ON" : "OFF");
 
 const BOOLEAN_OPTIONS: readonly FieldOption[] = [
   { value: "true", label: "true" },
@@ -281,7 +68,9 @@ export const SCALAR_ROWS: readonly ScalarRow[] = [
     path: "showPruneStatusLine",
     label: "Prune status line",
     options: BOOLEAN_OPTIONS,
-    description: pruneStatusLineDescription,
+    description: (c) =>
+      `${c.showPruneStatusLine ? "Show" : "Hide"} the prune footer status line and queued turn notifications. `
+      + `Currently ${onOff(c.showPruneStatusLine)}.`,
   },
   {
     id: "showOccStatusLine",
@@ -298,13 +87,10 @@ export const SCALAR_ROWS: readonly ScalarRow[] = [
       value,
       label: value === "0" ? "Pi default" : value,
     })),
-    description: (config) =>
-      "Current limit: " +
-      `${config.compactionSummaryMaxTokens || "Pi default"}` +
-      ". Limits each native/OCC summary request, even with pruning off; Pi/model " +
-      "limits still apply. Does not change the compaction trigger. Set any " +
-      "non-negative integer with /pruner compaction-summary-limit <n>; 0 restores Pi's " +
-      "limit.",
+    description: (c) =>
+      `Current limit: ${c.compactionSummaryMaxTokens || "Pi default"}. Limits each native/OCC summary request, `
+      + "even with pruning off; Pi/model limits still apply. Does not change the compaction trigger. "
+      + "Set any non-negative integer with /pruner compaction-summary-limit <n>; 0 restores Pi's limit.",
   },
   {
     id: "pruneOn",
@@ -312,77 +98,130 @@ export const SCALAR_ROWS: readonly ScalarRow[] = [
     label: "Prune trigger",
     loose: true,
     options: PRUNE_ON_MODES,
-    description: pruneTriggerDescription,
+    description: (c) => {
+      const guidance = PRUNE_MODE_GUIDANCE[c.pruneOn]
+        ?? "Controls when summarized tool outputs replace raw tool results in future context.";
+      return `When to summarize tool outputs. Current mode: ${optionLabel("pruneOn", c.pruneOn)} (${c.pruneOn}) — `
+        + `${guidance} Press Enter/Space to cycle through modes.`;
+    },
   },
   {
     id: "summarizerThinking",
     path: "summarizerThinking",
     label: "Summarizer thinking",
     options: SUMMARIZER_THINKING_LEVELS,
-    description: summarizerThinkingDescription,
+    description: (c) =>
+      c.summarizerThinking === "default"
+        ? "Preserve old behavior: send no explicit thinking option for summarizer calls."
+        : c.summarizerThinking === "off"
+          ? "Request no summarizer reasoning where the provider adapter supports it; some providers may fall back to their default."
+          : `Request ${c.summarizerThinking} thinking/reasoning for summarizer calls where supported.`,
   },
   {
     id: "batchingMode",
     path: "batchingMode",
     label: "Batching mode",
     options: BATCHING_MODES,
-    description: batchingModeDescription,
+    description: (c) =>
+      c.batchingMode === "turn"
+        ? "Per request (default): keep main-model tool rounds separate; split oversized requests to fit the input budget."
+        : "Per text group: merge requests between visible assistant checkpoints; user/goal boundaries also split groups.",
   },
   {
     id: "quietOversizedSkips",
     path: "quietOversizedSkips",
     label: "Quiet skip notifications",
     options: BOOLEAN_OPTIONS,
-    description: quietOversizedSkipsDescription,
+    description: (c) =>
+      c.quietOversizedSkips
+        ? "Suppress non-error skip/deferral notifications. Trivial batches may advance the frontier; "
+          + "budget-deferred work stays pending and blocks advancement across its gap. Currently ON."
+        : "Show non-error character-guard and token-budget deferral notifications. "
+          + "Budget rejection retains raw evidence and pending work. Currently OFF.",
   },
   {
     id: "minBatchChars",
     path: "minBatchChars",
     label: "Min batch chars",
     options: MIN_BATCH_CHARS_PRESETS,
-    description: minBatchCharsDescription,
+    description: (c) =>
+      c.minBatchChars === 0
+        ? "Currently 0 — character guard disabled. This never forces a model request: paid summaries still need pressure "
+          + `and at least both ${c.summaryBudget.minGainTokens} tokens and `
+          + `${Math.round(c.summaryBudget.minGainFraction * 100)}% local proxy gain; deterministic pruning is checked separately.`
+        : `Currently ${c.minBatchChars} chars. Skip remaining semantic batches below that size without a model call. `
+          + "Default 5000; 0 disables only this guard. Paid pressure/token budgets still apply; profitable deterministic "
+          + "candidates bypass it. Pending gaps prevent frontier advancement.",
   },
   {
     id: "recoveryGraceTurns",
     path: "recoveryGraceTurns",
     label: "Recovery grace (user-turn-groups)",
     options: RECOVERY_GRACE_PRESETS,
-    description: recoveryGraceDescription,
+    description: (c) =>
+      c.recoveryGraceTurns === 0
+        ? "context_tree_query output is stubbed immediately (grace disabled). Set to a positive integer to keep "
+          + "recovered output verbatim for that many user-turn-groups."
+        : `context_tree_query (recovery) output stays verbatim for ${c.recoveryGraceTurns} user-turn-group(s) after recovery, `
+          + `then reverts to the stub. Bounds the recover->re-stub->re-query loop. Currently ${c.recoveryGraceTurns}. Set to 0 to disable.`,
   },
   {
     id: "summarizerIdleTimeoutMs",
     path: "summarizerIdleTimeoutMs",
     label: "Summarizer idle timeout",
     options: SUMMARIZER_IDLE_TIMEOUT_PRESETS,
-    description: idleTimeoutDescription,
+    description: (c) =>
+      c.summarizerIdleTimeoutMs === 0
+        ? "Summarizer idle timeout DISABLED - a stalled stream is only bounded by the ceiling (or not at all if that is 0 too)."
+        : `Abort a summarizer call after ${Math.round(c.summarizerIdleTimeoutMs / 1000)}s of silence (no stream event). `
+          + "Resets on every event, so it never aborts a flowing generation; a timeout feeds the same outage-fallback retry "
+          + "as a provider error. Set 0 to disable.",
   },
   {
     id: "summarizerMaxTimeoutMs",
     path: "summarizerMaxTimeoutMs",
     label: "Summarizer max timeout",
     options: SUMMARIZER_MAX_TIMEOUT_PRESETS,
-    description: maxTimeoutDescription,
+    description: (c) =>
+      c.summarizerMaxTimeoutMs === 0
+        ? "Summarizer total-duration ceiling DISABLED - only the idle timeout bounds a call."
+        : `Hard ceiling on total duration of a single summarizer call: ${Math.round(c.summarizerMaxTimeoutMs / 1000)}s. `
+          + "Backstop for a stream that dribbles forever without going idle. Set 0 to disable.",
   },
   {
     id: "autoBudgetThreshold",
     path: "autoBudgetThreshold",
     label: "Auto-flush at context %",
     options: AUTO_BUDGET_PRESETS,
-    description: autoBudgetThresholdDescription,
+    description: (c) =>
+      c.autoBudgetThreshold == null
+        ? "Automatic paid summaries disabled in both modes. Mechanical work, manual requests and Pi's native capacity "
+          + "rescue remain available. Pick a percentage to enable pressure admission."
+        : `Admit automatic paid summaries at ${Math.round(c.autoBudgetThreshold * 100)}% of the window, `
+          + `${c.summaryBudget.maxBudgetWindowTokens / 1000}k tokens, or native capacity minus `
+          + `${c.summaryBudget.growthHeadroomTokens} growth headroom, whichever comes first. Subject to OCC coordination and `
+          + "net-benefit budgets. Agent-message waits for the final reply; Off disables paid automatic work.",
   },
   {
     id: "dedupByContentHash",
     path: "dedupByContentHash",
     label: "Dedup by content hash",
     options: BOOLEAN_OPTIONS,
-    description: dedupByContentHashDescription,
+    description: (c) =>
+      c.dedupByContentHash
+        ? "Pre-flush content-hash dedup. When a captured tool call's (toolName, exact resultText) matches a record already "
+          + "in the indexer, the duplicate is registered as an alias of the original — no summarizer LLM call. Currently ON."
+        : "Pre-flush content-hash dedup. Currently OFF. Identical re-reads will be sent to the summarizer like any other tool call.",
   },
   {
     id: "chainCompressionEnabled",
     path: "chainCompression.enabled",
     label: "Chain compression",
     options: BOOLEAN_OPTIONS,
-    description: chainCompressionEnabledDescription,
+    description: (c) =>
+      `Compact closed text groups outside the working set, including groups within an open user task `
+      + `(references=${c.chainCompression.rollingWindow}). Drops middle assistant turns + tool results, injects a synthetic `
+      + `summary. Currently ${onOff(c.chainCompression.enabled)}.`,
   },
   {
     id: "chainCompressionRollingWindow",
@@ -390,28 +229,38 @@ export const SCALAR_ROWS: readonly ScalarRow[] = [
     label: "Task references (K)",
     min: 0,
     options: ROLLING_WINDOW_PRESETS,
-    description: chainWindowDescription,
+    description: (c) =>
+      "Closed text-group references share the raw-tail budget with the open group; work/token protection still applies. "
+      + `Currently ${c.chainCompression.rollingWindow}.`,
   },
   {
     id: "chainCompressionStripThinking",
     path: "chainCompression.stripFinalAssistantThinking",
     label: "Strip final thinking",
     options: BOOLEAN_OPTIONS,
-    description: stripThinkingDescription,
+    description: (c) =>
+      "Strip thinking at the retained compression boundary, preserving visible text. Leave the next group untouched. "
+      + `Currently ${onOff(c.chainCompression.stripFinalAssistantThinking)}.`,
   },
   {
     id: "chainCompressionFuseRange",
     path: "chainCompression.fuseRangeSummary",
     label: "Fuse range summary",
     options: BOOLEAN_OPTIONS,
-    description: fuseRangeDescription,
+    description: (c) =>
+      `Allow one paid fusion during manual /pruner compact only when the full chain message earns the `
+      + `${c.summaryBudget.minGainTokens}-token / ${Math.round(c.summaryBudget.minGainFraction * 100)}% proxy gain over `
+      + `mechanical concatenation. Automatic maintenance makes no fusion calls; rejection keeps concatenation. `
+      + `Currently ${onOff(c.chainCompression.fuseRangeSummary)}.`,
   },
   {
     id: "purgeErrorsEnabled",
     path: "purgeErrors.enabled",
     label: "Error purge",
     options: BOOLEAN_OPTIONS,
-    description: purgeErrorsEnabledDescription,
+    description: (c) =>
+      "Replace failed toolCall argument bodies with compact stubs after a cooldown. Reclaims context from large write/edit "
+      + `args that will never succeed. Currently ${onOff(c.purgeErrors.enabled)}.`,
   },
   {
     id: "purgeErrorsCooldown",
@@ -419,14 +268,15 @@ export const SCALAR_ROWS: readonly ScalarRow[] = [
     label: "Error purge cooldown (turns)",
     min: 1,
     options: PURGE_COOLDOWN_PRESETS,
-    description: purgeCooldownDescription,
+    description: (c) =>
+      `Wait this many turns after a tool error before purging its argument body. Currently ${c.purgeErrors.cooldownTurns}.`,
   },
   {
     id: "purgeErrorsMinArgChars",
     path: "purgeErrors.minArgChars",
     label: "Error purge min arg chars",
     options: PURGE_MIN_ARG_PRESETS,
-    description: purgeMinArgCharsDescription,
+    description: (c) => `Only purge arg bodies at least this many chars. Currently ${c.purgeErrors.minArgChars}.`,
   },
 ];
 
@@ -457,7 +307,7 @@ export function parseScalar(row: ScalarRow, raw: string): ScalarValue | undefine
     const parsed = raw === "0" ? null : Number.parseFloat(raw);
     return isScalarConfigValue(row.path, parsed) ? parsed : undefined;
   }
-  return row.loose && row.path === "pruneOn" || isScalarConfigValue(row.path, raw) ? raw : undefined;
+  return (row.loose && row.path === "pruneOn") || isScalarConfigValue(row.path, raw) ? raw : undefined;
 }
 
 export function displayValue(row: ScalarRow, config: ContextPruneConfig): string {
