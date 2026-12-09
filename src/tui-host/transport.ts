@@ -606,12 +606,12 @@ export class DualLaneScheduler {
 	grantCredit(lane: Lane, bytes: number): void {
 		if (!Number.isFinite(bytes) || bytes <= 0) return;
 		const inc = Math.floor(bytes);
+		const addCapped = (cur: number, max: number): [number, number] =>
+			max > 0 ? [Math.min(max, cur + inc), max] : [cur + inc, cur + inc];
 		if (lane === "control") {
-			this.controlCredit += inc;
-			if (this.controlCredit > this.maxControlCreditWindow) this.maxControlCreditWindow = this.controlCredit;
+			[this.controlCredit, this.maxControlCreditWindow] = addCapped(this.controlCredit, this.maxControlCreditWindow);
 		} else if (lane === "data") {
-			this.dataCredit += inc;
-			if (this.dataCredit > this.maxDataCreditWindow) this.maxDataCreditWindow = this.dataCredit;
+			[this.dataCredit, this.maxDataCreditWindow] = addCapped(this.dataCredit, this.maxDataCreditWindow);
 		}
 	}
 

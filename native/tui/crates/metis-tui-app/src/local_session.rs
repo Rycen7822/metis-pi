@@ -295,7 +295,7 @@ pub fn resolve_session_plan(
                 let Some(val) = passthrough_args.get(i + 1).and_then(|s| s.to_str()) else {
                     return LocalSessionPlan::EagerHost;
                 };
-                session_dir_arg = Some(PathBuf::from(val));
+                session_dir_arg = Some(expand_tilde_path(val, env));
                 i += 2;
             }
             t if t.starts_with("--session=") => {
@@ -303,7 +303,7 @@ pub fn resolve_session_plan(
                 i += 1;
             }
             t if t.starts_with("--session-dir=") => {
-                session_dir_arg = Some(PathBuf::from(&t["--session-dir=".len()..]));
+                session_dir_arg = Some(expand_tilde_path(&t["--session-dir=".len()..], env));
                 i += 1;
             }
             t if t.starts_with("--resume=")
@@ -405,10 +405,9 @@ fn flag_takes_value(flag: &str) -> bool {
     )
 }
 
-pub fn resolve_agent_dir_with_args(
-    passthrough_args: &[OsString],
-    env: &impl EnvLookup,
-) -> Option<PathBuf> {
+fn find_last_flag_value(passthrough_args: &[OsString], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut found: Option<String> = None;
     let mut i = 0usize;
     while i < passthrough_args.len() {
         let Some(tok) = passthrough_args[i].to_str() else {
@@ -418,25 +417,34 @@ pub fn resolve_agent_dir_with_args(
         if tok == "--" {
             break;
         }
-        if tok == "--agent-dir" {
+        if tok == flag {
             if let Some(val) = passthrough_args.get(i + 1).and_then(|s| s.to_str()) {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
-                    return Some(PathBuf::from(trimmed));
+                    found = Some(trimmed.to_string());
                 }
             }
             i += 2;
             continue;
         }
-        if let Some(val) = tok.strip_prefix("--agent-dir=") {
+        if let Some(val) = tok.strip_prefix(&prefix) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
+                found = Some(trimmed.to_string());
             }
         }
         i += 1;
     }
-    resolve_agent_dir(env)
+    found
+}
+
+pub fn resolve_agent_dir_with_args(
+    passthrough_args: &[OsString],
+    env: &impl EnvLookup,
+) -> Option<PathBuf> {
+    find_last_flag_value(passthrough_args, "--agent-dir")
+        .map(|val| expand_tilde_path(&val, env))
+        .or_else(|| resolve_agent_dir(env))
 }
 
 fn resolve_agent_dir(env: &impl EnvLookup) -> Option<PathBuf> {
@@ -453,34 +461,7 @@ pub fn idx_cache_path_for(
 }
 
 fn resolve_session_dir_from_args(passthrough_args: &[OsString]) -> Option<PathBuf> {
-    let mut i = 0usize;
-    while i < passthrough_args.len() {
-        let Some(tok) = passthrough_args[i].to_str() else {
-            i += 1;
-            continue;
-        };
-        if tok == "--" {
-            break;
-        }
-        if tok == "--session-dir" {
-            if let Some(val) = passthrough_args.get(i + 1).and_then(|s| s.to_str()) {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return Some(PathBuf::from(trimmed));
-                }
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(val) = tok.strip_prefix("--session-dir=") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
-            }
-        }
-        i += 1;
-    }
-    None
+    find_last_flag_value(passthrough_args, "--session-dir").map(PathBuf::from)
 }
 
 fn default_session_dir_for_cwd(
@@ -605,21 +586,34 @@ pub fn build_wake_passthrough_args(
     while i < original.len() {
         let tok = original[i].to_str();
         match tok {
-            Some("--session") => {
-                if original.get(i + 1).is_some() {
+            Some("--") => break,
+            Some("--session" | "--fork" | "--session-id") => {
+                i += if original.get(i + 1).is_some() { 2 } else { 1 };
+            }
+            Some(t)
+                if t.starts_with("--session=")
+                    || t.starts_with("--fork=")
+                    || t.starts_with("--session-id=") =>
+            {
+                i += 1;
+            }
+            Some("-c" | "--continue" | "-r" | "--resume") => {
+                i += 1;
+            }
+            Some(t) if flag_takes_value(t) => {
+                out.push(original[i].clone());
+                if let Some(val) = original.get(i + 1) {
+                    out.push(val.clone());
                     i += 2;
                 } else {
                     i += 1;
                 }
             }
-            Some(t) if t.starts_with("--session=") => {
-                i += 1;
-            }
-            Some("-c") | Some("--continue") | Some("-r") | Some("--resume") => {
+            Some(t) if t.starts_with('-') => {
+                out.push(original[i].clone());
                 i += 1;
             }
             _ => {
-                out.push(original[i].clone());
                 i += 1;
             }
         }
@@ -631,13 +625,36 @@ pub fn build_wake_passthrough_args(
 
 pub fn build_prewarm_resume_args(original: &[OsString]) -> Vec<OsString> {
     let mut out = Vec::with_capacity(original.len() + 1);
-    for arg in original {
-        if matches!(arg.to_str(), Some("-r" | "--resume" | "-c" | "--continue")) {
-            continue;
+    let mut i = 0usize;
+    let mut rest_idx = None;
+    while i < original.len() {
+        match original[i].to_str() {
+            Some("--") => {
+                rest_idx = Some(i);
+                break;
+            }
+            Some("-r" | "--resume" | "-c" | "--continue") => {
+                i += 1;
+            }
+            Some(t) if flag_takes_value(t) => {
+                out.push(original[i].clone());
+                if let Some(val) = original.get(i + 1) {
+                    out.push(val.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push(original[i].clone());
+                i += 1;
+            }
         }
-        out.push(arg.clone());
     }
     out.push(OsString::from("--prewarm-resume"));
+    if let Some(start) = rest_idx {
+        out.extend_from_slice(&original[start..]);
+    }
     out
 }
 
@@ -849,7 +866,7 @@ fn apply_cli_chrome_overrides(args: &[OsString], out: &mut LocalChromeDefaults) 
             continue;
         } else if let Some(val) = tok.strip_prefix("--model=").filter(|s| !s.trim().is_empty()) {
             apply_model_override(val.trim(), out);
-        } else if matches!(tok, "--thinking" | "-t" | "-xt") {
+        } else if tok == "--thinking" {
             if let Some(val) = args.get(i + 1).and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()) {
                 out.thinking_level = Some(val.trim().to_string());
             }
@@ -1044,7 +1061,7 @@ impl LocalSessionReader {
         path: PathBuf,
         defaults: &LocalChromeDefaults,
     ) -> io::Result<LocalSessionBootstrap> {
-        let mut store = SessionStore::open_read_only(&path).map_err(io::Error::other)?;
+        let mut store = SessionStore::open_read_only_fast(&path).map_err(io::Error::other)?;
         let summary = store.read_summary().map_err(io::Error::other)?;
         let (header_session_id, header_cwd) = summary
             .header_line
@@ -1609,7 +1626,7 @@ impl LocalSessionReader {
         })
     }
 
-    fn snapshot_key(&self) -> SnapshotKey {
+    pub(crate) fn snapshot_key(&self) -> SnapshotKey {
         SnapshotKey {
             connection_id: LOCAL_ZERO_NODE_CONNECTION_ID.to_string(),
             session_id: self.session_id.clone(),
@@ -1656,6 +1673,7 @@ impl LocalSessionReader {
         let mut chunk_size = INITIAL_TAIL_CHUNK_BYTES;
         let mut reached_start = cursor_end == 0;
         let mut hit_compaction = false;
+        let mut stop_after_id: Option<String> = None;
         let mut next_cursor_offset = cursor_end;
 
         while cursor_end > 0 && items_rev.len() < max_items && !budget_exhausted && !hit_compaction {
@@ -1673,6 +1691,7 @@ impl LocalSessionReader {
                 continue;
             }
             chunk_size = INITIAL_TAIL_CHUNK_BYTES;
+            let mut hit_item_limit = false;
 
             for line in lines.into_iter().rev() {
                 if line.bytes.is_empty() {
@@ -1695,6 +1714,7 @@ impl LocalSessionReader {
                 {
                     continue;
                 }
+                let matched_stop = stop_after_id.as_deref() == Some(entry.entry_id.as_str());
                 expected_id = entry.parent_id.clone();
                 next_cursor_offset = line.offset;
 
@@ -1703,15 +1723,28 @@ impl LocalSessionReader {
                 }
 
                 if entry.entry_type == "compaction" {
-                    hit_compaction = true;
+                    let fk = entry.first_kept_entry_id.clone().filter(|s| !s.is_empty());
                     if let Some(item) = entry.into_history_item(&mut self.oversized_ranges) {
                         items_rev.push(item);
                     }
+                    if fk.is_some() && expected_id.is_some() {
+                        stop_after_id = fk;
+                        if items_rev.len() >= max_items {
+                            hit_item_limit = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    hit_compaction = true;
                     break;
                 }
 
                 if !entry.is_chat_visible {
                     skipped_hidden = skipped_hidden.saturating_add(1);
+                    if matched_stop {
+                        hit_compaction = true;
+                        break;
+                    }
                     if expected_id.is_none() {
                         reached_start = true;
                         break;
@@ -1732,20 +1765,25 @@ impl LocalSessionReader {
                     items_rev.push(item);
                 }
 
+                if matched_stop {
+                    hit_compaction = true;
+                    break;
+                }
                 if expected_id.is_none() {
                     reached_start = true;
                     break;
                 }
                 if items_rev.len() >= max_items {
+                    hit_item_limit = true;
                     break;
                 }
             }
 
-            if new_cursor_end == 0 {
-                reached_start = true;
-                break;
-            }
-            if !budget_exhausted && !hit_compaction {
+            if !budget_exhausted && !hit_item_limit && !hit_compaction {
+                if new_cursor_end == 0 {
+                    reached_start = true;
+                    break;
+                }
                 cursor_end = new_cursor_end;
             }
         }
@@ -2123,6 +2161,7 @@ struct ParsedLineEntry {
     thinking_level: Option<String>,
     session_name: Option<String>,
     context_tokens: Option<u64>,
+    first_kept_entry_id: Option<String>,
 }
 
 impl ParsedLineEntry {
@@ -2258,6 +2297,10 @@ fn parse_entry_line(raw: &[u8], offset: u64, raw_len: usize) -> Option<ParsedLin
         _ => (None, None, None, None, None),
     };
 
+    let first_kept_entry_id = val
+        .get("firstKeptEntryId")
+        .and_then(Value::as_str)
+        .map(String::from);
     Some(ParsedLineEntry {
         offset,
         raw_bytes: raw_len as u64,
@@ -2281,6 +2324,7 @@ fn parse_entry_line(raw: &[u8], offset: u64, raw_len: usize) -> Option<ParsedLin
         thinking_level,
         session_name,
         context_tokens,
+        first_kept_entry_id,
     })
 }
 
@@ -2333,6 +2377,7 @@ fn parse_oversized_entry_fast(raw: &[u8], offset: u64, raw_len: usize) -> Option
         thinking_level: None,
         session_name: None,
         context_tokens: None,
+        first_kept_entry_id: extract_json_str_field(&prefix, "firstKeptEntryId"),
     })
 }
 

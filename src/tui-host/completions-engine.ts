@@ -129,7 +129,7 @@ function formatPathCompletionItem(
 	isQuoted: boolean,
 ): CompletionItem {
 	const needsQuote = isQuoted || rel.includes(" ");
-	const suffix = isDir ? "" : needsQuote ? '" ' : " ";
+	const suffix = isDir ? (needsQuote ? '"' : "") : needsQuote ? '" ' : " ";
 	const prefix = isAt ? (needsQuote ? '@"' : "@") : needsQuote ? '"' : "";
 	return {
 		value: `${prefix}${rel}${suffix}`,
@@ -335,11 +335,14 @@ export class HostCompletionEngine {
 
 		const trimmedBefore = beforeCursor.trimStart();
 		const leadingWs = beforeCursor.length - trimmedBefore.length;
-		if (!trimmedBefore.startsWith("/")) {
-			const quotedAt = /(?:^|[\s([{"'`])@"([^"]*)$/.exec(beforeCursor);
-			const bareAt = quotedAt ? null : /(?:^|[\s([{"'`])@([^\s"'`)\]}]*)$/.exec(beforeCursor);
+		const quotedAt = /(?:^|[\s([{"'`])@"([^"]*)$/.exec(beforeCursor);
+		const bareAt = quotedAt ? null : /(?:^|[\s([{"'`])@([^\s"'`)\]}]*)$/.exec(beforeCursor);
+		if (!trimmedBefore.startsWith("/") || quotedAt || bareAt) {
 			const isPathTrigger = req.trigger === "path" || req.trigger === "manual";
-			const pathMatch = !quotedAt && !bareAt && isPathTrigger ? /(?:^|[\s([{"'`])([^\s"'`)\]}]*)$/.exec(beforeCursor) : null;
+			const pathMatch =
+				!trimmedBefore.startsWith("/") && !quotedAt && !bareAt && isPathTrigger
+					? /(?:^|[\s([{"'`])([^\s"'`)\]}]*)$/.exec(beforeCursor)
+					: null;
 			if (!quotedAt && !bareAt && !pathMatch) return emptyCompletionResult(req);
 
 			const isAt = Boolean(quotedAt || bareAt);

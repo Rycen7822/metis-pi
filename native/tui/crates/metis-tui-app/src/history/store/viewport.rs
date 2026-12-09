@@ -179,8 +179,7 @@ impl DocStore {
             }
         }
 
-        let (mut total_rows, mut scroll_top, mut view_end, mut vis_start, mut vis_end) =
-            self.visible_window_snapshot(viewport_height);
+        let (_, _, _, mut vis_start, mut vis_end) = self.visible_window_snapshot(viewport_height);
 
         let mut rendered_extra = false;
         for idx in vis_start..vis_end {
@@ -189,8 +188,7 @@ impl DocStore {
             }
         }
         if rendered_extra {
-            (total_rows, scroll_top, view_end, vis_start, vis_end) =
-                self.visible_window_snapshot(viewport_height);
+            (_, _, _, vis_start, vis_end) = self.visible_window_snapshot(viewport_height);
         }
 
         let touch = self.next_touch();
@@ -199,6 +197,10 @@ impl DocStore {
         for idx in protected_start..protected_end {
             self.entries[idx].last_touch = touch;
         }
+
+        self.enforce_budget(protected_start..protected_end);
+        let (total_rows, scroll_top, view_end, vis_start, vis_end) =
+            self.visible_window_snapshot(viewport_height);
 
         let (visible_images, clickable_cards, sticky_prompt_entry_id, sticky_prompt) = {
             let cache = self.ensure_row_starts();
@@ -286,8 +288,6 @@ impl DocStore {
             (visible_images, clickable_cards, sticky_prompt_entry_id, sticky_prompt)
         };
 
-        self.enforce_budget(protected_start..protected_end);
-
         PreparedViewport {
             total_rows,
             scroll_top,
@@ -369,6 +369,20 @@ impl DocStore {
         }
     }
 
+    pub fn ensure_all_entries_rendered(
+        &mut self,
+        width: u16,
+        theme: &Theme,
+        tools_expanded: bool,
+        thinking_mode: ThinkingDisplayMode,
+    ) {
+        let count = self.entries.len();
+        for idx in 0..count {
+            self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode);
+        }
+        let _ = self.ensure_row_starts();
+    }
+
     pub fn collect_rows_range(
         &mut self,
         abs_start: usize,
@@ -382,12 +396,24 @@ impl DocStore {
             return Vec::new();
         }
         let target_end = abs_end_inclusive.saturating_add(1);
-        let (vis_start, vis_end) = {
-            let cache = self.ensure_row_starts();
-            self.find_visible_entry_range(&cache.starts, abs_start, target_end.min(cache.total_rows))
-        };
-        for idx in vis_start..vis_end {
-            self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode);
+        let mut vis_start;
+        let mut vis_end;
+        loop {
+            let (s, e) = {
+                let cache = self.ensure_row_starts();
+                self.find_visible_entry_range(&cache.starts, abs_start, target_end.min(cache.total_rows))
+            };
+            vis_start = s;
+            vis_end = e;
+            let mut changed = false;
+            for idx in vis_start..vis_end {
+                if self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
         let cache = self.ensure_row_starts();
         let mut out = Vec::new();

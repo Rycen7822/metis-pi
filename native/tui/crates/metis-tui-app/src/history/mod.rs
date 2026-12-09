@@ -394,7 +394,7 @@ impl DocEntry {
     pub fn row_count(&self) -> usize {
         self.rendered
             .as_ref()
-            .map_or_else(|| self.estimated_rows.max(1), |r| r.rows.len())
+            .map_or(self.estimated_rows, |r| r.rows.len())
     }
 
     pub fn first_user_line(&self) -> Option<String> {

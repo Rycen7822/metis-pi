@@ -93,8 +93,21 @@ const NATIVE_FAST_PATH_TOOLS = new Set([
 	"source_check",
 	"condense",
 	"context_prune",
+	"context_tree_query",
+	"change_reasoning",
 	"subagents",
 	"subagent",
+]);
+
+const NATIVE_OWNED_CUSTOM_MESSAGE_TYPES = new Set([
+	"goal-continuation",
+	"goal-agent-edit",
+	"goal-agent-resume",
+	"goal-openai-safety-recovery",
+	"goal-judge-summary",
+	"context-prune-summary",
+	"context-prune-reset",
+	"context-prune-truncate",
 ]);
 
 function isNativeFastPathTool(toolName: string): boolean {
@@ -309,6 +322,7 @@ export class ExtensionRenderHost {
 			attach() {},
 			onSessionTransition: () => {
 				this.settleCustomOverlays();
+				this.clearComponentWidgets();
 			},
 		});
 	}
@@ -389,11 +403,17 @@ export class ExtensionRenderHost {
 	}
 
 	hasCustomMessageRenderer(customType: string): boolean {
+		if (NATIVE_OWNED_CUSTOM_MESSAGE_TYPES.has(customType)) return false;
 		return typeof this.opts.getRunner()?.getMessageRenderer?.(customType) === "function";
 	}
 
 	private makeKeyText(): (id: string) => string {
-		return (id: string) => DEFAULT_KEYBINDING_TEXT[id] ?? id;
+		const effective = loadEffectivePiKeybindings();
+		return (id: string) => {
+			const keys = effective[id];
+			if (Array.isArray(keys) && keys.length > 0 && keys[0]) return keys[0];
+			return DEFAULT_KEYBINDING_TEXT[id] ?? id;
+		};
 	}
 
 	private makeKeyHint(): (id: string, desc: string) => string {
@@ -526,6 +546,7 @@ export class ExtensionRenderHost {
 		width?: number;
 		expanded?: boolean;
 	}): string[] | undefined {
+		if (NATIVE_OWNED_CUSTOM_MESSAGE_TYPES.has(input.customType)) return undefined;
 		const renderer = this.opts.getRunner()?.getMessageRenderer?.(input.customType);
 		if (typeof renderer !== "function") return undefined;
 		const width = Math.max(20, Math.floor(input.width ?? this.viewportWidth));
@@ -689,6 +710,17 @@ export class ExtensionRenderHost {
 		}
 	}
 
+	private clearComponentWidgets(): void {
+		for (const [key, mounted] of [...this.componentWidgets.entries()]) {
+			if (mounted.pendingTimer) clearTimeout(mounted.pendingTimer);
+			try {
+				mounted.component.dispose?.();
+			} catch {}
+			this.componentWidgets.delete(key);
+			this.opts.uiBridge.sendWidget(key, null, mounted.placement);
+		}
+	}
+
 	private computeOverlayWidth(overlay: boolean, overlayOptions: unknown): number {
 		const resolved =
 			typeof overlayOptions === "function" ? (overlayOptions as () => unknown)() : overlayOptions;
@@ -843,6 +875,9 @@ export class ExtensionRenderHost {
 				.catch((err) => {
 					if (!settled) {
 						settled = true;
+						if (mounted.pendingTimer) clearTimeout(mounted.pendingTimer);
+						mounted.unregisterAction?.();
+						this.customOverlays.delete(viewId);
 						reject(err);
 					}
 				});

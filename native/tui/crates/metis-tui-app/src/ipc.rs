@@ -482,20 +482,36 @@ impl CreditTracker {
         }
     }
 
-    async fn flush_lane(lane: Lane, pending: &mut usize, control_tx: &mpsc::Sender<WireEnvelope>) {
+    async fn flush_lane(
+        lane: Lane,
+        pending: &mut usize,
+        control_tx: &mpsc::Sender<WireEnvelope>,
+        event_tx: &mpsc::Sender<IpcEvent>,
+    ) -> bool {
         if *pending == 0 {
-            return;
+            return true;
         }
         let grant = (*pending).min(u32::MAX as usize) as u32;
         let env = WireEnvelope::control(None, None, Message::Credit(CreditPayload { lane, bytes: grant }));
-        if control_tx.send(env).await.is_ok() {
-            *pending = pending.saturating_sub(grant as usize);
+        tokio::select! {
+            biased;
+            _ = event_tx.closed() => false,
+            res = control_tx.send(env) => {
+                if res.is_ok() {
+                    *pending = pending.saturating_sub(grant as usize);
+                }
+                true
+            }
         }
     }
 
-    async fn flush_pending(&mut self, control_tx: &mpsc::Sender<WireEnvelope>) {
-        Self::flush_lane(Lane::Control, &mut self.control_bytes, control_tx).await;
-        Self::flush_lane(Lane::Data, &mut self.data_bytes, control_tx).await;
+    async fn flush_pending(
+        &mut self,
+        control_tx: &mpsc::Sender<WireEnvelope>,
+        event_tx: &mpsc::Sender<IpcEvent>,
+    ) -> bool {
+        Self::flush_lane(Lane::Control, &mut self.control_bytes, control_tx, event_tx).await
+            && Self::flush_lane(Lane::Data, &mut self.data_bytes, control_tx, event_tx).await
     }
 }
 
@@ -562,7 +578,9 @@ async fn dispatch_decoded_frames(
     {
         return DispatchOutcome::ReceiverClosed;
     }
-    credits.flush_pending(control_tx).await;
+    if !credits.flush_pending(control_tx, event_tx).await {
+        return DispatchOutcome::ReceiverClosed;
+    }
     DispatchOutcome::Continue
 }
 

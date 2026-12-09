@@ -131,6 +131,12 @@ fn is_bootstrap_control_envelope(msg: &Message) -> bool {
         msg,
         Message::Hello(_)
             | Message::BootReply(_)
+            | Message::DecisionReply(_)
+            | Message::EditorReadTextReply(_)
+            | Message::AuthListProviders(_)
+            | Message::AuthLoginBegin(_)
+            | Message::AuthLoginReply(_)
+            | Message::AuthLogout(_)
             | Message::HistoryOpen(_)
             | Message::SettingsGet(_)
             | Message::Ack(_)
@@ -198,10 +204,10 @@ fn apply_local_bootstrap_to_state(state: &mut AppState, boot: &LocalSessionBoots
             .map(|tok| ((tok as f64) / (win.max(1) as f64)) * 100.0);
         state.store.set_context_usage(boot.context_tokens, win, pct);
     }
-    let _ = state
-        .store
-        .doc
-        .apply_history_page(None, boot.initial_page.clone());
+    let _ = state.store.doc.reset_for_session(None);
+    let mut initial_page = boot.initial_page.clone();
+    initial_page.viewport_generation = state.store.doc.viewport_generation();
+    let _ = state.store.doc.apply_history_page(None, initial_page);
     state.store.connection = ConnectionState::Dormant { hibernated: false };
 }
 
@@ -506,6 +512,9 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                 self.known_leaf_id.clone(),
             )
         });
+        if let Some(reader) = &self.local_reader {
+            self.state.store.doc.set_snapshot(reader.snapshot_key());
+        }
         self.state.store.connection = ConnectionState::Dormant { hibernated: true };
         self.state.store.push_notification(
             NotifyLevel::Info,
@@ -725,6 +734,12 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
     fn try_handle_local_envelope(&mut self, env_msg: &WireEnvelope) -> Option<WireEnvelope> {
         match &env_msg.message {
             Message::HistoryBefore(req) => {
+                if !req.cursor.starts_with("local:")
+                    && !req.cursor.starts_with("idx:")
+                    && !req.cursor.starts_with("sqlite:")
+                {
+                    return None;
+                }
                 let page = self.local_reader.as_mut()?.read_before(req).ok()?;
                 Some(WireEnvelope::data(env_msg.id.clone(), None, Message::HistoryPage(page)))
             }
@@ -1306,7 +1321,8 @@ pub async fn run_tui(
     let mut term_exit_code: i32 = 0;
     let _ = rt.tty.set_title(&rt.state.store.formatted_window_title());
 
-    while !rt.state.should_quit {
+    let loop_res: std_io::Result<()> = async {
+        while !rt.state.should_quit {
         let progress_busy = rt.state.store.active_run_id.is_some()
             || rt.state.store.compacting_active
             || rt.state.store.retrying_active
@@ -1432,10 +1448,11 @@ pub async fn run_tui(
             } => {
                 rt.wake_task = None;
                 match wake_res {
-                    Ok(Ok((sup, client))) => {
+                    Ok(Ok((mut sup, client))) => {
                         let hello = rt.state.build_hello_envelope(rt.release.clone());
                         if let Err(err) = client.send_control(hello.id.clone(), hello.message).await {
                             let diag = sup.diagnostics_snapshot();
+                            sup.force_terminate().await;
                             rt.pending_wake_envelopes.clear();
                             rt.handle_prewarm_or_host_failure(format!("hello failed: {err}"), diag, false);
                         } else {
@@ -1603,7 +1620,10 @@ pub async fn run_tui(
                 rt.tty.write_frame(ansi)?;
             }
         }
+        }
+        Ok(())
     }
+    .await;
 
     stop_reader.store(true, Ordering::Release);
     rt.pause_gate.resume();
@@ -1625,10 +1645,11 @@ pub async fn run_tui(
     let _ = rt.tty.stop();
     if let Some(handle) = rt.wake_task.take() {
         handle.abort();
+        let _ = handle.await;
     }
     let ipc = rt.ipc.take();
     if let Some(mut sup) = rt.supervisor.take() {
-        if term_exit_code != 0 {
+        if term_exit_code != 0 || loop_res.is_err() {
             sup.force_terminate().await;
         } else {
             let _ = sup.graceful_shutdown(ipc.as_ref(), "user_quit").await;
@@ -1637,6 +1658,13 @@ pub async fn run_tui(
     if term_exit_code != 0 {
         return Ok(term_exit_code);
     }
+    #[cfg(unix)]
+    if loop_res.is_err()
+        && let Some(sig) = metis_tui_tty::platform::unix::take_terminate_signal()
+    {
+        return Ok(128 + sig);
+    }
+    loop_res?;
     if let Some(ref p) = rt.known_session_path {
         checkpoint_sqlite_session_truncate(p);
     }

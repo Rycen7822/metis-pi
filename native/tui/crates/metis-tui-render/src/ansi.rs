@@ -125,10 +125,10 @@ fn parse_ansi_line_with_break(
                     while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
                         j += 1;
                     }
-                    i = if j < bytes.len() { j + 1 } else { bytes.len() };
+                    i = advance_one_char(input, j);
                 }
                 _ => {
-                    i += 2;
+                    i = advance_one_char(input, i + 1);
                 }
             }
             continue;
@@ -215,6 +215,22 @@ fn trim_default_bg_trailing_spaces(spans: &mut Vec<StyledSpan>) {
         } else {
             last.text.truncate(trimmed_len);
             break;
+        }
+    }
+}
+
+fn advance_one_char(input: &str, idx: usize) -> usize {
+    if idx >= input.len() {
+        return input.len();
+    }
+    match input.get(idx..).and_then(|s| s.chars().next()) {
+        Some(ch) => idx + ch.len_utf8(),
+        None => {
+            let mut k = idx + 1;
+            while k < input.len() && !input.is_char_boundary(k) {
+                k += 1;
+            }
+            k
         }
     }
 }
@@ -403,5 +419,11 @@ mod tests {
         let texts: Vec<String> = rows.iter().map(|r| r.plain_text()).collect();
         assert_eq!(texts, vec!["line", "line", "line"]);
         assert_eq!(rows[0].cells[0].style.fg, Color::Ansi16(2));
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_after_escape_without_panicking() {
+        assert_eq!(parse_ansi_line("\x1b中ok", Style::new()).plain_text(), "ok");
+        assert_eq!(parse_ansi_line("\x1b 中ok", Style::new()).plain_text(), "ok");
     }
 }

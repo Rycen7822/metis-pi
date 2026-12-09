@@ -493,6 +493,9 @@ impl TtyBackend for UnixTty {
         if suspend_res.is_ok() {
             let job_pgrp = unsafe { libc::getpgrp() };
             loop {
+                if TERMINATE_SIGNAL.load(Ordering::Acquire) != 0 {
+                    break;
+                }
                 let fg = unsafe { libc::tcgetpgrp(self.stdin_fd) };
                 if fg == job_pgrp {
                     break;

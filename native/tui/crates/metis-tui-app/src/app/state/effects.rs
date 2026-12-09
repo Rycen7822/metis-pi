@@ -34,7 +34,22 @@ impl AppState {
             }
             _ => None,
         };
+        let prev_history_head = if seed_history_page && self.selection.has_selection() {
+            Some((
+                self.store.doc.entries().first().map(|e| e.id.clone()),
+                self.store.doc.entries().iter().map(|e| e.row_count()).sum::<usize>(),
+            ))
+        } else {
+            None
+        };
         let effects = self.store.reduce_envelope(env);
+        if let Some((prev_first_id, prev_total_rows)) = prev_history_head {
+            let cur_first_id = self.store.doc.entries().first().map(|e| e.id.clone());
+            let cur_total_rows: usize = self.store.doc.entries().iter().map(|e| e.row_count()).sum();
+            if cur_first_id != prev_first_id && cur_total_rows > prev_total_rows {
+                self.selection.shift_rows(cur_total_rows - prev_total_rows);
+            }
+        }
         if session_replaced {
             self.pending_prompts.clear();
         }

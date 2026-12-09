@@ -241,6 +241,10 @@ impl SubagentWidget {
         h
     }
 
+    pub fn clear_hits(&mut self) {
+        self.hits.clear();
+    }
+
     pub fn handle_mouse(&self, event: MouseEvent) -> Option<SubagentWidgetAction> {
         if event.kind == MouseKind::Click && event.is_plain_left() {
             return hit_test(&self.hits, event.x, event.y)

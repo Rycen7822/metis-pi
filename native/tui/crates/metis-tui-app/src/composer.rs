@@ -367,6 +367,7 @@ impl Composer {
     }
 
     pub fn attach_image(&mut self, image: PastedImageFile) {
+        self.push_undo_snapshot();
         self.attached_images.push(image);
         self.history_cursor = None;
         self.bump_rev();
@@ -547,6 +548,8 @@ impl Composer {
             && self.marker_containing_or_ending_at(self.cursor).is_none()
         {
             self.push_undo_snapshot();
+            self.selection_anchor = None;
+            self.history_cursor = None;
             self.coalesce_kind = EditCoalesceKind::None;
             self.last_action = LastAction::Other;
             self.buffer.replace_range(self.cursor - 1..self.cursor, "\n");
@@ -1040,6 +1043,8 @@ impl Composer {
             return;
         };
         self.push_undo_snapshot();
+        self.delete_selection();
+        self.selection_anchor = None;
         self.coalesce_kind = EditCoalesceKind::None;
         self.history_cursor = None;
         self.snap_cursor_out_of_marker(true);
@@ -1069,6 +1074,7 @@ impl Composer {
         }
         let replacement = self.kill_ring[0].clone();
         self.push_undo_snapshot();
+        self.selection_anchor = None;
         self.history_cursor = None;
         self.buffer.replace_range(start..end, &replacement);
         self.cursor = start + replacement.len();
@@ -1382,7 +1388,7 @@ impl Composer {
         };
         let abs_start = line_start + rel_start.min(rel_end);
         let mut abs_end = line_start + rel_end.max(rel_start);
-        if item.value.ends_with('"')
+        if (item.value.ends_with('"') || item.value.ends_with("\" "))
             && self.buffer[abs_end..].starts_with('"')
         {
             abs_end += 1;

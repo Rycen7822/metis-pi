@@ -111,9 +111,16 @@ function renderPosixLauncher(managedRoot, { binName = "metis", win32 = false } =
 	const defaultRoot = (win32 ? managedRoot.replaceAll("\\", "/") : managedRoot).replaceAll("'", "'\\''");
 	const nodePathSnippet = win32
 		? [
-				'if [ -n "${LOCALAPPDATA:-}" ] && [ -x "$LOCALAPPDATA/pi-node/current/node.exe" ]; then',
-				'  PATH=$LOCALAPPDATA/pi-node/current:$PATH',
-				"  export PATH",
+				'if [ -n "${LOCALAPPDATA:-}" ]; then',
+				'  if command -v cygpath >/dev/null 2>&1; then',
+				'    pi_node_dir=$(cygpath -u "$LOCALAPPDATA")/pi-node/current',
+				"  else",
+				'    pi_node_dir=$(printf \'%s\' "$LOCALAPPDATA" | sed -e \'s|\\\\|/|g\' -e \'s|^\\([A-Za-z]\\):|/\\1|\')/pi-node/current',
+				"  fi",
+				'  if [ -x "$pi_node_dir/node.exe" ]; then',
+				'    PATH="$pi_node_dir:$PATH"',
+				"    export PATH",
+				"  fi",
 				"fi",
 			]
 		: [

@@ -243,21 +243,34 @@ export function matchVtDataToKeyId(data: string, keyId: string): boolean {
 	if (!norm) return false;
 	if (norm === "escape") return data === "\x1b";
 	if (norm === "enter") return data === "\r" || data === "\n";
-	if (norm === "shift+enter") return data === "\x1b[13;2u" || data === "\x1b\r";
+	if (norm === "shift+enter") return data === "\x1b[13;2u";
 	if (norm === "alt+enter") return data === "\x1b\r" || data === "\x1b\n";
 	if (norm === "tab") return data === "\t";
 	if (norm === "shift+tab") return data === "\x1b[Z" || data === "\x1b[1;2Z" || data === "\x1b[9;2u";
 	if (norm === "backspace") return data === "\x7f" || data === "\x08";
+	if (norm === "ctrl+backspace") return data === "\x08" || data === "\x1b[127;5u";
+	if (norm === "alt+backspace") return data === "\x1b\x7f";
 	if (norm === "delete") return data === "\x1b[3~";
 	if (norm === "up") return data === "\x1b[A";
 	if (norm === "down") return data === "\x1b[B";
 	if (norm === "right") return data === "\x1b[C";
 	if (norm === "left") return data === "\x1b[D";
+	if (norm === "shift+up") return data === "\x1b[1;2A";
+	if (norm === "shift+down") return data === "\x1b[1;2B";
+	if (norm === "ctrl+left") return data === "\x1b[1;5D";
+	if (norm === "ctrl+right") return data === "\x1b[1;5C";
+	if (norm === "alt+left") return data === "\x1b[1;3D" || data === "\x1bb";
+	if (norm === "alt+right") return data === "\x1b[1;3C" || data === "\x1bf";
 	if (norm === "home") return data === "\x1b[H" || data === "\x1b[1~";
 	if (norm === "end") return data === "\x1b[F" || data === "\x1b[4~";
 	if (norm === "pageup") return data === "\x1b[5~";
 	if (norm === "pagedown") return data === "\x1b[6~";
 	if (norm === "space") return data === " ";
+	if (norm === "ctrl+]") return data === "\x1d";
+	if (norm.startsWith("ctrl+shift+") && norm.length === 12) {
+		const code = norm.charCodeAt(11);
+		if (code >= 97 && code <= 122) return data === `\x1b[${code};6u`;
+	}
 	if (norm.startsWith("ctrl+") && norm.length === 6) {
 		const code = norm.charCodeAt(5);
 		if (code >= 97 && code <= 122) return data === String.fromCharCode(code - 96);

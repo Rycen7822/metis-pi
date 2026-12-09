@@ -261,6 +261,7 @@ pub struct SessionStore {
     pub codecs: ZstdCodecs,
     pub max_seq: i64,
     has_meta_extra: bool,
+    cached_rewrite_gen: i64,
     id_to_seq: HashMap<String, i64>,
     cold_cache: ColdBlockCache,
 }
@@ -381,6 +382,15 @@ impl SessionStore {
     pub fn open_read_only(db_path: &Path) -> Result<Self, String> {
         let opts = StoreOptions {
             read_only: true,
+            ..Default::default()
+        };
+        Self::open_or_create(db_path, opts, false)
+    }
+
+    pub fn open_read_only_fast(db_path: &Path) -> Result<Self, String> {
+        let opts = StoreOptions {
+            read_only: true,
+            skip_quick_check: true,
             ..Default::default()
         };
         Self::open_or_create(db_path, opts, false)
@@ -603,6 +613,7 @@ impl SessionStore {
         )
         .map_err(|e| format!("init zstd codecs: {e}"))?;
 
+        let cached_rewrite_gen = Self::read_rewrite_gen(&conn);
         let cold_cache = ColdBlockCache::new(opts.cold_lru_bytes);
         Ok(Self {
             db_path: db_path.to_path_buf(),
@@ -614,6 +625,7 @@ impl SessionStore {
             codecs,
             max_seq,
             has_meta_extra,
+            cached_rewrite_gen,
             id_to_seq: HashMap::new(),
             cold_cache,
         })
@@ -767,17 +779,19 @@ impl SessionStore {
             .map_err(|e| format!("get_header: {e}"))
     }
 
+    fn read_rewrite_gen(conn: &Connection) -> i64 {
+        conn.query_row("SELECT v FROM meta WHERE k = 'rewrite_gen'", [], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.parse().ok()))
+        .unwrap_or(0)
+    }
+
     pub fn rewrite_generation(&self) -> i64 {
-        self.conn
-            .query_row("SELECT v FROM meta WHERE k = 'rewrite_gen'", [], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })
-            .optional()
-            .ok()
-            .flatten()
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0)
+        Self::read_rewrite_gen(&self.conn)
     }
 
     pub fn read_prefix_stats(
@@ -956,7 +970,7 @@ impl SessionStore {
     }
 
     pub fn read_tree_window_for_leaf(
-        &self,
+        &mut self,
         leaf_id: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<EntryRowMeta>, HashMap<i64, u32>), String> {
@@ -981,7 +995,7 @@ impl SessionStore {
         let mut branch = Vec::with_capacity(cap.min(max_steps));
         let mut cur = leaf_seq;
         let mut steps = 0usize;
-        while cur > 0 && steps < max_steps && branch.len() < cap {
+        while cur > 0 && steps < max_steps {
             let Some(meta) = self.read_entry_meta_by_seq(cur)? else {
                 break;
             };
@@ -997,32 +1011,74 @@ impl SessionStore {
         let branch_seqs: Vec<i64> = branch.iter().map(|r| r.seq).collect();
         let branch_set: std::collections::HashSet<i64> = branch_seqs.iter().copied().collect();
         let mut counts = self.count_children_for_seqs(&branch_seqs)?;
+        let labels = self.read_entry_labels().unwrap_or_default();
         let tail_budget = branch.len().min(cap.saturating_mul(7) / 10).max(1);
         let keep_branch_start = branch.len().saturating_sub(tail_budget);
-        let mut out = Vec::with_capacity(cap);
-        let mut side_seqs = Vec::new();
-        for (idx, row) in branch.into_iter().enumerate() {
-            let seq = row.seq;
-            let is_branch_point = counts.get(&seq).copied().unwrap_or(0) > 1;
-            if idx < keep_branch_start && !is_branch_point {
-                continue;
+        let mut kept_indices = vec![false; branch.len()];
+        let mut core_count = 0usize;
+        let mut try_keep = |idx: usize| -> bool {
+            if core_count >= cap || kept_indices[idx] {
+                return core_count < cap;
             }
-            if out.len() >= cap {
+            kept_indices[idx] = true;
+            core_count += 1;
+            core_count < cap
+        };
+        for idx in (keep_branch_start..branch.len()).rev() {
+            if !try_keep(idx) {
                 break;
             }
-            out.push(row);
-            if is_branch_point && out.len() < cap {
-                let remaining = cap - out.len();
-                let children = self.read_children_page(seq, 0, remaining.saturating_add(1))?;
+        }
+        if !branch.is_empty() {
+            let _ = try_keep(0);
+        }
+        for idx in (0..keep_branch_start).rev() {
+            let is_bp = counts.get(&branch[idx].seq).copied().unwrap_or(0) > 1;
+            if (is_bp || labels.contains_key(&branch[idx].id)) && !try_keep(idx) {
+                break;
+            }
+        }
+        let mut side_budget = cap.saturating_sub(core_count);
+        let mut side_by_parent: HashMap<i64, Vec<EntryRowMeta>> = HashMap::new();
+        let mut side_seqs = Vec::new();
+        if side_budget > 0 {
+            for idx in (0..branch.len()).rev() {
+                if side_budget == 0 {
+                    break;
+                }
+                if !kept_indices[idx] {
+                    continue;
+                }
+                let seq = branch[idx].seq;
+                if counts.get(&seq).copied().unwrap_or(0) <= 1 {
+                    continue;
+                }
+                let children = self.read_children_page(seq, 0, side_budget.saturating_add(1))?;
+                let mut added = Vec::new();
                 for child in children {
-                    if out.len() >= cap {
+                    if side_budget == 0 {
                         break;
                     }
                     if !branch_set.contains(&child.seq) {
                         side_seqs.push(child.seq);
-                        out.push(child);
+                        added.push(child);
+                        side_budget -= 1;
                     }
                 }
+                if !added.is_empty() {
+                    side_by_parent.insert(seq, added);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(cap);
+        for (idx, row) in branch.into_iter().enumerate() {
+            if !kept_indices[idx] {
+                continue;
+            }
+            let seq = row.seq;
+            out.push(row);
+            if let Some(children) = side_by_parent.remove(&seq) {
+                out.extend(children);
             }
         }
         if !side_seqs.is_empty() {
@@ -1105,10 +1161,20 @@ impl SessionStore {
         })
     }
 
+    fn sync_rewrite_gen(&mut self) {
+        let cur = self.rewrite_generation();
+        if cur != self.cached_rewrite_gen {
+            self.id_to_seq.clear();
+            self.cold_cache = ColdBlockCache::new(self.opts.cold_lru_bytes);
+            self.cached_rewrite_gen = cur;
+        }
+    }
+
     fn resolve_parent_seq(&mut self, parent_id: Option<&str>) -> Result<i64, String> {
         let Some(pid) = parent_id else {
             return Ok(0);
         };
+        self.sync_rewrite_gen();
         if let Some(&s) = self.id_to_seq.get(pid) {
             return Ok(s);
         }
@@ -1457,6 +1523,7 @@ impl SessionStore {
                     .execute_batch("COMMIT")
                     .map_err(|e| format!("rewrite commit: {e}"))?;
                 self.max_seq = new_max_seq;
+                self.cached_rewrite_gen = next_gen;
                 self.id_to_seq = new_id_to_seq;
                 self.cold_cache = ColdBlockCache::new(self.opts.cold_lru_bytes);
                 let _ = self.incremental_vacuum(0);
@@ -1484,74 +1551,86 @@ impl SessionStore {
         let mut header_saved = false;
         let mut in_tx = false;
 
-        loop {
-            line_buf.clear();
-            let n = reader
-                .read_until(b'\n', &mut line_buf)
-                .map_err(|e| format!("read_until: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
-                line_buf.pop();
-            }
-            if line_buf.is_empty() || line_buf.iter().all(|b| b.is_ascii_whitespace()) {
-                continue;
+        let import_res: Result<(), String> = (|| {
+            loop {
+                line_buf.clear();
+                let n = reader
+                    .read_until(b'\n', &mut line_buf)
+                    .map_err(|e| format!("read_until: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
+                    line_buf.pop();
+                }
+                if line_buf.is_empty() || line_buf.iter().all(|b| b.is_ascii_whitespace()) {
+                    continue;
+                }
+
+                let seq_index = self.max_seq.max(0) as usize;
+                let Some(item) = self.prepare_entry_write(&line_buf, seq_index)? else {
+                    stats.skipped_lines += 1;
+                    continue;
+                };
+
+                if !in_tx {
+                    self.conn
+                        .execute_batch("BEGIN IMMEDIATE")
+                        .map_err(|e| format!("begin batch: {e}"))?;
+                    in_tx = true;
+                }
+
+                if item.meta.is_header {
+                    if !header_saved {
+                        self.conn
+                            .execute(
+                                "INSERT OR REPLACE INTO meta(k, v) VALUES ('session_header', ?1)",
+                                params![line_buf.as_slice()],
+                            )
+                            .map_err(|e| format!("import header: {e}"))?;
+                        header_saved = true;
+                    }
+                    continue;
+                }
+
+                let parent_seq = self.resolve_parent_seq(item.meta.parent_id.as_deref())?;
+                let seq = self.max_seq + 1;
+                Self::insert_prepared_entry(
+                    &self.conn,
+                    seq,
+                    parent_seq,
+                    line_buf.len(),
+                    &item,
+                    Some(&mut stats),
+                )?;
+
+                self.max_seq = seq;
+                if !item.meta.id.is_empty() {
+                    self.id_to_seq.insert(item.meta.id, seq);
+                }
+                stats.count += 1;
+
+                if (stats.count as usize).is_multiple_of(batch_size.max(1)) {
+                    self.conn
+                        .execute_batch("COMMIT")
+                        .map_err(|e| format!("commit batch: {e}"))?;
+                    in_tx = false;
+                }
             }
 
-            let seq_index = self.max_seq.max(0) as usize;
-            let Some(item) = self.prepare_entry_write(&line_buf, seq_index)? else {
-                stats.skipped_lines += 1;
-                continue;
-            };
-
-            if !in_tx {
-                self.conn
-                    .execute_batch("BEGIN IMMEDIATE")
-                    .map_err(|e| format!("begin batch: {e}"))?;
-                in_tx = true;
-            }
-
-            if item.meta.is_header && !header_saved {
-                self.conn
-                    .execute(
-                        "INSERT OR REPLACE INTO meta(k, v) VALUES ('session_header', ?1)",
-                        params![line_buf.as_slice()],
-                    )
-                    .map_err(|e| format!("import header: {e}"))?;
-                header_saved = true;
-                continue;
-            }
-
-            let parent_seq = self.resolve_parent_seq(item.meta.parent_id.as_deref())?;
-            let seq = self.max_seq + 1;
-            Self::insert_prepared_entry(
-                &self.conn,
-                seq,
-                parent_seq,
-                line_buf.len(),
-                &item,
-                Some(&mut stats),
-            )?;
-
-            self.max_seq = seq;
-            if !item.meta.id.is_empty() {
-                self.id_to_seq.insert(item.meta.id, seq);
-            }
-            stats.count += 1;
-
-            if (stats.count as usize).is_multiple_of(batch_size.max(1)) {
+            if in_tx {
                 self.conn
                     .execute_batch("COMMIT")
-                    .map_err(|e| format!("commit batch: {e}"))?;
+                    .map_err(|e| format!("commit final batch: {e}"))?;
                 in_tx = false;
             }
-        }
-
-        if in_tx {
-            self.conn
-                .execute_batch("COMMIT")
-                .map_err(|e| format!("commit final batch: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = import_res {
+            if in_tx {
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+            return Err(err);
         }
         self.checkpoint("TRUNCATE")?;
         Ok(stats)
@@ -1759,6 +1838,7 @@ impl SessionStore {
             });
         }
 
+        let start_rewrite_gen = self.rewrite_generation();
         let fetch_limit = (max_blocks * self.opts.cold_max_rows * 2).max(256) as i64;
         let candidates: Vec<(i64, i64, usize, Vec<u8>)> = {
             let mut stmt = self
@@ -1905,6 +1985,9 @@ impl SessionStore {
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("seal begin: {e}"))?;
         let swap_res: Result<(), String> = (|| {
+            if self.rewrite_generation() != start_rewrite_gen {
+                return Ok(());
+            }
             let mut ins_block = self
                 .conn
                 .prepare_cached(
@@ -2066,6 +2149,7 @@ impl SessionStore {
     }
 
     fn load_cold_block(&mut self, block_id: i64) -> Result<Arc<Vec<u8>>, String> {
+        self.sync_rewrite_gen();
         if let Some(hit) = self.cold_cache.get(block_id) {
             return Ok(hit);
         }
@@ -2532,6 +2616,8 @@ impl SessionStore {
         if let Some(fk_id) = first_kept_id
             && let Some(kept_seq) = self.lookup_seq_by_id(&fk_id)?
         {
+            let mut kept = Vec::new();
+            let mut found_kept = false;
             let mut walk = comp_parent;
             while walk >= kept_seq && walk > 0 && steps < max_steps {
                 let parent_seq: Option<i64> = {
@@ -2546,12 +2632,19 @@ impl SessionStore {
                 let Some(p) = parent_seq else {
                     break;
                 };
-                seqs.push(walk);
-                if walk == kept_seq || p == walk {
+                kept.push(walk);
+                if walk == kept_seq {
+                    found_kept = true;
+                    break;
+                }
+                if p == walk {
                     break;
                 }
                 walk = p;
                 steps += 1;
+            }
+            if found_kept {
+                seqs.extend(kept);
             }
         }
 
@@ -3433,6 +3526,57 @@ mod tests {
         assert_ne!(rw_rows[1].0.flags & crate::FLAG_HAS_META_EXTRA, 0);
         assert!(rw_rows[1].1.contains(r#""provider":"anthropic""#));
         drop(rw_store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_window_preserves_active_leaf_and_concurrent_rewrite_resyncs_parent_seq() {
+        let dir = tmp_dir("tree-leaf-rewrite");
+        let db = dir.join("sess.db");
+        let mut a = SessionStore::create_new(&db, SyncMode::Normal).unwrap();
+        let mut b = SessionStore::open_or_create(&db, StoreOptions::default(), false).unwrap();
+        let hdr = br#"{"type":"session","version":3,"id":"s1","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp"}"#;
+        let msg = |id: &str, pid: Option<&str>, ts: &str, text: &str| {
+            let p = pid.map_or_else(|| "null".to_string(), |s| format!("\"{s}\""));
+            format!(
+                r#"{{"type":"message","id":"{id}","parentId":{p},"timestamp":"{ts}","message":{{"role":"user","content":"{text}"}}}}"#
+            )
+        };
+        a.append_raw_line(hdr).unwrap();
+        a.append_raw_line(msg("e1", None, "2026-01-01T00:00:01Z", "root").as_bytes())
+            .unwrap();
+        for i in 1..=10 {
+            let ts = format!("2026-01-01T00:00:{:02}Z", i + 1);
+            let line = msg(&format!("side{i}"), Some("e1"), &ts, "side");
+            a.append_raw_line(line.as_bytes()).unwrap();
+        }
+        let mut prev = "e1".to_string();
+        for i in 2..=15 {
+            let id = format!("e{i}");
+            let ts = format!("2026-01-01T00:01:{:02}Z", i);
+            let line = msg(&id, Some(&prev), &ts, "main");
+            a.append_raw_line(line.as_bytes()).unwrap();
+            prev = id;
+        }
+        let (rows, _) = a.read_tree_window_for_leaf(Some("e15"), 10).unwrap();
+        assert!(rows.iter().any(|r| r.id == "e15"));
+
+        let e1 = msg("e1", None, "2026-01-01T00:00:01Z", "r");
+        let e3 = msg("e3", Some("e1"), "2026-01-01T00:00:03Z", "m");
+        b.rewrite_all(hdr, &[e1.as_bytes(), e3.as_bytes()]).unwrap();
+        let e4 = msg("e4", Some("e3"), "2026-01-01T00:00:04Z", "n");
+        let e4_seq = a.append_raw_line(e4.as_bytes()).unwrap().unwrap();
+        let e4_meta = a.read_entry_meta_by_seq(e4_seq).unwrap().unwrap();
+        assert_eq!(e4_meta.parent_seq, 2);
+
+        let bad_jsonl = dir.join("dup.jsonl");
+        let hdr_str = std::str::from_utf8(hdr).unwrap();
+        fs::write(&bad_jsonl, format!("{hdr_str}\n{e1}\n{e1}\n")).unwrap();
+        assert!(a.import_from_jsonl(&bad_jsonl, 100).is_err());
+        let e5 = msg("e5", Some("e4"), "2026-01-01T00:00:05Z", "ok");
+        assert!(a.append_raw_line(e5.as_bytes()).is_ok());
+        drop(a);
+        drop(b);
         let _ = fs::remove_dir_all(&dir);
     }
 }

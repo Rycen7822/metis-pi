@@ -110,10 +110,7 @@ fn find_json_string_end(raw: &[u8], quote_pos: usize) -> Option<usize> {
     None
 }
 
-fn find_nearby_mime(raw: &[u8], center: usize) -> String {
-    let win_start = center.saturating_sub(256);
-    let win_end = (center + 256).min(raw.len());
-    let window = &raw[win_start..win_end];
+fn find_mime_in_window(window: &[u8]) -> Option<String> {
     for key in [b"\"mimeType\":".as_slice(), b"\"media_type\":".as_slice()] {
         if let Some(pos) = memmem::find(window, key) {
             let mut i = pos + key.len();
@@ -125,11 +122,20 @@ fn find_nearby_mime(raw: &[u8], center: usize) -> String {
                 && let Some(end) = find_json_string_end(window, i)
                 && let Ok(s) = std::str::from_utf8(&window[i + 1..end])
             {
-                return s.to_string();
+                return Some(s.to_string());
             }
         }
     }
-    "application/octet-stream".to_string()
+    None
+}
+
+fn find_nearby_mime(raw: &[u8], start: usize, end: usize) -> String {
+    let before = &raw[start.saturating_sub(256)..start.min(raw.len())];
+    if let Some(m) = find_mime_in_window(before) {
+        return m;
+    }
+    let after = &raw[end.min(raw.len())..(end + 256).min(raw.len())];
+    find_mime_in_window(after).unwrap_or_else(|| "application/octet-stream".to_string())
 }
 
 pub fn strip_base64_attachments(
@@ -199,7 +205,7 @@ pub fn strip_base64_attachments(
                     && let Ok(b64) = std::str::from_utf8(inner)
                     && let Some(decoded) = try_decode_canonical_b64(b64)
                 {
-                    let mime = find_nearby_mime(raw_line, end);
+                    let mime = find_nearby_mime(raw_line, i, end);
                     let att = encode_attachment(mime.clone(), decoded, zstd_level);
                     let marker = serde_json::json!({
                         "$metis_bin": att.hex,

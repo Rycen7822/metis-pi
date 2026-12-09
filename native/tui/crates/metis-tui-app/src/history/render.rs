@@ -149,7 +149,11 @@ fn parse_skill_blocks(text: &str) -> Option<(String, String, String)> {
         return None;
     }
     let body_start = skill_block.find('>').map_or(0, |p| p + 1);
-    let body = skill_block[body_start..skill_block.len() - end_tag.len()].trim().to_string();
+    let body_end = skill_block.len() - end_tag.len();
+    if body_start > body_end {
+        return None;
+    }
+    let body = skill_block[body_start..body_end].trim().to_string();
     Some((names.join(" + "), body, remainder))
 }
 

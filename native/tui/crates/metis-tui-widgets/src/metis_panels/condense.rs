@@ -188,7 +188,7 @@ impl CondenseFormModal {
         }
         if !self.fields.is_empty() && self.fields[self.selected].is_text() {
             let f = &mut self.fields[self.selected];
-            if key.modifiers.is_empty() || key.modifiers.shift {
+            if !key.modifiers.ctrl && !key.modifiers.alt {
                 match key.code {
                     KeyCode::Backspace => {
                         if let Some(text) = &mut f.text_value {

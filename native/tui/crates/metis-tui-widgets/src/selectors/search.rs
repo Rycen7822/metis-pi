@@ -1,4 +1,7 @@
-use metis_tui_render::{CellBuffer, Rect, SearchMatch, StyledRow, Theme, ThemeToken, display_width};
+use metis_tui_render::{
+    CellBuffer, Rect, SearchMatch, StyledRow, Theme, ThemeToken, display_width, grapheme_width,
+};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
 use crate::ui::{HitTarget, SelectorOutcome, hit_test, paint_clipped, wrap_step};
@@ -177,18 +180,19 @@ pub fn find_normalized_matches_with<'a, I>(
             }
         } else {
             let mut col = 0usize;
-            for ch in plain.chars() {
-                let mut b = [0u8; 4];
-                let w = display_width(ch.encode_utf8(&mut b));
-                if ch.is_whitespace() {
+            for g in plain.graphemes(true) {
+                let w = grapheme_width(g);
+                if g.chars().all(char::is_whitespace) {
                     if !scratch.norm_chars.is_empty() && !prev_ws {
                         scratch.norm_chars.push((' ', col, col + w.max(1)));
                         prev_ws = true;
                     }
                 } else {
                     prev_ws = false;
-                    for lc in ch.to_lowercase() {
-                        scratch.norm_chars.push((lc, col, col + w.max(1)));
+                    for ch in g.chars() {
+                        for lc in ch.to_lowercase() {
+                            scratch.norm_chars.push((lc, col, col + w.max(1)));
+                        }
                     }
                 }
                 col += w;
@@ -344,6 +348,7 @@ impl SearchOverlay {
             return SelectorOutcome::Closed;
         }
         if (key.code == KeyCode::Enter && key.modifiers.shift)
+            || key.code == KeyCode::BackTab
             || (key.code == KeyCode::Up && key.modifiers.is_empty())
             || (key.modifiers.ctrl && key.modifiers.shift && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G')))
         {

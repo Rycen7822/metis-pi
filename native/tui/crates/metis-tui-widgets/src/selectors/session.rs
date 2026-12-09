@@ -1391,6 +1391,8 @@ fn tokenize_resume_query(query: &str) -> Vec<(bool, String)> {
     out
 }
 
+const MAX_REGEX_STEPS: usize = 10_000;
+
 fn simple_regex_match(pattern: &str, text: &str) -> bool {
     pattern.split('|').any(|branch| simple_regex_branch(branch, text))
 }
@@ -1402,14 +1404,19 @@ fn simple_regex_branch(branch: &str, text: &str) -> bool {
     let core = body.strip_suffix('$').unwrap_or(body);
     let pat: Vec<char> = core.chars().collect();
     let txt: Vec<char> = text.chars().collect();
+    let mut budget = MAX_REGEX_STEPS;
     if anchored_start {
-        match_here(&pat, &txt, anchored_end)
+        match_here(&pat, &txt, anchored_end, &mut budget)
     } else {
-        (0..=txt.len()).any(|start| match_here(&pat, &txt[start..], anchored_end))
+        (0..=txt.len()).any(|start| budget > 0 && match_here(&pat, &txt[start..], anchored_end, &mut budget))
     }
 }
 
-fn match_here(pat: &[char], txt: &[char], anchored_end: bool) -> bool {
+fn match_here(pat: &[char], txt: &[char], anchored_end: bool, budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
     if pat.is_empty() {
         return !anchored_end || txt.is_empty();
     }
@@ -1418,10 +1425,13 @@ fn match_here(pat: &[char], txt: &[char], anchored_end: bool) -> bool {
         let quant = pat[1];
         let rest = &pat[2..];
         if quant == '?' {
-            if !txt.is_empty() && (ch == '.' || txt[0] == ch) && match_here(rest, &txt[1..], anchored_end) {
+            if !txt.is_empty()
+                && (ch == '.' || txt[0] == ch)
+                && match_here(rest, &txt[1..], anchored_end, budget)
+            {
                 return true;
             }
-            return match_here(rest, txt, anchored_end);
+            return match_here(rest, txt, anchored_end, budget);
         }
         let min = usize::from(quant == '+');
         let mut count = 0usize;
@@ -1429,14 +1439,17 @@ fn match_here(pat: &[char], txt: &[char], anchored_end: bool) -> bool {
             count += 1;
         }
         for n in (min..=count).rev() {
-            if match_here(rest, &txt[n..], anchored_end) {
+            if *budget == 0 {
+                return false;
+            }
+            if match_here(rest, &txt[n..], anchored_end, budget) {
                 return true;
             }
         }
         return false;
     }
     if !txt.is_empty() && (pat[0] == '.' || pat[0] == txt[0]) {
-        return match_here(&pat[1..], &txt[1..], anchored_end);
+        return match_here(&pat[1..], &txt[1..], anchored_end, budget);
     }
     false
 }

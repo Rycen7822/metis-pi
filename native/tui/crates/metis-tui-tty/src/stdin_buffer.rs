@@ -576,14 +576,7 @@ impl StdinBuffer {
 
         if self.buffer.is_empty() {
             if let Some(start_idx) = data.find(BRACKETED_PASTE_START) {
-                if start_idx > 0 {
-                    extract_complete_sequences_into(
-                        &data[..start_idx],
-                        &mut self.pending_kitty_printable_codepoint,
-                        events,
-                    );
-                }
-                self.pending_kitty_printable_codepoint = None;
+                self.flush_paste_prefix(&data[..start_idx], events);
                 let after_start = &data[start_idx + BRACKETED_PASTE_START.len()..];
                 self.paste_mode = true;
                 self.paste_buffer.clear();
@@ -605,14 +598,7 @@ impl StdinBuffer {
             self.buffer.push_str(data);
             if let Some(start_idx) = self.buffer.find(BRACKETED_PASTE_START) {
                 let mut buf = std::mem::take(&mut self.buffer);
-                if start_idx > 0 {
-                    extract_complete_sequences_into(
-                        &buf[..start_idx],
-                        &mut self.pending_kitty_printable_codepoint,
-                        events,
-                    );
-                }
-                self.pending_kitty_printable_codepoint = None;
+                self.flush_paste_prefix(&buf[..start_idx], events);
                 let after_start = &buf[start_idx + BRACKETED_PASTE_START.len()..];
                 self.paste_mode = true;
                 self.paste_buffer.clear();
@@ -656,6 +642,20 @@ impl StdinBuffer {
                 self.buffer_deadline = Some(now + timeout);
             }
         }
+    }
+
+    fn flush_paste_prefix(&mut self, prefix: &str, events: &mut Vec<StdinEvent>) {
+        if !prefix.is_empty() {
+            let consumed = extract_complete_sequences_into(
+                prefix,
+                &mut self.pending_kitty_printable_codepoint,
+                events,
+            );
+            if consumed < prefix.len() {
+                events.push(StdinEvent::Data(prefix[consumed..].to_string()));
+            }
+        }
+        self.pending_kitty_printable_codepoint = None;
     }
 
     fn finish_paste_at(&mut self, end_idx: usize, now: Instant, events: &mut Vec<StdinEvent>) {

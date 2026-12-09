@@ -509,8 +509,10 @@ export class NativeHostServer {
 		if (this.consumedBootRequestIds.has(reply.requestId)) return;
 		const pending = this.pendingBootDecisions.get(reply.requestId);
 		if (!pending) return;
-		const replyCwd = path.resolve(reply.canonicalCwd);
-		if (reply.bootId !== pending.bootId || replyCwd !== pending.canonicalCwd) {
+		const replyCwd = typeof reply.canonicalCwd === "string" && reply.canonicalCwd.length > 0
+			? path.resolve(reply.canonicalCwd)
+			: undefined;
+		if (reply.bootId !== pending.bootId || !replyCwd || replyCwd !== pending.canonicalCwd) {
 			this.pendingBootDecisions.delete(reply.requestId);
 			this.consumedBootRequestIds.add(reply.requestId);
 			if (pending.timer) clearTimeout(pending.timer);
@@ -585,8 +587,26 @@ export class NativeHostServer {
 			}
 			case "turn.abort": {
 				const p = env.payload as TurnAbortPayload;
-				await this.session?.abort(p.targetRunId);
-				if (env.id) this.sendResponse(env.id, true, { aborted: true });
+				try {
+					await this.session?.abort(p.targetRunId);
+					if (env.id) this.sendResponse(env.id, true, { aborted: true });
+				} catch (error) {
+					if (env.id) {
+						this.sendResponse(env.id, false, undefined, {
+							code: extractErrorCode(error) ?? "HOST_ERROR",
+							message: error instanceof Error ? error.message : String(error),
+						});
+					}
+				}
+				return;
+			}
+			case "host.shutdown": {
+				const reason =
+					typeof (env.payload as { reason?: unknown } | undefined)?.reason === "string"
+						? (env.payload as { reason: string }).reason
+						: "client_shutdown";
+				if (env.id) this.sendResponse(env.id, true, { shuttingDown: true });
+				void this.shutdown(reason);
 				return;
 			}
 			case "hello": {
@@ -1200,18 +1220,25 @@ export class NativeHostServer {
 				await this.runSerializedSwitch(async () => {
 					const transitionGen = this.uiController.markTransitionStart();
 					const previousSessionId = session.sessionManager.getSessionId();
-					this.uiController.cancelAllPending(`session_transition:${env.type}`);
-					await this.bridges.onSessionTransition(`session_transition:${env.type}`);
+					const mayPromptBeforeTransition = env.type === "session.fork" || env.type === "session.import_jsonl";
+					if (!mayPromptBeforeTransition) {
+						this.uiController.cancelAllPending(`session_transition:${env.type}`);
+						await this.bridges.onSessionTransition(`session_transition:${env.type}`);
+					}
 					const result = await session.handleControlOp?.(env.type, env.payload, signal);
 					const cancelled = Boolean(
 						result && typeof result === "object" && (result as { cancelled?: unknown }).cancelled === true,
 					);
 					if (!cancelled && this.session === session) {
 						const currentSessionId = session.sessionManager.getSessionId();
-						const explicitlyReplaced = Boolean(
-							result && typeof result === "object" && (result as { replaced?: unknown }).replaced === true,
-						);
-						if (env.type !== "session.reload" && (currentSessionId !== previousSessionId || explicitlyReplaced)) {
+						const replaced =
+							currentSessionId !== previousSessionId ||
+							Boolean(result && typeof result === "object" && (result as { replaced?: unknown }).replaced === true);
+						if (mayPromptBeforeTransition && replaced) {
+							this.uiController.cancelAllPending(`session_transition:${env.type}`);
+							await this.bridges.onSessionTransition(`session_transition:${env.type}`);
+						}
+						if (env.type !== "session.reload" && replaced) {
 							await this.bindSession(session);
 							this.emitSessionReplaced(env.type, previousSessionId);
 							this.uiController.replayTrackedUiSince(transitionGen);

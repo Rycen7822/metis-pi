@@ -46,8 +46,10 @@ impl InputRecord {
             return false;
         }
         let key_down = self.event[0] != 0;
+        let vk = (self.event[1] >> 16) as u16;
         let unicode_char = (self.event[2] >> 16) as u16;
-        key_down && unicode_char != 0
+        let modifier_only = matches!(vk, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5);
+        key_down && (unicode_char != 0 || (vk != 0 && !modifier_only))
     }
 }
 
@@ -351,6 +353,9 @@ impl TtyBackend for WindowsTty {
             let wait_ms = remaining.as_millis().min(u32::MAX as u128) as u32;
             // SAFETY: waiting on live console input handle.
             let waited = unsafe { WaitForSingleObject(self.in_handle, wait_ms) };
+            if waited == 0xFFFF_FFFF {
+                return Err(io::Error::last_os_error());
+            }
             if waited != WAIT_OBJECT_0 {
                 return Ok(0);
             }

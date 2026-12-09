@@ -9,7 +9,7 @@ use crate::ui::format_duration_ms;
 
 use super::cache::{cache_key_thinking, cached_rows_or_build};
 use super::{
-    CODEX_CYAN, ThinkingBlockCard, ThinkingDisplayMode, ThinkingRenderOptions, build_mixed_row,
+    CODEX_CYAN, ThinkingBlockCard, ThinkingDisplayMode, ThinkingRenderOptions,
 };
 
 impl ThinkingBlockCard {
@@ -142,14 +142,11 @@ impl ThinkingBlockCard {
             ));
         }
         for body_row in &body_rows[top..end] {
-            let mut parts = Vec::with_capacity(body_row.cells.len() + 1);
+            let mut r = body_row.clone();
             if opts.show_rail {
-                parts.push((StyledSpan::new("│ ", rail_style), CopySpanKind::Decoration));
+                r.prepend(&[(StyledSpan::new("│ ", rail_style), CopySpanKind::Decoration)]);
             }
-            for sp in &body_row.cells {
-                parts.push((sp.clone(), CopySpanKind::Literal(sp.text.clone())));
-            }
-            rows.push(build_mixed_row(parts, width, body_row.line_break));
+            rows.push(r);
         }
         if rows.is_empty() {
             rows.push(StyledRow::decoration(

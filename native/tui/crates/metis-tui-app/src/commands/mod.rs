@@ -153,7 +153,7 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                     description: desc.clone(),
                 });
             }
-            app.modals.selector = Some(ActiveSelector::Hotkeys(HotkeysModal::new(keys)));
+            let _ = app.modals.open_selector(ActiveSelector::Hotkeys(HotkeysModal::new(keys)));
             Vec::new()
         }
         "/session" => open_session_stats(app),
@@ -206,17 +206,21 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                 app.store.push_notification(NotifyLevel::Info, msg);
                 Vec::new()
             } else {
-                app.store.set_session_name(Some(arg.to_string()));
-                let mut cmds = vec![AppCommand::SetTitle(app.store.formatted_window_title())];
-                cmds.extend(send_control_op(
+                let cmds = send_control_op(
                     app,
                     "sname",
                     Message::SessionSetName(SessionOpPayload {
                         params: json!({ "name": arg }),
                     }),
                     PendingControlOp::Notice("Session renamed"),
-                ));
-                cmds
+                );
+                if cmds.is_empty() {
+                    return Some(cmds);
+                }
+                app.store.set_session_name(Some(arg.to_string()));
+                let mut out = vec![AppCommand::SetTitle(app.store.formatted_window_title())];
+                out.extend(cmds);
+                out
             }
         }
         "/copy" => copy_latest_assistant(app),
@@ -400,10 +404,12 @@ pub fn open_thinking_selector(app: &mut AppState) {
         .thinking_level
         .as_deref()
         .unwrap_or("off");
-    app.modals.selector = Some(ActiveSelector::Thinking(ThinkingSelector::for_levels(
-        &app.available_thinking_levels,
-        current,
-    )));
+    let _ = app
+        .modals
+        .open_selector(ActiveSelector::Thinking(ThinkingSelector::for_levels(
+            &app.available_thinking_levels,
+            current,
+        )));
 }
 
 pub fn open_scoped_models(app: &mut AppState) -> Vec<AppCommand> {
@@ -423,7 +429,7 @@ pub fn open_tree_selector(app: &mut AppState) -> Vec<AppCommand> {
     let initial_selected = fallback_nodes.len().saturating_sub(1);
     let mut selector = TreeSelector::new(fallback_nodes);
     selector.selected = initial_selected;
-    app.modals.selector = Some(ActiveSelector::Tree(selector));
+    let _ = app.modals.open_selector(ActiveSelector::Tree(selector));
     let Some(snapshot) = app.store.doc.snapshot().cloned() else {
         return Vec::new();
     };
@@ -521,7 +527,7 @@ pub fn open_resume_selector(app: &mut AppState) -> Vec<AppCommand> {
     let mut selector = ResumeSelector::new(Vec::new()).with_capabilities(false, false);
     selector.loading = true;
     let generation = selector.list_gen;
-    app.modals.selector = Some(ActiveSelector::Resume(selector));
+    let _ = app.modals.open_selector(ActiveSelector::Resume(selector));
     request_resume_scope(app, ResumeScope::Local, generation)
 }
 
@@ -548,11 +554,13 @@ pub(crate) fn request_startup_settings_sync(app: &mut AppState) -> Vec<AppComman
 pub fn open_login_flow(app: &mut AppState, provider_arg: &str) -> Vec<AppCommand> {
     if !provider_arg.is_empty() {
         let provider = provider_arg.to_string();
-        app.modals.selector = Some(ActiveSelector::AuthLogin(AuthLoginModal::progress(
-            provider.clone(),
-            "",
-            format!("Starting login for {provider}..."),
-        )));
+        let _ = app
+            .modals
+            .open_selector(ActiveSelector::AuthLogin(AuthLoginModal::progress(
+                provider.clone(),
+                "",
+                format!("Starting login for {provider}..."),
+            )));
         return send_control_op(
             app,
             "login",
@@ -654,7 +662,9 @@ pub fn open_session_stats(app: &mut AppState) -> Vec<AppCommand> {
         by_model: Vec::new(),
         cache_waste: Vec::new(),
     };
-    app.modals.selector = Some(ActiveSelector::SessionStats(SessionStatsModal::new(initial)));
+    let _ = app
+        .modals
+        .open_selector(ActiveSelector::SessionStats(SessionStatsModal::new(initial)));
     send_control_op(
         app,
         "stats",
@@ -670,7 +680,7 @@ pub fn open_changelog(app: &mut AppState) {
             format!("metis-tui v{}", env!("CARGO_PKG_VERSION")),
         ]
     });
-    app.modals.selector = Some(ActiveSelector::Changelog {
+    let _ = app.modals.open_selector(ActiveSelector::Changelog {
         title: "Changelog".to_string(),
         lines,
         scroll: 0,
@@ -995,19 +1005,21 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
             }
             SelectorOutcome::Action(ResumeSelectorAction::Rename { session_id, name }) => {
                 if name.trim().is_empty() {
-                    return Vec::new();
+                    app.store
+                        .push_notification(NotifyLevel::Warning, "Session name cannot be empty");
+                } else {
+                    let mut params = resume_session_params(&r.sessions, &session_id);
+                    params["name"] = json!(name);
+                    if let Some(item) = r.sessions.iter_mut().find(|s| s.session_id == session_id) {
+                        item.name = Some(name.clone());
+                    }
+                    cmds.extend(send_control_op(
+                        app,
+                        "srename",
+                        Message::SessionRename(SessionOpPayload { params }),
+                        PendingControlOp::Notice("Renamed session"),
+                    ));
                 }
-                let mut params = resume_session_params(&r.sessions, &session_id);
-                params["name"] = json!(name);
-                if let Some(item) = r.sessions.iter_mut().find(|s| s.session_id == session_id) {
-                    item.name = Some(name.clone());
-                }
-                cmds.extend(send_control_op(
-                    app,
-                    "srename",
-                    Message::SessionRename(SessionOpPayload { params }),
-                    PendingControlOp::Notice("Renamed session"),
-                ));
             }
             SelectorOutcome::Action(ResumeSelectorAction::Delete { session_id }) => {
                 let params = resume_session_params(&r.sessions, &session_id);
@@ -1066,15 +1078,15 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
                     ));
                 }
                 SelectorOutcome::Action(AuthLoginAction::SubmitApiKey { provider, api_key }) => {
-                    let Some(login_id) = active_login_id else {
+                    if let Some(login_id) = active_login_id {
+                        let msg = format!("Saving credentials for {provider}...");
+                        cmds.extend(submit_auth_login_reply(app, a, provider, login_id, api_key, msg));
+                    } else {
                         app.store.push_notification(
                             NotifyLevel::Error,
                             "No active login transaction — run /login <provider>",
                         );
-                        return cmds;
-                    };
-                    let msg = format!("Saving credentials for {provider}...");
-                    cmds.extend(submit_auth_login_reply(app, a, provider, login_id, api_key, msg));
+                    }
                 }
                 SelectorOutcome::Action(AuthLoginAction::CopyUrl(url)) => {
                     cmds.push(AppCommand::CopyToClipboard(url));
@@ -1257,6 +1269,7 @@ pub fn handle_search_key(app: &mut AppState, key: KeyEvent) {
     let view_h = usize::from(app.last_geometry.transcript.height.max(1));
     let is_nav = ((key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c'))
         || (key.code == KeyCode::Enter && key.modifiers.shift)
+        || key.code == KeyCode::BackTab
         || (matches!(key.code, KeyCode::Enter | KeyCode::Up | KeyCode::Down)
             && key.modifiers.is_empty())
         || (key.modifiers.ctrl && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G')));
@@ -1331,32 +1344,41 @@ fn apply_model_selection(
 ) -> Vec<AppCommand> {
     let prev_provider = app.store.footer_snapshot.provider.clone();
     let prev_model_id = app.store.footer_snapshot.model_id.clone();
-    app.store
-        .set_model_info(Some(provider.clone()), Some(model_id.clone()), None, false);
-    send_control_op(
+    let cmds = send_control_op(
         app,
         "mset",
         Message::ModelSet(ModelSetPayload {
-            provider,
-            model_id,
+            provider: provider.clone(),
+            model_id: model_id.clone(),
             persist,
         }),
         PendingControlOp::ModelSet {
             prev_provider,
             prev_model_id,
         },
-    )
+    );
+    if !cmds.is_empty() {
+        app.store
+            .set_model_info(Some(provider), Some(model_id), None, false);
+    }
+    cmds
 }
 
 fn send_thinking_set(app: &mut AppState, level: String, persist: bool) -> Vec<AppCommand> {
     let prev_level = app.store.footer_snapshot.thinking_level.clone();
-    app.store.set_thinking_level(Some(level.clone()));
-    send_control_op(
+    let cmds = send_control_op(
         app,
         "tset",
-        Message::ThinkingSet(ThinkingSetPayload { level, persist }),
+        Message::ThinkingSet(ThinkingSetPayload {
+            level: level.clone(),
+            persist,
+        }),
         PendingControlOp::ThinkingSet { prev_level },
-    )
+    );
+    if !cmds.is_empty() {
+        app.store.set_thinking_level(Some(level));
+    }
+    cmds
 }
 
 pub(super) fn send_control_op(
@@ -1379,12 +1401,11 @@ pub(super) fn send_control_op(
 
 fn ensure_searchable_rows_rendered(app: &mut AppState) {
     if !app.store.doc.entries().is_empty()
-        && app.store.doc.entries().iter().all(|e| e.rendered.is_none())
+        && app.store.doc.entries().iter().any(|e| e.rendered.is_none())
     {
         let width = app.last_geometry.transcript.width.max(40);
-        let _ = app.store.doc.prepare_viewport(
+        app.store.doc.ensure_all_entries_rendered(
             width,
-            40,
             &app.theme,
             app.store.tools_expanded,
             app.store.thinking_mode,

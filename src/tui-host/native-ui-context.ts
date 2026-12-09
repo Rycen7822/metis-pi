@@ -433,6 +433,7 @@ export class NativeUiController {
 				const placement: WidgetPlacement = options?.placement === "belowEditor" ? "below_editor" : "above_editor";
 				if (typeof content === "function") {
 					if (this.extensionAdapter) {
+						this.trackedWidgets.delete(key);
 						this.extensionAdapter.setComponentWidget(key, content, placement);
 						return;
 					}

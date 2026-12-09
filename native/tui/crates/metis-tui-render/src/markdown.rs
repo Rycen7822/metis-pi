@@ -532,27 +532,19 @@ impl StreamingMarkdown {
 
         let mermaid_final_flip = is_final && !self.last_is_final && self.has_mermaid_blocks;
         let final_reverted = !is_final && self.last_is_final;
-        let tail_prefix_changed = self.committed_raw.is_empty()
-            && self.last_tail_len > 0
-            && (markdown.len() < self.last_tail_len
-                || !markdown.is_char_boundary(self.last_tail_len)
-                || fnv1a_bytes(&markdown.as_bytes()[..self.last_tail_len]) != self.last_tail_hash);
-        if self.has_link_ref_defs
-            || !markdown.starts_with(&self.committed_raw)
-            || tail_prefix_changed
-            || mermaid_final_flip
-            || final_reverted
-        {
+        let prefix_ok = markdown.starts_with(&self.committed_raw);
+        let tail_prefix_changed = prefix_ok && self.last_tail_len > 0 && {
+            let cur_tail = &markdown[self.committed_raw.len()..];
+            cur_tail.len() < self.last_tail_len
+                || !cur_tail.is_char_boundary(self.last_tail_len)
+                || fnv1a_bytes(&cur_tail.as_bytes()[..self.last_tail_len]) != self.last_tail_hash
+        };
+        if self.has_link_ref_defs || !prefix_ok || mermaid_final_flip || final_reverted {
             self.reset_incremental();
+        } else if tail_prefix_changed {
+            self.scanner.reset();
         }
         self.last_is_final = is_final;
-        if self.committed_raw.is_empty() {
-            self.last_tail_len = markdown.len();
-            self.last_tail_hash = fnv1a_bytes(markdown.as_bytes());
-        } else {
-            self.last_tail_len = 0;
-            self.last_tail_hash = 0;
-        }
 
         let mut raw_tail = &markdown[self.committed_raw.len()..];
         let mut sanitized_tail = sanitize_untrusted(raw_tail, SanitizeMode::Multiline);
@@ -678,8 +670,9 @@ impl StreamingMarkdown {
                     cached
                 } else {
                     self.block_renders += 1;
+                    let norm_src = normalize_latex_delimiters(block_src);
                     render_block_markdown(
-                        block_src,
+                        norm_src.as_ref(),
                         width,
                         theme,
                         &self.options,
@@ -703,8 +696,9 @@ impl StreamingMarkdown {
                     continue;
                 }
                 self.block_renders += 1;
+                let norm_src = normalize_latex_delimiters(block_src);
                 let rendered = render_block_markdown(
-                    block_src,
+                    norm_src.as_ref(),
                     width,
                     theme,
                     &self.options,
@@ -715,8 +709,9 @@ impl StreamingMarkdown {
                 next_cache.insert(key, rendered);
             } else {
                 self.block_renders += 1;
+                let norm_src = normalize_latex_delimiters(block_src);
                 let rendered = render_block_markdown(
-                    block_src,
+                    norm_src.as_ref(),
                     width,
                     theme,
                     &self.options,
@@ -731,6 +726,9 @@ impl StreamingMarkdown {
             self.committed_raw.push_str(&raw_tail[..raw_adv]);
             self.scanner.reset();
         }
+        let rem_tail = &markdown[self.committed_raw.len()..];
+        self.last_tail_len = rem_tail.len();
+        self.last_tail_hash = fnv1a_bytes(rem_tail.as_bytes());
         self.block_cache = next_cache;
         self.stable_block_count = self.committed_block_count + tail_stable_blocks - commit_count;
 

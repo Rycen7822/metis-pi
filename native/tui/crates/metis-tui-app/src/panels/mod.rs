@@ -623,9 +623,21 @@ pub fn handle_metis_overlay_paste(app: &mut AppState, text: &str) -> Vec<AppComm
             }
             None
         }
+        ActiveMetisPanel::CondenseForm { form, .. } => {
+            if let Some(f) = form.fields.get_mut(form.selected)
+                && f.is_text()
+                && let Some(val) = &mut f.text_value
+            {
+                let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !clean.is_empty() {
+                    val.push_str(&clean);
+                    form.dirty = true;
+                }
+            }
+            None
+        }
         ActiveMetisPanel::ExtCustom(ov) => Some(ov.view_id.clone()),
         ActiveMetisPanel::GoalJudge(_)
-        | ActiveMetisPanel::CondenseForm { .. }
         | ActiveMetisPanel::Mcp(_)
         | ActiveMetisPanel::Generic(_) => None,
     };
@@ -663,26 +675,31 @@ fn encode_key_to_vt(key: KeyEvent) -> Option<String> {
     let s = match key.code {
         KeyCode::Char(c) if key.modifiers.ctrl => {
             let lower = c.to_ascii_lowercase();
-            let ctrl_str = if lower.is_ascii_lowercase() {
-                ((lower as u8 - b'a' + 1) as char).to_string()
-            } else if c == ']' {
-                "\x1d".to_string()
-            } else if c == '-' || c == '_' {
-                "\x1f".to_string()
-            } else if c == '[' {
-                "\x1b".to_string()
+            if key.modifiers.shift && !key.modifiers.alt && lower.is_ascii_lowercase() {
+                format!("\x1b[{};6u", lower as u8)
             } else {
-                return None;
-            };
-            if key.modifiers.alt {
-                format!("\x1b{ctrl_str}")
-            } else {
-                ctrl_str
+                let ctrl_str = if lower.is_ascii_lowercase() {
+                    ((lower as u8 - b'a' + 1) as char).to_string()
+                } else if c == ']' {
+                    "\x1d".to_string()
+                } else if c == '-' || c == '_' {
+                    "\x1f".to_string()
+                } else if c == '[' {
+                    "\x1b".to_string()
+                } else {
+                    return None;
+                };
+                if key.modifiers.alt {
+                    format!("\x1b{ctrl_str}")
+                } else {
+                    ctrl_str
+                }
             }
         }
         KeyCode::Char(c) if key.modifiers.alt => format!("\x1b{c}"),
         KeyCode::Char(c) => c.to_string(),
-        KeyCode::Enter if key.modifiers.alt || key.modifiers.shift => "\x1b\r".to_string(),
+        KeyCode::Enter if key.modifiers.shift && !key.modifiers.alt => "\x1b[13;2u".to_string(),
+        KeyCode::Enter if key.modifiers.alt => "\x1b\r".to_string(),
         KeyCode::Enter => "\r".to_string(),
         KeyCode::Esc => "\x1b".to_string(),
         KeyCode::Backspace if key.modifiers.alt => "\x1b\x7f".to_string(),
@@ -959,10 +976,15 @@ fn handle_subagent_viewer_action(
             body.insert("agentId".into(), json!(agent_id));
             if let Some(qref) = ui_request_ids.get(&agent_id) {
                 if qref.method.as_deref() == Some("confirm") {
-                    if let Some(confirmed) = parse_confirm_bool(&text) {
-                        body.insert("uiRequestId".into(), json!(qref.ui_request_id));
-                        body.insert("answer".into(), json!(confirmed));
-                    }
+                    let Some(confirmed) = parse_confirm_bool(&text) else {
+                        app.store.push_notification(
+                            NotifyLevel::Warning,
+                            "Confirm prompt requires yes/no (y/n/true/false)",
+                        );
+                        return;
+                    };
+                    body.insert("uiRequestId".into(), json!(qref.ui_request_id));
+                    body.insert("answer".into(), json!(confirmed));
                 } else {
                     body.insert("uiRequestId".into(), json!(qref.ui_request_id));
                     body.insert("answer".into(), json!(text));

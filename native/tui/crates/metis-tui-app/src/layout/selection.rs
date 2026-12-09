@@ -1,8 +1,9 @@
 use std::time::{Duration, Instant};
 
 use metis_tui_render::{
-    SelectionExtractor, SelectionPoint, SelectionRange, StyledRow, display_width,
+    SelectionExtractor, SelectionPoint, SelectionRange, StyledRow, grapheme_width,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::composer::is_cjk_char;
 
@@ -49,6 +50,23 @@ impl MouseSelectionState {
         self.anchor = None;
         self.anchor_span = None;
         self.active_range = None;
+    }
+
+    pub fn shift_rows(&mut self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(p) = &mut self.anchor {
+            p.row = p.row.saturating_add(delta);
+        }
+        if let Some(r) = &mut self.anchor_span {
+            r.start.row = r.start.row.saturating_add(delta);
+            r.end.row = r.end.row.saturating_add(delta);
+        }
+        if let Some(r) = &mut self.active_range {
+            r.start.row = r.start.row.saturating_add(delta);
+            r.end.row = r.end.row.saturating_add(delta);
+        }
     }
 
     pub fn reveal_scrollbar(&mut self, now: Instant) {
@@ -240,9 +258,12 @@ fn word_range_at(rows: &[StyledRow], row: usize, col: usize) -> Option<Selection
     let plain = rows.get(row)?.plain_text();
     let mut cols: Vec<(usize, usize, char)> = Vec::new();
     let mut cur_col = 0usize;
-    for ch in plain.chars() {
-        let mut buf = [0u8; 4];
-        let w = display_width(ch.encode_utf8(&mut buf)).max(1);
+    for g in plain.graphemes(true) {
+        let w = grapheme_width(g);
+        if w == 0 {
+            continue;
+        }
+        let ch = g.chars().next().unwrap_or(' ');
         cols.push((cur_col, cur_col + w, ch));
         cur_col += w;
     }

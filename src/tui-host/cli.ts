@@ -906,7 +906,8 @@ export function adaptRuntimeToAdapter(
 		async clearQueue() {
 			return currentSession().clearQueue?.() ?? { steering: [], followUp: [] };
 		},
-		async abort() {
+		async abort(targetRunId?: string) {
+			if (targetRunId && currentRunId && targetRunId !== currentRunId) return;
 			await currentSession().abort();
 			currentSession().abortCompaction?.();
 			currentSession().abortRetry?.();

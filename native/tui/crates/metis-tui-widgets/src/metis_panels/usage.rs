@@ -954,7 +954,13 @@ fn render_braille_chart(buf: &mut CellBuffer, area: Rect, model: &UsageGraphPayl
         .series
         .iter()
         .enumerate()
-        .filter(|(_, s)| !s.hidden && s.first_idx >= 0 && s.last_idx >= s.first_idx)
+        .filter(|(_, s)| {
+            !s.hidden
+                && !s.points.is_empty()
+                && s.first_idx >= 0
+                && (s.first_idx as usize) < s.points.len()
+                && s.last_idx >= s.first_idx
+        })
         .collect();
     order.sort_by(|(_, a), (_, b)| {
         let rank = |s: &UsageGraphSeries| {

@@ -692,6 +692,14 @@ pub(super) fn apply_condense_values(form: &mut CondenseFormModal, v: &Value) {
     };
     for field in &mut form.fields {
         if let Some(val) = map.get(&field.id) {
+            if field.is_text() {
+                if let Some(s) = val.as_str() {
+                    field.text_value = Some(s.to_string());
+                } else if !val.is_null() {
+                    field.text_value = Some(val.to_string());
+                }
+                continue;
+            }
             if let Some(pos) = field.options.iter().position(|o| &o.value == val) {
                 field.selected = pos;
             } else if !val.is_null() {

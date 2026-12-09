@@ -253,4 +253,8 @@ impl BackgroundShellWidget {
         self.last_area = Rect::new(area.x, area.y, area.width, h);
         h
     }
+
+    pub fn clear_area(&mut self) {
+        self.last_area = Rect::default();
+    }
 }

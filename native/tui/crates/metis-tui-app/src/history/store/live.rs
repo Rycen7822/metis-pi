@@ -321,8 +321,9 @@ impl DocStore {
         }
 
         if let Some(&idx) = self.tool_id_to_index.get(&payload.tool_call_id) {
+            let tc_id = payload.tool_call_id.clone();
             self.mutate_entry_body(idx, Some(is_live), |_, body| {
-                if let Some(data) = &mut body.tool_card {
+                if let Some(data) = find_tool_card_mut(body, &tc_id) {
                     data.card.status = status;
                     if args_summary.is_some() {
                         data.card.args_summary = args_summary;
@@ -466,12 +467,17 @@ impl DocStore {
                     });
                 }
             }
-            if body.tool_card.as_ref().is_some_and(|c| {
+            let is_settled = |c: &crate::history::ToolCardData| {
                 matches!(
                     c.card.status,
                     ToolCardStatus::Succeeded { .. } | ToolCardStatus::Failed { .. }
                 )
-            }) {
+            };
+            let settled = body.tool_card.as_ref().map_or_else(
+                || !body.child_tools.is_empty() && body.child_tools.iter().all(is_settled),
+                is_settled,
+            );
+            if settled {
                 settle_pending_tools(body);
                 entry.is_live = false;
             }

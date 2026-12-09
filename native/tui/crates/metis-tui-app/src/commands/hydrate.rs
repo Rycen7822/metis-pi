@@ -7,7 +7,7 @@ use metis_tui_protocol::{
 use metis_tui_widgets::{
     AuthLoginModal, CredentialChoice, LogoutSelector, ModelChoice, ModelSelector, ResumeScope,
     ResumeSessionItem, ScopedModelEntry, ScopedModelsSelector, SettingItem, SettingKind,
-    SettingsSelector, TreeNode, TreeSelector,
+    TreeNode, TreeSelector,
 };
 use serde_json::{Value, json};
 
@@ -61,6 +61,12 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
         if let Some(PendingControlOp::ThinkingSet { prev_level }) = &op {
             app.store.set_thinking_level(prev_level.clone());
         }
+        if let Some(PendingControlOp::SessionList { generation, .. }) = &op
+            && let Some(ActiveSelector::Resume(existing)) = &mut app.modals.selector
+            && existing.list_gen == *generation
+        {
+            existing.loading = false;
+        }
         app.store.push_notification(NotifyLevel::Error, msg);
         return Vec::new();
     }
@@ -76,13 +82,15 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
     match op {
         PendingControlOp::ModelsList { sel_gen, prefill } => {
             if app.modals.selector_gen == sel_gen
-                && matches!(app.modals.selector, Some(ActiveSelector::Model(_)))
+                && let Some(ActiveSelector::Model(existing)) = &app.modals.selector
             {
+                let typed = existing.query.text().to_string();
                 let choices = parse_model_choices(&result, app.store.footer_snapshot.model_id.as_deref());
                 let scoped_keys = parse_string_list(&result, &["scopedModels", "scoped_models"]);
                 if !choices.is_empty() {
                     let mut selector = ModelSelector::with_scoped_keys(choices, scoped_keys);
-                    if let Some(q) = prefill.as_deref() {
+                    let query = if !typed.is_empty() { Some(typed.as_str()) } else { prefill.as_deref() };
+                    if let Some(q) = query {
                         selector.set_query(q);
                     }
                     app.modals.selector = Some(ActiveSelector::Model(selector));
@@ -112,11 +120,15 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
         }
         PendingControlOp::ScopedModelsGet(sel_gen) => {
             if app.modals.selector_gen == sel_gen
-                && matches!(app.modals.selector, Some(ActiveSelector::ScopedModels(_)))
+                && let Some(ActiveSelector::ScopedModels(existing)) = &app.modals.selector
             {
+                let typed = existing.query.text().to_string();
                 let entries = parse_scoped_models(&result);
-                app.modals.selector =
-                    Some(ActiveSelector::ScopedModels(ScopedModelsSelector::new(entries)));
+                let mut selector = ScopedModelsSelector::new(entries);
+                if !typed.is_empty() {
+                    selector.set_query(&typed);
+                }
+                app.modals.selector = Some(ActiveSelector::ScopedModels(selector));
             }
         }
         PendingControlOp::ScopedModelsSet => {
@@ -175,7 +187,10 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
             {
                 let mut items = build_local_settings(app);
                 items.extend(parse_host_settings(&result));
-                app.modals.selector = Some(ActiveSelector::Settings(SettingsSelector::new(items)));
+                if let Some(ActiveSelector::Settings(existing)) = &mut app.modals.selector {
+                    existing.root = items;
+                    existing.selected = existing.selected.min(existing.root.len().saturating_sub(1));
+                }
             }
         }
         PendingControlOp::AuthListProviders(sel_gen) => {
@@ -217,11 +232,13 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
             if let crate::store::ConnectionState::Ready { project_trusted, .. } = &mut app.store.connection {
                 *project_trusted = trusted;
             }
-            app.modals.selector = Some(ActiveSelector::Trust {
-                cwd,
-                current_trusted: trusted,
-                selected: if trusted { 0 } else { 2 },
-            });
+            if app.modals.selector.is_none() {
+                let _ = app.modals.open_selector(ActiveSelector::Trust {
+                    cwd,
+                    current_trusted: trusted,
+                    selected: if trusted { 0 } else { 2 },
+                });
+            }
         }
         PendingControlOp::TrustSet => {
             let trusted = bool_field(&result, &["trusted"]).unwrap_or(false);
@@ -751,6 +768,9 @@ fn apply_auth_step_response(app: &mut AppState, provider: &str, v: &Value) {
         return;
     }
     if let Some(modal) = parse_auth_login_modal(provider, v) {
+        if !matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
+            return;
+        }
         if let Some(lid) = modal.login_id() {
             app.pending_ops.insert(
                 format!("auth-done:{lid}"),

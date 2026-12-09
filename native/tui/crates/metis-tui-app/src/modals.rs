@@ -479,6 +479,42 @@ impl DecisionModal {
             .map_or(self.text_input.len(), |off| self.text_cursor + off);
     }
 
+    pub fn move_cursor_vertical(&mut self, dir: isize) {
+        self.snap_text_cursor();
+        let line_start = self.text_input[..self.text_cursor]
+            .rfind('\n')
+            .map_or(0, |p| p + 1);
+        let col_chars = self.text_input[line_start..self.text_cursor].chars().count();
+        let target_start = if dir < 0 {
+            if line_start == 0 {
+                return;
+            }
+            self.text_input[..line_start - 1]
+                .rfind('\n')
+                .map_or(0, |p| p + 1)
+        } else {
+            let Some(nl_off) = self.text_input[self.text_cursor..].find('\n') else {
+                return;
+            };
+            self.text_cursor + nl_off + 1
+        };
+        let target_end = self.text_input[target_start..]
+            .find('\n')
+            .map_or(self.text_input.len(), |off| target_start + off);
+        let mut pos = target_start;
+        for _ in 0..col_chars {
+            if pos >= target_end {
+                break;
+            }
+            if let Some(ch) = self.text_input[pos..target_end].chars().next() {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.text_cursor = pos;
+    }
+
     pub fn delete_forward(&mut self) {
         self.validation_error = None;
         if !matches!(self.payload.kind, DecisionKind::Input | DecisionKind::Editor) {

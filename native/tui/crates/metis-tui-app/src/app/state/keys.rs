@@ -99,17 +99,25 @@ impl AppState {
         if self.modals.login.is_some() {
             return self.handle_login_modal_key(seq, ctx);
         }
-        if self.modals.questionnaire.is_some()
-            && let Some(wk) = tty_seq_to_widget_key(seq, ctx)
-        {
-            let collapsed = self.modals.questionnaire.as_ref().is_some_and(|q| q.collapsed);
-            let is_esc = wk.code == KeyCode::Esc && wk.modifiers.is_empty();
-            if !collapsed || wk.is_ctrl(']') || is_esc {
-                let (req_id, outcome) = {
-                    let q = self.modals.questionnaire.as_mut().unwrap();
-                    (q.request_id.clone(), q.handle_key(wk))
-                };
-                return panels::apply_questionnaire_outcome(self, req_id, outcome);
+        if let Some(collapsed) = self.modals.questionnaire.as_ref().map(|q| q.collapsed) {
+            let wk = tty_seq_to_widget_key(seq, ctx);
+            let higher_modal_open = !self.modals.decisions.is_empty()
+                || self.modals.selector.is_some()
+                || self.modals.has_visible_overlay()
+                || self.modals.search.is_some()
+                || self.composer.autocomplete.is_some();
+            let handle = !collapsed
+                || wk.is_some_and(|k| {
+                    k.is_ctrl(']') || (k.code == KeyCode::Esc && k.modifiers.is_empty() && !higher_modal_open)
+                });
+            if handle {
+                return wk.map_or_else(Vec::new, |k| {
+                    let (req_id, outcome) = {
+                        let q = self.modals.questionnaire.as_mut().unwrap();
+                        (q.request_id.clone(), q.handle_key(k))
+                    };
+                    panels::apply_questionnaire_outcome(self, req_id, outcome)
+                });
             }
         }
         if !self.modals.decisions.is_empty() {
@@ -160,6 +168,7 @@ impl AppState {
 
         if (!self.store.pending_steering.is_empty() || !self.store.pending_follow_up.is_empty())
             && self.matches_action("app.message.dequeue", seq, ctx)
+            && !(!ctx.kitty_active && seq == "\x1bp" && self.matches_action("app.model.cycleBackward", seq, ctx))
         {
             let req_id = self.next_req_id("clearq");
             self.pending_ops.insert(req_id.clone(), PendingControlOp::ClearQueue);
@@ -779,6 +788,10 @@ impl AppState {
                 modal.delete_to_end();
             } else if matches_key(seq, "backspace", ctx) {
                 modal.backspace();
+            } else if modal.payload.kind == DecisionKind::Editor && matches_key(seq, "up", ctx) {
+                modal.move_cursor_vertical(-1);
+            } else if modal.payload.kind == DecisionKind::Editor && matches_key(seq, "down", ctx) {
+                modal.move_cursor_vertical(1);
             } else if modal.payload.kind == DecisionKind::Editor
                 && (matches_key(seq, "shift+enter", ctx)
                     || matches_key(seq, "alt+enter", ctx)
@@ -794,9 +807,9 @@ impl AppState {
             }
             return Vec::new();
         }
-        if matches_key(seq, "tab", ctx) || matches_key(seq, "left", ctx) || matches_key(seq, "right", ctx) {
+        if matches_key(seq, "tab", ctx) || matches_key(seq, "right", ctx) {
             modal.next_field();
-        } else if matches_key(seq, "shift+tab", ctx) {
+        } else if matches_key(seq, "shift+tab", ctx) || matches_key(seq, "left", ctx) {
             modal.prev_field();
         } else if matches_key(seq, "up", ctx) || matches_key(seq, "ctrl+p", ctx) {
             modal.move_up();

@@ -672,7 +672,7 @@ impl DocStore {
             }
             let entry = &mut self.entries[idx];
             if let Some(rendered) = &entry.rendered {
-                entry.estimated_rows = rendered.rows.len().max(1);
+                entry.estimated_rows = rendered.rows.len();
             }
             if entry.kind == EntryKind::Assistant
                 && let Some(body) = &entry.hydrated

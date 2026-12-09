@@ -157,7 +157,13 @@ pub(super) fn spawn_stdin_reader_thread(
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        #[cfg(unix)]
+                        if let Some(sig) = metis_tui_tty::platform::unix::take_terminate_signal() {
+                            let _ = tx.blocking_send(StdinMsg::Terminate(sig));
+                        }
+                        break;
+                    }
                 }
             }
         })

@@ -456,6 +456,7 @@ pub fn render_fullscreen_frame_into(
             .render(buf, Rect::new(content_x, y, content_w, 1), theme);
         y += 1;
     }
+    let mut subagent_painted = false;
     if subagent_h > 0 && y < dock.bottom().saturating_sub(footer_h + 1) {
         let avail = dock.bottom().saturating_sub(y + footer_h + 1).min(subagent_h);
         if avail > 0 {
@@ -463,8 +464,13 @@ pub fn render_fullscreen_frame_into(
                 .store
                 .subagent_widget
                 .paint_precomputed(buf, Rect::new(content_x, y, content_w, avail), y, &subagent_rows);
+            subagent_painted = true;
         }
     }
+    if !subagent_painted {
+        ctx.store.subagent_widget.clear_hits();
+    }
+    let mut bg_shell_painted = false;
     if bg_shell_h > 0 && y < dock.bottom().saturating_sub(footer_h + 1) {
         let avail = dock.bottom().saturating_sub(y + footer_h + 1).min(bg_shell_h);
         if avail > 0 {
@@ -472,7 +478,11 @@ pub fn render_fullscreen_frame_into(
                 .store
                 .bg_shell
                 .paint_precomputed(buf, Rect::new(content_x, y, content_w, avail), &bg_shell_rows);
+            bg_shell_painted = true;
         }
+    }
+    if !bg_shell_painted {
+        ctx.store.bg_shell.clear_area();
     }
 
     y = paint_extension_widgets(
@@ -545,8 +555,9 @@ pub fn render_fullscreen_frame_into(
         theme.fg(ThemeToken::Dim),
     );
 
-    let footer = if cfg.footer_enabled && footer_h > 0 {
-        let actual_footer_h = footer_h.min(rows.saturating_sub(y).max(1));
+    let avail_footer = rows.saturating_sub(y);
+    let footer = if cfg.footer_enabled && footer_h > 0 && avail_footer > 0 {
+        let actual_footer_h = footer_h.min(avail_footer);
         let rect = Rect::new(content_x, rows.saturating_sub(actual_footer_h), content_w, actual_footer_h);
         let _ = ctx
             .store

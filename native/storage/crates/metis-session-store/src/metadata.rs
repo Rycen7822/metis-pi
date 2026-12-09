@@ -583,15 +583,26 @@ pub fn parse_entry_meta(raw_line: &[u8], seq_index: usize) -> Option<EntryMeta> 
     }
 
     let prefix = &raw_line[..raw_line.len().min(4096)];
-    let entry_type = extract_json_string_field(prefix, b"\"type\":")?;
-    let id = extract_json_string_field(prefix, b"\"id\":").unwrap_or("");
-    let parent_id = extract_json_string_field(prefix, b"\"parentId\":");
-    let ts_ms = extract_json_string_field(prefix, b"\"timestamp\":")
+    let tail = if raw_line.len() > 4096 {
+        Some(&raw_line[raw_line.len() - 4096..])
+    } else {
+        None
+    };
+    let find_str = |key: &[u8]| {
+        extract_json_string_field(prefix, key)
+            .or_else(|| tail.and_then(|t| extract_json_string_field(t, key)))
+    };
+    let entry_type = find_str(b"\"type\":")?;
+    let id = find_str(b"\"id\":").unwrap_or("");
+    let parent_id = find_str(b"\"parentId\":");
+    let ts_ms = find_str(b"\"timestamp\":")
         .map(parse_iso8601_ms)
         .unwrap_or(0);
-    let role = extract_json_string_field(prefix, b"\"role\":");
-    let first_kept = extract_json_string_field(prefix, b"\"firstKeptEntryId\":");
-    let display = if memmem::find(prefix, b"\"display\":false").is_some() {
+    let role = find_str(b"\"role\":");
+    let first_kept = find_str(b"\"firstKeptEntryId\":");
+    let display = if memmem::find(prefix, b"\"display\":false").is_some()
+        || tail.is_some_and(|t| memmem::find(t, b"\"display\":false").is_some())
+    {
         Some(false)
     } else {
         None
