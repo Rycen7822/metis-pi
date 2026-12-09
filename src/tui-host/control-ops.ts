@@ -98,6 +98,8 @@ export function serializeModelChoice(m: PiModelLike, current?: { provider?: stri
 		provider: m.provider,
 		modelId: m.id,
 		displayName: m.name ?? m.id,
+		...(m.label ? { label: m.label } : {}),
+		...(typeof m.rank === "number" ? { rank: m.rank } : {}),
 		...(typeof m.contextWindow === "number" ? { contextWindow: m.contextWindow } : {}),
 		...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
 		...(m.cost ? { cost: m.cost } : {}),
@@ -250,7 +252,7 @@ export async function getScopedModelsResponse(
 	modelRuntime: PiModelRuntimeLike | undefined,
 	resolveModelScope?: PiModelScopeResolver,
 ): Promise<{
-	models: Array<{ provider: string; modelId: string; enabled: boolean }>;
+	models: Array<{ provider: string; modelId: string; enabled: boolean; label?: string; rank?: number }>;
 	snapshot: ScopedModelsSnapshot;
 }> {
 	const available = await resolveAvailableModels(modelRuntime);
@@ -290,6 +292,8 @@ export async function getScopedModelsResponse(
 		models: orderedModels.map((m) => ({
 			provider: m.provider,
 			modelId: m.id,
+			...(m.label ? { label: m.label } : {}),
+			...(typeof m.rank === "number" ? { rank: m.rank } : {}),
 			enabled: enabledSet.has(`${m.provider}/${m.id}`),
 		})),
 		snapshot: { orderedEnabledRefs: [...orderedEnabledRefs], thinkingByRef },

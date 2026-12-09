@@ -215,17 +215,24 @@ function parseBindingList(val: unknown): string[] | undefined {
 	return undefined;
 }
 
-export function loadEffectivePiKeybindings(agentDir?: string): Record<string, string[]> {
+export interface KeybindingsLoadResult {
+	bindings: Record<string, string[]>;
+	error?: string;
+}
+
+export function loadEffectivePiKeybindingsWithDiagnostic(agentDir?: string): KeybindingsLoadResult {
 	const base = defaultPiKeybindings();
 	const resolvedDir =
 		agentDir ||
 		(process.env.PI_CODING_AGENT_DIR?.trim() ? process.env.PI_CODING_AGENT_DIR.trim() : path.join(os.homedir(), ".pi", "agent"));
 	const filePath = path.join(resolvedDir, "keybindings.json");
-	if (!existsSync(filePath)) return base;
+	if (!existsSync(filePath)) return { bindings: base };
 	try {
 		const raw = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
 		const parsed = JSON.parse(raw) as unknown;
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return base;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			return { bindings: base, error: `Invalid keybindings file ${filePath}: expected a JSON object` };
+		}
 		const map = parsed as Record<string, unknown>;
 		for (const [rawKey, val] of Object.entries(map)) {
 			if (rawKey === "$schema") continue;
@@ -234,8 +241,15 @@ export function loadEffectivePiKeybindings(agentDir?: string): Record<string, st
 			const list = parseBindingList(val);
 			if (list !== undefined) base[canonical] = list;
 		}
-	} catch {}
-	return base;
+		return { bindings: base };
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		return { bindings: base, error: `Invalid keybindings file ${filePath}: ${message}` };
+	}
+}
+
+export function loadEffectivePiKeybindings(agentDir?: string): Record<string, string[]> {
+	return loadEffectivePiKeybindingsWithDiagnostic(agentDir).bindings;
 }
 
 export function matchVtDataToKeyId(data: string, keyId: string): boolean {

@@ -99,7 +99,14 @@ function fuzzyScoreQuery(needleLower: string, textLower: string): number | null 
 	return best;
 }
 
-function fuzzyFilterSlash<T>(items: readonly T[], query: string, getText: (item: T) => string): T[] {
+const RANK_SEARCH_PENALTY = 5;
+
+function fuzzyFilterSlash<T>(
+	items: readonly T[],
+	query: string,
+	getText: (item: T) => string,
+	getPenalty?: (item: T) => number,
+): T[] {
 	const tokens = query.trim().toLowerCase().split(/[\s/]+/).filter(Boolean);
 	if (tokens.length === 0) return [...items];
 	const scored: Array<{ item: T; score: number }> = [];
@@ -115,7 +122,7 @@ function fuzzyFilterSlash<T>(items: readonly T[], query: string, getText: (item:
 			}
 			total += s;
 		}
-		if (ok) scored.push({ item, score: total });
+		if (ok) scored.push({ item, score: total + (getPenalty ? getPenalty(item) : 0) });
 	}
 	scored.sort((a, b) => a.score - b.score);
 	return scored.map((entry) => entry.item);
@@ -396,11 +403,16 @@ export class HostCompletionEngine {
 			const levels = supported && supported.length > 0 ? supported : THINKING_LEVEL_LIST;
 			rawArgs = fuzzyFilterSlash(levels, argPrefix, (lvl) => lvl).map((lvl) => ({ value: lvl, label: lvl }));
 		} else if (cmdName === "login") {
-			const { providers } = auth.listProviders();
-			rawArgs = fuzzyFilterSlash(providers, argPrefix, (p) => `${p.id} ${p.name}`).map((p) => ({
+			const { providers } = await auth.listProviders();
+			if (signal.aborted) return emptyCompletionResult(req);
+			rawArgs = fuzzyFilterSlash(
+				providers,
+				argPrefix,
+				(p) => `${p.id} ${p.name}${p.loginLabel ? ` ${p.loginLabel}` : ""}`,
+			).map((p) => ({
 				value: p.id,
 				label: p.id,
-				description: p.name,
+				description: p.loginLabel ?? p.name,
 			}));
 		} else if (cmdName === "model") {
 			const scoped = session.scopedModels ?? [];
@@ -410,11 +422,12 @@ export class HostCompletionEngine {
 			rawArgs = fuzzyFilterSlash(
 				models,
 				argPrefix,
-				(m) => `${m.id} ${m.provider} ${m.provider}/${m.id}${m.name ? ` ${m.name}` : ""}`,
+				(m) => `${m.id} ${m.provider} ${m.provider}/${m.id}${m.name ? ` ${m.name}` : ""}${m.label ? ` ${m.label}` : ""}`,
+				(m) => (m.rank ?? 0) * RANK_SEARCH_PENALTY,
 			).map((m) => ({
 				value: `${m.provider}/${m.id}`,
 				label: m.id,
-				description: m.provider,
+				description: m.label ? `${m.provider} · ${m.label}` : m.provider,
 			}));
 		}
 

@@ -1594,7 +1594,7 @@ test("cross-realm Symbol.for bridge registry attaches all Metis bridges without 
 	assert.equal(telemetry.model?.id, "gpt-5.4");
 	assert.equal(telemetry.model?.thinkingLevel, "high");
 	assert.equal(telemetry.contextUsage?.tokens, 12_000);
-	assert.equal(telemetry.appearanceVersion, "1.0.0");
+	assert.equal(telemetry.appearanceVersion, "1.1.0");
 
 	const mcpBridge = new McpPanelBridge({
 		listServers: () => [],
