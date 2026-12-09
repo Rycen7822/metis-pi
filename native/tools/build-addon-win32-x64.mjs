@@ -1,43 +1,38 @@
-import { execFileSync } from "node:child_process";
 import { join } from "node:path";
-import { stageWslDriveD, windowsPeAbi } from "../../scripts/lib/native-build.mjs";
-import { runAddonAssets } from "./addon-assets.mjs";
+import { runNativeAssetTarget, windowsPeAbi, wslCargoOverride } from "../../scripts/lib/native-build.mjs";
 
-const peAddonAbi = path => windowsPeAbi(path, { dll: true, extra: { napiVersion: 8 } });
+const crateDir = "native/services/crates/metis-helper";
+const target = "x86_64-pc-windows-msvc";
+const rustDirs = [
+  crateDir,
+  "native/core",
+  "native/storage/crates/metis-session-idx",
+  "native/storage/crates/metis-session-store",
+];
 
-function buildFromWslOnDriveD({ root, crateDir, target, rustFlags, artifactName, cargoArgs }) {
-  return stageWslDriveD({
-    root,
-    prefix: "metis-addon-win",
-    dirs: [
-      crateDir,
-      "native/core",
-      "native/storage/crates/metis-session-idx",
-      "native/storage/crates/metis-session-store",
-    ],
-    rustFlags,
-    run({ stageWsl, stageWin, winCargo, wslEnv, rustc, cargo }) {
-      const destWsl = join(stageWsl, crateDir);
-      const manifestWin = `${stageWin}\\${crateDir.replaceAll("/", "\\")}\\Cargo.toml`;
-      const winArgs = [
-        "rustc", "--manifest-path", manifestWin, "--release", "--locked", "--target", target,
-        "--lib", "--features", "napi", "--crate-type", "cdylib",
-      ];
-      execFileSync(winCargo, winArgs, { cwd: destWsl, stdio: ["ignore", "inherit", "inherit"], env: wslEnv });
-      return {
-        builtPath: join(stageWsl, "target", target, "release", artifactName),
-        buildMeta: { commands: [["cargo", ...cargoArgs]], rustc, cargo, linker: "link.exe", rustFlags },
-      };
-    },
-  });
-}
-
-runAddonAssets({
+runNativeAssetTarget({
+  usage: "node native/tools/build-addon-win32-x64.mjs",
   platform: "win32",
-  target: "x86_64-pc-windows-msvc",
-  rustFlags: ["-C", "target-feature=+crt-static", "-C", "target-cpu=x86-64"],
+  target,
+  manifestName: "addon.json",
+  manifestField: "asset",
+  label: "native addon",
+  verificationNote: "Requires a source checkout; installed packages contain addon bytes only.",
+  rustDirs,
+  buildInputs: [
+    "scripts/lib/native-assets.mjs", "scripts/lib/native-build.mjs",
+    "native/tools/build-addon-linux-x64.mjs", "native/tools/build-addon-win32-x64.mjs",
+  ],
   targetDirectory: join(process.env.CARGO_TARGET_DIR ?? ".work/native-addon-win-build", "win32-x64"),
-  artifactName: "metis_helper.dll",
-  inspectAbi: peAddonAbi,
-  buildOverride: buildFromWslOnDriveD,
+  cargoInvocations: [{
+    directory: crateDir,
+    args: [
+      "rustc", "--manifest-path", `${crateDir}/Cargo.toml`, "--release", "--locked", "--target", target,
+      "--lib", "--features", "napi", "--crate-type", "cdylib",
+    ],
+  }],
+  outputs: [{ builtName: "metis_helper.dll", packagedName: "metis_native.node" }],
+  checkExecutable: false,
+  inspectAbi: path => windowsPeAbi(path, { dll: true, extra: { napiVersion: 8 } }),
+  buildOverride: wslCargoOverride({ prefix: "metis-addon-win", dirs: rustDirs }),
 });

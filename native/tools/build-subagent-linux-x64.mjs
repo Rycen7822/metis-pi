@@ -1,32 +1,41 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { checkoutCommand, runSubagentAssets } from "./subagent-assets.mjs";
+import { inspectStaticElfAbi, runNativeAssetTarget } from "../../scripts/lib/native-build.mjs";
 
-function elfAbi(path) {
-  const header = checkoutCommand("readelf", ["-Wh", path]);
-  if (!/Class:\s+ELF64/.test(header) || !/Machine:\s+Advanced Micro Devices X86-64/.test(header)) {
-    throw new Error(`${path}: expected an ELF64 x86-64 binary`);
-  }
-  if (/INTERP/.test(checkoutCommand("readelf", ["-Wl", path]))) throw new Error(`${path}: must not depend on a dynamic loader`);
-  if (/\(NEEDED\)/.test(checkoutCommand("readelf", ["-Wd", path]))) throw new Error(`${path}: must not have NEEDED libraries`);
-  if (/GLIBC_/.test(checkoutCommand("readelf", ["-Ws", path]))) throw new Error(`${path}: must not reference GLIBC symbols`);
-  return { format: "elf64-x86-64-static", libc: "musl", dynamicLoader: null, neededLibraries: [], glibcSymbols: false };
-}
+const crateDir = "native/services/crates/metis-subagent-bridge";
+const target = "x86_64-unknown-linux-musl";
 
-function configureLinux(environment) {
-  const muslGcc = process.env.MUSL_GCC ?? "/usr/bin/musl-gcc";
-  if (!existsSync(muslGcc)) throw new Error(`Missing musl linker (${muslGcc})`);
-  Object.assign(environment, {
-    CC_x86_64_unknown_linux_musl: muslGcc,
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: muslGcc,
-  });
-  return { linker: muslGcc };
-}
-
-runSubagentAssets({
+runNativeAssetTarget({
+  usage: "node native/tools/build-subagent-linux-x64.mjs",
   platform: "linux",
-  target: "x86_64-unknown-linux-musl",
+  target,
+  manifestName: "subagent.json",
+  manifestField: "asset",
+  label: "subagent bridge",
+  verificationNote: "Requires a source checkout; installed packages contain bridge bytes only.",
+  rustDirs: [crateDir],
+  buildInputs: [
+    "scripts/lib/native-assets.mjs", "scripts/lib/native-build.mjs",
+    "native/tools/build-subagent-linux-x64.mjs", "native/tools/build-subagent-win32-x64.mjs",
+  ],
   targetDirectory: join(process.env.CARGO_TARGET_DIR ?? ".work/native-subagent-build", "linux-x64"),
-  configure: configureLinux,
-  inspectAbi: elfAbi,
+  cargoInvocations: [{
+    directory: crateDir,
+    args: [
+      "build", "--manifest-path", `${crateDir}/Cargo.toml`, "--release", "--locked", "--target", target,
+      "--bin", "metis_subagent_bridge",
+    ],
+  }],
+  outputs: [{ builtName: "metis_subagent_bridge" }],
+  configure(environment) {
+    const muslGcc = process.env.MUSL_GCC ?? "/usr/bin/musl-gcc";
+    if (!existsSync(muslGcc)) throw new Error(`Missing musl linker (${muslGcc})`);
+    environment.CC_x86_64_unknown_linux_musl = muslGcc;
+    environment.CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = muslGcc;
+    return { linker: muslGcc };
+  },
+  inspectAbi(path) {
+    inspectStaticElfAbi(path);
+    return { format: "elf64-x86-64-static", libc: "musl", dynamicLoader: null, neededLibraries: [], glibcSymbols: false };
+  },
 });

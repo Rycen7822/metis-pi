@@ -1,22 +1,38 @@
-import { checkoutCommand, runHelperAssets } from "./helper-assets.mjs";
+import { checkoutCommand, inspectStaticElfAbi, runNativeAssetTarget } from "../../scripts/lib/native-build.mjs";
 
-if (process.platform !== "linux" || process.arch !== "x64") throw new Error("This builder verifies Linux x64 assets on Linux x64");
-
-function staticAbi(path) {
-  const elf = checkoutCommand("readelf", ["-W", "-h", "-l", "-d", "-V", path]);
-  if (!/Class:\s+ELF64/.test(elf) || !/Machine:\s+Advanced Micro Devices X86-64/.test(elf)) {
-    throw new Error(`${path}: expected x86-64 ELF`);
-  }
-  if (/\bINTERP\b/.test(elf)) throw new Error(`${path}: dynamic interpreter is not allowed`);
-  if (/\(NEEDED\)/.test(elf)) throw new Error(`${path}: shared-library dependency is not allowed`);
-  if (/GLIBC_[\d.]+/.test(elf)) throw new Error(`${path}: GLIBC dependency is not allowed`);
-  return { machine: "x86-64", interpreter: null, needed: [], glibcVersions: [] };
+if (process.platform !== "linux" || process.arch !== "x64") {
+  throw new Error("This builder verifies Linux x64 assets on Linux x64");
 }
 
-runHelperAssets({
-  platform: "linux", target: "x86_64-unknown-linux-musl",
+const target = "x86_64-unknown-linux-musl";
+const crates = [
+  { directory: "native/tools", bins: ["metis_exec_bridge"] },
+  { directory: "native/services/crates/metis-helper", bins: ["metis_serve_ipc", "metis_condense"] },
+];
+
+runNativeAssetTarget({
+  usage: "node native/tools/build-linux-x64.mjs",
+  platform: "linux",
+  target,
+  manifestName: "helper.json",
+  label: "native helpers",
+  verificationNote: "Requires a source checkout; installed packages contain helper bytes only.",
+  rustDirs: [...crates.map(c => c.directory), "native/core", "native/storage/crates/metis-session-idx"],
+  modifiedDirs: crates.map(c => c.directory),
+  buildInputs: [
+    "scripts/lib/native-assets.mjs", "scripts/lib/native-build.mjs",
+    "native/tools/build-linux-x64.mjs", "native/tools/build-win32-x64.mjs",
+  ],
   targetDirectory: process.env.CARGO_TARGET_DIR ?? ".work/native-tools-build",
-  cargoOptions: ["--offline"], inspectAbi: staticAbi,
+  cargoInvocations: crates.map(({ directory, bins }) => ({
+    directory,
+    args: [
+      "build", "--manifest-path", `${directory}/Cargo.toml`, "--release", "--locked", "--target", target,
+      "--offline", ...bins.flatMap(bin => ["--bin", bin]),
+    ],
+  })),
+  outputs: crates.flatMap(({ bins }) => bins.map(builtName => ({ builtName }))),
+  inspectAbi: path => inspectStaticElfAbi(path),
   configure(environment) {
     environment.CC_x86_64_unknown_linux_musl = "musl-gcc";
     environment.CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "musl-gcc";
