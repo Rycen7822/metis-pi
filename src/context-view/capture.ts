@@ -2,7 +2,7 @@ import { estimateTokens, formatSize, type ExtensionAPI, type ExtensionContext } 
 import { declarationsEqual, getCurrentSystemMessage, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { isMetisConfigTable, readMetisConfigSection, updateMetisConfig } from "../configuration/store.ts";
 import { METIS_EVENTS, type BeforeRemoteCompactRequest } from "../collaboration.ts";
-import { charTokens } from "./measure.ts";
+import { charTokens, contentToString } from "./measure.ts";
 import {
   ICON_STYLE_ORDER,
   type ContextViewSettings,
@@ -213,18 +213,6 @@ function canonicalMessageKey(msg: RequestMessage): string {
   return JSON.stringify(stripped);
 }
 
-function contentToStr(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((b) => (b && typeof b === "object" && "text" in b && typeof (b as { text?: unknown }).text === "string"
-        ? (b as { text: string }).text : ""))
-      .filter(Boolean)
-      .join("\n");
-  }
-  return "";
-}
-
 export function diffSystemState(
   baseMessages: readonly RequestMessage[],
   requestMessages: readonly RequestMessage[],
@@ -233,8 +221,8 @@ export function diffSystemState(
   const reqSys = getCurrentSystemMessage(requestMessages);
   if (!reqSys) return [];
   const changes: SystemChange[] = [];
-  const baseContent = baseSys ? contentToStr(baseSys.content) : "";
-  const reqContent = contentToStr(reqSys.content);
+  const baseContent = baseSys ? contentToString(baseSys.content) : "";
+  const reqContent = contentToString(reqSys.content);
   if (reqContent !== baseContent) changes.push({ type: "content", text: reqContent });
 
   const baseSec = baseSys?.sections ?? {};
@@ -291,12 +279,38 @@ export function diffConversationMessages(
   const addSlice = req.slice(prefix, rEnd);
   const paired = Math.min(delSlice.length, addSlice.length);
 
+  const makeDeleted = (msg: RequestMessage): ConversationChange => {
+    const baseText = messageText(redactMessage(msg));
+    return {
+      change: "deleted",
+      role: msg.role,
+      ...messageLabel(msg),
+      text: "",
+      baseText,
+      tokens: 0,
+      baseTokens: Math.max(charTokens(baseText.length), estimateTokens(msg)),
+    };
+  };
+  const makeAdded = (msg: RequestMessage): ConversationChange => {
+    const redacted = redactMessage(msg);
+    const text = messageText(redacted);
+    return {
+      change: "added",
+      role: msg.role,
+      ...messageLabel(msg),
+      text,
+      tokens: Math.max(charTokens(text.length), estimateTokens(msg)),
+      message: redacted,
+    };
+  };
+
   for (let i = 0; i < paired; i++) {
     const bMsg = delSlice[i]!;
     const rMsg = addSlice[i]!;
     if (bMsg.role === rMsg.role) {
       const bText = messageText(redactMessage(bMsg));
-      const rText = messageText(redactMessage(rMsg));
+      const redacted = redactMessage(rMsg);
+      const rText = messageText(redacted);
       changes.push({
         change: "modified",
         role: rMsg.role,
@@ -305,55 +319,14 @@ export function diffConversationMessages(
         baseText: bText,
         tokens: Math.max(charTokens(rText.length), estimateTokens(rMsg)),
         baseTokens: Math.max(charTokens(bText.length), estimateTokens(bMsg)),
-        message: redactMessage(rMsg),
+        message: redacted,
       });
     } else {
-      const bText = messageText(redactMessage(bMsg));
-      changes.push({
-        change: "deleted",
-        role: bMsg.role,
-        ...messageLabel(bMsg),
-        text: "",
-        baseText: bText,
-        tokens: 0,
-        baseTokens: Math.max(charTokens(bText.length), estimateTokens(bMsg)),
-      });
-      const rText = messageText(redactMessage(rMsg));
-      changes.push({
-        change: "added",
-        role: rMsg.role,
-        ...messageLabel(rMsg),
-        text: rText,
-        tokens: Math.max(charTokens(rText.length), estimateTokens(rMsg)),
-        message: redactMessage(rMsg),
-      });
+      changes.push(makeDeleted(bMsg), makeAdded(rMsg));
     }
   }
-  for (let i = paired; i < delSlice.length; i++) {
-    const bMsg = delSlice[i]!;
-    const bText = messageText(redactMessage(bMsg));
-    changes.push({
-      change: "deleted",
-      role: bMsg.role,
-      ...messageLabel(bMsg),
-      text: "",
-      baseText: bText,
-      tokens: 0,
-      baseTokens: Math.max(charTokens(bText.length), estimateTokens(bMsg)),
-    });
-  }
-  for (let i = paired; i < addSlice.length; i++) {
-    const rMsg = addSlice[i]!;
-    const rText = messageText(redactMessage(rMsg));
-    changes.push({
-      change: "added",
-      role: rMsg.role,
-      ...messageLabel(rMsg),
-      text: rText,
-      tokens: Math.max(charTokens(rText.length), estimateTokens(rMsg)),
-      message: redactMessage(rMsg),
-    });
-  }
+  for (let i = paired; i < delSlice.length; i++) changes.push(makeDeleted(delSlice[i]!));
+  for (let i = paired; i < addSlice.length; i++) changes.push(makeAdded(addSlice[i]!));
   return changes;
 }
 

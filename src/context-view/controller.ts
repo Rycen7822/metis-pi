@@ -297,43 +297,25 @@ export class ContextViewController {
     });
 
     if (cw > 0) {
+      const pushSpaceRow = (id: string, label: string, tokens: number, colorKey: string, tokensLabel = fmtTok(tokens)) => {
+        legend.push({
+          id,
+          label,
+          tokens,
+          tokensLabel,
+          pctLabel: this.pctMode === "window" ? fmtPct(tokens, cw) : "",
+          colorKey,
+          selectable: false,
+          entryCount: 0,
+        });
+      };
       const reserve = Math.min(usage.autoCompactReserveTokens ?? 0, Math.max(0, cw - usage.estimatedTokens));
-      if (reserve > 0) {
-        legend.push({
-          id: "buffer",
-          label: "Auto-compact buffer",
-          tokens: reserve,
-          tokensLabel: fmtTok(reserve),
-          pctLabel: this.pctMode === "window" ? fmtPct(reserve, cw) : "",
-          colorKey: "dim",
-          selectable: false,
-          entryCount: 0,
-        });
-      }
+      if (reserve > 0) pushSpaceRow("buffer", "Auto-compact buffer", reserve, "dim");
       const free = cw - usage.estimatedTokens - reserve;
-      if (free > 0) {
-        legend.push({
-          id: "free",
-          label: "Free space",
-          tokens: free,
-          tokensLabel: fmtTok(free),
-          pctLabel: this.pctMode === "window" ? fmtPct(free, cw) : "",
-          colorKey: "dim",
-          selectable: false,
-          entryCount: 0,
-        });
-      } else if (usage.estimatedTokens > cw) {
+      if (free > 0) pushSpaceRow("free", "Free space", free, "dim");
+      else if (usage.estimatedTokens > cw) {
         const over = usage.estimatedTokens - cw;
-        legend.push({
-          id: "overflow",
-          label: "Overflow",
-          tokens: over,
-          tokensLabel: `+${fmtTok(over)}`,
-          pctLabel: this.pctMode === "window" ? fmtPct(over, cw) : "",
-          colorKey: "error",
-          selectable: false,
-          entryCount: 0,
-        });
+        pushSpaceRow("overflow", "Overflow", over, "error", `+${fmtTok(over)}`);
       }
     }
 
@@ -384,11 +366,7 @@ export class ContextViewController {
       }
     }
 
-    const notes: string[] = [];
-    if (this.cachedInj.hiddenTools?.length) {
-      notes.push(`Hidden tools excluded from count: ${this.cachedInj.hiddenTools.join(", ")}`);
-    }
-    if (this.wireNote) notes.push(this.wireNote);
+    const notes = this.buildNotes("Hidden tools excluded from count");
 
     return {
       level: this.usageLevel,
@@ -486,11 +464,7 @@ export class ContextViewController {
       }
     }
 
-    const notes: string[] = [];
-    if (this.cachedInj.hiddenTools?.length) {
-      notes.push(`Hidden tools excluded: ${this.cachedInj.hiddenTools.join(", ")}`);
-    }
-    if (this.wireNote) notes.push(this.wireNote);
+    const notes = this.buildNotes("Hidden tools excluded");
 
     return {
       level: this.injLevel,
@@ -532,6 +506,15 @@ export class ContextViewController {
       notice: this.notice,
       ...(this.tab === "usage" ? { usage: this.buildUsageState() } : { injections: this.buildInjectionsState() }),
     };
+  }
+
+  private buildNotes(hiddenPrefix: string): string[] {
+    const notes: string[] = [];
+    if (this.cachedInj.hiddenTools?.length) {
+      notes.push(`${hiddenPrefix}: ${this.cachedInj.hiddenTools.join(", ")}`);
+    }
+    if (this.wireNote) notes.push(this.wireNote);
+    return notes;
   }
 
   private emit(): void {

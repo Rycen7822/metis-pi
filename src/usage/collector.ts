@@ -901,6 +901,21 @@ function computePeriodBounds(now: Date): PeriodBounds {
   };
 }
 
+async function runPool<T>(
+  items: readonly T[],
+  concurrency: number,
+  signal: AbortSignal | undefined,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  await Promise.all(Array.from({ length: concurrency }, async () => {
+    while (next < items.length) {
+      if (signal?.aborted) return;
+      await fn(items[next++]!);
+    }
+  }));
+}
+
 export async function collectUsageData(options: CollectUsageOptions = {}): Promise<UsageData | null> {
   const signal = options.signal;
   const now = options.now ?? new Date();
@@ -918,19 +933,12 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
   if (signal?.aborted) return null;
 
   const fileStats = new Map<string, { size: number; mtimeMs: number }>();
-  {
-    let next = 0;
-    await Promise.all(Array.from({ length: STAT_CONCURRENCY }, async () => {
-      while (next < filePaths.length) {
-        if (signal?.aborted) return;
-        const fp = filePaths[next++]!;
-        try {
-          const st = await stat(fp);
-          fileStats.set(fp, { size: st.size, mtimeMs: st.mtimeMs });
-        } catch {}
-      }
-    }));
-  }
+  await runPool(filePaths, STAT_CONCURRENCY, signal, async (fp) => {
+    try {
+      const st = await stat(fp);
+      fileStats.set(fp, { size: st.size, mtimeMs: st.mtimeMs });
+    } catch {}
+  });
   if (signal?.aborted) return null;
 
   const [cacheExists, previous] = await cachePromise;
@@ -959,21 +967,14 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
   const report = () => options.onProgress?.({ mode, filesToParse: toParse.length, filesParsed, sinceMs });
   report();
 
-  {
-    let next = 0;
-    await Promise.all(Array.from({ length: parseConcurrency }, async () => {
-      while (next < toParse.length) {
-        if (signal?.aborted) return;
-        const fp = toParse[next++]!;
-        const st = fileStats.get(fp)!;
-        const parsed = await parseFileIncremental(fp, st.size, previous.get(fp), signal);
-        if (signal?.aborted) return;
-        if (parsed) current.set(fp, { size: st.size, mtimeMs: st.mtimeMs, parsed });
-        filesParsed++;
-        if (filesParsed % PROGRESS_REPORT_EVERY === 0 || filesParsed === toParse.length) report();
-      }
-    }));
-  }
+  await runPool(toParse, parseConcurrency, signal, async (fp) => {
+    const st = fileStats.get(fp)!;
+    const parsed = await parseFileIncremental(fp, st.size, previous.get(fp), signal);
+    if (signal?.aborted) return;
+    if (parsed) current.set(fp, { size: st.size, mtimeMs: st.mtimeMs, parsed });
+    filesParsed++;
+    if (filesParsed % PROGRESS_REPORT_EVERY === 0 || filesParsed === toParse.length) report();
+  });
 
   if (signal?.aborted) {
     if (cachePath && dirty && current.size > 0) {

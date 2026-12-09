@@ -238,15 +238,24 @@ function firstNum(o: unknown, paths: readonly string[], pos = false): number | u
   return undefined;
 }
 
-function extractGatewayInfo(item: Record<string, unknown>, costPerToken = false): ModelProbeInfo {
+function createProvenanceCollector(source: "gateway" | "models.dev") {
   const info: ModelProbeInfo = {};
   const prov: MetadataProvenance = {};
   const set = <K extends keyof Omit<ModelProbeInfo, "provenance">>(k: K, v: ModelProbeInfo[K]) => {
     if (v !== undefined) {
       info[k] = v;
-      prov[k] = { source: "gateway" };
+      prov[k] = { source };
     }
   };
+  return { info, prov, set };
+}
+
+function resolveCatalogUrl(id: string, entry: RawProvider): string | undefined {
+  return (typeof entry.api === "string" && entry.api.trim()) || DEFAULT_URLS[id];
+}
+
+function extractGatewayInfo(item: Record<string, unknown>, costPerToken = false): ModelProbeInfo {
+  const { info, prov, set } = createProvenanceCollector("gateway");
   const ctx = firstNum(
     item,
     ["context_length", "context_window", "max_input_tokens", "max_context_length", "max_model_len", "input_token_limit",
@@ -628,11 +637,7 @@ async function loadCatalog(
 }
 
 function parseCatalogModel(raw: RawModel): ModelProbeInfo {
-  const info: ModelProbeInfo = {};
-  const prov: MetadataProvenance = {};
-  const set = <K extends keyof Omit<ModelProbeInfo, "provenance">>(k: K, v: ModelProbeInfo[K]) => {
-    if (v !== undefined) { info[k] = v; prov[k] = { source: "models.dev" }; }
-  };
+  const { info, prov, set } = createProvenanceCollector("models.dev");
   if (typeof raw.limit?.context === "number" && raw.limit.context > 0) {
     const lim = normalizeModelLimits(raw.limit.context, raw.limit.output);
     set("contextWindow", lim.contextWindow);
@@ -659,7 +664,7 @@ export async function fetchModelsDevProviders(
   const catalog = await loadCatalog(agentDir, opts);
   const out = new Map<string, ModelsDevProvider>();
   for (const [id, entry] of Object.entries(catalog)) {
-    const rawUrl = (typeof entry.api === "string" && entry.api.trim()) || DEFAULT_URLS[id];
+    const rawUrl = resolveCatalogUrl(id, entry);
     if (!rawUrl || !entry.models || !Object.keys(entry.models).length) continue;
     try {
       out.set(id, { id, name: entry.name?.trim() || id, baseUrl: normalizeBaseUrl(rawUrl), modelCount: Object.keys(entry.models).length });
@@ -687,7 +692,7 @@ async function fetchModelsDevForUrl(
       if (!matchedId) {
         const norm = normalizeBaseUrl(baseUrl).toLowerCase();
         for (const [id, e] of Object.entries(catalog)) {
-          const u = (typeof e.api === "string" && e.api.trim()) || DEFAULT_URLS[id];
+          const u = resolveCatalogUrl(id, e);
           if (!u) continue;
           try { if (normalizeBaseUrl(u).toLowerCase() === norm) { matchedId = id; break; } } catch {}
         }
