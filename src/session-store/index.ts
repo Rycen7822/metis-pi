@@ -35,6 +35,7 @@ export interface SessionStoreSummary {
 
 export interface SessionStoreUsageScanBatch {
   maxSeq: number;
+  rewriteGen?: number;
   headerLine: string | null;
   lines: string[];
 }

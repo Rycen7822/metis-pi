@@ -15,7 +15,7 @@ index b3f99459c..b50849633 100644
  			this.abortRetry();
  			this.abortCompaction();
 diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
-index a4cdc6684..5d13bbeb8 100644
+index a4cdc6684..afb0aa9f0 100644
 --- a/packages/coding-agent/src/core/session-entry-store.ts
 +++ b/packages/coding-agent/src/core/session-entry-store.ts
 @@ -1,6 +1,6 @@
@@ -67,7 +67,7 @@ index a4cdc6684..5d13bbeb8 100644
  		if (!retainTreePreviews) {
  			const binIdx = BinarySessionIndex.open(path);
  			if (binIdx) {
-@@ -134,6 +147,60 @@ export class SessionEntryStore {
+@@ -134,6 +147,86 @@ export class SessionEntryStore {
  		return store;
  	}
  
@@ -89,11 +89,37 @@ index a4cdc6684..5d13bbeb8 100644
 +		const seqToId = new Map<number, string>();
 +		for (const row of rows) seqToId.set(row.seq, row.id);
 +
++		const MAX_HYDRATE_ROW_BYTES = 16 * 1024 * 1024;
 +		const chunkSize = 512;
 +		for (let i = 0; i < rows.length; i += chunkSize) {
 +			const rowChunk = rows.slice(i, i + chunkSize);
-+			const seqChunk = rowChunk.map((r) => r.seq);
-+			const lines = handle.readEntriesBySeqs(seqChunk, false);
++			const eligibleIndices: number[] = [];
++			const eligibleSeqs: number[] = [];
++			for (let j = 0; j < rowChunk.length; j++) {
++				const row = rowChunk[j]!;
++				if (row.rawLen <= MAX_HYDRATE_ROW_BYTES) {
++					eligibleIndices.push(j);
++					eligibleSeqs.push(row.seq);
++				}
++			}
++			const lines: (string | null)[] = new Array(rowChunk.length).fill(null);
++			if (eligibleSeqs.length > 0) {
++				let batchLines: (string | null)[];
++				try {
++					batchLines = handle.readEntriesBySeqs(eligibleSeqs, false);
++				} catch {
++					batchLines = eligibleSeqs.map((seq) => {
++						try {
++							return handle.readEntryBySeq(seq, false);
++						} catch {
++							return null;
++						}
++					});
++				}
++				for (let k = 0; k < eligibleIndices.length; k++) {
++					lines[eligibleIndices[k]!] = batchLines[k] ?? null;
++				}
++			}
 +			for (let j = 0; j < rowChunk.length; j++) {
 +				const row = rowChunk[j]!;
 +				const raw = lines[j];
@@ -128,7 +154,7 @@ index a4cdc6684..5d13bbeb8 100644
  	private loadFromBinaryIndex(binIdx: BinarySessionIndex): void {
  		this.binaryIdx = binIdx;
  		this._preTailCount = binIdx.header.hotTailStartIdx;
-@@ -408,6 +475,10 @@ export class SessionEntryStore {
+@@ -408,6 +501,10 @@ export class SessionEntryStore {
  	/** A non-persistent branch fork keeps locations and currently cached bodies, not the complete history. */
  	createBranchPreview(branch: readonly SessionEntryMetadata[], sourceCurrent?: () => boolean): SessionEntryStore {
  		const preview = new SessionEntryStore([], this.path);
@@ -139,7 +165,7 @@ index a4cdc6684..5d13bbeb8 100644
  		const epoch = this.rewriteEpoch;
  		preview.sourceIsCurrent = () =>
  			epoch === this.rewriteEpoch &&
-@@ -450,7 +521,21 @@ export class SessionEntryStore {
+@@ -450,7 +547,21 @@ export class SessionEntryStore {
  		maxBytes: number,
  	): { bytes: Buffer; totalBytes: number; eof: boolean } | undefined {
  		const record = this.resolveRecord(id);
@@ -162,7 +188,7 @@ index a4cdc6684..5d13bbeb8 100644
  		this.assertReadableSource();
  		const totalBytes = record.length;
  		const start = Math.max(0, Math.min(Math.floor(byteOffset), totalBytes));
-@@ -639,7 +724,14 @@ export class SessionEntryStore {
+@@ -639,7 +750,14 @@ export class SessionEntryStore {
  				if (!record) throw new Error(`Session entry not found: ${reference.id}`);
  				const cached = this.cachedEntry(record);
  				if (cached) entries.push(cached);
@@ -178,7 +204,7 @@ index a4cdc6684..5d13bbeb8 100644
  					if (!this.path || record.offset === undefined || record.length === undefined)
  						throw new Error(`Session entry has no body: ${record.metadata.id}`);
  					const offset = record.offset;
-@@ -763,6 +855,18 @@ export class SessionEntryStore {
+@@ -763,6 +881,18 @@ export class SessionEntryStore {
  	close(): void {
  		this.closeReadFd();
  		this.binaryIdx?.close();
@@ -197,7 +223,7 @@ index a4cdc6684..5d13bbeb8 100644
  	}
  
  	closeReadFd(): void {
-@@ -814,6 +918,12 @@ export class SessionEntryStore {
+@@ -814,6 +944,12 @@ export class SessionEntryStore {
  		const cached = this.cachedEntry(record);
  		if (cached) return cached;
  		this.assertReadableSource();
@@ -210,7 +236,7 @@ index a4cdc6684..5d13bbeb8 100644
  		if (!this.path || record.offset === undefined || record.length === undefined) {
  			throw new Error(`Session entry has no body: ${record.metadata.id}`);
  		}
-@@ -896,6 +1006,64 @@ export class SessionEntryStore {
+@@ -896,6 +1032,64 @@ export class SessionEntryStore {
  		);
  		this.rewriteEpoch++;
  		this.closeReadFd();
@@ -275,7 +301,7 @@ index a4cdc6684..5d13bbeb8 100644
  		const written: { record: StoredSessionEntry; entry: SessionEntry; offset: number; length: number }[] = [];
  		let offset = 0;
  		const fd = openSync(path, flag);
-@@ -930,6 +1098,26 @@ export class SessionEntryStore {
+@@ -930,6 +1124,26 @@ export class SessionEntryStore {
  	appendToFile(entry: SessionEntry): void {
  		const record = this.byId.get(entry.id);
  		if (!this.path || !record) throw new Error(`Session entry is not ready to persist: ${entry.id}`);
@@ -303,7 +329,7 @@ index a4cdc6684..5d13bbeb8 100644
  		const offset = statSync(this.path).size;
  		appendFileSync(this.path, bytes);
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index cce576857..dfe91b2e2 100644
+index cce576857..d012d0b8e 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -45,6 +45,16 @@ import {
@@ -312,7 +338,7 @@ index cce576857..dfe91b2e2 100644
  import { SessionEntryStore, SessionEntryStoreChangedError, trimIncompleteUtf8Tail } from "./session-entry-store.ts";
 +import {
 +	buildSqliteSessionInfo,
-+	isSessionFileName,
++	filterSessionFileNames,
 +	isSqliteSessionPath,
 +	loadSqliteEntriesFromFile,
 +	preferredSessionFileExt,
@@ -343,19 +369,20 @@ index cce576857..dfe91b2e2 100644
  	const fd = openSync(filePath, "r");
  	try {
  		const decoder = new StringDecoder("utf8");
-@@ -678,9 +694,9 @@ export function findMostRecentSession(sessionDir: string, cwd?: string): string
+@@ -677,10 +693,9 @@ export function findMostRecentSession(sessionDir: string, cwd?: string): string
+ 	const resolvedSessionDir = normalizePath(sessionDir);
  	const resolvedCwd = cwd ? resolvePath(cwd) : undefined;
  	try {
- 		const files = readdirSync(resolvedSessionDir)
+-		const files = readdirSync(resolvedSessionDir)
 -			.filter((file) => file.endsWith(".jsonl"))
-+			.filter((file) => isSessionFileName(file))
++		const files = filterSessionFileNames(readdirSync(resolvedSessionDir))
  			.map((file) => join(resolvedSessionDir, file))
 -			.map((path) => ({ path, mtime: statSync(path).mtimeMs }))
 +			.map((path) => ({ path, mtime: sessionFileActivityMtimeMs(path) }))
  			.sort((a, b) => b.mtime - a.mtime);
  
  		for (const { path } of files) {
-@@ -736,6 +752,10 @@ async function buildSessionInfo(
+@@ -736,6 +751,10 @@ async function buildSessionInfo(
  ): Promise<SessionInfo | null> {
  	try {
  		const stats = fileStats ?? (await stat(filePath));
@@ -366,16 +393,17 @@ index cce576857..dfe91b2e2 100644
  		let header: SessionHeader | null = null;
  		let messageCount = 0;
  		let firstMessage = "";
-@@ -893,7 +913,7 @@ async function listSessionsFromDir(
+@@ -892,8 +911,7 @@ async function listSessionsFromDir(
+ 
  	try {
  		const dirEntries = await readdir(dir);
- 		const files = dirEntries
+-		const files = dirEntries
 -			.filter((file) => file.endsWith(".jsonl"))
-+			.filter((file) => isSessionFileName(file))
++		const files = filterSessionFileNames(dirEntries)
  			.sort((a, b) => b.localeCompare(a))
  			.map((file) => ({ path: join(dir, file) }));
  		const total = files.length;
-@@ -1057,7 +1077,7 @@ export class SessionManager {
+@@ -1057,7 +1075,7 @@ export class SessionManager {
  
  		if (this.persist) {
  			const fileTimestamp = timestamp.replace(/[:.]/g, "-");
@@ -384,7 +412,7 @@ index cce576857..dfe91b2e2 100644
  		}
  		return this.sessionFile;
  	}
-@@ -1202,6 +1222,18 @@ export class SessionManager {
+@@ -1202,6 +1220,18 @@ export class SessionManager {
  		return this.sessionFile;
  	}
  
@@ -403,7 +431,7 @@ index cce576857..dfe91b2e2 100644
  	/**
  	 * A new session file is created only once the session contains a user or assistant message.
  	 * Setup entries alone (model, thinking level, system prompt) stay in memory so opening and
-@@ -2428,7 +2460,7 @@ export class SessionManager {
+@@ -2428,7 +2458,7 @@ export class SessionManager {
  		const newSessionId = createSessionId();
  		const timestamp = new Date().toISOString();
  		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
@@ -412,7 +440,7 @@ index cce576857..dfe91b2e2 100644
  
  		const header: SessionHeader = {
  			type: "session",
-@@ -2598,7 +2630,7 @@ export class SessionManager {
+@@ -2598,7 +2628,7 @@ export class SessionManager {
  		const newSessionId = options?.id ?? createSessionId();
  		const timestamp = new Date().toISOString();
  		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
@@ -421,7 +449,7 @@ index cce576857..dfe91b2e2 100644
  
  		// Write new header pointing to source as parent, with updated cwd
  		const newHeader: SessionHeader = {
-@@ -2609,18 +2641,23 @@ export class SessionManager {
+@@ -2609,18 +2639,23 @@ export class SessionManager {
  			cwd: resolvedTargetCwd,
  			parentSession: resolvedSourcePath,
  		};
@@ -455,30 +483,31 @@ index cce576857..dfe91b2e2 100644
  		}
  
  		return new SessionManager(resolvedTargetCwd, sessionDir, newSessionFile, true);
-@@ -2639,7 +2676,7 @@ export class SessionManager {
+@@ -2638,8 +2673,7 @@ export class SessionManager {
+ 		const resolvedCwd = resolvePath(cwd);
  
  		try {
- 			for (const file of readdirSync(dir)) {
+-			for (const file of readdirSync(dir)) {
 -				if (!file.endsWith(".jsonl")) continue;
-+				if (!isSessionFileName(file)) continue;
++			for (const file of filterSessionFileNames(readdirSync(dir))) {
  				const path = join(dir, file);
  				const header = readSessionHeaderForDiscovery(path);
  				if (header?.id !== id) continue;
-@@ -2730,7 +2767,7 @@ export class SessionManager {
+@@ -2730,7 +2764,7 @@ export class SessionManager {
  				MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
  				async (dir) => {
  					try {
 -						return (await readdir(dir)).filter((file) => file.endsWith(".jsonl")).map((file) => join(dir, file));
-+						return (await readdir(dir)).filter((file) => isSessionFileName(file)).map((file) => join(dir, file));
++						return filterSessionFileNames(await readdir(dir)).map((file) => join(dir, file));
  					} catch {
  						return [];
  					}
 diff --git a/packages/coding-agent/src/core/session-sqlite-store.ts b/packages/coding-agent/src/core/session-sqlite-store.ts
 new file mode 100644
-index 000000000..69caefd68
+index 000000000..a4338892a
 --- /dev/null
 +++ b/packages/coding-agent/src/core/session-sqlite-store.ts
-@@ -0,0 +1,844 @@
+@@ -0,0 +1,858 @@
 +import { existsSync, readFileSync, type Stats, statSync } from "node:fs";
 +import { createRequire } from "node:module";
 +import { homedir } from "node:os";
@@ -1314,6 +1343,20 @@ index 000000000..69caefd68
 +	} finally {
 +		handle.close(false);
 +	}
++}
++
++export function filterSessionFileNames(entries: readonly string[]): string[] {
++	const dbStems = new Set<string>();
++	for (const name of entries) {
++		if (name.endsWith(".db")) {
++			dbStems.add(name.slice(0, -3));
++		}
++	}
++	return entries.filter((name) => {
++		if (name.endsWith(".db")) return true;
++		if (name.endsWith(".jsonl")) return !dbStems.has(name.slice(0, -6));
++		return false;
++	});
 +}
 +
 +export function isMetadataHydrationRequired(typeCode: number): boolean {

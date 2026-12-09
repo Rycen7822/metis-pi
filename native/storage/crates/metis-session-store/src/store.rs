@@ -124,6 +124,7 @@ pub struct SessionSummary {
 #[serde(rename_all = "camelCase")]
 pub struct UsageScanBatch {
     pub max_seq: i64,
+    pub rewrite_gen: i64,
     pub header_line: Option<String>,
     pub lines: Vec<String>,
 }
@@ -309,6 +310,20 @@ fn same_existing_file(a: &Path, b: &Path) -> bool {
             && ia != (0, 0)
             && ia == ib
         {
+            return true;
+        }
+    }
+    false
+}
+
+fn same_or_sqlite_sidecar(base: &Path, target: &Path) -> bool {
+    if same_existing_file(base, target) {
+        return true;
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = base.as_os_str().to_os_string();
+        s.push(suffix);
+        if same_existing_file(Path::new(&s), target) {
             return true;
         }
     }
@@ -761,6 +776,126 @@ impl SessionStore {
         }
     }
 
+    pub fn read_latest_branch_entry_by_type(
+        &mut self,
+        leaf_id: Option<&str>,
+        type_code: i64,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let leaf_seq: i64 = if let Some(lid) = leaf_id {
+            match self.lookup_seq_by_id(lid)? {
+                Some(s) => s,
+                None => self
+                    .conn
+                    .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                    .map_err(|e| format!("branch chrome leaf_seq: {e}"))?,
+            }
+        } else {
+            self.conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                .map_err(|e| format!("branch chrome leaf_seq: {e}"))?
+        };
+        if leaf_seq == 0 {
+            return Ok(None);
+        }
+        let max_steps = self.max_seq.max(leaf_seq).max(1) as usize + 1;
+        let mut cur = leaf_seq;
+        let mut steps = 0usize;
+        while cur > 0 && steps < max_steps {
+            let row: Option<(i64, i64)> = {
+                let mut stmt = self
+                    .conn
+                    .prepare_cached("SELECT parent_seq, type_code FROM entries WHERE seq = ?1")
+                    .map_err(|e| format!("prepare branch type walk: {e}"))?;
+                stmt.query_row(params![cur], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()
+                    .map_err(|e| format!("branch type walk seq={cur}: {e}"))?
+            };
+            let Some((parent_seq, row_type)) = row else {
+                break;
+            };
+            if row_type == type_code {
+                return self.read_entry_by_seq(cur, false);
+            }
+            if parent_seq == cur {
+                break;
+            }
+            cur = parent_seq;
+            steps += 1;
+        }
+        Ok(None)
+    }
+
+    pub fn count_children_for_seqs(&self, seqs: &[i64]) -> Result<HashMap<i64, u32>, String> {
+        let mut counts = HashMap::with_capacity(seqs.len());
+        if seqs.is_empty() {
+            return Ok(counts);
+        }
+        for chunk in seqs.chunks(250) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT parent_seq, COUNT(*) FROM entries WHERE parent_seq IN ({placeholders}) GROUP BY parent_seq"
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("prepare count_children: {e}"))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(|e| format!("query count_children: {e}"))?;
+            for row in rows {
+                let (pseq, cnt) = row.map_err(|e| format!("count_children row: {e}"))?;
+                counts.insert(pseq, cnt.clamp(0, u32::MAX as i64) as u32);
+            }
+        }
+        Ok(counts)
+    }
+
+    pub fn read_tree_window_for_leaf(
+        &self,
+        leaf_id: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<EntryRowMeta>, HashMap<i64, u32>), String> {
+        let cap = limit.clamp(1, 512);
+        let leaf_seq: i64 = if let Some(lid) = leaf_id {
+            match self.lookup_seq_by_id(lid)? {
+                Some(s) => s,
+                None => self
+                    .conn
+                    .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                    .map_err(|e| format!("tree leaf_seq: {e}"))?,
+            }
+        } else {
+            self.conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                .map_err(|e| format!("tree leaf_seq: {e}"))?
+        };
+        if leaf_seq == 0 {
+            return Ok((Vec::new(), HashMap::new()));
+        }
+        let max_steps = self.max_seq.max(leaf_seq).max(1) as usize + 1;
+        let mut branch = Vec::with_capacity(cap);
+        let mut cur = leaf_seq;
+        let mut steps = 0usize;
+        while cur > 0 && steps < max_steps && branch.len() < cap {
+            let Some(meta) = self.read_entry_meta_by_seq(cur)? else {
+                break;
+            };
+            let parent = meta.parent_seq;
+            branch.push(meta);
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+            steps += 1;
+        }
+        branch.reverse();
+        let seqs: Vec<i64> = branch.iter().map(|r| r.seq).collect();
+        let counts = self.count_children_for_seqs(&seqs)?;
+        Ok((branch, counts))
+    }
+
     pub fn read_summary(&self) -> Result<SessionSummary, String> {
         let header_line = self
             .get_header()?
@@ -913,13 +1048,17 @@ impl SessionStore {
             return Ok(None);
         }
 
-        let parent_seq = self.resolve_parent_seq(meta.parent_id.as_deref())?;
-        let seq = self.max_seq + 1;
-
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("begin immediate: {e}"))?;
-        let write_res: Result<(), String> = (|| {
+        let write_res: Result<i64, String> = (|| {
+            let db_max_seq: i64 = self
+                .conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                .map_err(|e| format!("read max_seq: {e}"))?;
+            self.max_seq = db_max_seq;
+            let parent_seq = self.resolve_parent_seq(meta.parent_id.as_deref())?;
+            let seq = db_max_seq + 1;
             if !attachments.is_empty() {
                 let mut astmt = self
                     .conn
@@ -975,11 +1114,11 @@ impl SessionStore {
                     compressed.as_slice()
                 ])
                 .map_err(|e| format!("insert hot_payload: {e}"))?;
-            Ok(())
+            Ok(seq)
         })();
 
         match write_res {
-            Ok(()) => {
+            Ok(seq) => {
                 self.conn
                     .execute_batch("COMMIT")
                     .map_err(|e| format!("commit: {e}"))?;
@@ -991,6 +1130,11 @@ impl SessionStore {
             }
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
+                self.max_seq = self
+                    .conn
+                    .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                    .unwrap_or(self.max_seq);
+                self.id_to_seq.clear();
                 Err(e)
             }
         }
@@ -1018,6 +1162,11 @@ impl SessionStore {
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("begin batch: {e}"))?;
         let res: Result<(), String> = (|| {
+            let db_max_seq: i64 = self
+                .conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                .map_err(|e| format!("batch read max_seq: {e}"))?;
+            self.max_seq = db_max_seq;
             for (raw_line, (meta, attachments, codec, stored_raw_len, compressed)) in prepared {
                 if meta.is_header {
                     self.conn
@@ -1447,6 +1596,12 @@ impl SessionStore {
     }
 
     pub fn export_to_jsonl(&mut self, out_path: &Path) -> Result<usize, String> {
+        if same_or_sqlite_sidecar(&self.db_path, out_path) {
+            return Err(format!(
+                "refusing to export JSONL over source SQLite database or sidecar: {}",
+                out_path.display()
+            ));
+        }
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1539,12 +1694,12 @@ impl SessionStore {
             }
         };
         remove_sqlite_sidecars(&tmp_db);
-        remove_sqlite_sidecars(db_path);
         fs::rename(&tmp_db, db_path).map_err(|e| {
             let _ = fs::remove_file(&tmp_db);
             remove_sqlite_sidecars(&tmp_db);
             format!("rename migrated db: {e}")
         })?;
+        remove_sqlite_sidecars(db_path);
         let _ = restrict_db_permissions(db_path, false);
         let target_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
         let backup_preserved = keep_backup || import.skipped_lines > 0;
@@ -2015,6 +2170,7 @@ impl SessionStore {
         }
         Ok(UsageScanBatch {
             max_seq,
+            rewrite_gen: self.rewrite_generation(),
             header_line,
             lines,
         })
@@ -3097,6 +3253,49 @@ mod tests {
 
         // Migrating a .db as JSONL source must fail.
         assert!(SessionStore::migrate_jsonl_to_sqlite(&db, &dir.join("out.db"), SyncMode::Normal, true).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_handles_interleave_appends_and_export_rejects_source_db() {
+        let dir = tmp_dir("multi-writer");
+        let db = dir.join("shared.db");
+        let hdr = br#"{"type":"session","version":3,"id":"mw-1","timestamp":"2026-12-01T00:00:00.000Z","cwd":"/tmp"}"#;
+        let mut s1 = SessionStore::create_new(&db, SyncMode::Normal).unwrap();
+        s1.set_header(hdr).unwrap();
+        s1.checkpoint("TRUNCATE").unwrap();
+
+        let opts = StoreOptions {
+            read_only: false,
+            skip_quick_check: true,
+            ..Default::default()
+        };
+        let mut s2 = SessionStore::open_or_create(&db, opts, false).unwrap();
+
+        let m1 = concat!(
+            r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-01T00:00:01.000Z","#,
+            r#""message":{"role":"user","content":"from s1"}}"#
+        )
+        .as_bytes();
+        let m2 = concat!(
+            r#"{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-01T00:00:02.000Z","#,
+            r#""message":{"role":"user","content":"from s2"}}"#
+        )
+        .as_bytes();
+        let m3 = concat!(
+            r#"{"type":"message","id":"m3","parentId":"m2","timestamp":"2026-12-01T00:00:03.000Z","#,
+            r#""message":{"role":"user","content":"from s1 again"}}"#
+        )
+        .as_bytes();
+        assert_eq!(s1.append_raw_line(m1).unwrap(), Some(1));
+        assert_eq!(s2.append_raw_line(m2).unwrap(), Some(2));
+        assert_eq!(s1.append_raw_line(m3).unwrap(), Some(3));
+
+        // Direct store export must refuse overwriting the opened SQLite DB.
+        assert!(s1.export_to_jsonl(&db).is_err());
+        assert_eq!(s1.read_summary().unwrap().entry_count, 3);
+        drop(s2);
+        drop(s1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

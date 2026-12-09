@@ -385,7 +385,8 @@ fn discover_jsonl_with_meta(dir: &Path) -> Vec<DiscoveredFile> {
     let Ok(rd) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    rd.flatten()
+    let mut discovered: Vec<DiscoveredFile> = rd
+        .flatten()
         .filter_map(|entry| {
             let path = entry.path();
             let ext = path.extension().and_then(|e| e.to_str());
@@ -415,7 +416,21 @@ fn discover_jsonl_with_meta(dir: &Path) -> Vec<DiscoveredFile> {
                 mtime_ns,
             })
         })
-        .collect()
+        .collect();
+    if cfg!(feature = "sqlite") {
+        let db_stems: HashSet<PathBuf> = discovered
+            .iter()
+            .filter(|f| f.path.extension().and_then(|e| e.to_str()) == Some("db"))
+            .map(|f| f.path.with_extension(""))
+            .collect();
+        if !db_stems.is_empty() {
+            discovered.retain(|f| {
+                f.path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                    || !db_stems.contains(&f.path.with_extension(""))
+            });
+        }
+    }
+    discovered
 }
 
 fn discover_all_with_meta(

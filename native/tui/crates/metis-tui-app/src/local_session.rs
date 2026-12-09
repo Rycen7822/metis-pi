@@ -1069,16 +1069,22 @@ impl LocalSessionReader {
             None
         };
         let mut base_chrome = ChromeOverlay::default();
-        for type_code in [
-            SS_ETYPE_MODEL_CHANGE,
-            SS_ETYPE_THINKING_LEVEL_CHANGE,
-            SS_ETYPE_SESSION_INFO,
-        ] {
-            if let Ok(Some(raw)) = store.read_latest_entry_by_type(type_code)
+        for type_code in [SS_ETYPE_MODEL_CHANGE, SS_ETYPE_THINKING_LEVEL_CHANGE] {
+            if let Ok(Some(raw)) = store.read_latest_branch_entry_by_type(leaf_id.as_deref(), type_code)
                 && let Some(entry) = parse_entry_line(&raw, 0, raw.len())
             {
                 update_chrome_from_entry(&mut base_chrome, &entry);
             }
+        }
+        if let Ok(Some(raw)) = store
+            .read_latest_branch_entry_by_type(leaf_id.as_deref(), SS_ETYPE_SESSION_INFO)
+            .and_then(|opt| match opt {
+                Some(b) => Ok(Some(b)),
+                None => store.read_latest_entry_by_type(SS_ETYPE_SESSION_INFO),
+            })
+            && let Some(entry) = parse_entry_line(&raw, 0, raw.len())
+        {
+            update_chrome_from_entry(&mut base_chrome, &entry);
         }
         drop(store);
 
@@ -1482,10 +1488,10 @@ impl LocalSessionReader {
         &mut self,
         req: &TreeChildrenRequestPayload,
     ) -> io::Result<TreeChildrenResultPayload> {
-        if is_sqlite_session_path(&self.path) {
-            return read_sqlite_tree_children(&self.path, req);
-        }
         let fallback_leaf = self.leaf_id.clone();
+        if is_sqlite_session_path(&self.path) {
+            return read_sqlite_tree_children(&self.path, req, fallback_leaf.as_deref());
+        }
         let idx = self.ensure_index_ready()?;
         tree_children_from_index(idx, req, fallback_leaf.as_deref())
     }
@@ -1865,6 +1871,7 @@ fn tag_metis_bin_markers(val: &mut Value, db_path: &str) {
 fn read_sqlite_tree_children(
     path: &Path,
     req: &TreeChildrenRequestPayload,
+    fallback_leaf: Option<&str>,
 ) -> io::Result<TreeChildrenResultPayload> {
     let opts = StoreOptions {
         read_only: true,
@@ -1872,9 +1879,12 @@ fn read_sqlite_tree_children(
         ..Default::default()
     };
     let mut store = SessionStore::open_or_create(path, opts, false).map_err(io::Error::other)?;
-    let max_items = (req.max_items as usize).max(1);
+    let max_items = (req.max_items as usize).clamp(1, 512);
     if req.window == Some(true) {
-        let rows = store.read_tree_window(max_items).map_err(io::Error::other)?;
+        let leaf = req.snapshot.snapshot_leaf_id.as_deref().or(fallback_leaf);
+        let (rows, child_counts) = store
+            .read_tree_window_for_leaf(leaf, max_items)
+            .map_err(io::Error::other)?;
         let mut seq_to_id: HashMap<i64, String> = HashMap::with_capacity(rows.len());
         for row in &rows {
             seq_to_id.insert(row.seq, row.id.clone());
@@ -1898,15 +1908,17 @@ fn read_sqlite_tree_children(
             } else {
                 None
             };
-            let raw = store.read_entry_by_seq(row.seq, false).ok().flatten();
-            let preview = raw
-                .as_deref()
-                .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-                .and_then(|v| extract_preview_and_tool_ids(&v).0);
-            let child_count = store
-                .read_children_page(row.seq, 0, 256)
-                .map(|c| c.len() as u32)
-                .unwrap_or(0);
+            let preview = if row.raw_len <= MAX_INLINE_ENTRY_BYTES as i64 {
+                store
+                    .read_entry_by_seq(row.seq, false)
+                    .ok()
+                    .flatten()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .and_then(|v| extract_preview_and_tool_ids(&v).0)
+            } else {
+                None
+            };
+            let child_count = child_counts.get(&row.seq).copied().unwrap_or(0);
             items.push(TreeChildItem {
                 entry_id: row.id,
                 parent_id,
@@ -1946,17 +1958,24 @@ fn read_sqlite_tree_children(
             .map_err(io::Error::other)?
     };
     let has_more = rows.len() > max_items;
-    let mut items = Vec::with_capacity(max_items.min(rows.len()));
-    for row in rows.into_iter().take(max_items) {
-        let raw = store.read_entry_by_seq(row.seq, false).ok().flatten();
-        let preview = raw
-            .as_deref()
-            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-            .and_then(|v| extract_preview_and_tool_ids(&v).0);
-        let child_count = store
-            .read_children_page(row.seq, 0, 256)
-            .map(|c| c.len() as u32)
-            .unwrap_or(0);
+    let page_rows: Vec<EntryRowMeta> = rows.into_iter().take(max_items).collect();
+    let seqs: Vec<i64> = page_rows.iter().map(|r| r.seq).collect();
+    let child_counts = store
+        .count_children_for_seqs(&seqs)
+        .map_err(io::Error::other)?;
+    let mut items = Vec::with_capacity(page_rows.len());
+    for row in page_rows {
+        let preview = if row.raw_len <= MAX_INLINE_ENTRY_BYTES as i64 {
+            store
+                .read_entry_by_seq(row.seq, false)
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| extract_preview_and_tool_ids(&v).0)
+        } else {
+            None
+        };
+        let child_count = child_counts.get(&row.seq).copied().unwrap_or(0);
         items.push(TreeChildItem {
             entry_id: row.id,
             parent_id: req.parent_id.clone(),

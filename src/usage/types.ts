@@ -170,6 +170,7 @@ export interface ParsedSessionFile {
   tailThinkingLevel: string;
   tailContextChangePending: boolean;
   sqliteMaxSeq?: number;
+  sqliteRewriteGen?: number;
 }
 
 export interface CachedFileState {
@@ -178,6 +179,7 @@ export interface CachedFileState {
   walSize?: number;
   walMtimeMs?: number;
   sqliteMaxSeq?: number;
+  sqliteRewriteGen?: number;
   parsed: ParsedSessionFile;
 }
 

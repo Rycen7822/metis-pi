@@ -153,14 +153,14 @@
     },
     {
       "file": "0045-sqlite-session-store.patch",
-      "sha256": "afb5a1103cfee1705d6fed013ed2c0012875dea6aeb4b4667199f19c2c1ff7bd"
+      "sha256": "cb2fb913c972a82414a27b706ac2958bf59703106262510870218c4e3e3f609d"
     }
   ],
-  "patchSet": "2cfc735fb8dd1ae2561fa357eec10314216afcffca3419cc34759131ce22fc6d",
+  "patchSet": "0d4be191dda34d9d9e94e9b123a320edae745822eb8895b0b8e0a365353cc677",
   "archive": {
     "file": "pi-1.8.0.tgz",
-    "sha256": "b981f805919376f33ba8ee4cdc3d4f2cfd9157108bd6625ed115aa71e508d51b",
-    "bytes": 7716714,
-    "unpackedBytes": 33574234
+    "sha256": "53bed58b642c77641a44423703ea234738bfda22708c7021319b180951bacafc",
+    "bytes": 7718990,
+    "unpackedBytes": 33579446
   }
 }

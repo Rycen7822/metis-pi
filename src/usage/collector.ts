@@ -564,15 +564,17 @@ async function parseSqliteSessionFile(
     const canIncrement = cached !== undefined
       && cached.sqliteMaxSeq !== undefined
       && cached.sqliteMaxSeq > 0
+      && cached.sqliteRewriteGen !== undefined
       && cached.parsed.sessionId.length > 0
       && size >= cached.size;
     if (canIncrement) {
       const batch = bridge.readUsageLines(filePath, cached.sqliteMaxSeq!);
       if (signal?.aborted) return null;
       const headerId = extractHeaderSessionId(batch.headerLine);
-      if (batch.maxSeq >= cached.sqliteMaxSeq! && (!headerId || headerId === cached.parsed.sessionId)) {
+      const rewriteMatches = batch.rewriteGen !== undefined && batch.rewriteGen === cached.sqliteRewriteGen;
+      if (rewriteMatches && batch.maxSeq >= cached.sqliteMaxSeq! && (!headerId || headerId === cached.parsed.sessionId)) {
         if (batch.lines.length === 0) {
-          return { ...cached.parsed, sqliteMaxSeq: batch.maxSeq };
+          return { ...cached.parsed, sqliteMaxSeq: batch.maxSeq, sqliteRewriteGen: batch.rewriteGen };
         }
         const delta = await parseSessionBuffer(Buffer.from(`${batch.lines.join("\n")}\n`, "utf8"), signal, {
           sessionId: cached.parsed.sessionId,
@@ -589,6 +591,7 @@ async function parseSqliteSessionFile(
           tailThinkingLevel: delta.tailThinkingLevel,
           tailContextChangePending: delta.tailContextChangePending,
           sqliteMaxSeq: batch.maxSeq,
+          sqliteRewriteGen: batch.rewriteGen,
         };
       }
     }
@@ -599,7 +602,13 @@ async function parseSqliteSessionFile(
     for (const line of batch.lines) parts.push(line);
     if (parts.length === 0) return null;
     const parsed = await parseSessionBuffer(Buffer.from(`${parts.join("\n")}\n`, "utf8"), signal);
-    return signal?.aborted ? null : { ...parsed, sqliteMaxSeq: batch.maxSeq };
+    return signal?.aborted
+      ? null
+      : {
+          ...parsed,
+          sqliteMaxSeq: batch.maxSeq,
+          ...(batch.rewriteGen !== undefined ? { sqliteRewriteGen: batch.rewriteGen } : {}),
+        };
   } catch {
     return null;
   }
@@ -665,6 +674,7 @@ interface CacheFileEntry {
   walSize?: number;
   walMtimeMs?: number;
   sqliteMaxSeq?: number;
+  sqliteRewriteGen?: number;
   sessionId: string;
   cwd: string;
   tailThinkingLevel: string;
@@ -751,6 +761,9 @@ export async function loadUsageCache(cachePath: string): Promise<Map<string, Cac
       ...(typeof entry.sqliteMaxSeq === "number" && Number.isFinite(entry.sqliteMaxSeq)
         ? { sqliteMaxSeq: entry.sqliteMaxSeq }
         : {}),
+      ...(typeof entry.sqliteRewriteGen === "number" && Number.isFinite(entry.sqliteRewriteGen)
+        ? { sqliteRewriteGen: entry.sqliteRewriteGen }
+        : {}),
       parsed: {
         sessionId: entry.sessionId,
         cwd: entry.cwd,
@@ -781,6 +794,7 @@ export async function saveUsageCache(cachePath: string, states: Map<string, Cach
         ? { walSize: state.walSize, walMtimeMs: state.walMtimeMs }
         : {}),
       ...(state.sqliteMaxSeq !== undefined ? { sqliteMaxSeq: state.sqliteMaxSeq } : {}),
+      ...(state.sqliteRewriteGen !== undefined ? { sqliteRewriteGen: state.sqliteRewriteGen } : {}),
       sessionId: state.parsed.sessionId,
       cwd: state.parsed.cwd,
       tailThinkingLevel: state.parsed.tailThinkingLevel,
@@ -1047,6 +1061,7 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
           ? { walSize: st.walSize, walMtimeMs: st.walMtimeMs }
           : {}),
         ...(parsed.sqliteMaxSeq !== undefined ? { sqliteMaxSeq: parsed.sqliteMaxSeq } : {}),
+        ...(parsed.sqliteRewriteGen !== undefined ? { sqliteRewriteGen: parsed.sqliteRewriteGen } : {}),
         parsed,
       });
     }
