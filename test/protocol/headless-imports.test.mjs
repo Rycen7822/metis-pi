@@ -224,7 +224,7 @@ test("bundled metis-tui-host.mjs boots real Pi native-host runtime over IPC with
 	assert.equal(stderr.includes("FORBIDDEN_PI_TUI_LOAD"), false, stderr);
 });
 
-test("all 32 Pi 1.8.0 patches replay cleanly on pinned upstream source with zero headless pi-tui imports", (t) => {
+test("all 36 Pi 1.9.0 patches replay cleanly on pinned upstream source with zero headless pi-tui imports", (t) => {
 	const piRepo = resolvePiReferenceRepo();
 	if (!piRepo) {
 		t.skip("local references/pi mirror not present");
@@ -237,7 +237,7 @@ test("all 32 Pi 1.8.0 patches replay cleanly on pinned upstream source with zero
 	assert.equal(patches.length, sdkPatchCount);
 
 	const tempRoot = mkdtempSync(path.join(os.tmpdir(), "metis-pi-headless-audit-"));
-	const archivePath = path.join(tempRoot, "pi-1.8.0.tar");
+	const archivePath = path.join(tempRoot, "pi-1.9.0.tar");
 	const checkoutDir = path.join(tempRoot, "src");
 	try {
 		mkdirSync(checkoutDir, { recursive: true });

@@ -3,9 +3,9 @@ import { cp, lstat, mkdir, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const sdkVersion = "1.8.0";
-export const sdkUpstreamCommit = "867444aa64f64a5dd69efe74a620530fa5fd37ea";
-export const sdkPatchCount = 38;
+export const sdkVersion = "1.9.0";
+export const sdkUpstreamCommit = "1a6ac0bd5f435e21e35f1f9314ac24765664820d";
+export const sdkPatchCount = 36;
 /** Shipped payloads in SDK build dependency order. */
 export const sdkPackages = ["ai", "tui", "codemode", "coding-agent"];
 export const sdkRuntimePackages = [...sdkPackages, "agent-core", "mcp", "schema", "telemetry"];

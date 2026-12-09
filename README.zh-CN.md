@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-基于 Pi 构建的全功能、高性能长程工程 Coding Agent。**Metis 1.0.0 仅适配 Pi 1.8.0**，需要 Node.js **22.19.0+**。
+基于 Pi 构建的全功能、高性能长程工程 Coding Agent。**Metis 1.1.0 仅适配 Pi 1.9.0**，需要 Node.js **22.19.0+**。
 
 ![Metis-Pi v1.0.0 系统架构](docs/assets/architecture.png)
 
@@ -13,7 +13,7 @@ pi install git:git@github.com:Rycen7822/metis-pi.git
 # 本地开发：npm install 后执行 pi install .
 ```
 
-安装或更新 Metis 前先安装 Pi 1.8.0；不支持更早 SDK。在官方受管 Pi 1.8.0 布局上，普通 Git/npm 安装或 `pi update --extensions` 会自动应用随包预编译的 [SDK 补丁](sdk-patches/pi-1.8.0/README.md)，并在 `pi` 同目录注册 `metis` 可执行文件（Linux x64 与 Windows x64）。更新后可直接运行 `metis` 启动原生 Rust TUI，也可继续使用传统 `pi` 前端（在传统 `pi` 中选择 `metis-pi` 主题）。
+安装或更新 Metis 前先安装 Pi 1.9.0；不支持更早 SDK。在官方受管 Pi 1.9.0 布局上，普通 Git/npm 安装或 `pi update --extensions` 会自动应用随包预编译的 [SDK 补丁](sdk-patches/pi-1.9.0/README.md)，并在 `pi` 同目录注册 `metis` 可执行文件（Linux x64 与 Windows x64）。更新后可直接运行 `metis` 启动原生 Rust TUI，也可继续使用传统 `pi` 前端（在传统 `pi` 中选择 `metis-pi` 主题）。
 
 Metis 按完整发行目录原子切换，并保留上一版供回退。更新后须完全退出并重启运行中的 `pi`、`metis` 和原生服务进程——`/reload` 仅重载扩展，无法替换运行中的 SDK 与可执行文件。其他 Pi 版本或非受管布局保持原样并提示。
 

@@ -1,6 +1,6 @@
 {
   "name": "@rycen7822/metis-pi",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "A full-featured, high-performance coding agent built for long-horizon engineering — based on Pi.",
   "type": "module",
   "license": "MIT",
@@ -66,12 +66,12 @@
     "check:plugins": "node node_modules/tsc-native/bin/tsc -p src/pi-web-access && node node_modules/tsc-native/bin/tsc -p src/pi-session-recall"
   },
   "metisNativePackages": {
-    "@rycen7822/metis-native-linux-x64": "1.0.0",
-    "@rycen7822/metis-native-win32-x64": "1.0.0"
+    "@rycen7822/metis-native-linux-x64": "1.1.0",
+    "@rycen7822/metis-native-win32-x64": "1.1.0"
   },
   "dependencies": {
-    "@earendil-works/pi-codemode": "1.8.0",
-    "@earendil-works/pi-mcp": "1.8.0",
+    "@earendil-works/pi-codemode": "1.9.0",
+    "@earendil-works/pi-mcp": "1.9.0",
     "marked": "18.0.11",
     "marked-cjk-friendly": "0.1.2",
     "proper-lockfile": "4.1.2",
@@ -87,10 +87,10 @@
     "turndown": "^7.2.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "1.8.0",
-    "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-coding-agent": "1.8.0",
-    "@earendil-works/pi-tui": "1.8.0",
+    "@earendil-works/pi-agent-core": "1.9.0",
+    "@earendil-works/pi-ai": "1.9.0",
+    "@earendil-works/pi-coding-agent": "1.9.0",
+    "@earendil-works/pi-tui": "1.9.0",
     "@interfere/landmines": "0.1.1",
     "@types/node": "^22.20.2",
     "@types/proper-lockfile": "4.1.4",
@@ -158,9 +158,9 @@
     "appearance"
   ],
   "peerDependencies": {
-    "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-coding-agent": "1.8.0",
-    "@earendil-works/pi-tui": "1.8.0",
+    "@earendil-works/pi-ai": "1.9.0",
+    "@earendil-works/pi-coding-agent": "1.9.0",
+    "@earendil-works/pi-tui": "1.9.0",
     "typebox": "*"
   },
   "peerDependenciesMeta": {

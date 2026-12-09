@@ -1,6 +1,6 @@
 {
   "name": "@rycen7822/metis-native-win32-x64",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Prebuilt Windows x64 native binaries for @rycen7822/metis-pi",
   "license": "MIT",
   "repository": {

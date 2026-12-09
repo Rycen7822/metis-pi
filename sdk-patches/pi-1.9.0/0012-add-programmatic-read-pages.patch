@@ -1,10 +1,10 @@
 diff --git a/packages/coding-agent/docs/codemode.md b/packages/coding-agent/docs/codemode.md
-index f3c597eea89b780d27bda6f23ebfdab588cbb58e..66d4b8e7318b9fc2f2161c65be5d9102b77332b3 100644
+index e7dd884..a331a3a 100644
 --- a/packages/coding-agent/docs/codemode.md
 +++ b/packages/coding-agent/docs/codemode.md
-@@ -54,6 +54,31 @@ Bindings are fixed at script start: a newly registered tool is callable in the n
+@@ -64,6 +64,31 @@ Signatures show the first sentence of a description, marked `…` when there is
  
- While `codemode` is active, `codemode.mode` in [settings](settings.md#tools) decides how the other tools are presented. With `on` (default) declared tools stay declared, and their descriptions say how to call them from scripts. With `only` they are hidden from the model and listed in the `codemode` description instead, so the model calls them through scripts. Tool declarations in the `codemode` description, `describeTool()`, and `ALL_TOOLS` carry the tools' prompt guidelines, since the system prompt rules only cover declared tools.
+ While `codemode` is active, `codemode.mode` in [settings](settings.md#tools) decides how the other tools are presented. With `on` (default) declared tools stay declared, and the descriptions of those that resolve to a value say how scripts call them and what the call resolves to; tools that resolve to their text say nothing, as text is the default. With `only` they are hidden from the model and listed in the `codemode` section instead, so the model calls them through scripts. Tool declarations in the `codemode` section, `api()`, `describeTool()`, and `ALL_TOOLS` carry the tools' prompt guidelines, since the system prompt rules only cover declared tools.
  
 +## Explicit text pages
 +
@@ -35,7 +35,7 @@ index f3c597eea89b780d27bda6f23ebfdab588cbb58e..66d4b8e7318b9fc2f2161c65be5d9102
  
  Use one script until the next step needs model judgment or user approval. Keep deterministic pagination,
 diff --git a/packages/coding-agent/src/core/tools/read.ts b/packages/coding-agent/src/core/tools/read.ts
-index f3fb6049496eb5b50989353c8a74318850c05154..01135bb895eebdf2bcfa263a539e8e3937c44a7e 100644
+index f3fb604..01135bb 100644
 --- a/packages/coding-agent/src/core/tools/read.ts
 +++ b/packages/coding-agent/src/core/tools/read.ts
 @@ -14,7 +14,15 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult
@@ -178,7 +178,7 @@ index f3fb6049496eb5b50989353c8a74318850c05154..01135bb895eebdf2bcfa263a539e8e39
  		...readRenderers,
  	};
 diff --git a/packages/coding-agent/test/read-streaming.test.ts b/packages/coding-agent/test/read-streaming.test.ts
-index 8cea01c2483aaf8bb883ec87e6e1cc1ccbcbf682..51f301768074e6caaef0d0421e3120e97efc8e9f 100644
+index 8cea01c..51f3017 100644
 --- a/packages/coding-agent/test/read-streaming.test.ts
 +++ b/packages/coding-agent/test/read-streaming.test.ts
 @@ -6,7 +6,7 @@ import { join, resolve } from "path";
@@ -297,10 +297,10 @@ index 8cea01c2483aaf8bb883ec87e6e1cc1ccbcbf682..51f301768074e6caaef0d0421e3120e9
  		for (const [name, text] of Object.entries(TEXT_CASES)) {
  			const bytes = Buffer.from(text, "utf-8");
 diff --git a/packages/coding-agent/test/suite/agent-session-codemode.test.ts b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
-index 1be7e1604713c3f9cd6f4ceea79d6506a9d9eabd..57787bdce353fd43ea3fb8e9827848fc7c13d9cc 100644
+index 2ee8f6f..acee4fe 100644
 --- a/packages/coding-agent/test/suite/agent-session-codemode.test.ts
 +++ b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
-@@ -467,6 +467,39 @@ describe("AgentSession codemode tool", () => {
+@@ -495,6 +495,39 @@ describe("AgentSession codemode tool", () => {
  		expect(updates()).toHaveLength(count);
  	});
  

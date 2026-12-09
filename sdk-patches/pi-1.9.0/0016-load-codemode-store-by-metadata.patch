@@ -1,9 +1,9 @@
 diff --git a/packages/coding-agent/src/extensions/codemode/execute.ts b/packages/coding-agent/src/extensions/codemode/execute.ts
-index f87f5d8f89fec98ecab6e2b7c8ede71d198ae7c3..38f6397c4d7e48885ce034189cce3ae0433ba609 100644
+index 0f233ab..ec54f0b 100644
 --- a/packages/coding-agent/src/extensions/codemode/execute.ts
 +++ b/packages/coding-agent/src/extensions/codemode/execute.ts
 @@ -27,7 +27,7 @@ import {
- } from "@earendil-works/pi-codemode";
+ import { DISCOVERY_GLOBALS, type DiscoveryCatalog, discover } from "@earendil-works/pi-codemode/discovery";
  import { getCodemodeWorkerSpecifier, getQuickJSWasmPath } from "../../config.ts";
  import type { ExtensionToolContext, ToolNamespace } from "../../core/extensions/types.ts";
 -import type { SessionEntry } from "../../core/session-manager.ts";
@@ -11,7 +11,7 @@ index f87f5d8f89fec98ecab6e2b7c8ede71d198ae7c3..38f6397c4d7e48885ce034189cce3ae0
  import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
  import { combineUsage } from "../../core/usage-totals.ts";
  import { writeOutputFile } from "../../utils/output-files.ts";
-@@ -332,13 +332,13 @@ function isStoreEntryData(data: unknown): data is CodemodeStoreEntryData {
+@@ -347,13 +347,13 @@ function isStoreEntryData(data: unknown): data is CodemodeStoreEntryData {
  	);
  }
  
@@ -31,7 +31,7 @@ index f87f5d8f89fec98ecab6e2b7c8ede71d198ae7c3..38f6397c4d7e48885ce034189cce3ae0
  		for (const key of entry.data.delete) store.delete(key);
  		for (const [key, value] of Object.entries(entry.data.set)) store.set(key, value);
  	}
-@@ -663,7 +663,7 @@ export async function executeCodemode(
+@@ -676,7 +676,7 @@ export async function executeCodemode(
  				return releaseCodemodeWorker;
  			},
  		});
@@ -41,7 +41,7 @@ index f87f5d8f89fec98ecab6e2b7c8ede71d198ae7c3..38f6397c4d7e48885ce034189cce3ae0
  	} finally {
  		tracker.close();
 diff --git a/packages/coding-agent/test/suite/agent-session-codemode.test.ts b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
-index 5ad8828440a7830f958f862d6892caab56cc93be..862b6fb7b5f9ed5107ac3b7354c910a20baaa6ff 100644
+index acee4fe..75dd202 100644
 --- a/packages/coding-agent/test/suite/agent-session-codemode.test.ts
 +++ b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
 @@ -17,7 +17,7 @@ import type { ToolResultMessage, Usage } from "@earendil-works/pi-ai/compat";
@@ -53,7 +53,7 @@ index 5ad8828440a7830f958f862d6892caab56cc93be..862b6fb7b5f9ed5107ac3b7354c910a2
  import {
  	createToolDefinitionFromAgentTool,
  	type TypeBoxAgentTool,
-@@ -897,22 +897,12 @@ describe("codemode options and store", () => {
+@@ -925,22 +925,12 @@ describe("codemode options and store", () => {
  	});
  
  	it("folds store entries from the root, ignoring malformed data", () => {

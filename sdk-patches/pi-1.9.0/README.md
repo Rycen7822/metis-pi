@@ -1,7 +1,7 @@
-# Pi 1.8.0 SDK 补丁
+# Pi 1.9.0 SDK 补丁
 
-唯一基线：[Pi v1.8.0](https://github.com/earendil-works/pi/tree/v1.8.0)，提交
-`867444aa64f64a5dd69efe74a620530fa5fd37ea`。不支持旧版、预发布版或未来版本。
+唯一基线：[Pi v1.9.0](https://github.com/earendil-works/pi/tree/v1.9.0)，提交
+`1a6ac0bd5f435e21e35f1f9314ac24765664820d`。不支持旧版、预发布版或未来版本。
 上游 MIT 许可见 [LICENSE.upstream](LICENSE.upstream)。补丁随 Metis 的完整预编译 SDK 交付。
 
 ## 作用与边界
@@ -14,16 +14,14 @@
 | `0004` | 树浏览用元数据和有界预览；搜索复用热缓存，不准入冷正文，旧来源回退保留读。复制、分页和取消保持原生语义。 |
 | `0006` | 原生认证层区分登录归属与正常 token 刷新；重新登录、登出及外部凭据替换不继承归属。 |
 | `0007` | 摘要通过 `getDisplayHeader(message)` 返回标题/副行，技能通过 `getDisplayName(skillBlock)` 返回显示名；两状态共用原生渲染，正文和 transformer 不受装饰影响。 |
-| `0008` | 脚本可调用 `tool_search` 时收起 `searchTools()`；模型说明和错误提示同步，无网关时保留原生发现。 |
 | `0009` | 公开聊天及离屏渲染接口，按视口变化重绘依赖组件；滚动条按布局列定位，仅在真实终端输出时解析。 |
 | `0010` | 投影/分支按有界热正文窗口读取；原生压缩按有效投影准备，完整事件分支首次访问才加载。协作读取支持取消，预览拒绝混读改写后的来源。 |
-| `0011` | CLI codemode分离在途准入、FIFO执行与结果消费背压；有界预览保留总数/失败/未结算状态，终态不再更新，迟到结果不序列化。 |
+| `0011` | CLI codemode 分离在途准入、FIFO 执行与结果消费背压；有界预览保留总数/失败/未结算状态，终态不再更新，迟到结果不序列化，并在短描述附精简边界摘要。 |
 | `0012` | Read 的 `format: page` 返回原文、行游标与完整性状态；保留流式预算和默认输出，回归覆盖 SDK 工具入口。 |
 | `0013` | `pi update --models` 按包过滤和项目授权加载 Metis 模型目录入口；注册不触发后台恢复，由 CLI 等待一次强制同步。 |
 | `0014` | 允许扩展为当前会话的自动压缩线设置上限；Pi 和 Condense 读取同一有效预留量。 |
 | `0015` | 存在其它聊天内容分隔时，重绘保留各条状态通知的原文；仍合并相邻状态通知。 |
 | `0016` | Codemode 按分支元数据定位持久状态，只读取 `codemode-store` 正文；冷读不写入正文缓存。 |
-| `0017` | 目录元数据包含输出 schema；可调用网关提供签名与命名空间查询时，统一发现提示并收起重复查询助手。 |
 | `0018` | 向显式订阅的扩展发布前台请求的最终载荷，在所有扩展变换之后、协议特定传输处理之前。后台预热和维护请求不发布。 |
 | `0019` | 会话投影按需加载消息来源与编辑，无草稿的轮次边界延迟读分支；可判定用量时仅估算尾部，保留完整视图和路由来源。 |
 | `0020` | Codemode 顶层工具说明不嵌安装路径；单次工具差异比较复用 JSON 规范化，不跨请求缓存。 |
@@ -44,10 +42,10 @@
 | `0041` | 新增纯 Node `MTSX` v1.1 二进制会话索引读取器与热尾窗口 `SessionEntryStore`；按 `SparseSlot`/rollup 零冷扫描支持统计、system/custom/thinking/model 恢复，保留完整历史重写与旁路写入保护。 |
 | `0042` | 为 `ExtensionRunner` 引入 30-bit SMI 事件位图与零订阅短路、`fastCloneMessages`、`message_update` 同步快路径、`SessionManager` 2-slot 投影缓存与 `sanitizeSurrogates` `isWellFormed()` 快路径。 |
 | `0043` | 构建零 `pi-tui` 独立 `dist/bundle/headless.js` 并启用 `enableCompileCache()`，支持共享 `jiti` `moduleCache`（随缓存清理）、`pi.extensionBundle` 实体安全加载及 `pi.host-modules.v1` 桥接。 |
-| `0044` | 实现冷模型目录（`ensureBuiltinProvider`/`ensureAllBuiltinsLoaded`，按需预热已配置/凭据/环境变量提供商，消除 3x 顶层目录加载），并将 `undici`/`yaml`/`diff`/`semver`/内置扩展与 `@earendil-works/pi-mcp` 改为惰性加载。 |
+| `0044` | 实现冷模型目录（`ensureBuiltinProvider`/`ensureAllBuiltinsLoaded`，按需预热已配置/凭据/环境变量提供商及 `google-ai-ultra`，消除 3x 顶层目录加载），并将 `undici`/`yaml`/`diff`/`semver`/内置扩展与 `@earendil-works/pi-mcp` 改为惰性加载。 |
 | `0045` | 为 `SessionEntryStore` 与 `SessionManager` 接入原生 Rust SQLite 会话存储后端（`session-sqlite-store.ts`），支持 `metis-pi.toml` `[sessionStorage]` 灰度切换 `.db`/`.jsonl`、双格式透明发现/直读、热路径外 `PASSIVE`/`TRUNCATE` checkpoint 与 `compaction` 后异步冷区封块。 |
 
-按编号顺序应用现有补丁；被上游覆盖或并入其它补丁的编号留空。
+按编号顺序应用现有补丁；被上游覆盖或退役的编号留空（Pi 1.9.0 原生提供 `getAllTools().outputSchema` 与 `api(...)` 脚本内发现，原 `0008`/`0017` 退役）。
 保留上游的会话目录及 cwd 恢复规则、model/thinking 分离记录、树切换后的 thinking 恢复及 clamp 判断；
 warming 继续委托 pi-ai 的决策与请求选项，保留 idle/streaming/off 设置、费用格式和连续预热合并展示；
 树选择器保留 SearchLine、IME 光标与 label 输入焦点传播，不恢复旧算法来迁就补丁。
@@ -59,7 +57,7 @@ warming 继续委托 pi-ai 的决策与请求选项，保留 idle/streaming/off 
   异步读取独占 fd/Buffer，重写或切分支时按原选区读取当前投影。
   单条解码仍不可中断；调用方跨 await 发布前仍须校验正文，不能用 leaf ID 代替。
   手动/自动压缩共用有效投影准备，旧 `branchEntries` 首次读取仍返回同轮完整数组，不是近期窗口或元数据。
-  全量恢复可用 `getBranchAsync` 协作读取，连续记录复用同轮1MiB字节预读，不扩大正文LRU。
+  全量恢复可用 `getBranchAsync` 协作读取，连续记录复用同轮 1 MiB 字节预读，不扩大正文 LRU。
   来源失效或完整事件读取失败不得静默继续摘要。预览的冷正文仍依赖原文件，已捕获缓存保持旧值，不是长期脱离来源的完整副本。
 - JSONL 扫描器按 1 MiB 块和 UTF-8 字节偏移逐个记录解码：单条大行按已读片段线性追加，
   不整段重扫，也不复制上游旧的字符串 `pending` 实现。压缩后的大尾部按迭代循环追加，
@@ -74,10 +72,10 @@ warming 继续委托 pi-ai 的决策与请求选项，保留 idle/streaming/off 
   旧 `showCacheMissNotices` 只在加载时补齐未显式设置的键，显式 `notices.*` 优先，升级后写回会删除旧键。
   历史 cache-miss 用消息 ID 查找，实时路径用会话元数据；查询通知状态不读取历史正文。
 - 历史格式、迁移、context edit、默认图片和持久化失败回滚合同不变。
-- CLI codemode每次最多128在途、8执行；输入8 Mi/单结果16 Mi/未确认传输32 Mi，单位为JSON字符，不是进程堆上限。
-  执行slot保持到guest消费；ready队列不超过执行并发。累计调用不设128/256上限，独立库未配置execute和deterministic start不启用预算。
-  原生与Metis预览有界；unfinished表示外部结果未知，取消不回滚，不自动重做。忽略abort的宿主工具可跨脚本存活，本限制不是全局工具配额。
-  prelude变化会改变durable指纹，旧检查点不匹配应拒绝恢复。Read page需正整数limit，offset默认1；不提供跨页文件快照，图片和单行超预算明确拒绝。
+- CLI codemode 每次最多 128 在途、8 执行；输入 8 Mi/单结果 16 Mi/未确认传输 32 Mi，单位为 JSON 字符，不是进程堆上限。
+  执行 slot 保持到 guest 消费；ready 队列不超过执行并发。累计调用不设 128/256 上限，独立库未配置 execute 和 deterministic start 不启用预算。
+  原生与 Metis 预览有界；unfinished 表示外部结果未知，取消不回滚，不自动重做。忽略 abort 的宿主工具可跨脚本存活，本限制不是全局工具配额。
+  prelude 变化会改变 durable 指纹，旧检查点不匹配应拒绝恢复。Read page 需正整数 limit，offset 默认 1；不提供跨页文件快照，图片和单行超预算明确拒绝。
 - 消息视图不为模型加载普通 `custom` 状态正文；编辑、压缩检查点、模型与思考设置仍由同一分支选择规则决定。
   完整投影、虚拟路由需要的原始投影与持久格式不变。用量在未找到可用回执或遇到编辑、压缩等边界时仍走完整估算。
 - 恢复选择器不保留所有会话的全文；输入查询后完整读取、匹配单个会话，再处理其余会话。
@@ -91,7 +89,7 @@ warming 继续委托 pi-ai 的决策与请求选项，保留 idle/streaming/off 
 ## 开发与CI依赖
 
 `npm ci --ignore-scripts --bin-links=false` 只安装 npm 原版 SDK。运行依赖补丁接口的测试前，执行 `npm run prepare:pi-sdk`：
-它先核对补丁集、归档和八个实体 1.8.0 包，再用随包预编译产物替换本项目 `node_modules` 中的四包 dist 和配套文档。
+它先核对补丁集、归档和八个实体 1.9.0 包，再用随包预编译产物替换本项目 `node_modules` 中的四包 dist 和配套文档。
 仅供开发/CI，不构建 SDK、不访问网络、不触碰受管安装或个人配置。要恢复原版依赖，重新运行 npm ci。
 
 ## 隔离重建
@@ -103,12 +101,12 @@ Pi agent 与受管安装根；清除真实提供商凭据。将 `METIS` 指向�
 ```bash
 set -euo pipefail
 METIS=/absolute/path/to/metis-pi
-SDK=/absolute/path/to/isolated-pi-1.8.0
-SDK_DEPS=/absolute/path/to/isolated-pi-1.8.0-deps
-PATCHES="$METIS/sdk-patches/pi-1.8.0"
+SDK=/absolute/path/to/isolated-pi-1.9.0
+SDK_DEPS=/absolute/path/to/isolated-pi-1.9.0-deps
+PATCHES="$METIS/sdk-patches/pi-1.9.0"
 npm --prefix "$METIS" ci --ignore-scripts --bin-links=false --no-audit --no-fund
-git clone --no-hardlinks --branch v1.8.0 https://github.com/earendil-works/pi.git "$SDK"
-test "$(git -C "$SDK" rev-parse HEAD)" = 867444aa64f64a5dd69efe74a620530fa5fd37ea
+git clone --no-hardlinks --branch v1.9.0 https://github.com/earendil-works/pi.git "$SDK"
+test "$(git -C "$SDK" rev-parse HEAD)" = 1a6ac0bd5f435e21e35f1f9314ac24765664820d
 node "$PATCHES/prepare-build.mjs" "$SDK" "$SDK_DEPS"
 for patch in "$PATCHES"/*.patch; do
   git -C "$SDK" apply --check "$patch"
@@ -120,7 +118,7 @@ npm --prefix "$METIS" run verify:pi-sdk
 
 准备脚本根据目标源码 manifest、上游 lock 与 Metis lock 生成独立 npm manifest/lock，
 使用 `npm ci --ignore-scripts --bin-links=false` 安装 SDK 构建与相关测试依赖，不安装上游 workspace 链接。
-保留 `SDK_DEPS/package-lock.json` 可复查构建安装的确切依赖。脚本复制真实的 1.8.0 依赖、未重建的 workspace dist
+保留 `SDK_DEPS/package-lock.json` 可复查构建安装的确切依赖。脚本复制真实的 1.9.0 依赖、未重建的 workspace dist
 及 AI 模型数据，并生成普通文件形式的工具入口；四个随包 dist 由正式构建生成。
 准备不应用补丁，不改写跟踪的源码；上游的 `npm run check` 会先由 Biome 改写源码，不要在最终归档工作树中运行它。
 
@@ -128,18 +126,18 @@ npm --prefix "$METIS" run verify:pi-sdk
 [Metis 开发与验证](../../docs/development.md)所列验收。此准备环境不是上游其他应用、Chord 或 Durable 的全仓库开发环境。
 `build:pi-sdk` 核对官方 SHA，严格重放全部补丁并逐路径比对源码，再构建四个 SDK 包；
 归档包含 `coding-agent/docs/codemode.md` 与 `coding-agent/package.json`（暴露 `./headless` 与 `./native-host` 出口）。
-输出 `assets/pi-sdk/pi-1.8.0.tgz` 与 `src/pi-sdk/distribution.json`，prepack 校验两者和补丁身份。
+输出 `assets/pi-sdk/pi-1.9.0.tgz` 与 `src/pi-sdk/distribution.json`，prepack 校验两者和补丁身份。
 
 ## 生效与撤回
 
 安装只切换完整发行目录；已运行的进程需重启 Pi，`/reload` 不替换进程内 SDK。
-补丁身份以当前发行目录的 `metis-sdk.json` 为准，`pi --version` 仍为 `1.8.0`。
-官方 1.8.0 首次启动可准备补丁；依赖补丁接口的功能需重启后才注册，不维护第二套运行逻辑。
+补丁身份以当前发行目录的 `metis-sdk.json` 为准，`pi --version` 仍为 `1.9.0`。
+官方 1.9.0 首次启动可准备补丁；依赖补丁接口的功能需重启后才注册，不维护第二套运行逻辑。
 npm 脚本策略拦住 `postinstall` 时，会话入口仍会补装并提示重启；不自动修改 `allowScripts` 授权。
 
 撤回前先排空子代理任务，暂停 Metis 安装/更新并禁用其 SDK 安装入口，避免自动重装。
 撤回到同版官方 Pi 时，可将安装根目录的 `current-version` 指向保留的完整官方发行目录并重启。
 `metis-sdk.json` 的 `previousRelease` 指向上一完整发行目录，通常不是跨版本回滚点。
-跨版本回滚前应备份会话 JSONL 和同级 blobs，并恢复匹配的 Pi 与 Metis 整组；不要把 1.8.0 的新会话向后可读视为保证。
+跨版本回滚前应备份会话 JSONL 和同级 blobs，并恢复匹配的 Pi 与 Metis 整组；不要把 1.9.0 的新会话向后可读视为保证。
 安装根通常为 `~/.pi/agent/install`，以 launcher 为准。安装器只清理能确认归属且可安全删除的更早 Metis 副本，
 不清理官方 Pi、个人认证、设置、会话和 blobs。
