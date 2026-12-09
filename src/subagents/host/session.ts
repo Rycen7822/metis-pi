@@ -147,14 +147,7 @@ export class SubagentSession {
             payloadAnswer = parsed;
           }
           try {
-            const res = await this.client.call("subagents_answer_agent", {
-              agent_id: agentId,
-              ui_request_id: uiRequestId,
-              answer: payloadAnswer,
-              request_id: randomUUID(),
-            });
-            this.resume(true);
-            return res;
+            return await this.callAnswerAgent(agentId, uiRequestId, payloadAnswer);
           } catch (error) {
             if (
               typeof payloadAnswer === "string" &&
@@ -164,14 +157,7 @@ export class SubagentSession {
             ) {
               const parsed = parseConfirmAnswer(payloadAnswer);
               if (parsed === undefined) return this.command(`answer ${agentId}`, this.ctx);
-              const res = await this.client.call("subagents_answer_agent", {
-                agent_id: agentId,
-                ui_request_id: uiRequestId,
-                answer: parsed,
-                request_id: randomUUID(),
-              });
-              this.resume(true);
-              return res;
+              return await this.callAnswerAgent(agentId, uiRequestId, parsed);
             }
             throw error;
           }
@@ -330,6 +316,16 @@ export class SubagentSession {
       if (this.viewerAbort === abort) this.viewerAbort = undefined;
     }
   }
+  private async callAnswerAgent(agentId: string, uiRequestId: string, answer: string | boolean) {
+    const res = await this.client.call("subagents_answer_agent", {
+      agent_id: agentId,
+      ui_request_id: uiRequestId,
+      answer,
+      request_id: randomUUID(),
+    });
+    this.resume(true);
+    return res;
+  }
   private attentionProof(content: unknown, details: unknown) {
     const proof = details as (Pick<ReceiptProof, "sessionId" | "scope" | "digest" | "questions"> & { receipt: string }) | undefined;
     if (
@@ -337,6 +333,12 @@ export class SubagentSession {
       typeof proof.receipt === "string" && proof.receipt.length > 0 &&
       proof.digest === digest(content)
     ) return proof;
+  }
+  private toolResultProof(message: { content: unknown; details?: unknown; isError?: boolean }, requireSuccess = false): ReceiptProof | undefined {
+    const proof = (message.details as { metisSubagentReceipt?: ReceiptProof } | undefined)?.metisSubagentReceipt;
+    if (!proof || proof.sessionId !== this.sessionId || proof.scope !== this.client.scope) return undefined;
+    if (requireSuccess ? message.isError : message.isError !== (proof.isError ?? false)) return undefined;
+    return proof.digest === digest(message.content) ? proof : undefined;
   }
   private async reconcile() {
     if (!this.valid()) return;
@@ -357,18 +359,10 @@ export class SubagentSession {
         if (proof) receipts.add(proof.receipt);
       }
       if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
-      const message = entry.message;
-      const detail = message.details as { metisSubagentReceipt?: ReceiptProof } | undefined;
-      const proof = detail?.metisSubagentReceipt;
-      if (proof && Array.isArray(proof.receipts) && proof.receipts.every(receipt => this.observed.has(receipt))) continue;
-      if (
-        proof?.sessionId === this.sessionId &&
-        proof.scope === this.client.scope &&
-        proof.digest === digest(message.content) &&
-        message.isError === (proof.isError ?? false)
-      ) {
-        for (const receipt of proof.receipts) receipts.add(receipt);
-      }
+      const rawProof = (entry.message.details as { metisSubagentReceipt?: ReceiptProof } | undefined)?.metisSubagentReceipt;
+      if (rawProof && Array.isArray(rawProof.receipts) && rawProof.receipts.every(receipt => this.observed.has(receipt))) continue;
+      const proof = this.toolResultProof(entry.message);
+      if (proof) for (const receipt of proof.receipts) receipts.add(receipt);
     }
     for (const receipt of receipts) {
       if (this.observed.has(receipt)) continue;
@@ -627,11 +621,9 @@ export class SubagentSession {
       if (entry.type === "custom_message" && entry.customType === ATTENTION) {
         proof = this.attentionProof(entry.content, entry.details);
       } else if (entry.type === "message" && entry.message.role === "toolResult") {
-        const detail = entry.message.details as { metisSubagentReceipt?: ReceiptProof } | undefined;
-        if (detail?.metisSubagentReceipt?.digest === digest(entry.message.content) && !entry.message.isError)
-          proof = detail.metisSubagentReceipt;
+        proof = this.toolResultProof(entry.message, true);
       }
-      if (proof?.sessionId !== this.sessionId || proof.scope !== this.client.scope) continue;
+      if (!proof) continue;
       const questions = [
         ...new Map(
           (proof.questions ?? []).filter((q) => q.agent_id === target || q.name === target).map((q) => [q.id, q]),
@@ -911,13 +903,7 @@ export class SubagentSession {
         else if (question.method === "input") answer = await ctx.ui.input(title, question.placeholder);
         else throw new Error("Unsupported question type; use subagents_answer_agent with an explicit answer");
         if (answer !== undefined && this.valid()) {
-          await this.client.call("subagents_answer_agent", {
-            agent_id: target,
-            ui_request_id: question.id,
-            answer,
-            request_id: randomUUID(),
-          });
-          this.resume(true);
+          await this.callAnswerAgent(target, question.id, answer);
         }
       } finally {
         if (ticket && this.valid())

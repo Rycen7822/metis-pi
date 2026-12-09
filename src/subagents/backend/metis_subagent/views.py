@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import time
 
-from .common import TERMINAL, DEFAULT_WAIT_SECONDS, AgentError, crop, dumps, identifier, integer, label
+from .common import TERMINAL, TERMINAL_SQL, DEFAULT_WAIT_SECONDS, AgentError, crop, dumps, identifier, integer, label
 
 
 VIEW_PAGE_BYTES = 256 * 1024
@@ -140,11 +140,7 @@ def agent_run_ids(store, sid, targets):
     for target in targets:
         a = store.resolve_agent(sid, label(target, "agent_id"))
         active = store.all(
-            (
-                "SELECT id FROM runs WHERE agent_id=? AND state NOT IN "
-                "('completed','failed','interrupted','crashed','cancelled','timed_out') ORDER BY "
-                "created"
-            ),
+            f"SELECT id FROM runs WHERE agent_id=? AND state NOT IN ({TERMINAL_SQL}) ORDER BY created",
             (a["id"],),
         )
         if len(active) > 1:
@@ -222,9 +218,9 @@ def wait_run_ids(store, p):
         ids = [
             r["id"]
             for r in store.all(
-                """SELECT r.id FROM runs r LEFT JOIN parent_notifications n
+                f"""SELECT r.id FROM runs r LEFT JOIN parent_notifications n
             ON n.run_id=r.id AND n.kind='terminal' WHERE r.scope=?
-            AND (r.state NOT IN ('completed','failed','interrupted','crashed','cancelled','timed_out') OR COALESCE(n.handled,0)=0)
+            AND (r.state NOT IN ({TERMINAL_SQL}) OR COALESCE(n.handled,0)=0)
             ORDER BY r.created LIMIT 100""",
                 (sid,),
             )
@@ -347,8 +343,8 @@ class ReadViews:
         }
 
     def outstanding(self, sid, limit=20):
-        selection = """FROM runs r LEFT JOIN parent_notifications n ON n.run_id=r.id AND n.kind='terminal'
-            WHERE r.scope=? AND (r.state NOT IN ('completed','failed','interrupted','crashed','cancelled','timed_out') OR COALESCE(n.handled,0)=0)"""
+        selection = f"""FROM runs r LEFT JOIN parent_notifications n ON n.run_id=r.id AND n.kind='terminal'
+            WHERE r.scope=? AND (r.state NOT IN ({TERMINAL_SQL}) OR COALESCE(n.handled,0)=0)"""
         rows = self.store.all(
             "SELECT r.*, (SELECT name FROM agents WHERE id=r.agent_id) name "
             + selection
@@ -386,12 +382,15 @@ class ReadViews:
                 result["run"].update(artifact_path=run["result_path"], usage=json.loads(run["usage"]))
         if detail == "full":
             result["parent_notifications"] = self.parent_status(p["scope"])
-        # Large diagnostic metadata must not consume the event page's budget.
-        if len(dumps(result).encode()) > budget:
+        def trim_diagnostics():
             if run:
                 result["run"] = {k: run[k] for k in ("id", "state")}
             result.pop("parent_notifications", None)
             result["diagnostics_truncated"] = True
+
+        # Large diagnostic metadata must not consume the event page's budget.
+        if len(dumps(result).encode()) > budget:
+            trim_diagnostics()
         earliest = self.store.one("SELECT MIN(seq) n FROM events WHERE agent_id=?", (a["id"],))["n"]
         result["history_pruned"] = bool(after and earliest and after < earliest - 1)
         # Grow the page one event at a time and measure the increment, so the byte
@@ -417,10 +416,7 @@ class ReadViews:
             result["agent"] = {k: a[k] for k in ("id", "state", "generation", "current_run")}
             result["receipts"] = result["receipts"][:1]
             if detail == "full":
-                if run:
-                    result["run"] = {k: run[k] for k in ("id", "state")}
-                result.pop("parent_notifications", None)
-                result["diagnostics_truncated"] = True
+                trim_diagnostics()
         while len(dumps(result).encode()) > budget and result["events"]:
             if len(result["events"]) == 1:
                 result["events"][0]["data"] = {"truncated": True}

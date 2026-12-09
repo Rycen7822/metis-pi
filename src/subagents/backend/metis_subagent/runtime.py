@@ -12,7 +12,7 @@ import time
 
 from . import __version__, PROTOCOL_VERSION, RUNTIME_REVISION, views, worker, schema
 from .binding import ScopeBindings
-from .common import (AgentError, RESIDENT_AGENT_STATES, bounded, crop,
+from .common import (AgentError, RESIDENT_AGENT_STATES, TERMINAL_SQL, bounded, crop,
     dumps, identifier, integer, new_id, now, process_identity, text, label)
 from .config import load_config, launch_spec, session_storage_format
 from . import pi_parent as parent
@@ -101,9 +101,7 @@ class Runtime:
         if (
             self.admission.locked()
             or self.parent_notifications.waits
-            or self.store.one(
-                "SELECT 1 FROM runs WHERE state NOT IN ('completed','failed','interrupted','crashed','cancelled','timed_out') LIMIT 1"
-            )
+            or self.store.one(f"SELECT 1 FROM runs WHERE state NOT IN ({TERMINAL_SQL}) LIMIT 1")
         ):
             return False
         idle = {aid for _, aid, _, _ in self.evictable()}
@@ -338,6 +336,142 @@ class Runtime:
                 (w.agent["id"], w.agent["id"], cap - 1),
             )
 
+    def _active_worker_agent(self, w, *, require_registered=True, allow_stopping=False):
+        if w.closed or (not allow_stopping and w.stopping):
+            return None
+        if require_registered and self.workers.get(w.agent["id"]) is not w:
+            return None
+        a = self.store.one("SELECT * FROM agents WHERE id=?", (w.agent["id"],))
+        return a if a and a["generation"] == w.generation else None
+
+    @staticmethod
+    def _resolve_cwd(raw, *, abs_msg, dir_msg):
+        cwd_input = Path(text(raw, "cwd", 4096)).expanduser()
+        if not cwd_input.is_absolute():
+            raise AgentError("invalid_cwd", abs_msg)
+        cwd = str(cwd_input.resolve())
+        if not Path(cwd).is_dir():
+            raise AgentError("invalid_cwd", dir_msg)
+        return cwd
+
+    def _on_message_update(self, w, e):
+        update = e.get("assistantMessageEvent", {})
+        if not isinstance(update, dict):
+            return
+        phase = update.get("type")
+        progress = phase in {"text_delta", "thinking_delta", "toolcall_delta"} and update.get("delta")
+        if progress:
+            w.run.last_progress = time.monotonic()
+        if progress or phase in {
+            "start", "thinking_start", "thinking_end", "text_start", "text_end",
+            "toolcall_start", "toolcall_end", "done", "error",
+        }:
+            thinking = phase in {"thinking_start", "thinking_delta"}
+            if w.run.thinking != thinking:
+                w.run.thinking = thinking
+                self.notify()
+
+    def _on_tool_event(self, w, kind, e):
+        tool_id = e.get("toolCallId") or e.get("toolName")
+        if kind == "tool_execution_start":
+            w.run.active_tools[tool_id] = e.get("toolName")
+            w.run.tool_uses += 1
+        elif kind == "tool_execution_end":
+            w.run.active_tools.pop(tool_id, None)
+            w.run.last_progress = time.monotonic()
+        if kind != "tool_execution_update":
+            w.run.thinking = False
+            self.event(w, kind, e)
+            self.notify()
+
+    def _on_message_end(self, w, e):
+        m = e.get("message", {})
+        if not isinstance(m, dict):
+            return
+        role = m.get("role")
+        mt = message_text(m)
+        if role == "assistant":
+            w.run.thinking = False
+            w.run.last_progress = time.monotonic()
+            reason = m.get("stopReason")
+            # A final reply replaces tool-call preambles even when empty.
+            # Error/abort events may still leave useful partial output.
+            if mt or reason in {"stop", "length"}:
+                w.run.last_text = crop(mt, RESULT_CAP)
+                w.run.usage["result_truncated"] = len(mt.encode("utf-8")) > RESULT_CAP
+            if reason:
+                w.run.usage["stop_reason"] = reason
+            if reason == "length":
+                w.run.error = (
+                    "Model output limit reached (stopReason=length); the task did not complete. "
+                    "Increase maxTokens in the Pi model configuration or continue this agent with "
+                    "subagents_followup_task."
+                )
+            elif reason in {"error", "aborted"}:
+                w.run.error = crop(str(m.get("errorMessage") or reason), 2000)
+            elif reason:
+                w.run.error = None
+            u = m.get("usage")
+            if isinstance(u, dict):
+                w.run.usage["token_scope"] = "run_total"
+                w.run.usage["assistant_messages"] = w.run.usage.get("assistant_messages", 0) + 1
+                for key in ("input", "output", "cacheRead", "cacheWrite", "totalTokens"):
+                    value = u.get(key)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        w.run.usage[key] = w.run.usage.get(key, 0) + value
+                        if key == "output":
+                            w.run.usage["last_message_output"] = value
+                            w.run.usage["max_message_output"] = max(w.run.usage.get("max_message_output", 0), value)
+                cost = u.get("cost")
+                if isinstance(cost, dict) and isinstance(cost.get("total"), (int, float)):
+                    w.run.usage["cost_total"] = w.run.usage.get("cost_total", 0) + cost["total"]
+        if role == "user" and w.run.id:
+            receipt = self.store.one(
+                "SELECT * FROM receipts WHERE run_id=? AND message=? AND state IN ('queued','sending') ORDER BY created LIMIT 1",
+                (w.run.id, mt),
+            )
+            if receipt:
+                self.store.execute(
+                    "UPDATE receipts SET state='consumed',updated=? WHERE id=?", (now(), receipt["id"])
+                )
+                self.event(
+                    w, "control_consumed", {"request_id": receipt["id"], "evidence": "user_message_text_fifo"}
+                )
+        self.event(w, "message", {"role": role, "text": crop(mt, 3000), "stopReason": m.get("stopReason")})
+        self.notify()
+
+    def _on_ui_request(self, w, a, e):
+        if e.get("method") not in {"select", "confirm", "input", "editor"} or not e.get("id"):
+            return
+        item = bounded(e, 3000)
+        if e["method"] == "select":
+            options = e.get("options")
+            if (
+                isinstance(options, list)
+                and len(options) <= 256
+                and all(
+                    isinstance(option, str)
+                    and option
+                    and "\x00" not in option
+                    and len(option.encode("utf-8")) <= 8192
+                    for option in options
+                )
+                and sum(len(option.encode("utf-8")) for option in options) <= 65536
+            ):
+                # The public event may be shortened, but answer validation
+                # must use the exact labels Pi offered to the user.
+                item["options"] = options.copy()
+            else:
+                item["_options_unavailable"] = True
+        w.run.ui[str(e["id"])] = item
+        self.store.agent_update(a["id"], state="needs_input")
+        if w.run.id:
+            self.store.execute("UPDATE runs SET state='needs_input' WHERE id=?", (w.run.id,))
+        self.event(w, "needs_input", e)
+        if w.run.id:
+            self.store.attention(w.run.id, "question", str(e["id"]))
+        self.notify()
+
     def on_event(self, w, e):
         kind = e.get("type", "unknown")
         if e.get("originRunId") and e["originRunId"] != w.run.id:
@@ -345,8 +479,8 @@ class Runtime:
         if kind in {"protocol_warning", "protocol_error"}:
             self.event(w, kind, {"message": e["message"]})
             return
-        a = self.store.one("SELECT * FROM agents WHERE id=?", (w.agent["id"],))
-        if not a or a["generation"] != w.generation or w.stopping or w.closed:
+        a = self._active_worker_agent(w, require_registered=False)
+        if not a:
             return
         w.last_activity = now()
         if kind == "agent_start":
@@ -363,141 +497,29 @@ class Runtime:
             return
         if kind == "extension_error":
             self.event(w, kind, e)
-            return
-        if kind == "message_update":
-            update = e.get("assistantMessageEvent", {})
-            if isinstance(update, dict):
-                phase = update.get("type")
-                progress = phase in {"text_delta", "thinking_delta", "toolcall_delta"} and update.get("delta")
-                if progress:
-                    w.run.last_progress = time.monotonic()
-                if progress or phase in {
-                    "start", "thinking_start", "thinking_end", "text_start", "text_end",
-                    "toolcall_start", "toolcall_end", "done", "error",
-                }:
-                    thinking = phase in {"thinking_start", "thinking_delta"}
-                    if w.run.thinking != thinking:
-                        w.run.thinking = thinking
-                        self.notify()
-            return  # keep text deltas out of SQLite; message_end is canonical
-        if kind in {"tool_execution_start", "tool_execution_update", "tool_execution_end"}:
-            tool_id = e.get("toolCallId") or e.get("toolName")
-            if kind == "tool_execution_start":
-                w.run.active_tools[tool_id] = e.get("toolName")
-                w.run.tool_uses += 1
-            if kind == "tool_execution_end":
-                w.run.active_tools.pop(tool_id, None)
-                w.run.last_progress = time.monotonic()
-            if kind != "tool_execution_update":
-                w.run.thinking = False
-                self.event(w, kind, e)
-                self.notify()
-            return
-        if kind == "message_end":
-            m = e.get("message", {})
-            if not isinstance(m, dict):
-                return
-            role = m.get("role")
-            mt = message_text(m)
-            if role == "assistant":
-                w.run.thinking = False
-                w.run.last_progress = time.monotonic()
-                reason = m.get("stopReason")
-                # A final reply replaces tool-call preambles even when empty.
-                # Error/abort events may still leave useful partial output.
-                if mt or reason in {"stop", "length"}:
-                    w.run.last_text = crop(mt, RESULT_CAP)
-                    w.run.usage["result_truncated"] = len(mt.encode("utf-8")) > RESULT_CAP
-                if reason:
-                    w.run.usage["stop_reason"] = reason
-                if reason == "length":
-                    w.run.error = (
-                        "Model output limit reached (stopReason=length); the task did not complete. "
-                        "Increase maxTokens in the Pi model configuration or continue this agent with "
-                        "subagents_followup_task."
-                    )
-                elif reason in {"error", "aborted"}:
-                    w.run.error = crop(str(m.get("errorMessage") or reason), 2000)
-                elif reason:
-                    w.run.error = None
-                u = m.get("usage")
-                if isinstance(u, dict):
-                    w.run.usage["token_scope"] = "run_total"
-                    w.run.usage["assistant_messages"] = w.run.usage.get("assistant_messages", 0) + 1
-                    for key in ("input", "output", "cacheRead", "cacheWrite", "totalTokens"):
-                        value = u.get(key)
-                        if isinstance(value, (int, float)) and not isinstance(value, bool):
-                            w.run.usage[key] = w.run.usage.get(key, 0) + value
-                            if key == "output":
-                                w.run.usage["last_message_output"] = value
-                                w.run.usage["max_message_output"] = max(w.run.usage.get("max_message_output", 0), value)
-                    cost = u.get("cost")
-                    if isinstance(cost, dict) and isinstance(cost.get("total"), (int, float)):
-                        w.run.usage["cost_total"] = w.run.usage.get("cost_total", 0) + cost["total"]
-            if role == "user" and w.run.id:
-                receipt = self.store.one(
-                    "SELECT * FROM receipts WHERE run_id=? AND message=? AND state IN ('queued','sending') ORDER BY created LIMIT 1",
-                    (w.run.id, mt),
-                )
-                if receipt:
-                    self.store.execute(
-                        "UPDATE receipts SET state='consumed',updated=? WHERE id=?", (now(), receipt["id"])
-                    )
-                    self.event(
-                        w, "control_consumed", {"request_id": receipt["id"], "evidence": "user_message_text_fifo"}
-                    )
-            self.event(w, "message", {"role": role, "text": crop(mt, 3000), "stopReason": m.get("stopReason")})
-            self.notify()
-            return
-        if kind == "extension_ui_request":
-            if e.get("method") in {"select", "confirm", "input", "editor"} and e.get("id"):
-                item = bounded(e, 3000)
-                if e["method"] == "select":
-                    options = e.get("options")
-                    if (
-                        isinstance(options, list)
-                        and len(options) <= 256
-                        and all(
-                            isinstance(option, str)
-                            and option
-                            and "\x00" not in option
-                            and len(option.encode("utf-8")) <= 8192
-                            for option in options
-                        )
-                        and sum(len(option.encode("utf-8")) for option in options) <= 65536
-                    ):
-                        # The public event may be shortened, but answer validation
-                        # must use the exact labels Pi offered to the user.
-                        item["options"] = options.copy()
-                    else:
-                        item["_options_unavailable"] = True
-                w.run.ui[str(e["id"])] = item
-                self.store.agent_update(a["id"], state="needs_input")
-                if w.run.id:
-                    self.store.execute("UPDATE runs SET state='needs_input' WHERE id=?", (w.run.id,))
-                self.event(w, "needs_input", e)
-                if w.run.id:
-                    self.store.attention(w.run.id, "question", str(e["id"]))
-                self.notify()
-            return
-        if kind == "extension_ui_closed":
+        elif kind == "message_update":
+            self._on_message_update(w, e)  # keep text deltas out of SQLite; message_end is canonical
+        elif kind in {"tool_execution_start", "tool_execution_update", "tool_execution_end"}:
+            self._on_tool_event(w, kind, e)
+        elif kind == "message_end":
+            self._on_message_end(w, e)
+        elif kind == "extension_ui_request":
+            self._on_ui_request(w, a, e)
+        elif kind == "extension_ui_closed":
             self.dismiss_ui(w, str(e.get("id", "")))
-            return
-        if kind == "agent_end":
+        elif kind == "agent_end":
             # One low-level run finished. Pi may still retry, compact, run
             # before-settle work or continue with queued input afterwards, so
             # this stays a trajectory record.
             self.event(w, "agent_end", {"run_id": w.run.id, "willRetry": bool(e.get("willRetry"))})
-            return
-        if kind == "managed_control_end":
+        elif kind == "managed_control_end":
             if e.get("runId") == w.run.id and e.get("receiptId"):
                 self.store.execute(
                     "UPDATE receipts SET state='not_consumed',updated=? WHERE id=? AND run_id=? AND state IN ('sending','queued')",
                     (now(), e["receiptId"], w.run.id),
                 )
                 self.event(w, "input_rejected", e)
-            return
-        if kind == "managed_task_end":
+        elif kind == "managed_task_end":
             if w.run.id and e.get("runId") == w.run.id:
                 if e.get("cancelled"):
                     w.run.cancelled = True
@@ -505,14 +527,12 @@ class Runtime:
                 if e.get("error"):
                     w.run.error = crop(str(e["error"]), 2000)
                 self.spawn_task(self.settle(w, w.run.id))
-            return
-        if kind in {"auto_retry_start", "auto_retry_end"}:
+        elif kind in {"auto_retry_start", "auto_retry_end"}:
             # A host-scheduled retry delay is not a stalled provider request.
             delay = e.get("delayMs", 0) if kind == "auto_retry_start" else 0
             w.run.last_progress = time.monotonic() + max(0, float(delay)) / 1000
             self.event(w, kind, e)
-            return
-        if kind in MAINTENANCE_PHASES:
+        elif kind in MAINTENANCE_PHASES:
             w.run.observe_maintenance(*MAINTENANCE_PHASES[kind])
             self.event(w, kind, e)
 
@@ -690,9 +710,7 @@ class Runtime:
 
     async def settle(self,w,rid):
         async with self.agent_locks[w.agent['id']]:
-            a=self.store.one('SELECT generation FROM agents WHERE id=?',(w.agent['id'],))
-            if (self.workers.get(w.agent['id']) is not w or not a or a['generation']!=w.generation
-                    or w.run.id!=rid or w.stopping or w.closed): return
+            if not self._active_worker_agent(w) or w.run.id != rid: return
             # Only the SDK transport's identity-bound task completion can enter
             # here. Per-run Pi events and transient idle readings never settle it.
             state='interrupted' if w.run.cancelled else 'failed' if w.run.error else 'completed'
@@ -711,8 +729,8 @@ class Runtime:
         silently continues work the caller was told had stopped.
         """
         async with self.agent_locks[w.agent["id"]]:
-            a = self.store.one("SELECT * FROM agents WHERE id=?", (w.agent["id"],))
-            if not a or a["generation"] != w.generation or w.closed:
+            a = self._active_worker_agent(w, require_registered=False, allow_stopping=True)
+            if not a:
                 return
             self.cancel_queued(a["id"], "Worker stopped after unowned activity; queued task was not retried")
             cleanup = await self.terminate_worker(w)
@@ -722,16 +740,9 @@ class Runtime:
 
     async def fail_worker(self, w, error):
         async with self.agent_locks[w.agent["id"]]:
-            a = self.store.one("SELECT * FROM agents WHERE id=?", (w.agent["id"],))
             # Reader errors can wait behind an interrupt/respawn. Even terminate
             # writes cleanup to the ledger, so validate ownership before it too.
-            if (
-                self.workers.get(w.agent["id"]) is not w
-                or not a
-                or a["generation"] != w.generation
-                or w.stopping
-                or w.closed
-            ):
+            if not self._active_worker_agent(w):
                 return
             w.stopping = True
             self.cancel_queued(w.agent["id"], "Worker protocol failed; queued task was not retried")
@@ -851,12 +862,11 @@ class Runtime:
                 ]
             }
         if op == "scope_open":
-            cwd_input = Path(text(p.get("cwd"), "cwd", 4096)).expanduser()
-            if not cwd_input.is_absolute():
-                raise AgentError("invalid_cwd", "cwd must be absolute; daemon cwd is not the workspace")
-            cwd = str(cwd_input.resolve())
-            if not Path(cwd).is_dir():
-                raise AgentError("invalid_cwd", "cwd must be an existing directory")
+            cwd = self._resolve_cwd(
+                p.get("cwd"),
+                abs_msg="cwd must be absolute; daemon cwd is not the workspace",
+                dir_msg="cwd must be an existing directory",
+            )
             sid = p.get("scope")
             if sid:
                 s = self.store.scope(identifier(sid, "scope"))
@@ -890,8 +900,7 @@ class Runtime:
                 "profiles": list(self.config["profiles"]),
                 "resident_agents": sum(not w.closed for w in self.workers.values()),
                 "active_runs": self.store.one(
-                    "SELECT COUNT(*) n FROM runs WHERE state NOT IN "
-                    "('completed','failed','interrupted','crashed','cancelled','timed_out')"
+                    f"SELECT COUNT(*) n FROM runs WHERE state NOT IN ({TERMINAL_SQL})"
                 )["n"],
                 "quarantined_agents": self.store.one(
                     "SELECT COUNT(*) n FROM agents WHERE cleanup='unknown'"
@@ -978,12 +987,11 @@ class Runtime:
         async with self.agent_locks[aid]:
             try:
                 async with self.admission:
-                    cwd_input = Path(text(p.get("cwd", self.store.scope(sid)["cwd"]), "cwd", 4096)).expanduser()
-                    if not cwd_input.is_absolute():
-                        raise AgentError("invalid_cwd", "cwd must be absolute")
-                    cwd = str(cwd_input.resolve())
-                    if not Path(cwd).is_dir():
-                        raise AgentError("invalid_cwd", "Spawn cwd must be an existing directory")
+                    cwd = self._resolve_cwd(
+                        p.get("cwd", self.store.scope(sid)["cwd"]),
+                        abs_msg="cwd must be absolute",
+                        dir_msg="Spawn cwd must be an existing directory",
+                    )
                     access = p.get("access", "write")
                     if access not in {"read", "write"}:
                         raise AgentError("invalid_argument", "access must be read or write")
