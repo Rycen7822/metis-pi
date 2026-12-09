@@ -245,15 +245,112 @@ function stopsAutomaticFallback(err: unknown): boolean {
 	return err instanceof SearchUnsupportedFilterError || isAbortError(err);
 }
 
-async function tryOpenAIInAuto(query: string, options: FullSearchOptions, fallbackErrors: string[]): Promise<AttributedSearchResponse | null> {
+interface ProviderAdapter {
+	isAvailable: (options: FullSearchOptions, useCurrentModel: boolean) => boolean | Promise<boolean>;
+	search: (query: string, options: FullSearchOptions, useCurrentModel: boolean) => Promise<SearchResponse>;
+}
+
+const simpleAdapter = (
+	isAvailable: () => boolean,
+	run: (query: string, options: FullSearchOptions) => Promise<SearchResponse>,
+): ProviderAdapter => ({ isAvailable, search: (query, options) => run(query, options) });
+
+const PROVIDER_ADAPTERS: Record<ResolvedSearchProvider, ProviderAdapter> = {
+	openai: {
+		isAvailable: (options, useCurrentModel) => useCurrentModel
+			? isCurrentModelHostedSearchEligible(options.extensionContext)
+			: isOpenAISearchAvailable(options.extensionContext),
+		search: (query, options, useCurrentModel) => useCurrentModel
+			? searchWithCurrentModelOpenAI(query, options, options.extensionContext)
+			: searchWithOpenAI(query, options, options.extensionContext),
+	},
+	brave: simpleAdapter(isBraveAvailable, searchWithBrave),
+	parallel: simpleAdapter(isParallelAvailable, searchWithParallel),
+	"parallel-mcp": simpleAdapter(isParallelMcpAvailable, searchWithParallelMcp),
+	tinyfish: simpleAdapter(isTinyFishAvailable, searchWithTinyFish),
+	search1api: simpleAdapter(isSearch1APIAvailable, searchWithSearch1API),
+	searchinfinity: simpleAdapter(isSearchinfinityAvailable, searchWithSearchinfinity),
+	querit: simpleAdapter(isQueritAvailable, searchWithQuerit),
+	tavily: simpleAdapter(isTavilyAvailable, searchWithTavily),
+	you: simpleAdapter(isYouAvailable, searchWithYou),
+	firecrawl: simpleAdapter(isFirecrawlAvailable, searchWithFirecrawl),
+	jina: simpleAdapter(isJinaSearchAvailable, searchWithJina),
+	serpdive: simpleAdapter(isSerpdiveAvailable, searchWithSerpdive),
+	kagi: simpleAdapter(isKagiAvailable, searchWithKagi),
+	bocha: simpleAdapter(isBochaAvailable, searchWithBocha),
+	ollama: simpleAdapter(isOllamaAvailable, searchWithOllama),
+	anysearch: simpleAdapter(isAnySearchAvailable, searchWithAnySearch),
+	xai: {
+		isAvailable: (options) => isXaiSearchAvailable(options.extensionContext),
+		search: (query, options) => searchWithXai(query, options, options.extensionContext),
+	},
+	mistral: simpleAdapter(isMistralAvailable, searchWithMistral),
+	brightdata: simpleAdapter(isBrightDataAvailable, searchWithBrightData),
+	serpbase: simpleAdapter(isSerpBaseAvailable, searchWithSerpBase),
+	serpapi: simpleAdapter(isSerpApiAvailable, searchWithSerpApi),
+	serper: simpleAdapter(isSerperAvailable, searchWithSerper),
+	serply: simpleAdapter(isSerplyAvailable, searchWithSerply),
+	baizhi: simpleAdapter(isBaizhiAvailable, searchWithBaizhi),
+	zai: simpleAdapter(isZaiAvailable, searchWithZai),
+	valyu: simpleAdapter(isValyuAvailable, searchWithValyu),
+	keenable: simpleAdapter(isKeenableAvailable, searchWithKeenable),
+	ceramic: simpleAdapter(isCeramicAvailable, searchWithCeramic),
+	deepseek: simpleAdapter(isDeepSeekAvailable, searchWithDeepSeek),
+	xcrawl: simpleAdapter(isXcrawlAvailable, searchWithXCrawl),
+	perplexity: simpleAdapter(isPerplexityAvailable, searchWithPerplexity),
+	searxng: simpleAdapter(isSearXNGAvailable, searchWithSearXNG),
+	degoog: simpleAdapter(isDegoogAvailable, searchWithDegoog),
+	duckduckgo: simpleAdapter(isDuckDuckGoAvailable, searchWithDuckDuckGo),
+	kimi: {
+		isAvailable: (options) => isKimiSearchAvailable(options.extensionContext),
+		search: (query, options) => searchWithKimi(query, options, options.extensionContext),
+	},
+	gemini: {
+		isAvailable: async () => isGeminiApiAvailable() || await isGeminiWebOptionallyAvailable(),
+		search: async (query, options) => {
+			const result = await searchWithGemini(query, options, true);
+			if (result) return result;
+			throw new Error(
+				"Gemini search unavailable. Either:\n" +
+				`  1. Configure geminiApiKey in ${CONFIG_PATH} or set GEMINI_API_KEY\n` +
+				"  2. Set GOOGLE_GEMINI_BASE_URL + CLOUDFLARE_API_KEY for Cloudflare AI Gateway routing\n" +
+				"  3. Set webAccess.geminiAuth to \"adc\" in metis-pi.toml with a Google Cloud ADC + project/location\n" +
+				"  4. Sign into gemini.google.com in a supported Chromium-based browser",
+			);
+		},
+	},
+	exa: {
+		isAvailable: isExaAvailable,
+		search: async (query, options) => {
+			const result = await searchWithExa(query, options);
+			if (result) return result;
+			throw new Error("Exa search returned no results.");
+		},
+	},
+};
+
+const AUTO_FALLBACK_PROVIDERS: readonly ResolvedSearchProvider[] = [
+	"brave", "parallel", "tinyfish", "search1api", "searchinfinity", "querit",
+	"tavily", "firecrawl", "jina", "serpdive", "kagi", "bocha", "ollama", "perplexity",
+];
+
+async function tryAutoProvider(
+	provider: ResolvedSearchProvider,
+	query: string,
+	options: FullSearchOptions,
+	allowed: ReadonlySet<ResolvedSearchProvider>,
+	fallbackErrors: string[],
+	catchAvailability = false,
+): Promise<AttributedSearchResponse | null> {
+	if (!allowed.has(provider)) return null;
+	if (!catchAvailability && !(await PROVIDER_ADAPTERS[provider].isAvailable(options, false))) return null;
 	try {
-		if (await isOpenAISearchAvailable(options.extensionContext)) {
-			const result = await searchWithOpenAI(query, options, options.extensionContext);
-			return { ...result, provider: "openai" };
-		}
+		if (catchAvailability && !(await PROVIDER_ADAPTERS[provider].isAvailable(options, false))) return null;
+		const result = await PROVIDER_ADAPTERS[provider].search(query, options, false);
+		return { ...result, provider };
 	} catch (err) {
 		if (stopsAutomaticFallback(err)) throw err;
-		fallbackErrors.push(`OpenAI: ${errorMessage(err)}`);
+		fallbackErrors.push(`${providerLabel(provider)}: ${errorMessage(err)}`);
 	}
 	return null;
 }
@@ -324,120 +421,17 @@ function classifyProviderError(provider: ResolvedSearchProvider, err: unknown): 
 	return new SearchProviderError(provider, kind, message, status, err);
 }
 
-function unhandledProvider(provider: never): never {
-	throw new Error(`Unhandled search provider: ${provider}`);
-}
-
 async function searchWithResolvedProvider(
 	provider: ResolvedSearchProvider,
 	query: string,
 	options: FullSearchOptions,
 	useCurrentModel = false,
 ): Promise<ProviderSearchResponse> {
-	if (provider === "openai") {
-		const result = useCurrentModel
-			? await searchWithCurrentModelOpenAI(query, options, options.extensionContext)
-			: await searchWithOpenAI(query, options, options.extensionContext);
-		return { ...result, provider };
-	}
-	if (provider === "brave") return { ...(await searchWithBrave(query, options)), provider };
-	if (provider === "parallel") return { ...(await searchWithParallel(query, options)), provider };
-	if (provider === "parallel-mcp") return { ...(await searchWithParallelMcp(query, options)), provider };
-	if (provider === "tinyfish") return { ...(await searchWithTinyFish(query, options)), provider };
-	if (provider === "search1api") return { ...(await searchWithSearch1API(query, options)), provider };
-	if (provider === "searchinfinity") return { ...(await searchWithSearchinfinity(query, options)), provider };
-	if (provider === "querit") return { ...(await searchWithQuerit(query, options)), provider };
-	if (provider === "tavily") return { ...(await searchWithTavily(query, options)), provider };
-	if (provider === "you") return { ...(await searchWithYou(query, options)), provider };
-	if (provider === "firecrawl") return { ...(await searchWithFirecrawl(query, options)), provider };
-	if (provider === "jina") return { ...(await searchWithJina(query, options)), provider };
-	if (provider === "serpdive") return { ...(await searchWithSerpdive(query, options)), provider };
-	if (provider === "kagi") return { ...(await searchWithKagi(query, options)), provider };
-	if (provider === "bocha") return { ...(await searchWithBocha(query, options)), provider };
-	if (provider === "ollama") return { ...(await searchWithOllama(query, options)), provider };
-	if (provider === "anysearch") return { ...(await searchWithAnySearch(query, options)), provider };
-	if (provider === "xai") return { ...(await searchWithXai(query, options, options.extensionContext)), provider };
-	if (provider === "mistral") return { ...(await searchWithMistral(query, options)), provider };
-	if (provider === "brightdata") return { ...(await searchWithBrightData(query, options)), provider };
-	if (provider === "serpbase") return { ...(await searchWithSerpBase(query, options)), provider };
-	if (provider === "serpapi") return { ...(await searchWithSerpApi(query, options)), provider };
-	if (provider === "serper") return { ...(await searchWithSerper(query, options)), provider };
-	if (provider === "serply") return { ...(await searchWithSerply(query, options)), provider };
-	if (provider === "baizhi") return { ...(await searchWithBaizhi(query, options)), provider };
-	if (provider === "zai") return { ...(await searchWithZai(query, options)), provider };
-	if (provider === "valyu") return { ...(await searchWithValyu(query, options)), provider };
-	if (provider === "keenable") return { ...(await searchWithKeenable(query, options)), provider };
-	if (provider === "ceramic") return { ...(await searchWithCeramic(query, options)), provider };
-	if (provider === "deepseek") return { ...(await searchWithDeepSeek(query, options)), provider };
-	if (provider === "xcrawl") return { ...(await searchWithXCrawl(query, options)), provider };
-	if (provider === "perplexity") return { ...(await searchWithPerplexity(query, options)), provider };
-	if (provider === "searxng") return { ...(await searchWithSearXNG(query, options)), provider };
-	if (provider === "degoog") return { ...(await searchWithDegoog(query, options)), provider };
-	if (provider === "duckduckgo") return { ...(await searchWithDuckDuckGo(query, options)), provider };
-	if (provider === "kimi") return { ...(await searchWithKimi(query, options, options.extensionContext)), provider };
-	if (provider === "gemini") {
-		const result = await searchWithGemini(query, options, true);
-		if (result) return { ...result, provider };
-		throw new Error(
-			"Gemini search unavailable. Either:\n" +
-			`  1. Configure geminiApiKey in ${CONFIG_PATH} or set GEMINI_API_KEY\n` +
-			"  2. Set GOOGLE_GEMINI_BASE_URL + CLOUDFLARE_API_KEY for Cloudflare AI Gateway routing\n" +
-			"  3. Set webAccess.geminiAuth to \"adc\" in metis-pi.toml with a Google Cloud ADC + project/location\n" +
-			"  4. Sign into gemini.google.com in a supported Chromium-based browser",
-		);
-	}
-	if (provider === "exa") {
-		const result = await searchWithExa(query, options);
-		if (result) return { ...result, provider };
-		throw new Error("Exa search returned no results.");
-	}
-	return unhandledProvider(provider);
+	return { ...(await PROVIDER_ADAPTERS[provider].search(query, options, useCurrentModel)), provider };
 }
 
 async function isResolvedProviderAvailable(provider: ResolvedSearchProvider, options: FullSearchOptions, useCurrentModel = false): Promise<boolean> {
-	if (provider === "openai") {
-		return useCurrentModel
-			? isCurrentModelHostedSearchEligible(options.extensionContext)
-			: isOpenAISearchAvailable(options.extensionContext);
-	}
-	if (provider === "brave") return isBraveAvailable();
-	if (provider === "parallel") return isParallelAvailable();
-	if (provider === "parallel-mcp") return isParallelMcpAvailable();
-	if (provider === "tinyfish") return isTinyFishAvailable();
-	if (provider === "search1api") return isSearch1APIAvailable();
-	if (provider === "searchinfinity") return isSearchinfinityAvailable();
-	if (provider === "querit") return isQueritAvailable();
-	if (provider === "tavily") return isTavilyAvailable();
-	if (provider === "you") return isYouAvailable();
-	if (provider === "firecrawl") return isFirecrawlAvailable();
-	if (provider === "jina") return isJinaSearchAvailable();
-	if (provider === "serpdive") return isSerpdiveAvailable();
-	if (provider === "kagi") return isKagiAvailable();
-	if (provider === "bocha") return isBochaAvailable();
-	if (provider === "ollama") return isOllamaAvailable();
-	if (provider === "anysearch") return isAnySearchAvailable();
-	if (provider === "xai") return isXaiSearchAvailable(options.extensionContext);
-	if (provider === "mistral") return isMistralAvailable();
-	if (provider === "brightdata") return isBrightDataAvailable();
-	if (provider === "serpbase") return isSerpBaseAvailable();
-	if (provider === "serpapi") return isSerpApiAvailable();
-	if (provider === "serper") return isSerperAvailable();
-	if (provider === "serply") return isSerplyAvailable();
-	if (provider === "baizhi") return isBaizhiAvailable();
-	if (provider === "zai") return isZaiAvailable();
-	if (provider === "valyu") return isValyuAvailable();
-	if (provider === "keenable") return isKeenableAvailable();
-	if (provider === "ceramic") return isCeramicAvailable();
-	if (provider === "deepseek") return isDeepSeekAvailable();
-	if (provider === "xcrawl") return isXcrawlAvailable();
-	if (provider === "perplexity") return isPerplexityAvailable();
-	if (provider === "searxng") return isSearXNGAvailable();
-	if (provider === "degoog") return isDegoogAvailable();
-	if (provider === "duckduckgo") return isDuckDuckGoAvailable();
-	if (provider === "gemini") return isGeminiApiAvailable() || await isGeminiWebOptionallyAvailable();
-	if (provider === "kimi") return isKimiSearchAvailable(options.extensionContext);
-	if (provider === "exa") return isExaAvailable();
-	return unhandledProvider(provider);
+	return PROVIDER_ADAPTERS[provider].isAvailable(options, useCurrentModel);
 }
 
 /** Availability for the public catalogue; `all` admits Gemini API, never cookie-only Gemini. */
@@ -589,20 +583,13 @@ async function searchWithoutDomainProjection(query: string, options: FullSearchO
 	const fallbackErrors: string[] = [];
 	const allowed = new Set(config.allowedProviders ?? RESOLVED_SEARCH_PROVIDERS);
 
-	if (allowed.has("searxng") && isSearXNGAvailable()) {
-		try {
-			const result = await searchWithSearXNG(query, options);
-			return { ...result, provider: "searxng" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`SearXNG: ${errorMessage(err)}`);
-		}
-	}
+	const searxngResult = await tryAutoProvider("searxng", query, options, allowed, fallbackErrors);
+	if (searxngResult) return searxngResult;
 
 	let triedOpenAI = false;
 	if (allowed.has("openai") && (!options.extensionContext || isOpenAISubscriptionModelSelected(options.extensionContext))) {
 		triedOpenAI = true;
-		const result = await tryOpenAIInAuto(query, options, fallbackErrors);
+		const result = await tryAutoProvider("openai", query, options, allowed, fallbackErrors, true);
 		if (result) return result;
 	}
 
@@ -616,149 +603,14 @@ async function searchWithoutDomainProjection(query: string, options: FullSearchO
 		}
 	}
 
-	if (allowed.has("openai") && !triedOpenAI) {
-		const result = await tryOpenAIInAuto(query, options, fallbackErrors);
+	if (!triedOpenAI) {
+		const result = await tryAutoProvider("openai", query, options, allowed, fallbackErrors, true);
 		if (result) return result;
 	}
 
-	if (allowed.has("brave") && isBraveAvailable()) {
-		try {
-			const result = await searchWithBrave(query, options);
-			return { ...result, provider: "brave" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`Brave: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("parallel") && isParallelAvailable()) {
-		try {
-			const result = await searchWithParallel(query, options);
-			return { ...result, provider: "parallel" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`Parallel: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("tinyfish") && isTinyFishAvailable()) {
-		try {
-			const result = await searchWithTinyFish(query, options);
-			return { ...result, provider: "tinyfish" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`TinyFish: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("search1api") && isSearch1APIAvailable()) {
-		try {
-			const result = await searchWithSearch1API(query, options);
-			return { ...result, provider: "search1api" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`Search1API: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("searchinfinity") && isSearchinfinityAvailable()) {
-		try {
-			const result = await searchWithSearchinfinity(query, options);
-			return { ...result, provider: "searchinfinity" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`Searchinfinity: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("querit") && isQueritAvailable()) {
-		try {
-			const result = await searchWithQuerit(query, options);
-			return { ...result, provider: "querit" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`Querit: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("tavily") && isTavilyAvailable()) {
-		try {
-			const result = await searchWithTavily(query, options);
-			return { ...result, provider: "tavily" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`Tavily: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("firecrawl") && isFirecrawlAvailable()) {
-		try {
-			const result = await searchWithFirecrawl(query, options);
-			return { ...result, provider: "firecrawl" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`Firecrawl: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("jina") && isJinaSearchAvailable()) {
-		try {
-			const result = await searchWithJina(query, options);
-			return { ...result, provider: "jina" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`Jina: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("serpdive") && isSerpdiveAvailable()) {
-		try {
-			const result = await searchWithSerpdive(query, options);
-			return { ...result, provider: "serpdive" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`SERPdive: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("kagi") && isKagiAvailable()) {
-		try {
-			const result = await searchWithKagi(query, options);
-			return { ...result, provider: "kagi" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`Kagi: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("bocha") && isBochaAvailable()) {
-		try {
-			const result = await searchWithBocha(query, options);
-			return { ...result, provider: "bocha" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`Bocha: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("ollama") && isOllamaAvailable()) {
-		try {
-			const result = await searchWithOllama(query, options);
-			return { ...result, provider: "ollama" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`Ollama: ${errorMessage(err)}`);
-		}
-	}
-
-	if (allowed.has("perplexity") && isPerplexityAvailable()) {
-		try {
-			const result = await searchWithPerplexity(query, options);
-			return { ...result, provider: "perplexity" };
-		} catch (err) {
-			if (stopsAutomaticFallback(err)) throw err;
-			fallbackErrors.push(`Perplexity: ${errorMessage(err)}`);
-		}
+	for (const candidate of AUTO_FALLBACK_PROVIDERS) {
+		const result = await tryAutoProvider(candidate, query, options, allowed, fallbackErrors);
+		if (result) return result;
 	}
 
 	if (allowed.has("gemini")) try {
