@@ -3,23 +3,20 @@ import { withTimeout } from "./utils.ts";
 import { SearchHttpError } from "./search-types.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
+import { webCredentialsPath } from "./config.ts";
 import { activityMonitor } from "./activity.ts";
-import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
+import { redactCredential } from "./credential-source.ts";
 import type { ExtractedContent, ExtractOptions } from "./content.ts";
 import type { SearchOptions, SearchResponse } from "./search-types.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
+import { createProviderCredential } from "./search-http.ts";
 
 const SEARCH1API_SEARCH_URL = "https://api.search1api.com/search";
 const SEARCH1API_CRAWL_URL = "https://api.search1api.com/crawl";
 const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
 const CRAWL_TIMEOUT_MS = 60_000;
-
-interface WebSearchConfig {
-	search1apiApiKey?: unknown;
-}
 
 interface Search1APISearchResult {
 	title?: string | null;
@@ -49,19 +46,14 @@ interface Search1APISearchOptions extends SearchOptions {
 	includeContent?: boolean;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
+const credentials = createProviderCredential({
+	provider: "Search1API",
+	configKey: "search1apiApiKey",
+	envVar: "SEARCH1API_KEY",
+});
 
 async function getApiKey(signal?: AbortSignal): Promise<string> {
-	const key = await resolveCredential({
-		provider: "Search1API",
-		configuredValue: loadConfig().search1apiApiKey,
-		environmentValue: process.env.SEARCH1API_KEY,
-		signal,
-	});
+	const key = await credentials.resolveKey(signal);
 	if (!key) {
 		throw new Error(
 			"Search1API key not found. Either:\n" +
@@ -74,11 +66,7 @@ async function getApiKey(signal?: AbortSignal): Promise<string> {
 }
 
 export function isSearch1APIAvailable(): boolean {
-	return hasCredentialSource({
-		provider: "Search1API",
-		configuredValue: loadConfig().search1apiApiKey,
-		environmentValue: process.env.SEARCH1API_KEY,
-	});
+	return credentials.hasKey();
 }
 
 

@@ -952,17 +952,22 @@ fn push_table_visual_row(
         && let Some(cur) = table_rows.last_mut()
         && cur.cells.len() == num_cols
     {
-        for col in 0..num_cols {
-            if let Some(piece) = pieces[col].as_deref() {
-                match &mut cur.cells[col] {
+        for ((cell, pending_bridge), (piece, meta_bridge)) in cur
+            .cells
+            .iter_mut()
+            .zip(cur.pending_bridges.iter_mut())
+            .zip(pieces.iter().zip(meta.cell_bridges.iter()))
+        {
+            if let Some(piece) = piece.as_deref() {
+                match cell {
                     Some(existing) => {
-                        existing.push_str(&cur.pending_bridges[col]);
+                        existing.push_str(pending_bridge);
                         existing.push_str(piece);
                     }
                     slot => *slot = Some(piece.to_string()),
                 }
             }
-            cur.pending_bridges[col].clone_from(&meta.cell_bridges[col]);
+            pending_bridge.clone_from(meta_bridge);
         }
         return;
     }

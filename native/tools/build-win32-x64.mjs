@@ -1,96 +1,11 @@
-import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { peInfo } from "../../scripts/lib/native-assets.mjs";
-import { checkoutCommand, runHelperAssets } from "./helper-assets.mjs";
+import { checkoutCommand, runNativeAssetTarget, windowsPeAbi, wslCargoOverride } from "../../scripts/lib/native-build.mjs";
 
-// Ship a static C runtime so a separate Visual C++ redistributable is not required.
-const SYSTEM_IMPORTS = /^(?:KERNEL32|NTDLL|ADVAPI32|WS2_32|OLE32|SECUR32|SHELL32|USER32|CRYPT32|BCRYPT|BCRYPTPRIMITIVES|api-ms-win-[a-z0-9-]+)\.dll$/i;
-
-function peAbi(path) {
-  const info = peInfo(path);
-  if (info.machine !== "x86-64") throw new Error(`${path}: expected an x86-64 PE image`);
-  if (info.dll) throw new Error(`${path}: expected an executable, not a DLL`);
-  if (info.imports.some(name => !SYSTEM_IMPORTS.test(name))) throw new Error(`${path}: unexpected Windows imports: ${info.imports.join(", ")}`);
-  return { machine: "x86-64", crt: "static", imports: info.imports };
-}
-
-function resolveWslWindowsTool(envName, exeName) {
-  if (process.env[envName]) return process.env[envName];
-  try {
-    const foundWin = execFileSync("cmd.exe", ["/c", "where", exeName], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).split(/\r?\n/).map(line => line.trim()).find(Boolean);
-    if (foundWin) {
-      const wslPath = execFileSync("wslpath", ["-u", foundWin], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      }).trim();
-      if (wslPath && existsSync(wslPath)) return wslPath;
-    }
-  } catch {}
-  return undefined;
-}
-
-function buildFromWslOnDriveD({ root, crates, target, rustFlags, cargoOptions, builds }) {
-  if (process.platform !== "linux" || process.arch !== "x64") return undefined;
-  const { ZIG, WINDOWS_ZIGCC, WINDOWS_SDK_LIB, WINDOWS_MSVC_LIB } = process.env;
-  if (ZIG && WINDOWS_ZIGCC && WINDOWS_SDK_LIB && WINDOWS_MSVC_LIB) return undefined;
-  const winCargo = resolveWslWindowsTool("METIS_WIN_CARGO", "cargo.exe");
-  const winRustc = resolveWslWindowsTool("METIS_WIN_RUSTC", "rustc.exe");
-  if (!winCargo || !winRustc || !existsSync(winCargo) || !existsSync(winRustc)) return undefined;
-  const tempRootWsl = process.env.METIS_WIN_STAGE_DIR ?? "/mnt/d/dev/temp";
-  if (!existsSync(tempRootWsl)) {
-    throw new Error(`WSL2 Windows build stage directory not found (${tempRootWsl}); set METIS_WIN_STAGE_DIR.`);
-  }
-  const tempRootWin = execFileSync("wslpath", ["-w", tempRootWsl], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim().replace(/[\\/]+$/, "");
-  const stageName = `metis-tools-win-${process.pid}-${Date.now()}`;
-  const stageWsl = join(tempRootWsl, stageName);
-  const stageWin = `${tempRootWin}\\${stageName}`;
-  const targetWin = `${stageWin}\\target`;
-  const cleanup = () => {
-    try {
-      execFileSync("cmd.exe", ["/c", `if exist ${stageWin} rd /s /q ${stageWin}`], { stdio: ["ignore", "pipe", "pipe"] });
-    } catch {}
-  };
-  try {
-    const wslEnv = {
-      ...process.env,
-      RUSTFLAGS: rustFlags.join(" "),
-      CARGO_TARGET_DIR: targetWin,
-      CARGO_TERM_COLOR: "never",
-      WSLENV: "RUSTFLAGS:CARGO_TARGET_DIR:CARGO_TERM_COLOR",
-    };
-    const rustc = execFileSync(winRustc, ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    const cargo = execFileSync(winCargo, ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    for (const { directory, bins } of crates) {
-      const destWsl = join(stageWsl, directory);
-      mkdirSync(destWsl, { recursive: true });
-      cpSync(join(root, directory), destWsl, {
-        recursive: true,
-        filter: src => !src.split("/").includes("target"),
-      });
-      const manifestWin = `${stageWin}\\${directory.replaceAll("/", "\\")}\\Cargo.toml`;
-      const args = [
-        "build", "--manifest-path", manifestWin, "--release", "--locked", "--target", target, ...cargoOptions,
-        ...bins.flatMap(bin => ["--bin", bin]),
-      ];
-      execFileSync(winCargo, args, { cwd: destWsl, stdio: ["ignore", "inherit", "inherit"], env: wslEnv });
-    }
-    return {
-      releaseDir: join(stageWsl, "target", target, "release"),
-      buildMeta: { commands: builds.map(args => ["cargo", ...args]), rustc, cargo, linker: "link.exe", rustFlags },
-      cleanup,
-    };
-  } catch (error) {
-    cleanup();
-    throw error;
-  }
-}
+const target = "x86_64-pc-windows-msvc";
+const crates = [
+  { directory: "native/tools", bins: ["metis_exec_bridge"] },
+  { directory: "native/services/crates/metis-helper", bins: ["metis_serve_ipc", "metis_condense"] },
+];
 
 function configureWindows(environment, rustFlags) {
   if (process.platform === "win32") return { linker: "link.exe" };
@@ -107,14 +22,51 @@ function configureWindows(environment, rustFlags) {
     CC_x86_64_pc_windows_msvc: WINDOWS_ZIGCC,
     AR_x86_64_pc_windows_msvc: WINDOWS_ZIGAR,
     CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: join(sysroot, "lib/rustlib", host, "bin/rust-lld"),
-    CARGO_ENCODED_RUSTFLAGS: [...rustFlags, `-Lnative=${WINDOWS_SDK_LIB}/um/x64`,
-      `-Lnative=${WINDOWS_SDK_LIB}/ucrt/x64`, `-Lnative=${WINDOWS_MSVC_LIB}`].join("\x1f"),
+    CARGO_ENCODED_RUSTFLAGS: [
+      ...rustFlags,
+      `-Lnative=${WINDOWS_SDK_LIB}/um/x64`,
+      `-Lnative=${WINDOWS_SDK_LIB}/ucrt/x64`,
+      `-Lnative=${WINDOWS_MSVC_LIB}`,
+    ].join("\x1f"),
   });
   return { linker: "rust-lld" };
 }
 
-runHelperAssets({
-  platform: "win32", target: "x86_64-pc-windows-msvc",
+runNativeAssetTarget({
+  usage: "node native/tools/build-win32-x64.mjs",
+  platform: "win32",
+  target,
+  manifestName: "helper.json",
+  label: "native helpers",
+  verificationNote: "Requires a source checkout; installed packages contain helper bytes only.",
+  rustDirs: [...crates.map(c => c.directory), "native/core", "native/storage/crates/metis-session-idx"],
+  modifiedDirs: crates.map(c => c.directory),
+  buildInputs: [
+    "scripts/lib/native-assets.mjs", "scripts/lib/native-build.mjs",
+    "native/tools/build-linux-x64.mjs", "native/tools/build-win32-x64.mjs",
+  ],
   targetDirectory: join(process.env.CARGO_TARGET_DIR ?? ".work/native-tools-win-build", "owned-rust1.94.0-win-x64"),
-  configure: configureWindows, inspectAbi: peAbi, buildOverride: buildFromWslOnDriveD,
+  cargoInvocations: crates.map(({ directory, bins }) => ({
+    directory,
+    args: [
+      "build", "--manifest-path", `${directory}/Cargo.toml`, "--release", "--locked", "--target", target,
+      ...bins.flatMap(bin => ["--bin", bin]),
+    ],
+  })),
+  outputs: crates.flatMap(({ bins }) => bins.map(bin => ({ builtName: `${bin}.exe` }))),
+  inspectAbi: path => windowsPeAbi(path),
+  configure: configureWindows,
+  buildOverride: wslCargoOverride({
+    prefix: "metis-tools-win",
+    dirs: [
+      "native/core",
+      "native/storage/crates/metis-session-idx",
+      "native/storage/crates/metis-session-store",
+      ...crates.map(c => c.directory),
+    ],
+    optional: true,
+    skipIf: () => Boolean(
+      process.env.ZIG && process.env.WINDOWS_ZIGCC && process.env.WINDOWS_SDK_LIB && process.env.WINDOWS_MSVC_LIB,
+    ),
+  }),
 });

@@ -52,6 +52,7 @@
     "build:pi-sdk": "node scripts/pi-sdk.mjs package",
     "verify:pi-sdk": "node scripts/pi-sdk.mjs verify",
     "prepare:pi-sdk": "node scripts/pi-sdk.mjs prepare",
+    "build:native": "node scripts/build-native-package.mjs",
     "build:recall": "node scripts/build-session-recall.mjs",
     "verify:native-assets": "node scripts/verify-native-assets.mjs",
     "build:tui-host": "node scripts/build-tui-host.mjs",
@@ -63,6 +64,10 @@
     "build:plugins": "npm run build:web-access",
     "test:plugins": "npm run test:web-access",
     "check:plugins": "node node_modules/tsc-native/bin/tsc -p src/pi-web-access && node node_modules/tsc-native/bin/tsc -p src/pi-session-recall"
+  },
+  "metisNativePackages": {
+    "@rycen7822/metis-native-linux-x64": "1.0.0",
+    "@rycen7822/metis-native-win32-x64": "1.0.0"
   },
   "dependencies": {
     "@earendil-works/pi-codemode": "1.8.0",
@@ -115,6 +120,9 @@
     "!src/neural-search/semantic/**",
     "!src/local-embedding/**",
     "!src/pi-session-recall/native/**",
+    "!src/pi-session-recall/assets/linux-x64/bin/**",
+    "!src/pi-session-recall/assets/linux-x64/manifest.json",
+    "!src/pi-session-recall/assets/linux-x64/THIRD_PARTY_NOTICES.txt",
     "!src/**/test/**",
     "!src/**/*.test.*",
     "!src/**/scripts/**",
@@ -136,7 +144,6 @@
     "docs/provenance/condense/LICENSE",
     "docs/provenance/mcp/LICENSE",
     "vendor/tree-sitter-bash",
-    "assets/native-tools",
     "assets/pi-sdk",
     "docs/provenance/subagents/LICENSE"
   ],

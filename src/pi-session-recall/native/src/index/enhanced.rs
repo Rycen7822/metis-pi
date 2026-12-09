@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Result,
-    index::{search::Candidate, sync::stamp},
+    index::{search::Candidate, sync::source_stamp},
 };
 use metis_blink as blink;
 use rusqlite::params;
@@ -271,7 +271,11 @@ impl Index {
             if !selected_ids.insert(id)
                 || center.passage.is_empty()
                 || self.read_candidate(candidate, true)? != center.text
-                || stamp(&self.root.file(&candidate.hit.path)?.metadata()?) != candidate.stamp
+                || source_stamp(
+                    &self.root,
+                    &candidate.hit.path,
+                    &self.root.file(&candidate.hit.path)?.metadata()?,
+                ) != candidate.stamp
             {
                 return Err("Recall evidence changed while ranking".into());
             }

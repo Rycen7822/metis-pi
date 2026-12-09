@@ -48,6 +48,19 @@ function hasEntryAfter(
   return false;
 }
 
+function* reverseBranchRefs(
+  manager: ExtensionContext["sessionManager"],
+  branch?: BranchMetadata,
+): IterableIterator<BranchMetadata[number]> {
+  if (!branch) {
+    yield* reverseBranchEntryReferences(manager);
+    return;
+  }
+  for (let i = branch.length - 1; i >= 0; i--) {
+    yield branch[i]!;
+  }
+}
+
 function findRetentionRecord(
   manager: ExtensionContext["sessionManager"],
   compactionId: string,
@@ -55,26 +68,13 @@ function findRetentionRecord(
 ): { readonly record: ToolRetentionRecord; readonly baseNotice?: string } | undefined {
   let latest: ToolRetentionRecord | undefined;
   let baseNotice: string | undefined;
-  if (branch) {
-    for (let i = branch.length - 1; i >= 0; i--) {
-      const ref = branch[i]!;
-      if (ref.type === "compaction") break;
-      if (ref.type !== "custom" || ref.customType !== TOOL_RETENTION_ENTRY) continue;
-      const entry = manager.getEntry(ref.id);
-      if (entry?.type === "custom" && isToolRetentionRecord(entry.data) && entry.data.compactionId === compactionId) {
-        latest ??= entry.data;
-        if (entry.data.notice !== undefined) baseNotice = entry.data.notice;
-      }
-    }
-  } else {
-    for (const ref of reverseBranchEntryReferences(manager)) {
-      if (ref.type === "compaction") break;
-      if (ref.type !== "custom" || ref.customType !== TOOL_RETENTION_ENTRY) continue;
-      const entry = manager.getEntry(ref.id);
-      if (entry?.type === "custom" && isToolRetentionRecord(entry.data) && entry.data.compactionId === compactionId) {
-        latest ??= entry.data;
-        if (entry.data.notice !== undefined) baseNotice = entry.data.notice;
-      }
+  for (const ref of reverseBranchRefs(manager, branch)) {
+    if (ref.type === "compaction") break;
+    if (ref.type !== "custom" || ref.customType !== TOOL_RETENTION_ENTRY) continue;
+    const entry = manager.getEntry(ref.id);
+    if (entry?.type === "custom" && isToolRetentionRecord(entry.data) && entry.data.compactionId === compactionId) {
+      latest ??= entry.data;
+      if (entry.data.notice !== undefined) baseNotice = entry.data.notice;
     }
   }
   return latest ? { record: latest, ...(baseNotice !== undefined ? { baseNotice } : {}) } : undefined;
@@ -171,6 +171,13 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     const pendingKeepAllowed = new Map<string, boolean>();
     const allowedPruned = new Set<string>();
 
+    const clearPendingSets = () => {
+      pendingRetained.clear();
+      pendingPruned.clear();
+      pendingKeepAllowed.clear();
+      allowedPruned.clear();
+    };
+
     const resetTracking = () => {
       flushScheduled = false;
       inTurn = false;
@@ -178,10 +185,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       pending = undefined;
       pendingKeepTools = undefined;
       cachedRetention = undefined;
-      pendingRetained.clear();
-      pendingPruned.clear();
-      pendingKeepAllowed.clear();
-      allowedPruned.clear();
+      clearPendingSets();
     };
 
     const offRetention = pi.events?.on(METIS_EVENTS.compactionToolRetention, request => {
@@ -212,6 +216,8 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       });
     }));
     const owned = (tool: ToolInfo | undefined) => tool?.sourceInfo.path === OWNED_TOOL_SEARCH_ENTRY;
+    const isOwned = (tools: readonly ToolInfo[] = pi.getAllTools()) =>
+      owned(tools.find(candidate => candidate.name === TOOL_SEARCH_NAME));
 
     const persistRetentionUpdate = (current: ToolRetentionRecord, next: ToolRetentionRecord): ToolRetentionRecord => {
       if (!sameRetentionRecord(current, next)) pi.appendEntry?.(TOOL_RETENTION_ENTRY, next);
@@ -219,10 +225,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     };
 
     const reconcilePostCompactionTools = (ctx: ExtensionContext | undefined, tools: readonly ToolInfo[]) => {
-      pendingRetained.clear();
-      pendingPruned.clear();
-      pendingKeepAllowed.clear();
-      allowedPruned.clear();
+      clearPendingSets();
       if (!ctx?.sessionManager) return;
       const sm = ctx.sessionManager as ExtensionContext["sessionManager"] & {
         getActiveWindowBranch?: () => { path: BranchMetadata; stoppedAtHotTail: boolean };
@@ -430,7 +433,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       latestCtx = ctx;
       resetTracking();
       const tools = pi.getAllTools();
-      if (!owned(tools.find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
+      if (!isOwned(tools)) return;
       reconcilePostCompactionTools(ctx, tools);
       baseline = snapshot(tools, pi.getActiveTools());
     });
@@ -439,7 +442,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       latestCtx = ctx;
       inTurn = false;
       skipContextActivation = false;
-      if (!owned(pi.getAllTools().find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
+      if (!isOwned()) return;
       flushPendingRetained(ctx);
     });
 
@@ -448,7 +451,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       inTurn = true;
       skipContextActivation = pi.getActiveTools().length === 0;
       const tools = pi.getAllTools();
-      if (!owned(tools.find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
+      if (!isOwned(tools)) return;
       syncRetentionNoticeWithActive(ctx, tools);
     });
 
@@ -458,12 +461,9 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
 
     pi.on("session_compact", (event, ctx) => {
       cachedRetention = undefined;
-      pendingRetained.clear();
-      pendingPruned.clear();
-      pendingKeepAllowed.clear();
-      allowedPruned.clear();
+      clearPendingSets();
       const tools = pi.getAllTools();
-      if (!owned(tools.find(tool => tool.name === TOOL_SEARCH_NAME)) || !ctx?.sessionManager) return;
+      if (!isOwned(tools) || !ctx?.sessionManager) return;
       const config = readToolRetentionConfig(getAgentDir());
       const sessionId = ctx.sessionManager.getSessionId();
       const modelKeep = pendingKeepTools?.sessionId === sessionId ? pendingKeepTools.tools : [];
@@ -501,7 +501,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     pi.on("context", (event, ctx) => {
       latestCtx = ctx;
       const tools = pi.getAllTools();
-      if (!owned(tools.find(tool => tool.name === TOOL_SEARCH_NAME))) return;
+      if (!isOwned(tools)) return;
       if (!skipContextActivation) flushPendingRetained(ctx);
       const previous = baseline;
       pending = undefined;
@@ -516,7 +516,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
 
     pi.on("context_with_system", (event, ctx) => {
       const tools = pi.getAllTools();
-      if (!ctx?.sessionManager || !owned(tools.find(tool => tool.name === TOOL_SEARCH_NAME))) return;
+      if (!ctx?.sessionManager || !isOwned(tools)) return;
       let latestCompactionId: string | undefined;
       for (const entry of reverseBranchEntryReferences(ctx.sessionManager)) {
         if (entry.type === "compaction") { latestCompactionId = entry.id; break; }

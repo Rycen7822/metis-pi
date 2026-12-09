@@ -1,25 +1,18 @@
-import { errorMessage } from "./search-error-redaction.ts";
-import { firstString } from "./utils.ts";
-import { SearchHttpError } from "./search-types.ts";
-import { webFetch as fetch } from "./proxy-transport.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
 import { activityMonitor } from "./activity.ts";
 import type { ExtractedContent, ExtractOptions } from "./content.ts";
-import type { SearchOptions, SearchResponse } from "./search-types.ts";
+import { redactCredential } from "./credential-source.ts";
+import { matchesDomainFilter, normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
+import { errorMessage } from "./search-error-redaction.ts";
+import { createProviderCredential, fetchProviderJson, recencyToStartDate } from "./search-http.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { normalizeDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
-import { hasCredentialSource, redactCredential, resolveCredential, requireProviderCredential } from "./credential-source.ts";
+import { SearchHttpError, type SearchOptions, type SearchResponse } from "./search-types.ts";
 import { fetchRemoteUrl, loadFetchContentDomainPolicy, loadSsrfConfig, validateRemoteUrl, type SsrfConfig } from "./ssrf-protection.ts";
+import { firstString } from "./utils.ts";
 
 const KAGI_SEARCH_URL = "https://kagi.com/api/v1/search";
 const KAGI_EXTRACT_URL = "https://kagi.com/api/v1/extract";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
-
-interface WebSearchConfig {
-	kagiApiKey?: unknown;
-}
 
 interface KagiSearchOptions extends SearchOptions {
 	includeContent?: boolean;
@@ -29,33 +22,16 @@ export interface KagiExtractOptions extends Pick<ExtractOptions, "timeoutMs" | "
 	ssrf?: SsrfConfig;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "Kagi",
-		configuredValue: loadConfig().kagiApiKey,
-		environmentValue: process.env.KAGI_API_KEY,
-		signal,
-	});
-}
-
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	return requireProviderCredential(await getApiKey(signal), {
-		provider: "Kagi", configPath: CONFIG_PATH,
-		configKey: "kagiApiKey", envVar: "KAGI_API_KEY",
-		keyInstructions: "Create a key at https://kagi.com/settings?p=api",
-	});
-}
+const credentials = createProviderCredential({
+	provider: "Kagi",
+	configKey: "kagiApiKey",
+	envVar: "KAGI_API_KEY",
+	keyInstructions: "Create a key at https://kagi.com/settings?p=api",
+});
 
 function invalidResponse(message: string): Error {
 	return new Error(`Kagi API returned invalid response: ${message}`);
 }
-
 
 function appendSearchItems(value: unknown, results: SearchResponse["results"], inlineContent?: ExtractedContent[]): void {
 	if (Array.isArray(value)) {
@@ -128,20 +104,19 @@ function parseExtractResponse(value: unknown, requestedUrl: string): ExtractedCo
 }
 
 export function isKagiAvailable(): boolean {
-	return hasCredentialSource({ provider: "Kagi", configuredValue: loadConfig().kagiApiKey, environmentValue: process.env.KAGI_API_KEY });
+	return credentials.hasKey();
 }
 
 export async function searchWithKagi(query: string, options: KagiSearchOptions = {}): Promise<SearchResponse> {
-	const apiKey = await requireApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const domains = normalizeDomainFilters(options.domainFilter);
 	const hasDomains = domains.include.length > 0 || domains.exclude.length > 0;
-	const days = options.recencyFilter ? { day: 1, week: 7, month: 30, year: 365 }[options.recencyFilter] : undefined;
-	const after = days ? new Date(Date.now() - days * 86400000).toISOString().slice(0, 10) : undefined;
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-	try {
-		const response = await fetch(KAGI_SEARCH_URL, {
+	const after = recencyToStartDate(options.recencyFilter);
+	const parsed = await fetchProviderJson({
+		query,
+		url: KAGI_SEARCH_URL,
+		init: {
 			method: "POST",
 			headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", Accept: "application/json" },
 			body: JSON.stringify({
@@ -152,44 +127,24 @@ export async function searchWithKagi(query: string, options: KagiSearchOptions =
 					...(domains.exclude.length ? { sites_excluded: domains.exclude } : {}),
 				} } : {}),
 			}),
-			signal: options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal,
-		});
-		if (!response.ok) {
-			const errorText = redactCredential(await response.text(), apiKey);
-			throw new SearchHttpError(response.status, `Kagi API error ${response.status}: ${errorText.slice(0, 300)}`);
-		}
-		let rawData: unknown;
-		try {
-			rawData = await response.json();
-		} catch (err) {
-			if (options.signal?.aborted || (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"))) throw err;
-			throw new Error("Kagi API returned invalid JSON");
-		}
-		const parsed = parseSearchResponse(rawData, options.includeContent);
-		const results = parsed.results.filter(result => matchesDomainFilter(result.url, domains)).slice(0, numResults);
-		const mapped: SearchResponse = { answer: formatSearchResultsAsAnswer(results), results };
-		if (options.includeContent) {
-			const urls = new Set(results.map(result => result.url));
-			const inlineContent = parsed.inlineContent.filter(content => urls.has(content.url));
-			if (inlineContent.length > 0) mapped.inlineContent = inlineContent;
-		}
-		activityMonitor.logComplete(activityId, response.status);
-		return mapped;
-	} catch (err) {
-		if (options.signal?.aborted || (err instanceof Error && err.name === "AbortError" && !timeoutSignal.aborted)) {
-			activityMonitor.logComplete(activityId, 0);
-			throw new Error("Aborted");
-		}
-		const message = errorMessage(err);
-		const safeMessage = timeoutSignal.aborted || (err instanceof Error && err.name === "TimeoutError")
-			? "Kagi request timed out after 60s" : redactCredential(message, apiKey);
-		const outgoing = safeMessage === message && err instanceof Error ? err
-			: err instanceof SearchHttpError ? new SearchHttpError(err.status, safeMessage)
-			: err instanceof TypeError ? new TypeError(safeMessage) : new Error(safeMessage);
-		if (outgoing instanceof SearchHttpError) activityMonitor.logComplete(activityId, outgoing.status);
-		else activityMonitor.logError(activityId, safeMessage);
-		throw outgoing;
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "Kagi API",
+		timeoutMessage: "Kagi request timed out after 60s",
+		logHttpErrorAsComplete: true,
+		treatNonTimeoutAbortAsAborted: true,
+		parse: (rawData) => parseSearchResponse(rawData, options.includeContent),
+	});
+	const results = parsed.results.filter(result => matchesDomainFilter(result.url, domains)).slice(0, numResults);
+	const mapped: SearchResponse = { answer: formatSearchResultsAsAnswer(results), results };
+	if (options.includeContent) {
+		const urls = new Set(results.map(result => result.url));
+		const inlineContent = parsed.inlineContent.filter(content => urls.has(content.url));
+		if (inlineContent.length > 0) mapped.inlineContent = inlineContent;
 	}
+	return mapped;
 }
 
 export function isKagiExtractAvailable(): boolean {
@@ -205,7 +160,7 @@ export async function extractWithKagi(url: string, signal?: AbortSignal, options
 		domainPolicy,
 		...(options.lookup ? { lookup: options.lookup } : {}),
 	});
-	const apiKey = await requireApiKey(signal);
+	const apiKey = await credentials.requireKey(signal);
 	const activityId = activityMonitor.logStart({ type: "api", query: `kagi extract: ${url}` });
 	const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? SEARCH_TIMEOUT_MS);
 	try {

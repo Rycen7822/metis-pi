@@ -1,0 +1,13 @@
+[package]
+name = "metis-ipc"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Shared same-user Unix domain socket and Windows overlapped named pipe IPC server primitives"
+
+[dependencies]
+metis-sys = { path = "../metis-sys" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

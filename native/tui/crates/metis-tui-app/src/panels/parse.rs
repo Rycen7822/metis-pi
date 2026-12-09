@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::json_util::{array_field, bool_field, i32_field, parse_lines_json, str_field, u64_field};
 
-use super::ActiveMetisPanel;
+use super::{ActiveMetisPanel, now_epoch_ms};
 
 pub fn parse_subagent_widget_lines(lines: &[String]) -> Vec<SubagentSummary> {
     if let Some(val) = parse_lines_json(lines) {
@@ -111,12 +111,7 @@ pub fn parse_bg_shells_json(val: &Value) -> Vec<BgShellSession> {
                 .unwrap_or_default();
             let updated_ago_secs = u64_field(item, &["updatedAgoSecs", "updated_ago_secs"]).unwrap_or_else(|| {
                 u64_field(item, &["updatedAt", "updated_at"])
-                    .map(|ts| {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_millis() as u64);
-                        now_ms.saturating_sub(ts) / 1000
-                    })
+                    .map(|ts| now_epoch_ms().saturating_sub(ts) / 1000)
                     .unwrap_or(0)
             });
             BgShellSession {
@@ -398,12 +393,7 @@ pub(super) fn apply_goal_patch(goal: &mut GoalSnapshot, root: &Value) {
         goal.wait_barrier = (!wb.is_null()).then(|| {
             let remaining_secs = u64_field(wb, &["remainingSecs", "remaining_secs"]).unwrap_or_else(|| {
                 u64_field(wb, &["untilMs", "until_ms"])
-                    .map(|until| {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_millis() as u64);
-                        until.saturating_sub(now_ms).div_ceil(1000)
-                    })
+                    .map(|until| until.saturating_sub(now_epoch_ms()).div_ceil(1000))
                     .unwrap_or(0)
             });
             GoalWaitBarrier {
@@ -480,11 +470,8 @@ fn parse_subagent_summaries_json(v: &Value) -> Vec<SubagentSummary> {
             elapsed_secs: u64_field(item, &["elapsedSecs", "elapsed_secs"]).unwrap_or_else(|| {
                 u64_field(item, &["started", "startedAt", "started_at"])
                     .map(|ts| {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_millis() as u64);
                         let ts_ms = if ts < 10_000_000_000 { ts.saturating_mul(1000) } else { ts };
-                        now_ms.saturating_sub(ts_ms) / 1000
+                        now_epoch_ms().saturating_sub(ts_ms) / 1000
                     })
                     .unwrap_or(0)
             }),

@@ -1,22 +1,12 @@
-import { errorMessage, redactSearchFailure } from "./search-error-redaction.ts";
-import { SearchHttpError } from "./search-types.ts";
-import { normalizeDomainFilters, matchesDomainFilter, buildSiteFilteredQuery } from "./domain-filter-normalization.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { GOOGLE_RECENCY_TBS, fetchWithCredentialRedirects } from "./utils.ts";
-import { activityMonitor } from "./activity.ts";
-import type { SearchOptions, SearchResponse } from "./search-types.ts";
+import { buildSiteFilteredQuery, matchesDomainFilter, normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
+import { createProviderCredential, fetchProviderJson } from "./search-http.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { hasCredentialSource, redactCredential, resolveCredential, requireProviderCredential } from "./credential-source.ts";
+import type { SearchOptions, SearchResponse } from "./search-types.ts";
+import { GOOGLE_RECENCY_TBS } from "./utils.ts";
 
 const SERPAPI_SEARCH_URL = "https://serpapi.com/search.json";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
-
-
-interface WebSearchConfig {
-	serpapiApiKey?: unknown;
-}
 
 interface SerpApiOrganicResult {
 	title?: unknown;
@@ -24,28 +14,12 @@ interface SerpApiOrganicResult {
 	snippet?: unknown;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "SerpApi",
-		configuredValue: loadConfig().serpapiApiKey,
-		environmentValue: process.env.SERPAPI_KEY,
-		signal,
-	});
-}
-
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	return requireProviderCredential(await getApiKey(signal), {
-		provider: "SerpApi", configPath: CONFIG_PATH,
-		configKey: "serpapiApiKey", envVar: "SERPAPI_KEY",
-		keyInstructions: "Get a key at https://serpapi.com/manage-api-key",
-	});
-}
+const credentials = createProviderCredential({
+	provider: "SerpApi",
+	configKey: "serpapiApiKey",
+	envVar: "SERPAPI_KEY",
+	keyInstructions: "Get a key at https://serpapi.com/manage-api-key",
+});
 
 function invalidResponse(message: string): Error {
 	return new Error(`SerpApi returned invalid response: ${message}`);
@@ -60,11 +34,11 @@ function parseResponse(value: unknown): SerpApiOrganicResult[] {
 }
 
 export function isSerpApiAvailable(): boolean {
-	return hasCredentialSource({ provider: "SerpApi", configuredValue: loadConfig().serpapiApiKey, environmentValue: process.env.SERPAPI_KEY });
+	return credentials.hasKey();
 }
 
 export async function searchWithSerpApi(query: string, options: SearchOptions = {}): Promise<SearchResponse> {
-	const apiKey = await requireApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const filters = normalizeDomainFilters(options.domainFilter);
 	const requestCount = options.domainFilter?.length ? Math.min(20, numResults + 5) : numResults;
@@ -74,40 +48,18 @@ export async function searchWithSerpApi(query: string, options: SearchOptions = 
 	url.searchParams.set("api_key", apiKey);
 	url.searchParams.set("num", String(requestCount));
 	if (options.recencyFilter) url.searchParams.set("tbs", GOOGLE_RECENCY_TBS[options.recencyFilter]);
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-	let response: Response;
-	let entries: SerpApiOrganicResult[];
-	try {
-		response = await fetchWithCredentialRedirects(url.toString(), {
-			headers: { Accept: "application/json" },
-			signal: options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal,
-		}, [], ["api_key"]);
-		if (!response.ok) {
-			const errorText = await response.text();
-			throw new SearchHttpError(response.status, `SerpApi error ${response.status}: ${redactCredential(errorText, apiKey).slice(0, 300)}`);
-		}
-		let rawData: unknown;
-		try {
-			rawData = await response.json();
-		} catch (err) {
-			if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-			throw new Error("SerpApi returned invalid JSON");
-		}
-		entries = parseResponse(rawData);
-	} catch (err) {
-		if (options.signal?.aborted) {
-			activityMonitor.logComplete(activityId, 0);
-			throw new Error("Aborted");
-		}
-		const providerTimeout = timeoutSignal.aborted || (err instanceof Error && err.name === "TimeoutError");
-		const outgoing = providerTimeout
-			? new Error(`SerpApi request timed out after ${Math.round(SEARCH_TIMEOUT_MS / 1000)}s`)
-			: redactSearchFailure(err instanceof Error ? err : new Error(errorMessage(err)), apiKey).error;
-		activityMonitor.logError(activityId, redactCredential(errorMessage(outgoing), apiKey));
-		throw outgoing;
-	}
-	activityMonitor.logComplete(activityId, response.status);
+	const entries = await fetchProviderJson({
+		query,
+		url: url.toString(),
+		init: { headers: { Accept: "application/json" } },
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "SerpApi",
+		timeoutMessage: `SerpApi request timed out after ${Math.round(SEARCH_TIMEOUT_MS / 1000)}s`,
+		credentialRedirects: { queryParameters: ["api_key"] },
+		parse: parseResponse,
+	});
 	const results: SearchResponse["results"] = [];
 	for (const entry of entries) {
 		if (!entry || typeof entry !== "object") continue;

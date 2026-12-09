@@ -577,7 +577,7 @@ export function systemMessageText(state: { content: string; sections?: Readonly<
   return chunks.join("\n\n");
 }
 
-function contentToString(content: unknown): string {
+export function contentToString(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
     return content
@@ -688,35 +688,32 @@ export interface SnapshotBuildInput {
 export function buildUsageSnapshot(input: SnapshotBuildInput): InjectionSnapshot {
   const hiddenList = input.hiddenToolsOverride ?? input.options.hiddenTools;
   const base = getCurrentSystemMessage(input.messages);
+  let items: InjectionItem[];
+  let hiddenNames: readonly string[];
   if (!base) {
     const tools = splitHiddenTools(captureActiveTools(input.allTools, input.activeToolNames, input.options), hiddenList);
-    const prompt = input.forcedPrompt ?? input.systemPrompt;
-    let items = analyzeSystemPrompt(prompt, {
+    hiddenNames = tools.hiddenNames;
+    items = analyzeSystemPrompt(input.forcedPrompt ?? input.systemPrompt, {
       homeDir: process.env.HOME,
       customPrompt: input.options.customPrompt,
       sections: input.options.sections ? { ...input.options.sections } : undefined,
     }, tools.declared, input.roster ?? []);
-    if (input.forcedPrompt !== undefined) {
-      items = items.map((i) => (i.id === SYSTEM_PROMPT_ITEM_ID ? { ...i, change: "forced" } : i));
-    }
-    return buildSnapshotFromItems(items, tools.hiddenNames);
+  } else {
+    const req = applySystemChanges(base, input.systemChanges ?? []);
+    const decl = splitHiddenTools(req.declarations, hiddenList);
+    hiddenNames = decl.hiddenNames;
+    items = analyzeSystemPrompt(
+      input.forcedPrompt ?? systemMessageText(req.state),
+      { homeDir: process.env.HOME },
+      replayedToolSlices(req.state.sections, decl.declared, input.allTools),
+      input.roster ?? [],
+      input.forcedPrompt === undefined ? { replayed: req.prompt.replayed } : {},
+    );
   }
-
-  const req = applySystemChanges(base, input.systemChanges ?? []);
-  const decl = splitHiddenTools(req.declarations, hiddenList);
-  const tools = replayedToolSlices(req.state.sections, decl.declared, input.allTools);
-  const prompt = input.forcedPrompt ?? systemMessageText(req.state);
-  let items = analyzeSystemPrompt(
-    prompt,
-    { homeDir: process.env.HOME },
-    tools,
-    input.roster ?? [],
-    input.forcedPrompt === undefined ? { replayed: req.prompt.replayed } : {},
-  );
   if (input.forcedPrompt !== undefined) {
     items = items.map((i) => (i.id === SYSTEM_PROMPT_ITEM_ID ? { ...i, change: "forced" } : i));
   }
-  return buildSnapshotFromItems(items, decl.hiddenNames);
+  return buildSnapshotFromItems(items, hiddenNames);
 }
 
 function comparisonWords(before: string, after: string): { before: string[]; after: string[]; prefix: string; suffix: string } {

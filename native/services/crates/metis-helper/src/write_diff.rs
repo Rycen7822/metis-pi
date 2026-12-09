@@ -626,11 +626,3 @@ pub fn dispatch_op_raw(op: &str, raw: &str) -> Option<Result<Box<serde_json::val
         _ => None,
     }
 }
-
-pub fn dispatch_op(op: &str, payload: Value) -> Option<Result<Value, String>> {
-    match op {
-        "write_diff_rows" => Some(handle_write_diff_rows(payload)),
-        "write_diff_file" => Some(handle_write_diff_file(payload)),
-        _ => None,
-    }
-}

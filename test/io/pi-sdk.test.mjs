@@ -30,7 +30,12 @@ async function fixture(t, { version = releaseVersion, cliVersion = releaseVersio
   const source = path.join(managedRoot, "releases", version);
   const sdkDir = (release, name) => path.join(release, "node_modules/@earendil-works", `pi-${name}`);
   await cp(path.join(root, "src/pi-sdk"), path.join(pkg, "src/pi-sdk"), { recursive: true });
-  await cp(path.join(root, "assets/native-tools/tui"), path.join(pkg, "assets/native-tools/tui"), { recursive: true });
+  await cp(path.join(root, "src/native-bin"), path.join(pkg, "src/native-bin"), { recursive: true });
+  const platPkg = `metis-native-${process.platform}-${process.arch}`;
+  const platSrc = path.join(root, "packages", platPkg);
+  if (await fs.access(platSrc).then(() => true, () => false)) {
+    await cp(platSrc, path.join(pkg, "packages", platPkg), { recursive: true });
+  }
   await mkdir(path.join(pkg, "src/tui-host/dist"), { recursive: true });
   await cp(path.join(root, "src/tui-host/dist/metis-tui-host.mjs"), path.join(pkg, "src/tui-host/dist/metis-tui-host.mjs"));
   for (const name of sdkRuntimePackages) {
@@ -478,6 +483,12 @@ test("standalone metis launcher resolves managed release and fails explicitly on
       });
       assert.equal(viaLink.stdout.trim(), expectedMetisVersion);
     }
+  }
+  const winPkgDir = path.join(h.pkg, "packages", "metis-native-win32-x64");
+  if (!(await fs.access(path.join(winPkgDir, "bin", "metis.exe")).then(() => true, () => false))) {
+    await mkdir(path.join(winPkgDir, "bin"), { recursive: true });
+    await writeFile(path.join(winPkgDir, "package.json"), JSON.stringify({ name: "@rycen7822/metis-native-win32-x64", version: "1.0.0" }));
+    await writeFile(path.join(winPkgDir, "bin", "metis.exe"), "stub-pe");
   }
   const winRelease = await h.ensureSDK({ managedRoot: h.managedRoot, platform: "win32", arch: "x64" });
   assert.equal(path.basename(winRelease.metisBin), "metis.exe");

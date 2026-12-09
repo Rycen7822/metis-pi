@@ -1,25 +1,20 @@
 import { errorMessage } from "./search-error-redaction.ts";
 import { withTimeout } from "./utils.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { activityMonitor } from "./activity.ts";
 import { normalizeDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
-import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
+import { redactCredential } from "./credential-source.ts";
 import type { ExtractedContent, ExtractOptions } from "./content.ts";
 import { SearchHttpError, type SearchOptions, type SearchResponse } from "./search-types.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
+import { createProviderCredential } from "./search-http.ts";
 
 const QUERIT_SEARCH_URL = "https://api.querit.ai/v1/search";
 const QUERIT_CONTENTS_URL = "https://api.querit.ai/v1/contents";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
 const CONTENTS_TIMEOUT_MS = 60_000;
 const MAX_CONTENT_URLS = 10;
-
-interface WebSearchConfig {
-	queritApiKey?: unknown;
-}
 
 interface QueritSearchResult {
 	url?: string | null;
@@ -69,36 +64,17 @@ interface QueritSearchOptions extends SearchOptions {
 	includeContent?: boolean;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
+const credentials = createProviderCredential({
+	provider: "Querit",
+	configKey: "queritApiKey",
+	envVar: "QUERIT_API_KEY",
+	keyInstructions: "Create a key at https://www.querit.ai/en/dashboard/api-keys",
+});
 
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string> {
-	const key = await resolveCredential({
-		provider: "Querit",
-		configuredValue: loadConfig().queritApiKey,
-		environmentValue: process.env.QUERIT_API_KEY,
-		signal,
-	});
-	if (!key) {
-		throw new Error(
-			"Querit API key not found. Either:\n" +
-			`  1. Create ${CONFIG_PATH} with { "queritApiKey": "your-key" }\n` +
-			"  2. Set QUERIT_API_KEY environment variable\n" +
-			"Create a key at https://www.querit.ai/en/dashboard/api-keys",
-		);
-	}
-	return key;
-}
+const getApiKey = (signal?: AbortSignal) => credentials.requireKey(signal);
 
 export function isQueritAvailable(): boolean {
-	return hasCredentialSource({
-		provider: "Querit",
-		configuredValue: loadConfig().queritApiKey,
-		environmentValue: process.env.QUERIT_API_KEY,
-	});
+	return credentials.hasKey();
 }
 
 

@@ -7,6 +7,7 @@ publish = false
 description = "Pure-Rust Codex chrome, compact tool cards, Pi selectors, Metis panels, and native service clients"
 
 [dependencies]
+metis-ipc = { path = "../../../core/crates/metis-ipc" }
 metis-tui-render = { path = "../metis-tui-render" }
 metis-tui-visual = { path = "../metis-tui-visual" }
 serde = { version = "1", features = ["derive"] }

@@ -11,7 +11,13 @@ import { HOME_DIR, scanOptOutReason } from "../native/paths.ts";
 import type { SearchRuntime } from "../session.ts";
 import { safeText, toolBullet } from "../../presentation/terminal-text.ts";
 import { CollapsedText, renderTextResult } from "../ui/render.ts";
-import { DIAGNOSTIC_BYTES, runSemanticRpcWithFallback, WIRE_BYTES, type SemanticWireResult } from "./semantic-client.ts";
+import {
+  buildSearchArgv,
+  DIAGNOSTIC_BYTES,
+  runSemanticRpcWithFallback,
+  WIRE_BYTES,
+  type SemanticWireResult,
+} from "./semantic-client.ts";
 
 const OUTPUT_BYTES = 50_000;
 export const semanticSchema = Type.Object({
@@ -136,19 +142,13 @@ function runSemanticCli(root: string, cwd: string, query: string, model: string,
   timeoutSeconds: number, policy: string, idleTimeoutSeconds: number,
   agentDir: string, signal: AbortSignal): Promise<SemanticWireResult> {
   signal.throwIfAborted();
-  if (process.platform !== "linux" || process.arch !== "x64") {
-    throw new Error("The semantic CPU runtime currently requires Linux x64; no alternate backend is selected.");
-  }
   const runtimeDir = process.env.METIS_SEMANTIC_RUNTIME_DIR
     ? path.resolve(process.env.METIS_SEMANTIC_RUNTIME_DIR)
     : fileURLToPath(new URL("../assets/semantic/linux-x64/", import.meta.url));
   const binary = path.join(runtimeDir, SEMANTIC_EXECUTABLE);
+  const args = buildSearchArgv(binary, root, query, model, limit, timeoutSeconds, idleTimeoutSeconds).slice(1);
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, [
-      "--shared-service", "--idle-timeout-seconds", String(idleTimeoutSeconds),
-      "--service-timeout-seconds", String(timeoutSeconds), "--json", "--explain", "--metis-protocol", "1",
-      "--model", model, "-n", String(limit), "--", query, root,
-    ], {
+    const child = spawn(binary, args, {
       cwd, detached: true, stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, METIS_SEMANTIC_RUNTIME_DIR: runtimeDir, METIS_SEMANTIC_CACHE_POLICY_REQUEST: policy,
         METIS_SEMANTIC_AGENT_DIR: agentDir },

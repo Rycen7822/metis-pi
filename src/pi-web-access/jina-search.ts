@@ -1,21 +1,16 @@
 import { errorMessage } from "./search-error-redaction.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { activityMonitor } from "./activity.ts";
-import { hasCredentialSource, redactCredential, resolveCredential, requireProviderCredential } from "./credential-source.ts";
+import { redactCredential } from "./credential-source.ts";
 import type { ExtractedContent } from "./content.ts";
 import { SearchHttpError, type SearchOptions, type SearchResponse } from "./search-types.ts";
 import { normalizeDomainFilters, matchesDomainFilter, type DomainFilters } from "./domain-filter-normalization.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
+import { createProviderCredential } from "./search-http.ts";
 
 const JINA_SEARCH_BASE_URL = "https://s.jina.ai/";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
-
-interface WebSearchConfig {
-	jinaApiKey?: unknown;
-}
 
 interface JinaSearchItem {
 	title?: unknown;
@@ -33,28 +28,12 @@ interface JinaSearchOptions extends SearchOptions {
 	includeContent?: boolean;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "Jina Search",
-		configuredValue: loadConfig().jinaApiKey,
-		environmentValue: process.env.JINA_API_KEY,
-		signal,
-	});
-}
-
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	return requireProviderCredential(await getApiKey(signal), {
-		provider: "Jina Search", configPath: CONFIG_PATH,
-		configKey: "jinaApiKey", envVar: "JINA_API_KEY",
-		keyInstructions: "Get a key at https://jina.ai/api-dashboard",
-	});
-}
+const credentials = createProviderCredential({
+	provider: "Jina Search",
+	configKey: "jinaApiKey",
+	envVar: "JINA_API_KEY",
+	keyInstructions: "Get a key at https://jina.ai/api-dashboard",
+});
 
 function buildSearchRequest(query: string, options: JinaSearchOptions, numResults: number): { url: string; filters: DomainFilters } {
 	const filters = normalizeDomainFilters(options.domainFilter);
@@ -138,15 +117,11 @@ function rethrowRequestError(
 }
 
 export function isJinaSearchAvailable(): boolean {
-	return hasCredentialSource({
-		provider: "Jina Search",
-		configuredValue: loadConfig().jinaApiKey,
-		environmentValue: process.env.JINA_API_KEY,
-	});
+	return credentials.hasKey();
 }
 
 export async function searchWithJina(query: string, options: JinaSearchOptions = {}): Promise<SearchResponse> {
-	const apiKey = await requireApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const { url, filters } = buildSearchRequest(query, options, numResults);
 	const activityId = activityMonitor.logStart({ type: "api", query });

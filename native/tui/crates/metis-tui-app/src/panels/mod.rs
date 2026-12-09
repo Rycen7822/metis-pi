@@ -196,16 +196,20 @@ impl MetisOverlayEntry {
     }
 }
 
+pub(crate) fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 pub fn try_build_questionnaire(payload: &DecisionOpenPayload) -> Option<QuestionnaireModal> {
     let params = parse_question_params(payload)?;
     validate_question_params(&params).ok()?;
     let mut modal = QuestionnaireModal::new(payload.request_id.clone(), params);
     if let Some(dl) = payload.deadline_ms {
-        let now_epoch_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        if dl > now_epoch_ms {
-            modal.set_remaining_skip_ms(dl.saturating_sub(now_epoch_ms));
+        let now_ms = now_epoch_ms();
+        if dl > now_ms {
+            modal.set_remaining_skip_ms(dl.saturating_sub(now_ms));
         } else if dl > 0 && dl <= SKIP_TIMEOUT_MS {
             modal.set_remaining_skip_ms(dl);
         }
@@ -357,6 +361,22 @@ pub fn build_questionnaire_reply_cmd(request_id: String, result: QuestionnaireRe
     )
 }
 
+fn build_condense_decision_reply(request_id: String, values: Option<Map<String, Value>>) -> AppCommand {
+    let confirmed = values.is_some();
+    AppCommand::control(
+        None,
+        Message::DecisionReply(DecisionReplyPayload {
+            request_id,
+            choice_id: None,
+            confirmed: Some(confirmed),
+            value: None,
+            values: values.map(Value::Object),
+            cancelled: !confirmed,
+            timed_out: false,
+        }),
+    )
+}
+
 fn apply_outcome<A>(
     outcome: SelectorOutcome<A>,
     keep: &mut bool,
@@ -412,18 +432,7 @@ pub fn handle_metis_overlay_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCom
             SelectorOutcome::Action(CondenseFormAction::Save(map)) => {
                 keep = false;
                 if let Some(req_id) = decision_request_id.take() {
-                    cmds.push(AppCommand::control(
-                        None,
-                        Message::DecisionReply(DecisionReplyPayload {
-                            request_id: req_id,
-                            choice_id: None,
-                            confirmed: Some(true),
-                            value: None,
-                            values: Some(Value::Object(map)),
-                            cancelled: false,
-                            timed_out: false,
-                        }),
-                    ));
+                    cmds.push(build_condense_decision_reply(req_id, Some(map)));
                 } else {
                     cmds.push(build_action_cmd(app, "pruner", generation, "save", Value::Object(map)));
                     app.store
@@ -433,18 +442,7 @@ pub fn handle_metis_overlay_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCom
             SelectorOutcome::Action(CondenseFormAction::Close) | SelectorOutcome::Closed => {
                 keep = false;
                 if let Some(req_id) = decision_request_id.take() {
-                    cmds.push(AppCommand::control(
-                        None,
-                        Message::DecisionReply(DecisionReplyPayload {
-                            request_id: req_id,
-                            choice_id: None,
-                            confirmed: Some(false),
-                            value: None,
-                            values: None,
-                            cancelled: true,
-                            timed_out: false,
-                        }),
-                    ));
+                    cmds.push(build_condense_decision_reply(req_id, None));
                 }
             }
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
@@ -540,13 +538,20 @@ pub fn handle_metis_overlay_mouse(app: &mut AppState, event: MouseEvent) -> Vec<
                 metis_tui_widgets::MouseButton::None => "none",
             };
             let payload = match event.kind {
-                MouseKind::WheelUp => json!({ "type": "wheel", "wheelDelta": -1, "x": rel_x, "y": rel_y, "button": "none" }),
-                MouseKind::WheelDown => json!({ "type": "wheel", "wheelDelta": 1, "x": rel_x, "y": rel_y, "button": "none" }),
-                MouseKind::Click => json!({ "type": "click", "x": rel_x, "y": rel_y, "button": btn }),
-                MouseKind::Press => json!({ "type": "press", "x": rel_x, "y": rel_y, "button": btn }),
-                MouseKind::Release => json!({ "type": "release", "x": rel_x, "y": rel_y, "button": btn }),
-                MouseKind::Drag => json!({ "type": "drag", "x": rel_x, "y": rel_y, "button": btn }),
-                MouseKind::Move => json!({ "type": "move", "x": rel_x, "y": rel_y, "button": btn }),
+                MouseKind::WheelUp | MouseKind::WheelDown => {
+                    let delta = if event.kind == MouseKind::WheelUp { -1 } else { 1 };
+                    json!({ "type": "wheel", "wheelDelta": delta, "x": rel_x, "y": rel_y, "button": "none" })
+                }
+                kind => {
+                    let kind_str = match kind {
+                        MouseKind::Click => "click",
+                        MouseKind::Press => "press",
+                        MouseKind::Release => "release",
+                        MouseKind::Drag => "drag",
+                        _ => "move",
+                    };
+                    json!({ "type": kind_str, "x": rel_x, "y": rel_y, "button": btn })
+                }
             };
             cmds.push(build_action_cmd(app, &ov.view_id, generation, "mouse", payload));
         }

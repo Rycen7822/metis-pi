@@ -3,6 +3,7 @@ import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isMetisConfigTable, readMetisConfigSection } from "../configuration/store.ts";
+import { getSessionStoreBridge, isSqliteSessionPath } from "../session-store/index.ts";
 import {
   computeInsights,
   INSIGHT_CTX_HIGH_THRESHOLD,
@@ -181,7 +182,9 @@ async function getAllSessionFiles(sessionsDir: string, signal?: AbortSignal): Pr
             for (const entry of entries) {
               const entryPath = join(dir, entry.name);
               if (entry.isDirectory()) queue.push(entryPath);
-              else if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(entryPath);
+              else if (entry.isFile() && (entry.name.endsWith(".jsonl") || entry.name.endsWith(".db"))) {
+                files.push(entryPath);
+              }
             }
           })
           .catch(() => {})
@@ -539,12 +542,87 @@ export async function parseSessionBuffer(
   return { sessionId, cwd, messages, toolUsages, tailThinkingLevel: thinkingLevel, tailContextChangePending: contextChangePending };
 }
 
+function extractHeaderSessionId(headerLine: string | null | undefined): string {
+  if (!headerLine) return "";
+  try {
+    const parsed = JSON.parse(headerLine) as { type?: unknown; id?: unknown };
+    return parsed.type === "session" && typeof parsed.id === "string" ? parsed.id : "";
+  } catch {
+    return "";
+  }
+}
+
+async function parseSqliteSessionFile(
+  filePath: string,
+  size: number,
+  cached: CachedFileState | undefined,
+  signal?: AbortSignal,
+): Promise<ParsedSessionFile | null> {
+  const bridge = getSessionStoreBridge();
+  if (!bridge) return null;
+  try {
+    const canIncrement = cached !== undefined
+      && cached.sqliteMaxSeq !== undefined
+      && cached.sqliteMaxSeq > 0
+      && cached.sqliteRewriteGen !== undefined
+      && cached.parsed.sessionId.length > 0
+      && size >= cached.size;
+    if (canIncrement) {
+      const batch = bridge.readUsageLines(filePath, cached.sqliteMaxSeq!);
+      if (signal?.aborted) return null;
+      const headerId = extractHeaderSessionId(batch.headerLine);
+      const rewriteMatches = batch.rewriteGen !== undefined && batch.rewriteGen === cached.sqliteRewriteGen;
+      if (rewriteMatches && batch.maxSeq >= cached.sqliteMaxSeq! && (!headerId || headerId === cached.parsed.sessionId)) {
+        if (batch.lines.length === 0) {
+          return { ...cached.parsed, sqliteMaxSeq: batch.maxSeq, sqliteRewriteGen: batch.rewriteGen };
+        }
+        const delta = await parseSessionBuffer(Buffer.from(`${batch.lines.join("\n")}\n`, "utf8"), signal, {
+          sessionId: cached.parsed.sessionId,
+          cwd: cached.parsed.cwd,
+          thinkingLevel: cached.parsed.tailThinkingLevel,
+          contextChangePending: cached.parsed.tailContextChangePending,
+        });
+        if (signal?.aborted) return null;
+        return {
+          sessionId: delta.sessionId || cached.parsed.sessionId,
+          cwd: delta.cwd || cached.parsed.cwd,
+          messages: delta.messages.length ? [...cached.parsed.messages, ...delta.messages] : cached.parsed.messages,
+          toolUsages: delta.toolUsages.length ? [...cached.parsed.toolUsages, ...delta.toolUsages] : cached.parsed.toolUsages,
+          tailThinkingLevel: delta.tailThinkingLevel,
+          tailContextChangePending: delta.tailContextChangePending,
+          sqliteMaxSeq: batch.maxSeq,
+          sqliteRewriteGen: batch.rewriteGen,
+        };
+      }
+    }
+    const batch = bridge.readUsageLines(filePath, 0);
+    if (signal?.aborted) return null;
+    const parts: string[] = [];
+    if (batch.headerLine) parts.push(batch.headerLine);
+    for (const line of batch.lines) parts.push(line);
+    if (parts.length === 0) return null;
+    const parsed = await parseSessionBuffer(Buffer.from(`${parts.join("\n")}\n`, "utf8"), signal);
+    return signal?.aborted
+      ? null
+      : {
+          ...parsed,
+          sqliteMaxSeq: batch.maxSeq,
+          ...(batch.rewriteGen !== undefined ? { sqliteRewriteGen: batch.rewriteGen } : {}),
+        };
+  } catch {
+    return null;
+  }
+}
+
 async function parseFileIncremental(
   filePath: string,
   size: number,
   cached: CachedFileState | undefined,
   signal?: AbortSignal,
 ): Promise<ParsedSessionFile | null> {
+  if (isSqliteSessionPath(filePath)) {
+    return parseSqliteSessionFile(filePath, size, cached, signal);
+  }
   if (cached && cached.size > 0 && size > cached.size && cached.parsed.sessionId) {
     let fh;
     try {
@@ -593,6 +671,10 @@ type CachedToolTuple = [number, number, CachedUsageTuple | null, number, CachedC
 interface CacheFileEntry {
   size: number;
   mtimeMs: number;
+  walSize?: number;
+  walMtimeMs?: number;
+  sqliteMaxSeq?: number;
+  sqliteRewriteGen?: number;
   sessionId: string;
   cwd: string;
   tailThinkingLevel: string;
@@ -673,6 +755,15 @@ export async function loadUsageCache(cachePath: string): Promise<Map<string, Cac
     result.set(filePath, {
       size: entry.size,
       mtimeMs: entry.mtimeMs,
+      ...(typeof entry.walSize === "number" && typeof entry.walMtimeMs === "number"
+        ? { walSize: entry.walSize, walMtimeMs: entry.walMtimeMs }
+        : {}),
+      ...(typeof entry.sqliteMaxSeq === "number" && Number.isFinite(entry.sqliteMaxSeq)
+        ? { sqliteMaxSeq: entry.sqliteMaxSeq }
+        : {}),
+      ...(typeof entry.sqliteRewriteGen === "number" && Number.isFinite(entry.sqliteRewriteGen)
+        ? { sqliteRewriteGen: entry.sqliteRewriteGen }
+        : {}),
       parsed: {
         sessionId: entry.sessionId,
         cwd: entry.cwd,
@@ -699,6 +790,11 @@ export async function saveUsageCache(cachePath: string, states: Map<string, Cach
     files[filePath] = {
       size: state.size,
       mtimeMs: state.mtimeMs,
+      ...(state.walSize !== undefined && state.walMtimeMs !== undefined
+        ? { walSize: state.walSize, walMtimeMs: state.walMtimeMs }
+        : {}),
+      ...(state.sqliteMaxSeq !== undefined ? { sqliteMaxSeq: state.sqliteMaxSeq } : {}),
+      ...(state.sqliteRewriteGen !== undefined ? { sqliteRewriteGen: state.sqliteRewriteGen } : {}),
       sessionId: state.parsed.sessionId,
       cwd: state.parsed.cwd,
       tailThinkingLevel: state.parsed.tailThinkingLevel,
@@ -744,8 +840,10 @@ function childSessionScanned(parentPath: string, tool: ToolUsageRecord, child: C
     if (index.paths.has(explicit)) return true;
   }
   if (tool.runId) {
-    const runDir = resolve(dirname(parentPath), basename(parentPath, ".jsonl"), tool.runId, `run-${child.resultIndex}`);
-    if (index.paths.has(join(runDir, "session.jsonl")) || index.fileCountByDir.get(runDir) === 1) return true;
+    const stem = parentPath.endsWith(".db") ? basename(parentPath, ".db") : basename(parentPath, ".jsonl");
+    const runDir = resolve(dirname(parentPath), stem, tool.runId, `run-${child.resultIndex}`);
+    if (index.paths.has(join(runDir, "session.jsonl")) || index.paths.has(join(runDir, "session.db"))
+      || index.fileCountByDir.get(runDir) === 1) return true;
   }
   return false;
 }
@@ -873,6 +971,21 @@ function computePeriodBounds(now: Date): PeriodBounds {
   };
 }
 
+async function runPool<T>(
+  items: readonly T[],
+  concurrency: number,
+  signal: AbortSignal | undefined,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  await Promise.all(Array.from({ length: concurrency }, async () => {
+    while (next < items.length) {
+      if (signal?.aborted) return;
+      await fn(items[next++]!);
+    }
+  }));
+}
+
 export async function collectUsageData(options: CollectUsageOptions = {}): Promise<UsageData | null> {
   const signal = options.signal;
   const now = options.now ?? new Date();
@@ -889,20 +1002,23 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
   const filePaths = await getAllSessionFiles(sessionsDir, signal);
   if (signal?.aborted) return null;
 
-  const fileStats = new Map<string, { size: number; mtimeMs: number }>();
-  {
-    let next = 0;
-    await Promise.all(Array.from({ length: STAT_CONCURRENCY }, async () => {
-      while (next < filePaths.length) {
-        if (signal?.aborted) return;
-        const fp = filePaths[next++]!;
-        try {
-          const st = await stat(fp);
-          fileStats.set(fp, { size: st.size, mtimeMs: st.mtimeMs });
-        } catch {}
+  const fileStats = new Map<string, { size: number; mtimeMs: number; walSize?: number; walMtimeMs?: number }>();
+  await runPool(filePaths, STAT_CONCURRENCY, signal, async (fp) => {
+    try {
+      const st = await stat(fp);
+      if (isSqliteSessionPath(fp)) {
+        const walSt = await stat(`${fp}-wal`).catch(() => null);
+        fileStats.set(fp, {
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          walSize: walSt?.size ?? 0,
+          walMtimeMs: walSt?.mtimeMs ?? 0,
+        });
+      } else {
+        fileStats.set(fp, { size: st.size, mtimeMs: st.mtimeMs });
       }
-    }));
-  }
+    } catch {}
+  });
   if (signal?.aborted) return null;
 
   const [cacheExists, previous] = await cachePromise;
@@ -914,7 +1030,9 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
     const st = fileStats.get(fp);
     if (!st) continue;
     const cached = previous.get(fp);
-    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) current.set(fp, cached);
+    const walMatches = st.walSize === undefined
+      || (cached?.walSize === st.walSize && cached?.walMtimeMs === st.walMtimeMs);
+    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs && walMatches) current.set(fp, cached);
     else toParse.push(fp);
   }
   let dirty = toParse.length > 0;
@@ -931,21 +1049,25 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
   const report = () => options.onProgress?.({ mode, filesToParse: toParse.length, filesParsed, sinceMs });
   report();
 
-  {
-    let next = 0;
-    await Promise.all(Array.from({ length: parseConcurrency }, async () => {
-      while (next < toParse.length) {
-        if (signal?.aborted) return;
-        const fp = toParse[next++]!;
-        const st = fileStats.get(fp)!;
-        const parsed = await parseFileIncremental(fp, st.size, previous.get(fp), signal);
-        if (signal?.aborted) return;
-        if (parsed) current.set(fp, { size: st.size, mtimeMs: st.mtimeMs, parsed });
-        filesParsed++;
-        if (filesParsed % PROGRESS_REPORT_EVERY === 0 || filesParsed === toParse.length) report();
-      }
-    }));
-  }
+  await runPool(toParse, parseConcurrency, signal, async (fp) => {
+    const st = fileStats.get(fp)!;
+    const parsed = await parseFileIncremental(fp, st.size, previous.get(fp), signal);
+    if (signal?.aborted) return;
+    if (parsed) {
+      current.set(fp, {
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        ...(st.walSize !== undefined && st.walMtimeMs !== undefined
+          ? { walSize: st.walSize, walMtimeMs: st.walMtimeMs }
+          : {}),
+        ...(parsed.sqliteMaxSeq !== undefined ? { sqliteMaxSeq: parsed.sqliteMaxSeq } : {}),
+        ...(parsed.sqliteRewriteGen !== undefined ? { sqliteRewriteGen: parsed.sqliteRewriteGen } : {}),
+        parsed,
+      });
+    }
+    filesParsed++;
+    if (filesParsed % PROGRESS_REPORT_EVERY === 0 || filesParsed === toParse.length) report();
+  });
 
   if (signal?.aborted) {
     if (cachePath && dirty && current.size > 0) {

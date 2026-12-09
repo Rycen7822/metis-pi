@@ -2,9 +2,9 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { getPackageDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { metisConfigPath } from "../../configuration/store.ts";
+import { resolveNativeBinary } from "../../native-bin/resolve.mjs";
 import type { RuntimePackage } from "./runtime-package.ts";
 import { getPythonCommand } from "./python.ts";
 
@@ -24,11 +24,7 @@ export function resolveSubagentBridgeBin(): string | undefined {
     const override = process.env.METIS_SUBAGENT_BRIDGE_BIN.trim();
     return override && isExecutableFile(override) ? override : undefined;
   }
-  const exe = process.platform === "win32" ? "metis_subagent_bridge.exe" : "metis_subagent_bridge";
-  const bundled = fileURLToPath(
-    new URL(`../../../assets/native-tools/subagent/${process.platform}-x64/${exe}`, import.meta.url),
-  );
-  return isExecutableFile(bundled) ? bundled : undefined;
+  return resolveNativeBinary("metis_subagent_bridge", { fromUrl: import.meta.url, executable: true });
 }
 export class RuntimeError extends Error {
   readonly code: string;

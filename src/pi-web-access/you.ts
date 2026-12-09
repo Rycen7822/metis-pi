@@ -1,40 +1,18 @@
-import { errorMessage, redactSearchFailure } from "./search-error-redaction.ts";
-import { SearchHttpError } from "./search-types.ts";
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { fetchWithCredentialRedirects } from "./utils.ts";
-import { activityMonitor } from "./activity.ts";
-import type { SearchOptions, SearchResponse } from "./search-types.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
+import { createProviderCredential, fetchProviderJson, parseHttpUrl } from "./search-http.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { hasCredentialSource, redactCredential, resolveCredential, requireProviderCredential } from "./credential-source.ts";
+import type { SearchOptions, SearchResponse } from "./search-types.ts";
 
 const YOU_SEARCH_URL = "https://ydc-index.io/v1/search";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
 
-interface WebSearchConfig {
-	youApiKey?: unknown;
-}
-
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	return requireProviderCredential(await resolveCredential({
-		provider: "You.com",
-		configuredValue: loadConfig().youApiKey,
-		environmentValue: process.env.YDC_API_KEY,
-		signal,
-	}), {
-		provider: "You.com", configPath: CONFIG_PATH,
-		configKey: "youApiKey", envVar: "YDC_API_KEY",
-		keyInstructions: "Get a key at https://you.com/platform/api-keys",
-	});
-}
+const credentials = createProviderCredential({
+	provider: "You.com",
+	configKey: "youApiKey",
+	envVar: "YDC_API_KEY",
+	keyInstructions: "Get a key at https://you.com/platform/api-keys",
+});
 
 function mapDomainFilter(domainFilter: string[] | undefined): { include_domains?: string[]; exclude_domains?: string[] } {
 	const { include: include_domains, exclude: exclude_domains } = normalizeDomainFilters(domainFilter);
@@ -52,66 +30,39 @@ function parseWebResults(value: unknown): unknown[] {
 }
 
 export function isYouAvailable(): boolean {
-	return hasCredentialSource({ provider: "You.com", configuredValue: loadConfig().youApiKey, environmentValue: process.env.YDC_API_KEY });
+	return credentials.hasKey();
 }
 
 export async function searchWithYou(query: string, options: SearchOptions = {}): Promise<SearchResponse> {
-	const apiKey = await requireApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
-	const body = {
+	const entries = await fetchProviderJson({
 		query,
-		count: numResults,
-		...(options.recencyFilter ? { freshness: options.recencyFilter } : {}),
-		...mapDomainFilter(options.domainFilter),
-	};
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-	let response: Response;
-	let entries: unknown[];
-	try {
-		response = await fetchWithCredentialRedirects(YOU_SEARCH_URL, {
+		url: YOU_SEARCH_URL,
+		init: {
 			method: "POST",
 			headers: { Accept: "application/json", "Content-Type": "application/json", "X-API-Key": apiKey },
-			body: JSON.stringify(body),
-			signal: options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal,
-		}, ["X-API-Key"]);
-		if (!response.ok) {
-			const errorText = await response.text();
-			throw new SearchHttpError(response.status, `You.com error ${response.status}: ${redactCredential(errorText, apiKey).slice(0, 300)}`);
-		}
-		let rawData: unknown;
-		try {
-			rawData = await response.json();
-		} catch (err) {
-			if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-			throw new Error("You.com returned invalid JSON");
-		}
-		entries = parseWebResults(rawData);
-	} catch (err) {
-		if (options.signal?.aborted) {
-			activityMonitor.logComplete(activityId, 0);
-			throw new Error("Aborted");
-		}
-		const providerTimeout = timeoutSignal.aborted || (err instanceof Error && err.name === "TimeoutError");
-		const outgoing = providerTimeout
-			? new Error(`You.com request timed out after ${Math.round(SEARCH_TIMEOUT_MS / 1000)}s`)
-			: redactSearchFailure(err instanceof Error ? err : new Error(errorMessage(err)), apiKey).error;
-		activityMonitor.logError(activityId, redactCredential(errorMessage(outgoing), apiKey));
-		throw outgoing;
-	}
-	activityMonitor.logComplete(activityId, response.status);
+			body: JSON.stringify({
+				query,
+				count: numResults,
+				...(options.recencyFilter ? { freshness: options.recencyFilter } : {}),
+				...mapDomainFilter(options.domainFilter),
+			}),
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "You.com",
+		timeoutMessage: `You.com request timed out after ${Math.round(SEARCH_TIMEOUT_MS / 1000)}s`,
+		credentialRedirects: { headers: ["X-API-Key"] },
+		parse: parseWebResults,
+	});
 	const results: SearchResponse["results"] = [];
 	for (const entry of entries) {
 		if (!entry || typeof entry !== "object") continue;
 		const { url, title, description, snippets } = entry as Record<string, unknown>;
-		if (typeof url !== "string" || !url) continue;
-		let resultUrl: URL;
-		try {
-			resultUrl = new URL(url);
-		} catch {
-			continue;
-		}
-		if (resultUrl.protocol !== "http:" && resultUrl.protocol !== "https:") continue;
+		const resultUrl = parseHttpUrl(url);
+		if (!resultUrl) continue;
 		const snippet = typeof description === "string" && description.trim()
 			? description
 			: Array.isArray(snippets) && typeof snippets[0] === "string" ? snippets[0] : "";

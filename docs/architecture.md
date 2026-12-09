@@ -11,7 +11,9 @@ Pi 负责模型、认证、会话、工具权限与 Codemode；缺少扩展接�
 
 | 领域 | 入口与实现 |
 | --- | --- |
-| 原生 TUI（Rust） | `native/tui/crates/`：`metis-tui-app`（应用状态机/宿主监管）、`metis-tui-widgets`（卡片/面板/弹窗）、`metis-tui-render`（布局/Markdown/SGR/选区复制来源）、`metis-tui-visual`（LaTeX/Mermaid/Kitty/剪贴板）、`metis-tui-tty`（TTY/ConPTY/按键）、`metis-tui-protocol`（协议）、`metis-session-idx`（二进制会话索引）。 |
+| 原生基础设施（Rust） | `native/core/crates/`：`metis-ipc`（同用户 UDS + Windows Overlapped Named Pipe 守护进程框架、有界 NDJSON 行读、本地管道校验）、`metis-sys`（Agent 目录解析、ISO-8601 解析与私密文件原子写），零重依赖供所有原生组件复用。 |
+| 会话存储与索引（Rust） | `native/storage/crates/`：`metis-session-store`（单文件 SQLite WAL + Zstd 字典 + 冷区合块 + 原始二进制附件存储引擎）、`metis-session-idx`（MTSX v1.1 二进制会话索引，`sqlite` 可选特性），供 Native TUI、Session Recall、Condense 与 Node N-API 桥共同消费。 |
+| 原生 TUI（Rust） | `native/tui/crates/`：`metis-tui-app`（应用状态机/宿主监管）、`metis-tui-widgets`（卡片/面板/弹窗）、`metis-tui-render`（布局/Markdown/SGR/选区复制来源）、`metis-tui-visual`（LaTeX/Mermaid/Kitty/剪贴板）、`metis-tui-tty`（TTY/ConPTY/按键）、`metis-tui-protocol`（协议）。 |
 | 无头宿主（TS） | `src/tui-host/`：`cli.ts` / `host-server.ts` 承载会话与 RPC；`native-ui-context.ts` 与 `ext-render.ts` 桥接扩展 UI/自定义渲染；`keybindings-config.ts` 同步 Pi 快捷键；`history-view.ts` 分页读取历史；`metis-bridges/` 对接原生面板。 |
 | 扩展打包与装配 | `extensions/` 入口经 `scripts/build-extensions.mjs` 编为 `src/extensions-bundle/` 惰性分包；`src/lazy-extension.ts` 延迟加载重模块；`src/collaboration.ts` 定义跨扩展事件；`src/pi-sdk/` 管理随包 SDK 安装、补丁校验与 `metis` 启动器。 |
 | 配置与模型策略 | `extensions/config.ts` 与 `src/configuration/` 读写全局 `metis-pi.toml`（各扩展自校验字段）；`extensions/custom-providers.ts` 与 `src/custom-providers/` 提供零外部依赖的自定义 Provider 探测、目录同步与 `/providers` 原生工作台；`src/model-catalog/` 接管账号模型目录；`src/cache-prefix.ts`、`src/retry-policy.ts`、`src/openai-safety.ts` 处理缓存前缀、重试与安全策略。 |
@@ -31,4 +33,4 @@ Pi 负责模型、认证、会话、工具权限与 Codemode；缺少扩展接�
 ## 持久化与交付
 
 - 配置、会话归档、子代理账本与渲染缓存各自隔离；已接受的子代理任务在父端退出后继续运行，见 [生命周期](subagents/lifecycle.md)。
-- 根目录 `package.json` 的 `files` 与 `pi` 字段定义发布清单（含扩展分包、主题、`skills/`、双平台 `assets/native-tools/`、`assets/pi-sdk/` 与 `sdk-patches/`）；测试与源码构建脚本留在仓库，构建与验证见 [开发与验证](development.md)。
+- 根目录 `package.json` 的 `files`、`optionalDependencies` 与 `pi` 字段定义发布清单（含扩展分包、主题、`skills/`、`assets/pi-sdk/`、`sdk-patches/` 与随包 `fleet-reranker-19m` 权重）；各平台 Rust 预编译二进制统一由 `packages/metis-native-{linux,win32}-x64`（`optionalDependencies`，`src/native-bin/resolve.mjs` 解析）随发版构建分发，不进 Git；本地构建与验证见 [开发与验证](development.md)。

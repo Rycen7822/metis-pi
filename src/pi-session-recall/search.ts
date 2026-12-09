@@ -35,7 +35,7 @@ async function externalSearch(command: "rg" | "grep", args: string[], signal: Ab
 	}
 }
 
-async function* jsonlFiles(dir: string, signal: AbortSignal): AsyncGenerator<string> {
+async function* sessionFiles(dir: string, signal: AbortSignal, ext: ".jsonl" | ".db" | "both"): AsyncGenerator<string> {
 	signal.throwIfAborted();
 	let entries;
 	try { entries = await readdir(dir, { withFileTypes: true }); }
@@ -43,8 +43,13 @@ async function* jsonlFiles(dir: string, signal: AbortSignal): AsyncGenerator<str
 	for (const entry of entries) {
 		signal.throwIfAborted();
 		const path = join(dir, entry.name);
-		if (entry.isDirectory()) yield* jsonlFiles(path, signal);
-		else if (entry.isFile() && entry.name.endsWith(".jsonl")) yield path;
+		if (entry.isDirectory()) yield* sessionFiles(path, signal, ext);
+		else if (entry.isFile()) {
+			const match = ext === "both"
+				? entry.name.endsWith(".jsonl") || entry.name.endsWith(".db")
+				: entry.name.endsWith(ext);
+			if (match) yield path;
+		}
 	}
 }
 
@@ -64,16 +69,21 @@ export async function searchFiles(query: string, dir: string, callerSignal?: Abo
 	// literal newline into multiple independent search patterns.
 	if (/[\r\n]/.test(query)) return [];
 	const signal = deadline(callerSignal, 10_000);
+	const needle = query.toLowerCase();
+	const results: FileMatchCount[] = [];
+	let externalMatched = false;
 	for (const [command, args] of [
 		["rg", ["-i", "-c", "-F", "--hidden", "--no-ignore", "--glob", "*.jsonl", "--", query, dir]],
 		["grep", ["-r", "-i", "-c", "-F", "--include=*.jsonl", "--", query, dir]],
 	] as const) {
 		const output = await externalSearch(command, [...args], signal);
-		if (output !== undefined) return countsOf(output);
+		if (output !== undefined) {
+			results.push(...countsOf(output));
+			externalMatched = true;
+			break;
+		}
 	}
-	const needle = query.toLowerCase();
-	const results: FileMatchCount[] = [];
-	for await (const path of jsonlFiles(dir, signal)) {
+	for await (const path of sessionFiles(dir, signal, externalMatched ? ".db" : "both")) {
 		let count = 0;
 		try {
 			for await (const line of readSessionLines(path, signal)) {
@@ -92,9 +102,11 @@ export async function searchLines(query: string, path: string, limit: number, ca
 	if (/[\r\n]/.test(query)) return [];
 	if (!Number.isInteger(limit) || limit < 1) throw new Error("Search line limit must be a positive integer.");
 	const signal = deadline(callerSignal, 5_000);
-	for (const command of ["rg", "grep"] as const) {
-		const output = await externalSearch(command, ["-i", "-F", "-m", String(limit), "--", query, path], signal);
-		if (output !== undefined) return output.trimEnd().split("\n").filter(Boolean);
+	if (!path.toLowerCase().endsWith(".db")) {
+		for (const command of ["rg", "grep"] as const) {
+			const output = await externalSearch(command, ["-i", "-F", "-m", String(limit), "--", query, path], signal);
+			if (output !== undefined) return output.trimEnd().split("\n").filter(Boolean);
+		}
 	}
 	const matches: string[] = [];
 	try {

@@ -7,9 +7,11 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const MAX_LINE_LEN = 150;
 const SKIP_DIRS = new Set(["target", "node_modules", ".work", "__pycache__", ".git"]);
 const SYMLINK_ROOTS = [
-  "extensions", "src", "native", "scripts", "test", "assets", "skills", "themes", "docs", "config", "sdk-patches",
+  "extensions", "src", "native", "packages", "scripts", "test", "assets", "skills", "themes", "docs", "config", "sdk-patches",
 ];
-const LINE_LEN_ROOTS = ["extensions", "src", "native/tui/crates", "native/services/crates", "scripts"];
+const LINE_LEN_ROOTS = [
+  "extensions", "src", "native/core/crates", "native/storage/crates", "native/tui/crates", "native/services/crates", "scripts",
+];
 const LINE_LEN_EXT = /\.(?:ts|mts|js|mjs|rs|py)$/;
 const LINE_LEN_SKIP = [
   /^src\/(?:pi-web-access|neural-search|ask-user-question)\//,

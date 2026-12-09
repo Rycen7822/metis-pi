@@ -1,0 +1,21 @@
+{
+  "name": "@rycen7822/metis-native-win32-x64",
+  "version": "1.0.0",
+  "description": "Prebuilt Windows x64 native binaries for @rycen7822/metis-pi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rycen7822/metis-pi.git"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/*",
+    "!bin/.manifests",
+    "manifest.json"
+  ]
+}

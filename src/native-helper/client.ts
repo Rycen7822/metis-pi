@@ -5,7 +5,7 @@ import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
+import { resolveNativeBinary } from "../native-bin/resolve.mjs";
 
 type HelperChildProcess = ChildProcessByStdio<Writable, Readable, null>;
 
@@ -71,10 +71,7 @@ function resolveBundledHelper(name: "metis_condense" | "metis_serve_ipc", overri
 		const path = override.trim();
 		return path && existsSync(path) ? path : undefined;
 	}
-	const { platform, arch } = process;
-	const exe = platform === "win32" ? `${name}.exe` : name;
-	const path = fileURLToPath(new URL(`../../assets/native-tools/helper/${platform}-${arch}/${exe}`, import.meta.url));
-	return existsSync(path) ? path : undefined;
+	return resolveNativeBinary(name, { fromUrl: import.meta.url });
 }
 
 export function resolveServeIpcBinary(): string | undefined {
@@ -315,30 +312,52 @@ export class NativeHelperClient {
 		return this.requestOverChild<T>(id, line, signal);
 	}
 
+	private registerPending<T>(
+		id: number,
+		signal: AbortSignal | undefined,
+		resolve: (value: T) => void,
+		reject: (error: Error) => void,
+	): () => void {
+		const onAbort = () => {
+			const entry = this.pending.get(id);
+			if (!entry) return;
+			this.pending.delete(id);
+			entry.cleanup();
+			const reason = signal?.reason;
+			reject(
+				reason instanceof Error
+					? reason
+					: new DOMException("The operation was aborted.", "AbortError"),
+			);
+			this.maybeScheduleIdle();
+		};
+		const cleanup = () => {
+			signal?.removeEventListener("abort", onAbort);
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+		this.pending.set(id, {
+			resolve: (value) => resolve(value as T),
+			reject,
+			cleanup,
+		});
+		return cleanup;
+	}
+
+	private writePendingLine(id: number, stream: Writable, line: string): void {
+		stream.write(line, (writeError) => {
+			if (!writeError) return;
+			const entry = this.pending.get(id);
+			if (!entry) return;
+			this.pending.delete(id);
+			entry.cleanup();
+			entry.reject(writeError);
+			this.maybeScheduleIdle();
+		});
+	}
+
 	private requestOverIpc<T>(id: number, line: string, signal?: AbortSignal): Promise<T> {
 		return new Promise<T>((resolve, reject) => {
-			const onAbort = () => {
-				const entry = this.pending.get(id);
-				if (!entry) return;
-				this.pending.delete(id);
-				entry.cleanup();
-				const reason = signal?.reason;
-				reject(
-					reason instanceof Error
-						? reason
-						: new DOMException("The operation was aborted.", "AbortError"),
-				);
-				this.maybeScheduleIdle();
-			};
-			const cleanup = () => {
-				signal?.removeEventListener("abort", onAbort);
-			};
-			signal?.addEventListener("abort", onAbort, { once: true });
-			this.pending.set(id, {
-				resolve: (value) => resolve(value as T),
-				reject,
-				cleanup,
-			});
+			this.registerPending(id, signal, resolve, reject);
 
 			const gen = this.transportGeneration;
 			void this.ensureSocket()
@@ -352,20 +371,11 @@ export class NativeHelperClient {
 						throw new Error(`${this.processName} IPC socket is not writable`);
 					}
 					socket.ref();
-					socket.write(line, (writeError) => {
-						if (!writeError) return;
-						const current = this.pending.get(id);
-						if (!current) return;
-						this.pending.delete(id);
-						current.cleanup();
-						current.reject(writeError);
-						this.maybeScheduleIdle();
-					});
+					this.writePendingLine(id, socket, line);
 				})
 				.catch(() => {
 					const entry = this.pending.get(id);
-					if (!entry) return;
-					if (gen !== this.transportGeneration) return;
+					if (!entry || gen !== this.transportGeneration) return;
 					// Fall back transparently to local stdio child if IPC cannot connect.
 					this.ipcDisabled = true;
 					const staleSocket = this.socket;
@@ -391,41 +401,12 @@ export class NativeHelperClient {
 
 		refChild(child);
 		return new Promise<T>((resolve, reject) => {
-			const onAbort = () => {
-				const entry = this.pending.get(id);
-				if (!entry) return;
-				this.pending.delete(id);
-				entry.cleanup();
-				const reason = signal?.reason;
-				reject(
-					reason instanceof Error
-						? reason
-						: new DOMException("The operation was aborted.", "AbortError"),
-				);
-				this.maybeScheduleIdle();
-			};
-			const cleanup = () => {
-				signal?.removeEventListener("abort", onAbort);
-			};
-			signal?.addEventListener("abort", onAbort, { once: true });
-			this.pending.set(id, {
-				resolve: (value) => resolve(value as T),
-				reject,
-				cleanup,
-			});
+			const cleanup = this.registerPending(id, signal, resolve, reject);
 			try {
 				if (!child.stdin.writable) {
 					throw new Error(`${this.processName} stdin is not writable`);
 				}
-				child.stdin.write(line, (writeError) => {
-					if (!writeError) return;
-					const entry = this.pending.get(id);
-					if (!entry) return;
-					this.pending.delete(id);
-					entry.cleanup();
-					entry.reject(writeError);
-					this.maybeScheduleIdle();
-				});
+				this.writePendingLine(id, child.stdin, line);
 			} catch (error) {
 				this.pending.delete(id);
 				cleanup();
@@ -550,14 +531,18 @@ export class NativeHelperClient {
 		});
 	}
 
-	private handleSocketTermination(socket: Socket, error: Error): void {
-		if (this.socket !== socket) return;
+	private finishTermination(error: Error): void {
 		this.cancelIdleTimer();
-		this.socket = undefined;
 		this.stdoutBuffer = "";
 		this.rejectAllPending(error);
 		this.onExitCallback?.();
 		for (const listener of [...this.exitListeners]) listener();
+	}
+
+	private handleSocketTermination(socket: Socket, error: Error): void {
+		if (this.socket !== socket) return;
+		this.socket = undefined;
+		this.finishTermination(error);
 	}
 
 	private ensureChild(): HelperChildProcess {
@@ -661,13 +646,9 @@ export class NativeHelperClient {
 
 	private handleUnexpectedTermination(current: HelperChildProcess, error: Error): void {
 		if (this.child !== current) return;
-		this.cancelIdleTimer();
 		this.child = undefined;
 		this.exitPromise = undefined;
-		this.stdoutBuffer = "";
-		this.rejectAllPending(error);
-		this.onExitCallback?.();
-		for (const listener of [...this.exitListeners]) listener();
+		this.finishTermination(error);
 	}
 
 	private rejectAllPending(error: Error): void {
@@ -687,34 +668,30 @@ export class NativeHelperClient {
 		}
 	}
 
-	private maybeScheduleIdle(): void {
-		if (this.pending.size > 0) return;
-		if (this.socket && !this.socket.destroyed) {
-			this.socket.unref();
-			if (this.idleTimeoutMs <= 0) return;
-			this.cancelIdleTimer();
-			const targetSocket = this.socket;
-			this.idleTimer = setTimeout(() => {
-				this.idleTimer = undefined;
-				if (this.socket === targetSocket && this.pending.size === 0) {
-					void this.retire();
-				}
-			}, this.idleTimeoutMs);
-			(this.idleTimer as unknown as Refable).unref?.();
-			return;
-		}
-		if (!this.child) return;
-		unrefChild(this.child);
+	private scheduleIdleRetire(stillCurrent: () => boolean): void {
 		if (this.idleTimeoutMs <= 0) return;
 		this.cancelIdleTimer();
-		const target = this.child;
 		this.idleTimer = setTimeout(() => {
 			this.idleTimer = undefined;
-			if (this.child === target && this.pending.size === 0) {
+			if (stillCurrent() && this.pending.size === 0) {
 				void this.retire();
 			}
 		}, this.idleTimeoutMs);
 		(this.idleTimer as unknown as Refable).unref?.();
+	}
+
+	private maybeScheduleIdle(): void {
+		if (this.pending.size > 0) return;
+		if (this.socket && !this.socket.destroyed) {
+			this.socket.unref();
+			const targetSocket = this.socket;
+			this.scheduleIdleRetire(() => this.socket === targetSocket);
+			return;
+		}
+		if (!this.child) return;
+		unrefChild(this.child);
+		const target = this.child;
+		this.scheduleIdleRetire(() => this.child === target);
 	}
 }
 

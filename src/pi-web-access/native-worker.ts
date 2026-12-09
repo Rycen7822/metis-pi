@@ -6,7 +6,7 @@ import net from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
+import { resolveNativeBinary } from "../native-bin/resolve.mjs";
 import type { DeclaredWebLink } from "./declared-web-links.ts";
 
 const DEFAULT_IDLE_MS = 60_000;
@@ -161,16 +161,6 @@ function isExecutableFile(path: string): boolean {
 	}
 }
 
-function bundledBinaryCandidates(): string[] {
-	const platformDir = `${process.platform}-${process.arch}`;
-	const binName = process.platform === "win32" ? "metis_web_worker.exe" : "metis_web_worker";
-	const rel = `assets/native-tools/web/${platformDir}/${binName}`;
-	return [
-		fileURLToPath(new URL(`../../${rel}`, import.meta.url)),
-		fileURLToPath(new URL(`../../../${rel}`, import.meta.url)),
-	];
-}
-
 export function resolveNativeWebWorkerBin(): string | null {
 	const envValue = process.env.METIS_WEB_WORKER_BIN;
 	if (envValue !== undefined) {
@@ -178,10 +168,7 @@ export function resolveNativeWebWorkerBin(): string | null {
 		if (DISABLED_ENV_VALUES.has(trimmed.toLowerCase())) return null;
 		return isExecutableFile(trimmed) ? trimmed : null;
 	}
-	for (const candidate of bundledBinaryCandidates()) {
-		if (isExecutableFile(candidate)) return candidate;
-	}
-	return null;
+	return resolveNativeBinary("metis_web_worker", { fromUrl: import.meta.url, executable: true }) ?? null;
 }
 
 export function isNativeWebWorkerAvailable(): boolean {

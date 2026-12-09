@@ -988,63 +988,7 @@ fn handle_health(state: &DaemonState, request_id: u64, params: HealthParams) -> 
     }
 }
 
-pub(crate) enum ReadLineStatus {
-    Line(String),
-    TooLong,
-    Eof,
-}
-
-pub(crate) fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> io::Result<ReadLineStatus> {
-    let mut buf = Vec::new();
-    let mut overflow = false;
-    let mut saw_any = false;
-
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            if !saw_any {
-                return Ok(ReadLineStatus::Eof);
-            }
-            break;
-        }
-        saw_any = true;
-        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
-            if !overflow {
-                if buf.len() + newline_pos > max_bytes {
-                    overflow = true;
-                } else {
-                    buf.extend_from_slice(&available[..newline_pos]);
-                }
-            }
-            reader.consume(newline_pos + 1);
-            break;
-        } else {
-            if !overflow {
-                if buf.len() + available.len() > max_bytes {
-                    overflow = true;
-                    buf.clear();
-                } else {
-                    buf.extend_from_slice(available);
-                }
-            }
-            let len = available.len();
-            reader.consume(len);
-        }
-    }
-
-    if overflow {
-        return Ok(ReadLineStatus::TooLong);
-    }
-    if buf.ends_with(b"\r") {
-        buf.pop();
-    }
-    String::from_utf8(buf)
-        .map(ReadLineStatus::Line)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Request line is not valid UTF-8"))
-}
+pub(crate) use metis_ipc::{ReadLineStatus, read_bounded_line};
 
 pub(crate) fn dispatch_request(
     request: Request,

@@ -279,17 +279,7 @@ fn detect_windows_keybindings() -> bool {
 }
 
 fn default_keybindings_path() -> Option<PathBuf> {
-    let agent_dir = std::env::var("PI_CODING_AGENT_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .ok()
-                .map(|h| PathBuf::from(h).join(".pi").join("agent"))
-        })?;
-    Some(agent_dir.join("keybindings.json"))
+    Some(metis_sys::resolve_agent_dir()?.join("keybindings.json"))
 }
 
 fn base_defaults(

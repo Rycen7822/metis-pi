@@ -189,19 +189,43 @@ fn write_response<W: Write, T: Serialize>(writer: &Arc<Mutex<BufWriter<W>>>, res
     out.flush().is_ok()
 }
 
+fn write_json_stdout<T: Serialize>(value: &T) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    serde_json::to_writer(&mut out, value)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn respond_json_op<Req, Res, W>(
+    writer: &Arc<Mutex<BufWriter<W>>>,
+    id: Value,
+    op: &str,
+    raw: &str,
+    handler: impl FnOnce(Req) -> Result<Res>,
+) -> bool
+where
+    Req: serde::de::DeserializeOwned,
+    Res: Serialize,
+    W: Write,
+{
+    match serde_json::from_str::<Req>(raw) {
+        Ok(params) => match handler(params) {
+            Ok(result) => write_response(writer, &RpcResponse::ok(id, result)),
+            Err(err) => write_response(writer, &RpcResponse::err(id, err.to_string())),
+        },
+        Err(err) => write_response(writer, &RpcResponse::err(id, format!("invalid {op} params: {err}"))),
+    }
+}
+
 fn run_parse_bash_cli() -> Result<()> {
     let mut script = String::new();
     io::stdin()
         .read_to_string(&mut script)
         .context("failed to read bash script from stdin")?;
     let mut parser = BashParser::new()?;
-    let commands = parser.parse_plain_commands(&script);
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    serde_json::to_writer(&mut out, &commands)?;
-    out.write_all(b"\n")?;
-    out.flush()?;
-    Ok(())
+    write_json_stdout(&parser.parse_plain_commands(&script))
 }
 
 fn run_token_count_cli(encoder_path: String) -> Result<()> {
@@ -211,19 +235,13 @@ fn run_token_count_cli(encoder_path: String) -> Result<()> {
         .context("failed to read token_count JSON from stdin")?;
     let req: TokenCountCliInput =
         serde_json::from_str(&input).context("invalid token_count JSON on stdin")?;
-    let bpe = BpeService::new();
-    let resp = bpe.token_count(TokenCountRequest {
+    let resp = BpeService::new().token_count(TokenCountRequest {
         encoder_path,
         texts: req.texts,
         stop_after: req.stop_after,
         max_bpe_run: req.max_bpe_run,
     })?;
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    serde_json::to_writer(&mut out, &resp)?;
-    out.write_all(b"\n")?;
-    out.flush()?;
-    Ok(())
+    write_json_stdout(&resp)
 }
 
 pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
@@ -281,59 +299,33 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                 break;
             }
             "token_compare" => {
-                let ok = match serde_json::from_str::<TokenCompareRequest>(trimmed) {
-                    Ok(params) => match runtime.bpe.token_compare(params) {
-                        Ok(result) => write_response(&writer, &RpcResponse::ok(req.id, result)),
-                        Err(err) => write_response(&writer, &RpcResponse::err(req.id, err.to_string())),
-                    },
-                    Err(err) => write_response(&writer, &RpcResponse::err(req.id, format!("invalid token_compare params: {err}"))),
-                };
-                if !ok {
+                if !respond_json_op::<TokenCompareRequest, _, _>(&writer, req.id, "token_compare", trimmed, |p| {
+                    runtime.bpe.token_compare(p)
+                }) {
                     break;
                 }
             }
             "token_count" => {
-                let ok = match serde_json::from_str::<TokenCountRequest>(trimmed) {
-                    Ok(params) => match runtime.bpe.token_count(params) {
-                        Ok(result) => write_response(&writer, &RpcResponse::ok(req.id, result)),
-                        Err(err) => write_response(&writer, &RpcResponse::err(req.id, err.to_string())),
-                    },
-                    Err(err) => write_response(&writer, &RpcResponse::err(req.id, format!("invalid token_count params: {err}"))),
-                };
-                if !ok {
+                if !respond_json_op::<TokenCountRequest, _, _>(&writer, req.id, "token_count", trimmed, |p| {
+                    runtime.bpe.token_count(p)
+                }) {
                     break;
                 }
             }
             "parse_bash" => {
-                let ok = match serde_json::from_str::<ParseBashRequest>(trimmed) {
-                    Ok(params) => {
-                        let mut guard = runtime.bash_parser.lock().unwrap_or_else(|e| e.into_inner());
-                        let parser_res = match guard.as_mut() {
-                            Some(p) => Ok(p),
-                            None => match BashParser::new() {
-                                Ok(p) => {
-                                    *guard = Some(p);
-                                    Ok(guard.as_mut().expect("parser initialized"))
-                                }
-                                Err(err) => Err(err),
-                            },
-                        };
-                        match parser_res {
-                            Ok(parser) => {
-                                #[derive(Serialize)]
-                                struct BashResp {
-                                    commands: Option<Vec<Vec<String>>>,
-                                }
-                                write_response(
-                                    &writer,
-                                    &RpcResponse::ok(req.id, BashResp { commands: parser.parse_plain_commands(&params.script) }),
-                                )
-                            }
-                            Err(err) => write_response(&writer, &RpcResponse::err(req.id, err.to_string())),
-                        }
+                #[derive(Serialize)]
+                struct BashResp {
+                    commands: Option<Vec<Vec<String>>>,
+                }
+                let ok = respond_json_op::<ParseBashRequest, _, _>(&writer, req.id, "parse_bash", trimmed, |params| {
+                    let mut guard = runtime.bash_parser.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(BashParser::new()?);
                     }
-                    Err(err) => write_response(&writer, &RpcResponse::err(req.id, format!("invalid parse_bash params: {err}"))),
-                };
+                    Ok(BashResp {
+                        commands: guard.as_mut().expect("parser initialized").parse_plain_commands(&params.script),
+                    })
+                });
                 if !ok {
                     break;
                 }

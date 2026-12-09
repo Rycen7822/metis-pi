@@ -1,45 +1,19 @@
-import { redactSearchFailure } from "./search-error-redaction.ts";
-import { firstString } from "./utils.ts";
-import { SearchHttpError } from "./search-types.ts";
-import { webFetch as fetch } from "./proxy-transport.ts";
-import { normalizeDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
-import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { activityMonitor } from "./activity.ts";
+import { matchesDomainFilter, normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
+import { createProviderCredential, fetchProviderJson } from "./search-http.ts";
+import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import type { SearchOptions, SearchResponse } from "./search-types.ts";
-import { hasCredentialSource, redactCredential, resolveCredential, requireProviderCredential } from "./credential-source.ts";
+import { firstString } from "./utils.ts";
 
 const BOCHA_SEARCH_URL = "https://api.bochaai.com/v1/web-search";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
 
-interface WebSearchConfig {
-	bochaApiKey?: unknown;
-}
-
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "Bocha",
-		configuredValue: loadConfig().bochaApiKey,
-		environmentValue: process.env.BOCHA_API_KEY,
-		signal,
-	});
-}
-
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	return requireProviderCredential(await getApiKey(signal), {
-		provider: "Bocha", configPath: CONFIG_PATH,
-		configKey: "bochaApiKey", envVar: "BOCHA_API_KEY",
-		keyInstructions: "Create a key at https://open.bochaai.com/",
-	});
-}
+const credentials = createProviderCredential({
+	provider: "Bocha",
+	configKey: "bochaApiKey",
+	envVar: "BOCHA_API_KEY",
+	keyInstructions: "Create a key at https://open.bochaai.com/",
+});
 
 function mapFreshness(value: SearchOptions["recencyFilter"]): string {
 	switch (value) {
@@ -54,7 +28,6 @@ function mapFreshness(value: SearchOptions["recencyFilter"]): string {
 function invalidResponse(message: string): Error {
 	return new Error(`Bocha API returned invalid response: ${message}`);
 }
-
 
 function parseSearchResponse(value: unknown): { results: SearchResponse["results"] } {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw invalidResponse("expected an object envelope");
@@ -84,50 +57,28 @@ function parseSearchResponse(value: unknown): { results: SearchResponse["results
 }
 
 export function isBochaAvailable(): boolean {
-	return hasCredentialSource({ provider: "Bocha", configuredValue: loadConfig().bochaApiKey, environmentValue: process.env.BOCHA_API_KEY });
+	return credentials.hasKey();
 }
 
 export async function searchWithBocha(query: string, options: SearchOptions = {}): Promise<SearchResponse> {
-	const apiKey = await requireApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const filters = normalizeDomainFilters(options.domainFilter);
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	let response: Response;
-	try {
-		response = await fetch(BOCHA_SEARCH_URL, {
+	const parsed = await fetchProviderJson({
+		query,
+		url: BOCHA_SEARCH_URL,
+		init: {
 			method: "POST",
 			headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", Accept: "application/json" },
 			body: JSON.stringify({ query, count: numResults, freshness: mapFreshness(options.recencyFilter), summary: true }),
-			signal: options.signal ? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS), options.signal]) : AbortSignal.timeout(SEARCH_TIMEOUT_MS),
-		});
-	} catch (err) {
-		const failure = redactSearchFailure(err, apiKey);
-		if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, failure.message);
-		throw failure.error;
-	}
-	if (!response.ok) {
-		activityMonitor.logComplete(activityId, response.status);
-		const errorText = redactCredential(await response.text(), apiKey);
-		throw new SearchHttpError(response.status, `Bocha API error ${response.status}: ${errorText.slice(0, 300)}`);
-	}
-	let rawData: unknown;
-	try {
-		rawData = await response.json();
-	} catch (err) {
-		activityMonitor.logComplete(activityId, response.status);
-		if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-		throw new Error("Bocha API returned invalid JSON");
-	}
-	let parsed: { results: SearchResponse["results"] };
-	try {
-		parsed = parseSearchResponse(rawData);
-	} catch (err) {
-		const failure = redactSearchFailure(err, apiKey);
-		activityMonitor.logError(activityId, failure.message);
-		throw failure.error;
-	}
-	activityMonitor.logComplete(activityId, response.status);
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "Bocha API",
+		redactParseErrors: true,
+		parse: parseSearchResponse,
+	});
 	const results = parsed.results.filter((result) => matchesDomainFilter(result.url, filters)).slice(0, numResults);
 	return { answer: formatSearchResultsAsAnswer(results), results };
 }

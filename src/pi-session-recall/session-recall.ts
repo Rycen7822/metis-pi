@@ -389,9 +389,9 @@ export default function sessionRecallExtension(pi: ExtensionAPI, options: {
 				details: { error: true },
 			});
 
-			if (!sessionPath.endsWith(".jsonl")) {
+			if (!sessionPath.endsWith(".jsonl") && !sessionPath.endsWith(".db")) {
 				return errorResult(
-					`Error: Invalid session path. Expected a .jsonl file, got: ${sessionPath}`,
+					`Error: Invalid session path. Expected a .jsonl or .db file, got: ${sessionPath}`,
 				);
 			}
 

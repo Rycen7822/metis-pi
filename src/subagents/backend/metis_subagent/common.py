@@ -23,6 +23,7 @@ IDENTIFIER_PATTERN = MODEL_IDENTIFIER_PATTERN.removesuffix('$') + r'(?![\s\S])'
 # workspace exclusion and crash reconciliation both use exactly this set.
 RESIDENT_AGENT_STATES = ('starting', 'running', 'needs_input', 'idle', 'stopping', 'orphaned')
 TERMINAL = {"completed", "failed", "interrupted", "crashed", "cancelled", "timed_out"}
+TERMINAL_SQL = ",".join(f"'{state}'" for state in sorted(TERMINAL))
 DELIVERY_OPS = frozenset({'wait','result','inspect','soft_interrupt'})
 # Canonical base environment for a managed worker: enough to find an interpreter,
 # a home, a locale and its own Pi configuration directory, and nothing that

@@ -1,11 +1,15 @@
+mod io;
+mod services;
+
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io as std_io;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use metis_tui_protocol::{
     BinaryBlobKind, BootReplyPayload, Message, NotifyLevel, ResponsePayload, SessionOpPayload,
@@ -15,38 +19,35 @@ use metis_tui_render::{DiffEmitter, DiffOptions};
 use metis_tui_tty::keys::{KeyContext, matches_key};
 use metis_tui_tty::mouse::{WheelScrollAccelerator, WheelScrollLines, parse_mouse_event};
 use metis_tui_tty::paste_burst::{CharDecision, FlushResult, PasteBurst};
-#[cfg(unix)]
-use metis_tui_tty::platform::unix::WakePipe;
-#[cfg(windows)]
-use metis_tui_tty::platform::TtyBackend;
-use metis_tui_tty::platform::{NativeTty, TerminalSize, parse_editor_argv};
+use metis_tui_tty::platform::{NativeTty, TerminalSize};
 use metis_tui_tty::protocol::CELL_PIXEL_SIZE_QUERY;
 use metis_tui_tty::stdin_buffer::StdinEvent;
 use metis_tui_tty::writer::{EnvLookup, ProcessEnv};
 use metis_tui_tty::{SessionOptions, TtySession};
 use metis_tui_visual::{ClipboardEnv, ClipboardError, ClipboardSession, parse_csi_16t_response};
-use metis_tui_widgets::{
-    ResumeScope, ResumeSessionItem, SearchDaemonClient, ServeIpcClient, ServiceOutcome,
-    WakeCallback, shared_search_daemon_endpoint, shared_serve_ipc_endpoint,
-};
-use tokio::sync::{Notify, mpsc};
+use metis_tui_widgets::{ResumeScope, ResumeSessionItem};
+use tokio::sync::mpsc;
 
 use crate::appearance_config::{
-    AppearanceConfig, detect_color_capability, extract_cli_theme_name, load_theme, resolve_package_root,
+    AppearanceConfig, detect_color_capability, extract_cli_theme_name, load_theme,
+    resolve_package_root,
 };
-use crate::backend::{BackendError, BackendLaunchConfig, BackendSupervisor, resolve_agent_dir_for_spawn};
+use crate::backend::{
+    BackendError, BackendLaunchConfig, BackendSupervisor, resolve_agent_dir_for_spawn,
+};
 use crate::cli::{ENV_METIS_RELEASE, PairedCommand, exit_dump_enabled};
 use crate::input_bridge::extract_plain_char;
 use crate::ipc::{IpcClient, IpcEndpoint, IpcEvent};
 use crate::local_session::{
     IDX_BUILD_THRESHOLD_BYTES, LocalSessionBootstrap, LocalSessionPlan, LocalSessionReader,
     SYNC_RESUME_UNCACHED_THRESHOLD_BYTES, build_prewarm_resume_args,
-    build_session_list_response_json, build_wake_passthrough_args, default_index_threads, delete_session_file_local,
-    direct_session_list_enabled, direct_tree_enabled, has_no_session_flag,
-    hibernate_idle_duration, idx_cache_path_for, list_resume_items, local_resume_uncached_bytes,
-    read_local_chrome_defaults, resolve_agent_dir_with_args, resolve_effective_custom_session_dir,
-    resolve_session_file_by_id, resolve_session_plan, resolve_wake_leaf_restore,
-    should_auto_wake_backend, should_start_dormant, try_direct_tree_children, zero_node_mode,
+    build_session_list_response_json, build_wake_passthrough_args,
+    checkpoint_sqlite_session_truncate, default_index_threads, delete_session_file_local,
+    direct_session_list_enabled, direct_tree_enabled, has_no_session_flag, hibernate_idle_duration,
+    idx_cache_path_for, list_resume_items, local_resume_uncached_bytes, read_local_chrome_defaults,
+    resolve_agent_dir_with_args, resolve_effective_custom_session_dir, resolve_session_file_by_id,
+    resolve_session_plan, resolve_wake_leaf_restore, should_auto_wake_backend,
+    should_start_dormant, try_direct_tree_children, zero_node_mode,
 };
 use crate::modals::{BootDecisionModal, FocusTarget};
 use crate::store::{ConnectionState, WorkingState};
@@ -55,247 +56,14 @@ use super::{
     AppCommand, AppState, clamp_animation_deadline, copy_to_clipboard, detect_kitty_graphics,
 };
 
-const SERVICE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
+use io::{
+    StdinMsg, StdinPauseGate, open_url_in_browser, run_external_editor_for_text,
+    run_external_editor_lease, spawn_stdin_reader_thread, try_load_clipboard_image_path,
+};
+use services::NativeServicesRuntime;
+
 const EXIT_DUMP_MAX_LINES: usize = 500;
 const PREWARM_RESUME_TITLE: &str = "__metis_prewarm_resume__";
-
-struct StdinPauseGate {
-    paused: AtomicBool,
-    in_read: Mutex<bool>,
-    cv: Condvar,
-    #[cfg(unix)]
-    wake_pipe: Option<Arc<WakePipe>>,
-}
-
-impl StdinPauseGate {
-    fn new() -> Self {
-        Self {
-            paused: AtomicBool::new(false),
-            in_read: Mutex::new(false),
-            cv: Condvar::new(),
-            #[cfg(unix)]
-            wake_pipe: WakePipe::new().ok().map(Arc::new),
-        }
-    }
-
-    fn wake(&self) {
-        #[cfg(unix)]
-        if let Some(pipe) = &self.wake_pipe {
-            pipe.wake();
-        }
-    }
-
-    fn drain_wake(&self) {
-        #[cfg(unix)]
-        if let Some(pipe) = &self.wake_pipe {
-            pipe.drain();
-        }
-    }
-
-    fn pause_and_wait(&self) {
-        self.paused.store(true, Ordering::Release);
-        self.wake();
-        if let Ok(mut guard) = self.in_read.lock() {
-            while *guard {
-                guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-            }
-        }
-    }
-
-    fn resume(&self) {
-        self.drain_wake();
-        self.paused.store(false, Ordering::Release);
-        self.cv.notify_all();
-    }
-}
-
-enum StdinMsg {
-    Bytes(Vec<u8>),
-    Resize,
-}
-
-struct NativeServicesRuntime {
-    serve: Option<ServeIpcClient>,
-    search: Option<SearchDaemonClient>,
-    notify: Arc<Notify>,
-    git_pending: bool,
-    search_pending: bool,
-    git_deadline: Option<Instant>,
-    search_deadline: Option<Instant>,
-}
-
-impl NativeServicesRuntime {
-    fn from_env(env: &impl EnvLookup) -> Self {
-        let notify = Arc::new(Notify::new());
-        let wake_cb: WakeCallback = {
-            let n = Arc::clone(&notify);
-            Arc::new(move || n.notify_one())
-        };
-        Self {
-            serve: resolve_serve_ipc_endpoint(env).map(|ep| ServeIpcClient::new(ep).with_wake_cb(Arc::clone(&wake_cb))),
-            search: resolve_search_daemon_endpoint(env).map(|ep| SearchDaemonClient::new(ep).with_wake_cb(wake_cb)),
-            notify,
-            git_pending: false,
-            search_pending: false,
-            git_deadline: None,
-            search_deadline: None,
-        }
-    }
-
-    fn has_search(&self) -> bool {
-        self.search.is_some()
-    }
-
-    fn has_pending_poll(&self) -> bool {
-        self.git_pending || self.search_pending
-    }
-
-    fn fallback_deadline(&self) -> Option<Instant> {
-        [
-            self.git_pending.then_some(self.git_deadline).flatten(),
-            self.search_pending.then_some(self.search_deadline).flatten(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-    }
-
-    fn request_git(&mut self, cwd: PathBuf) {
-        if let Some(client) = &self.serve {
-            client.request_git_changes(cwd);
-            self.git_pending = true;
-            self.git_deadline = Some(Instant::now() + SERVICE_FALLBACK_TIMEOUT);
-        }
-    }
-
-    fn request_search(&mut self, state: &mut AppState, query: String, limit: u32) -> Option<AppCommand> {
-        if let Some(client) = &self.search {
-            let daemon_gen = client.request_file_search(state.cwd_path.clone(), query, limit);
-            state.set_pending_search_daemon_gen(daemon_gen);
-            self.search_pending = true;
-            self.search_deadline = Some(Instant::now() + SERVICE_FALLBACK_TIMEOUT);
-            None
-        } else {
-            state.apply_search_daemon_result(ServiceOutcome::Unavailable("disabled".into()))
-        }
-    }
-
-    fn poll(&mut self, state: &mut AppState) -> (bool, Vec<AppCommand>) {
-        let mut dirty = false;
-        let mut cmds = Vec::new();
-        if self.git_pending
-            && let Some(client) = &self.serve
-            && let Some(outcome) = client.poll_git_changes()
-        {
-            self.git_pending = false;
-            self.git_deadline = None;
-            if matches!(outcome, ServiceOutcome::Ready(_)) {
-                dirty = true;
-            }
-            state.apply_git_changes(outcome);
-        }
-        while self.search_pending
-            && let Some(client) = &self.search
-            && let Some(outcome) = client.poll_file_search()
-        {
-            if let Some(cmd) = state.apply_search_daemon_result(outcome) {
-                cmds.push(cmd);
-            }
-            self.search_pending = state.has_pending_search();
-            if !self.search_pending {
-                self.search_deadline = None;
-                dirty = true;
-            }
-        }
-        (dirty, cmds)
-    }
-}
-
-fn find_bundled_native_tool(subpath: &str, env: &impl EnvLookup) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok();
-    let cwd = std::env::current_dir().ok();
-    find_bundled_native_tool_with(subpath, env, exe.as_deref(), cwd.as_deref())
-}
-
-fn find_bundled_native_tool_with(
-    subpath: &str,
-    env: &impl EnvLookup,
-    exe: Option<&std::path::Path>,
-    cwd: Option<&std::path::Path>,
-) -> Option<PathBuf> {
-    if let Some(pkg_root) = env.get("METIS_PACKAGE_ROOT").filter(|s| !s.trim().is_empty()) {
-        let candidate = PathBuf::from(pkg_root.trim()).join("assets").join("native-tools").join(subpath);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    if let Some(exe_path) = exe {
-        if let Some(bin_dir) = exe_path.parent()
-            && let Ok(raw_root) = std::fs::read_to_string(bin_dir.join("metis-package-root.txt"))
-        {
-            let trimmed = raw_root.trim();
-            if !trimmed.is_empty() {
-                let candidate = PathBuf::from(trimmed).join("assets").join("native-tools").join(subpath);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-        for ancestor in exe_path.ancestors().take(7) {
-            let candidate = ancestor.join("assets").join("native-tools").join(subpath);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Some(cwd_path) = cwd {
-        for ancestor in cwd_path.ancestors().take(6) {
-            let candidate = ancestor.join("assets").join("native-tools").join(subpath);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn platform_tool_relpath(dir: &str, stem: &str) -> String {
-    if cfg!(windows) {
-        format!("{dir}/win32-x64/{stem}.exe")
-    } else if cfg!(target_os = "macos") {
-        let arch = if cfg!(target_arch = "aarch64") { "darwin-arm64" } else { "darwin-x64" };
-        format!("{dir}/{arch}/{stem}")
-    } else {
-        format!("{dir}/linux-x64/{stem}")
-    }
-}
-
-fn resolve_serve_ipc_endpoint(env: &impl EnvLookup) -> Option<String> {
-    if let Some(ep) = env.get("METIS_SERVE_IPC_ENDPOINT").filter(|s| !s.trim().is_empty()) {
-        return Some(ep);
-    }
-    if let Some(bin) = env.get("METIS_SERVE_IPC_BIN").filter(|s| !s.trim().is_empty()) {
-        return shared_serve_ipc_endpoint(&bin);
-    }
-    let bin = find_bundled_native_tool(&platform_tool_relpath("helper", "metis_serve_ipc"), env)?;
-    shared_serve_ipc_endpoint(&bin.to_string_lossy())
-}
-
-fn resolve_search_daemon_endpoint(env: &impl EnvLookup) -> Option<String> {
-    if env.get("METIS_SEARCH_NO_DAEMON").as_deref() == Some("1")
-        || env.get("METIS_SEARCH_DAEMON_BIN").is_some()
-    {
-        return None;
-    }
-    if let Some(ep) = env
-        .get("METIS_SEARCH_DAEMON_ENDPOINT")
-        .filter(|s| !s.trim().is_empty())
-    {
-        return Some(ep);
-    }
-    let bin = find_bundled_native_tool(&platform_tool_relpath("search", "metis_search_daemon"), env)?;
-    Some(shared_search_daemon_endpoint(&bin.to_string_lossy()))
-}
 
 type WakeJoinHandle = tokio::task::JoinHandle<Result<(BackendSupervisor, IpcClient), BackendError>>;
 
@@ -400,6 +168,19 @@ fn decide_post_envelope_wake_flush(
     (false, false)
 }
 
+fn apply_dormant_chrome_defaults(
+    state: &mut AppState,
+    passthrough_args: &[OsString],
+    env: &impl EnvLookup,
+) {
+    let defaults = read_local_chrome_defaults(passthrough_args, env);
+    state
+        .store
+        .set_model_info(defaults.provider, defaults.model_id, None, false);
+    state.store.set_thinking_level(defaults.thinking_level);
+    state.store.connection = ConnectionState::Dormant { hibernated: false };
+}
+
 fn apply_local_bootstrap_to_state(state: &mut AppState, boot: &LocalSessionBootstrap) {
     if let Some(session_cwd) = &boot.cwd {
         state.cwd_path = PathBuf::from(session_cwd);
@@ -422,6 +203,20 @@ fn apply_local_bootstrap_to_state(state: &mut AppState, boot: &LocalSessionBoots
         .doc
         .apply_history_page(None, boot.initial_page.clone());
     state.store.connection = ConnectionState::Dormant { hibernated: false };
+}
+
+fn spawn_idx_build_channel(
+    jsonl_p: PathBuf,
+    idx_p: PathBuf,
+) -> tokio::sync::oneshot::Receiver<(PathBuf, PathBuf)> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<(PathBuf, PathBuf)>();
+    let threads = default_index_threads();
+    tokio::task::spawn_blocking(move || {
+        if metis_session_idx::build_index(&jsonl_p, &idx_p, threads).is_ok() {
+            let _ = tx.send((jsonl_p, idx_p));
+        }
+    });
+    rx
 }
 
 fn spawn_boot_catalog_task(
@@ -471,6 +266,38 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
 
     fn note_activity(&mut self) {
         self.last_activity_at = Instant::now();
+    }
+
+    fn open_local_reader_if_indexed(&mut self, session_id: String, leaf_id: Option<String>) {
+        if self.local_reader.is_none()
+            && let (Some(sp), Some(ip)) = (self.known_session_path.clone(), self.known_idx_path.clone())
+            && ip.is_file()
+        {
+            self.local_reader = Some(LocalSessionReader::open_for_pagination(
+                sp,
+                Some(ip),
+                session_id,
+                leaf_id,
+            ));
+        }
+    }
+
+    fn apply_boot_catalog_items(&mut self, scope: ResumeScope, items: Vec<ResumeSessionItem>) {
+        if let Some(modal) = &mut self.state.modals.boot
+            && modal.local_native
+            && let Some(resume) = &mut modal.resume
+        {
+            resume.append_sessions(items);
+            match scope {
+                ResumeScope::Local => resume.local_loaded = true,
+                ResumeScope::Global => resume.global_loaded = true,
+            }
+            if resume.scope == scope {
+                resume.loading = false;
+            }
+            self.state.mark_full_dirty();
+            self.tty.pacer_mut().request_immediate(Instant::now());
+        }
     }
 
     fn hibernation_blocker(&self) -> Option<&'static str> {
@@ -532,9 +359,10 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
             Ok(ep) => ep,
             Err(err) => {
                 if !self.prewarm_active {
-                    self.state
-                        .store
-                        .push_notification(NotifyLevel::Error, format!("Failed to create host endpoint: {err}"));
+                    self.state.store.push_notification(
+                        NotifyLevel::Error,
+                        format!("Failed to create host endpoint: {err}"),
+                    );
                 }
                 return false;
             }
@@ -663,6 +491,9 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
             let _ = sup.graceful_shutdown(ipc.as_ref(), "idle_hibernate").await;
         }
         drop(ipc);
+        if let Some(ref p) = self.known_session_path {
+            checkpoint_sqlite_session_truncate(p);
+        }
         self.pending_auto_wake_after_idx = false;
         self.awaiting_post_wake_history = false;
         self.awaiting_leaf_restore_req = None;
@@ -701,7 +532,7 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         self.note_activity();
     }
 
-    fn handle_host_envelope_with_lifecycle(&mut self, env_msg: WireEnvelope) -> io::Result<()> {
+    fn handle_host_envelope_with_lifecycle(&mut self, env_msg: WireEnvelope) -> std_io::Result<()> {
         if self.prewarm_active
             && let Message::BootDecision(p) = &env_msg.message
             && p.title == PREWARM_RESUME_TITLE
@@ -743,18 +574,7 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                         self.known_session_path = resolved;
                     }
                 }
-                if self.local_reader.is_none()
-                    && let (Some(sp), Some(ip)) =
-                        (self.known_session_path.clone(), self.known_idx_path.clone())
-                    && ip.is_file()
-                {
-                    self.local_reader = Some(LocalSessionReader::open_for_pagination(
-                        sp,
-                        Some(ip),
-                        new_sid.clone(),
-                        p.snapshot.snapshot_leaf_id.clone(),
-                    ));
-                }
+                self.open_local_reader_if_indexed(new_sid, p.snapshot.snapshot_leaf_id.clone());
                 let restore_requested = std::mem::take(&mut self.restore_leaf_on_wake);
                 let host_leaf = p.snapshot.snapshot_leaf_id.clone();
                 trigger_leaf_restore = resolve_wake_leaf_restore(
@@ -809,17 +629,7 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                         .as_ref()
                         .and_then(|rp| idx_cache_path_for(rp, &self.passthrough_args, self.env));
                     self.known_session_path = resolved;
-                    if let (Some(sp), Some(ip)) =
-                        (self.known_session_path.clone(), self.known_idx_path.clone())
-                        && ip.is_file()
-                    {
-                        self.local_reader = Some(LocalSessionReader::open_for_pagination(
-                            sp,
-                            Some(ip),
-                            new_sid.clone(),
-                            rep.snapshot.snapshot_leaf_id.clone(),
-                        ));
-                    }
+                    self.open_local_reader_if_indexed(new_sid, rep.snapshot.snapshot_leaf_id.clone());
                 }
                 self.known_leaf_id = rep.snapshot.snapshot_leaf_id.clone();
                 self.restore_leaf_on_wake = false;
@@ -876,7 +686,7 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         if boot.needs_background_idx_build
             && let Some(ip) = boot.idx_path.clone()
         {
-            self.spawn_background_idx_build(boot.session_path.clone(), ip);
+            self.idx_build_rx = Some(spawn_idx_build_channel(boot.session_path.clone(), ip));
         }
         self.known_session_id = Some(boot.session_id);
         self.known_session_path = Some(boot.session_path);
@@ -888,17 +698,6 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         self.state.mark_full_dirty();
         self.tty.pacer_mut().request_immediate(Instant::now());
         defer_auto_wake
-    }
-
-    fn spawn_background_idx_build(&mut self, jsonl_p: PathBuf, idx_p: PathBuf) {
-        let (tx, rx) = tokio::sync::oneshot::channel::<(PathBuf, PathBuf)>();
-        let threads = default_index_threads();
-        tokio::task::spawn_blocking(move || {
-            if metis_session_idx::build_index(&jsonl_p, &idx_p, threads).is_ok() {
-                let _ = tx.send((jsonl_p, idx_p));
-            }
-        });
-        self.idx_build_rx = Some(rx);
     }
 
     fn spawn_direct_session_list(&self, req_id: String, scope: ResumeScope) -> bool {
@@ -935,7 +734,11 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
             }
             Message::TreeChildren(req) => {
                 let res = self.local_reader.as_mut()?.read_tree_children(req).ok()?;
-                Some(WireEnvelope::control(env_msg.id.clone(), None, Message::TreeChildrenResult(res)))
+                Some(WireEnvelope::control(
+                    env_msg.id.clone(),
+                    None,
+                    Message::TreeChildrenResult(res),
+                ))
             }
             Message::SessionStats(_) => {
                 let req_id = env_msg.id.clone()?;
@@ -986,7 +789,7 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         }
     }
 
-    fn execute_commands(&mut self, cmds: Vec<AppCommand>) -> io::Result<()> {
+    fn execute_commands(&mut self, cmds: Vec<AppCommand>) -> std_io::Result<()> {
         let mut queue: VecDeque<AppCommand> = cmds.into();
         while let Some(cmd) = queue.pop_front() {
             match cmd {
@@ -1144,21 +947,15 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                     self.state.mark_full_dirty();
                     self.tty.pacer_mut().request_immediate(Instant::now());
                 }
-                AppCommand::Hibernate => {
-                    self.hibernate_requested = true;
-                }
+                AppCommand::Hibernate => self.hibernate_requested = true,
                 AppCommand::SetTitle(title) => {
                     let _ = self.tty.set_title(&title);
                 }
-                AppCommand::OpenUrl(url) => {
-                    open_url_in_browser(&url);
-                }
+                AppCommand::OpenUrl(url) => open_url_in_browser(&url),
                 AppCommand::WriteTerminalRaw(raw) => {
                     let _ = self.tty.write_raw(raw.as_bytes());
                 }
-                AppCommand::RefreshGitChanges => {
-                    self.services.request_git(self.state.cwd_path.clone());
-                }
+                AppCommand::RefreshGitChanges => self.services.request_git(self.state.cwd_path.clone()),
                 AppCommand::QuerySearchDaemon { query, limit } => {
                     if let Some(fallback) = self.services.request_search(&mut self.state, query, limit) {
                         queue.push_back(fallback);
@@ -1204,7 +1001,9 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                             }
                         }
                         Ok(_) | Err(ClipboardError::NoContent) => {
-                            self.state.store.push_notification(NotifyLevel::Info, "Clipboard is empty");
+                            self.state
+                                .store
+                                .push_notification(NotifyLevel::Info, "Clipboard is empty");
                         }
                         Err(err) => {
                             self.state.store.push_notification(
@@ -1356,12 +1155,7 @@ pub async fn run_tui(
             LocalSessionPlan::ResumePicker {
                 custom_session_dir: picker_dir,
             } => {
-                let defaults = read_local_chrome_defaults(&passthrough_args, &env);
-                state
-                    .store
-                    .set_model_info(defaults.provider, defaults.model_id, None, false);
-                state.store.set_thinking_level(defaults.thinking_level);
-                state.store.connection = ConnectionState::Dormant { hibernated: false };
+                apply_dormant_chrome_defaults(&mut state, &passthrough_args, &env);
                 if let Some(ad) = resolved_agent_dir.clone() {
                     let threads = default_index_threads();
                     let uncached = local_resume_uncached_bytes(&ad, &cwd, picker_dir.as_deref());
@@ -1404,23 +1198,11 @@ pub async fn run_tui(
                         local_reader = Some(boot.reader);
                         session_persisted = true;
                     }
-                    Err(_) => {
-                        let defaults = read_local_chrome_defaults(&passthrough_args, &env);
-                        state
-                            .store
-                            .set_model_info(defaults.provider, defaults.model_id, None, false);
-                        state.store.set_thinking_level(defaults.thinking_level);
-                        state.store.connection = ConnectionState::Dormant { hibernated: false };
-                    }
+                    Err(_) => apply_dormant_chrome_defaults(&mut state, &passthrough_args, &env),
                 }
             }
             LocalSessionPlan::Empty { persisted } => {
-                let defaults = read_local_chrome_defaults(&passthrough_args, &env);
-                state
-                    .store
-                    .set_model_info(defaults.provider, defaults.model_id, None, false);
-                state.store.set_thinking_level(defaults.thinking_level);
-                state.store.connection = ConnectionState::Dormant { hibernated: false };
+                apply_dormant_chrome_defaults(&mut state, &passthrough_args, &env);
                 session_persisted = *persisted;
             }
             LocalSessionPlan::EagerHost => {}
@@ -1462,16 +1244,7 @@ pub async fn run_tui(
         let _ = highlight_tx.send(());
     });
 
-    let idx_build_rx = bg_idx_build_target.map(|(jsonl_p, idx_p)| {
-        let (tx, rx) = tokio::sync::oneshot::channel::<(PathBuf, PathBuf)>();
-        let threads = default_index_threads();
-        tokio::task::spawn_blocking(move || {
-            if metis_session_idx::build_index(&jsonl_p, &idx_p, threads).is_ok() {
-                let _ = tx.send((jsonl_p, idx_p));
-            }
-        });
-        rx
-    });
+    let idx_build_rx = bg_idx_build_target.map(|(jsonl_p, idx_p)| spawn_idx_build_channel(jsonl_p, idx_p));
 
     let (image_tx, mut image_rx) = mpsc::unbounded_channel::<(String, Vec<crate::history::EntryImage>)>();
     let mut rt = TuiRuntime {
@@ -1692,33 +1465,11 @@ pub async fn run_tui(
             Some(reply) = catalog_rx.recv() => {
                 match reply {
                     LocalCatalogReply::BootLocal(items) => {
-                        if let Some(modal) = &mut rt.state.modals.boot
-                            && modal.local_native
-                            && let Some(resume) = &mut modal.resume
-                        {
-                            resume.append_sessions(items);
-                            resume.local_loaded = true;
-                            if resume.scope == ResumeScope::Local {
-                                resume.loading = false;
-                            }
-                            rt.state.mark_full_dirty();
-                            rt.tty.pacer_mut().request_immediate(Instant::now());
-                        }
+                        rt.apply_boot_catalog_items(ResumeScope::Local, items);
                     }
                     LocalCatalogReply::BootAll(items) => {
                         rt.boot_all_inflight = false;
-                        if let Some(modal) = &mut rt.state.modals.boot
-                            && modal.local_native
-                            && let Some(resume) = &mut modal.resume
-                        {
-                            resume.append_sessions(items);
-                            resume.global_loaded = true;
-                            if resume.scope == ResumeScope::Global {
-                                resume.loading = false;
-                            }
-                            rt.state.mark_full_dirty();
-                            rt.tty.pacer_mut().request_immediate(Instant::now());
-                        }
+                        rt.apply_boot_catalog_items(ResumeScope::Global, items);
                     }
                     LocalCatalogReply::SelectorList { req_id, scope, items } => {
                         let scope_str = match scope {
@@ -1864,9 +1615,12 @@ pub async fn run_tui(
     if let Some(mut sup) = rt.supervisor.take() {
         let _ = sup.graceful_shutdown(ipc.as_ref(), "user_quit").await;
     }
+    if let Some(ref p) = rt.known_session_path {
+        checkpoint_sqlite_session_truncate(p);
+    }
 
     if let Some(msg) = rt.state.boot_exit_message.take() {
-        let mut stdout = io::stdout().lock();
+        let mut stdout = std_io::stdout().lock();
         let _ = writeln!(stdout, "\x1b[2m{msg}\x1b[0m");
         return Ok(0);
     }
@@ -1883,10 +1637,10 @@ pub async fn run_tui(
     if let Some(text) = dump_text
         && !text.trim().is_empty()
     {
-        let mut stdout = io::stdout().lock();
+        let mut stdout = std_io::stdout().lock();
         let _ = writeln!(stdout, "{text}");
     } else if let Some(sid) = resume_session_id {
-        let mut stdout = io::stdout().lock();
+        let mut stdout = std_io::stdout().lock();
         let _ = writeln!(stdout, "To resume this session: metis --session {sid}");
     }
 
@@ -1925,11 +1679,7 @@ pub fn process_stdin_events(
                     cmds.extend(state.handle_mouse(mouse, wheel, now));
                     continue;
                 }
-                let seq = metis_tui_tty::keys::normalize_native_shift_enter(
-                    &seq,
-                    false,
-                    false,
-                );
+                let seq = metis_tui_tty::keys::normalize_native_shift_enter(&seq, false, false);
                 if matches!(state.focus_target(), FocusTarget::Composer | FocusTarget::Autocomplete) {
                     if matches_key(seq, "enter", ctx) {
                         if paste_burst.append_control_char_if_active('\n', now) {
@@ -1984,222 +1734,9 @@ pub fn process_stdin_events(
     cmds
 }
 
-fn run_external_editor_lease(
-    state: &mut AppState,
-    tty: &mut TtySession<NativeTty>,
-    env: &impl EnvLookup,
-) -> io::Result<TerminalSize> {
-    let initial = state.composer.expand_text();
-    let (edited, new_size) = run_external_editor_for_text(state, tty, env, &initial)?;
-    if let Some(updated) = edited {
-        state.composer.set_text(updated);
-    }
-    Ok(new_size)
-}
-
-fn run_external_editor_for_text(
-    state: &mut AppState,
-    tty: &mut TtySession<NativeTty>,
-    env: &impl EnvLookup,
-    initial_text: &str,
-) -> io::Result<(Option<String>, TerminalSize)> {
-    let editor_str = state
-        .external_editor
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| env.get("VISUAL").filter(|s| !s.trim().is_empty()))
-        .or_else(|| env.get("EDITOR").filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| if cfg!(windows) { "notepad.exe".into() } else { "vi".into() });
-    let Some((program, mut args)) = parse_editor_argv(&editor_str) else {
-        state
-            .store
-            .push_notification(NotifyLevel::Error, format!("Invalid $EDITOR command: {editor_str}"));
-        return Ok((None, tty.size()?));
-    };
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = std::env::temp_dir().join(format!("metis-draft-{}-{nanos:x}.md", std::process::id()));
-    write_private_temp(&tmp_path, initial_text.as_bytes())?;
-    args.push(tmp_path.clone().into_os_string());
-
-    match tty.run_editor_command(env, &program, &args) {
-        Ok((status, resumed)) => {
-            let edited = if status.success()
-                && let Ok(updated) = fs::read_to_string(&tmp_path)
-            {
-                Some(updated.trim_end_matches('\n').to_string())
-            } else {
-                None
-            };
-            let _ = fs::remove_file(&tmp_path);
-            let _ = tty.set_title("metis");
-            Ok((edited, resumed.size))
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            state
-                .store
-                .push_notification(NotifyLevel::Error, format!("External editor failed: {err}"));
-            Ok((None, tty.size()?))
-        }
-    }
-}
-
-fn try_load_clipboard_image_path(raw: &str) -> Option<metis_tui_visual::PastedImageFile> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
-        return None;
-    }
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(trimmed);
-    let cleaned = unquoted.strip_prefix("file://").unwrap_or(unquoted);
-    let path = PathBuf::from(cleaned);
-    if !path.is_file() {
-        return None;
-    }
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
-        return None;
-    }
-    let meta = fs::metadata(&path).ok()?;
-    if meta.len() == 0 || meta.len() > 24 * 1024 * 1024 {
-        return None;
-    }
-    let bytes = fs::read(&path).ok()?;
-    let (_, dimensions) = metis_tui_visual::parse_image_dimensions(&bytes, None)?;
-    Some(metis_tui_visual::PastedImageFile {
-        path,
-        dimensions,
-        byte_len: bytes.len(),
-    })
-}
-
-fn write_private_temp(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(bytes)
-    }
-    #[cfg(not(unix))]
-    {
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-        f.write_all(bytes)
-    }
-}
-
-fn spawn_stdin_reader_thread(
-    tx: mpsc::Sender<StdinMsg>,
-    stop: Arc<AtomicBool>,
-    gate: Arc<StdinPauseGate>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .name("metis-stdin-rx".into())
-        .spawn(move || {
-            #[cfg(unix)]
-            let mut reader = NativeTty::stdio();
-            #[cfg(windows)]
-            let Ok(mut reader) = NativeTty::stdio() else {
-                return;
-            };
-            #[cfg(windows)]
-            let mut last_win_size = reader.size().ok();
-            #[cfg(unix)]
-            let wake_fd = gate.wake_pipe.as_ref().map(|p| p.read_fd());
-            let mut buf = [0u8; 4096];
-            while !stop.load(Ordering::Acquire) {
-                if gate.paused.load(Ordering::Acquire) {
-                    if let Ok(mut guard) = gate.in_read.lock() {
-                        while gate.paused.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
-                            guard = gate.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                        }
-                    }
-                    continue;
-                }
-                #[cfg(unix)]
-                if metis_tui_tty::platform::unix::take_resize_pending()
-                    && tx.blocking_send(StdinMsg::Resize).is_err()
-                {
-                    break;
-                }
-                #[cfg(windows)]
-                if let Ok(cur_sz) = reader.size()
-                    && last_win_size != Some(cur_sz)
-                {
-                    last_win_size = Some(cur_sz);
-                    if tx.blocking_send(StdinMsg::Resize).is_err() {
-                        break;
-                    }
-                }
-                let entered = if let Ok(mut guard) = gate.in_read.lock() {
-                    if stop.load(Ordering::Acquire) || gate.paused.load(Ordering::Acquire) {
-                        false
-                    } else {
-                        *guard = true;
-                        true
-                    }
-                } else {
-                    false
-                };
-                if !entered {
-                    continue;
-                }
-                #[cfg(unix)]
-                let read_res = {
-                    let timeout = if wake_fd.is_some() {
-                        None
-                    } else {
-                        Some(Duration::from_millis(12))
-                    };
-                    reader.read_bytes_interruptible(&mut buf, wake_fd, timeout)
-                };
-                #[cfg(windows)]
-                let read_res = reader.read_bytes(&mut buf, Duration::from_millis(12));
-                if let Ok(mut guard) = gate.in_read.lock() {
-                    *guard = false;
-                    gate.cv.notify_all();
-                }
-                match read_res {
-                    Ok(0) => {}
-                    Ok(n) => {
-                        if tx.blocking_send(StdinMsg::Bytes(buf[..n].to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
-        .expect("spawn stdin reader thread")
-}
-
-fn open_url_in_browser(url: &str) {
-    let clean = url.trim();
-    if !(clean.starts_with("https://") || clean.starts_with("http://") || clean.starts_with("mailto:")) {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(clean).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", clean])
-        .spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(clean).spawn();
-}
-
 #[cfg(test)]
 mod tests {
+    use super::services::{find_bundled_native_tool_with, native_exe_name, native_pkg_name};
     use super::*;
     use std::collections::HashMap;
 
@@ -2214,10 +1751,19 @@ mod tests {
     fn resolves_native_tools_from_env_or_sibling_package_root_outside_checkout() {
         let base = std::env::temp_dir().join(format!("metis-svc-res-{}", std::process::id()));
         let pkg = base.join("installed-metis");
-        let release_bin = base.join("managed").join("releases").join("1.8.0").join("node_modules").join(".bin");
+        let release_bin = base
+            .join("managed")
+            .join("releases")
+            .join("1.8.0")
+            .join("node_modules")
+            .join(".bin");
         let project_cwd = base.join("unrelated-project");
-        let rel = platform_tool_relpath("helper", "metis_serve_ipc");
-        let tool = pkg.join("assets").join("native-tools").join(&rel);
+        let exe_name = native_exe_name("metis_serve_ipc");
+        let tool = pkg
+            .join("packages")
+            .join(native_pkg_name())
+            .join("bin")
+            .join(&exe_name);
         std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&release_bin).unwrap();
         std::fs::create_dir_all(&project_cwd).unwrap();
@@ -2225,19 +1771,22 @@ mod tests {
         let exe = release_bin.join("metis");
 
         let empty_env = MapEnv(HashMap::new());
-        assert_eq!(find_bundled_native_tool_with(&rel, &empty_env, Some(&exe), Some(&project_cwd)), None);
+        assert_eq!(
+            find_bundled_native_tool_with("metis_serve_ipc", &empty_env, Some(&exe), Some(&project_cwd)),
+            None
+        );
 
         let mut map = HashMap::new();
         map.insert("METIS_PACKAGE_ROOT".to_string(), pkg.display().to_string());
         let env_with_root = MapEnv(map);
         assert_eq!(
-            find_bundled_native_tool_with(&rel, &env_with_root, Some(&exe), Some(&project_cwd)),
+            find_bundled_native_tool_with("metis_serve_ipc", &env_with_root, Some(&exe), Some(&project_cwd)),
             Some(tool.clone())
         );
 
         std::fs::write(release_bin.join("metis-package-root.txt"), format!("{}\n", pkg.display())).unwrap();
         assert_eq!(
-            find_bundled_native_tool_with(&rel, &empty_env, Some(&exe), Some(&project_cwd)),
+            find_bundled_native_tool_with("metis_serve_ipc", &empty_env, Some(&exe), Some(&project_cwd)),
             Some(tool)
         );
         let _ = std::fs::remove_dir_all(&base);

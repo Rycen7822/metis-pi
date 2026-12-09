@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveNativeBinary } from "../native-bin/resolve.mjs";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { isMetisConfigTable, metisConfigPath, readMetisConfig, readOptionalConfigFile } from "../configuration/store.ts";
@@ -88,8 +89,9 @@ export function backgroundRecallEnabled(agentDir: string): boolean {
 
 function scopedPath(root: string, requested: string): string {
   const file = relative(root, resolve(root, requested));
-  if (!file || file === ".." || file.startsWith(`..${sep}`) || isAbsolute(file) || !file.endsWith(".jsonl")) {
-    throw new Error("Recall scope must refer to a JSONL session inside the current session store.");
+  if (!file || file === ".." || file.startsWith(`..${sep}`) || isAbsolute(file)
+    || (!file.endsWith(".jsonl") && !file.endsWith(".db"))) {
+    throw new Error("Recall scope must refer to a session file inside the current session store.");
   }
   return file;
 }
@@ -198,8 +200,8 @@ async function runNative(
   }
   const local = process.env.METIS_RECALL_RUNTIME_DIR;
   const executable = local ? join(resolve(local), "bin/metis_session_recall") :
-    fileURLToPath(new URL("./assets/linux-x64/bin/metis_session_recall", import.meta.url));
-  if (!(await lstat(executable).catch(() => undefined))?.isFile()) {
+    resolveNativeBinary("metis_session_recall", { fromUrl: import.meta.url });
+  if (!executable || !(await lstat(executable).catch(() => undefined))?.isFile()) {
     throw new Error("The native Recall worker is not present. Update Metis with pi update --extensions, or use literal search.");
   }
   const modelDir = operation.type === "maintain" ? undefined :

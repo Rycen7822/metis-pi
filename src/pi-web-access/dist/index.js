@@ -284,7 +284,7 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
   const signal = init.signal ?? null;
   let stdout;
   try {
-    stdout = await new Promise((resolve3, reject) => {
+    stdout = await new Promise((resolve4, reject) => {
       if (signal?.aborted) {
         reject(new DOMException("The operation was aborted.", "AbortError"));
         return;
@@ -321,7 +321,7 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
           const pinHint = addresses?.length && ["http:", "https:"].includes(new URL(proxyUrl).protocol) && /CONNECT/i.test(stderr) ? ". Strict DNS pinning requires CONNECT support; for an operator-controlled remote-DNS proxy, set ssrf.trustEnvProxy=true." : "";
           return reject(new CurlTransportError(`curl exited with code ${code ?? "unknown"} via ${redactProxyUrl(proxyUrl)}${stderr.trim() ? `: ${stderr.trim()}` : ""}${pinHint}`));
         }
-        resolve3(out);
+        resolve4(out);
       });
       child.stdin?.end(`${config.join("\n")}
 `);
@@ -548,11 +548,11 @@ var init_activity = __esm({
 import { execFile } from "node:child_process";
 async function checkGhAvailable(signal) {
   if (ghAvailable !== null) return ghAvailable;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile("gh", ["--version"], { timeout: 5e3, ...signal ? { signal } : {} }, (err) => {
       const available = !err;
       if (!signal?.aborted) ghAvailable = available;
-      resolve3(available);
+      resolve4(available);
     });
   });
 }
@@ -564,50 +564,50 @@ function showGhHint() {
 }
 async function checkRepoSize(owner, repo) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile("gh", ["api", `repos/${owner}/${repo}`, "--jq", ".size"], { timeout: 1e4 }, (err, stdout) => {
       if (err) {
-        resolve3(null);
+        resolve4(null);
         return;
       }
       const kb = parseInt(stdout.trim(), 10);
-      resolve3(Number.isNaN(kb) ? null : kb);
+      resolve4(Number.isNaN(kb) ? null : kb);
     });
   });
 }
 async function getDefaultBranch(owner, repo) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile("gh", ["api", `repos/${owner}/${repo}`, "--jq", ".default_branch"], { timeout: 1e4 }, (err, stdout) => {
       if (err) {
-        resolve3(null);
+        resolve4(null);
         return;
       }
       const branch = stdout.trim();
-      resolve3(branch || null);
+      resolve4(branch || null);
     });
   });
 }
 async function fetchTreeViaApi(owner, repo, ref) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile(
       "gh",
       ["api", `repos/${owner}/${repo}/git/trees/${ref}?recursive=1`, "--jq", ".tree[].path"],
       { timeout: 15e3, maxBuffer: 5 * 1024 * 1024 },
       (err, stdout) => {
         if (err) {
-          resolve3(null);
+          resolve4(null);
           return;
         }
         const paths = stdout.trim().split("\n").filter(Boolean);
         if (paths.length === 0) {
-          resolve3(null);
+          resolve4(null);
           return;
         }
         const truncated = paths.length > MAX_TREE_ENTRIES;
         const display = paths.slice(0, MAX_TREE_ENTRIES).join("\n");
-        resolve3(truncated ? display + `
+        resolve4(truncated ? display + `
 ... (${paths.length} total entries)` : display);
       }
     );
@@ -615,21 +615,21 @@ async function fetchTreeViaApi(owner, repo, ref) {
 }
 async function fetchReadmeViaApi(owner, repo, ref) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile(
       "gh",
       ["api", `repos/${owner}/${repo}/readme?ref=${ref}`, "--jq", ".content"],
       { timeout: 1e4 },
       (err, stdout) => {
         if (err) {
-          resolve3(null);
+          resolve4(null);
           return;
         }
         try {
           const decoded = Buffer.from(stdout.trim(), "base64").toString("utf-8");
-          resolve3(decoded.length > 8192 ? decoded.slice(0, 8192) + "\n\n[README truncated at 8K chars]" : decoded);
+          resolve4(decoded.length > 8192 ? decoded.slice(0, 8192) + "\n\n[README truncated at 8K chars]" : decoded);
         } catch {
-          resolve3(null);
+          resolve4(null);
         }
       }
     );
@@ -637,20 +637,20 @@ async function fetchReadmeViaApi(owner, repo, ref) {
 }
 async function fetchFileViaApi(owner, repo, path, ref) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile(
       "gh",
       ["api", `repos/${owner}/${repo}/contents/${path}?ref=${ref}`, "--jq", ".content"],
       { timeout: 1e4, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout) => {
         if (err) {
-          resolve3(null);
+          resolve4(null);
           return;
         }
         try {
-          resolve3(Buffer.from(stdout.trim(), "base64").toString("utf-8"));
+          resolve4(Buffer.from(stdout.trim(), "base64").toString("utf-8"));
         } catch {
-          resolve3(null);
+          resolve4(null);
         }
       }
     );
@@ -1098,7 +1098,7 @@ function terminateProcessTree(child) {
   forceKill.unref();
 }
 function execClone(args, destination, timeoutMs, signal) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     const { localPath } = destination;
     let settled = false;
     let timeout;
@@ -1110,10 +1110,10 @@ function execClone(args, destination, timeoutMs, signal) {
       if (signal && onAbort) signal.removeEventListener("abort", onAbort);
       if (!success) {
         removeCloneDestination(destination);
-        resolve3(null);
+        resolve4(null);
         return;
       }
-      resolve3(localPath);
+      resolve4(localPath);
     };
     const child = spawn2(args[0], args.slice(1), {
       detached: process.platform !== "win32",
@@ -2319,8 +2319,8 @@ function redactGeminiCredentials(text, apiKey, cloudflareApiKey, adcToken) {
   return out;
 }
 function redactGeminiApiResponse(response, text, apiKey, adcToken) {
-  const credentials = responseCredentials.get(response);
-  return redactGeminiCredentials(text, credentials?.apiKey ?? apiKey, credentials?.cloudflareApiKey, credentials?.adcToken ?? adcToken);
+  const credentials26 = responseCredentials.get(response);
+  return redactGeminiCredentials(text, credentials26?.apiKey ?? apiKey, credentials26?.cloudflareApiKey, credentials26?.adcToken ?? adcToken);
 }
 async function fetchGeminiApi(url, init = {}, apiKey) {
   const parsedUrl = new URL(url);
@@ -2881,36 +2881,36 @@ async function readWindowsEncryptionKey(config, home) {
   }
 }
 function unprotectWindowsData(protectedData) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     const script = "Add-Type -AssemblyName System.Security;$data=[Convert]::FromBase64String($env:PIWA_PROTECTED);$clear=[System.Security.Cryptography.ProtectedData]::Unprotect($data,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);[Console]::Write([Convert]::ToBase64String($clear))";
     const encoded = Buffer.from(script, "utf16le").toString("base64");
     execFile3("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { timeout: 5e3, maxBuffer: 1024 * 1024, env: { ...process.env, PIWA_PROTECTED: protectedData.toString("base64") } }, (err, stdout) => {
       if (err) {
-        resolve3(null);
+        resolve4(null);
         return;
       }
       try {
-        resolve3(Buffer.from(stdout.trim(), "base64"));
+        resolve4(Buffer.from(stdout.trim(), "base64"));
       } catch {
-        resolve3(null);
+        resolve4(null);
       }
     });
   });
 }
 function readKeychainPassword(account, service) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile3("security", ["find-generic-password", "-w", "-a", account, "-s", service], { timeout: 5e3 }, (err, stdout) => {
       if (err) {
-        resolve3(null);
+        resolve4(null);
         return;
       }
-      resolve3(stdout.trim() || null);
+      resolve4(stdout.trim() || null);
     });
   });
 }
 function readLinuxCommandPassword(command, args) {
-  return new Promise((resolve3) => {
-    execFile3(command, args, { timeout: 5e3 }, (err, stdout) => resolve3({ value: err ? null : stdout.trim() || null, failed: Boolean(err) }));
+  return new Promise((resolve4) => {
+    execFile3(command, args, { timeout: 5e3 }, (err, stdout) => resolve4({ value: err ? null : stdout.trim() || null, failed: Boolean(err) }));
   });
 }
 function isKdeSession() {
@@ -2977,34 +2977,34 @@ async function runSqliteQuery(dbPath, sql) {
   return { status: "failure", failure: queryFailed ? "query" : "unavailable" };
 }
 function runSqliteCli(dbPath, sql) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile3("sqlite3", ["-readonly", "-json", dbPath, sql], { timeout: 5e3, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err) {
-        resolve3({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
+        resolve4({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
         return;
       }
       try {
         const parsed = JSON.parse(stdout || "[]");
-        resolve3(Array.isArray(parsed) ? { status: "success", rows: parsed } : { status: "failure", failure: "query" });
+        resolve4(Array.isArray(parsed) ? { status: "success", rows: parsed } : { status: "failure", failure: "query" });
       } catch {
-        resolve3({ status: "failure", failure: "query" });
+        resolve4({ status: "failure", failure: "query" });
       }
     });
   });
 }
 function runPythonSqlite(dbPath, sql) {
   const script = "import json,sqlite3,sys\ntry:\n c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)\n c.row_factory=sqlite3.Row\n print(json.dumps([dict(r) for r in c.execute(sys.argv[2]).fetchall()]))\nexcept Exception:\n sys.exit(1)";
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile3("python3", ["-c", script, dbPath, sql], { timeout: 5e3, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err) {
-        resolve3({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
+        resolve4({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
         return;
       }
       try {
         const parsed = JSON.parse(stdout || "[]");
-        resolve3(Array.isArray(parsed) ? { status: "success", rows: parsed } : { status: "failure", failure: "query" });
+        resolve4(Array.isArray(parsed) ? { status: "success", rows: parsed } : { status: "failure", failure: "query" });
       } catch {
-        resolve3({ status: "failure", failure: "query" });
+        resolve4({ status: "failure", failure: "query" });
       }
     });
   });
@@ -3579,27 +3579,165 @@ var init_search_result_count_normalization = __esm({
   }
 });
 
-// src/pi-web-access/perplexity.ts
-function loadConfig4() {
-  return cachedConfig5 ??= loadWebAccessConfig();
-}
-async function getApiKey2(signal) {
-  const key = await resolveCredential({
-    provider: "Perplexity",
-    configuredValue: loadConfig4().perplexityApiKey,
-    environmentValue: process.env.PERPLEXITY_API_KEY,
+// src/pi-web-access/search-http.ts
+function createProviderCredential(spec) {
+  let cachedConfig19 = null;
+  const configPath = webCredentialsPath();
+  const loadConfig18 = () => {
+    if (spec.cacheConfig === false) return loadWebAccessConfig();
+    return cachedConfig19 ??= loadWebAccessConfig();
+  };
+  const credentialOptions = (signal) => ({
+    provider: spec.provider,
+    configuredValue: loadConfig18()[spec.configKey],
+    environmentValue: process.env[spec.envVar],
     signal
   });
-  if (!key) {
-    throw new Error(
-      `Perplexity API key not found. Either:
-  1. Create ${CONFIG_PATH2} with { "perplexityApiKey": "your-key" }
-  2. Set PERPLEXITY_API_KEY environment variable
-Get a key at https://perplexity.ai/settings/api`
-    );
-  }
-  return key;
+  const resolveKey = (signal) => resolveCredential(credentialOptions(signal));
+  return {
+    loadConfig: loadConfig18,
+    hasKey: () => hasCredentialSource(credentialOptions()),
+    resolveKey,
+    async requireKey(signal) {
+      return requireProviderCredential(await resolveKey(signal), {
+        provider: spec.provider,
+        configPath,
+        configKey: spec.configKey,
+        envVar: spec.envVar,
+        keyInstructions: spec.keyInstructions ?? ""
+      });
+    }
+  };
 }
+function parseHttpUrl(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+}
+function recencyToStartDate(recency) {
+  if (!recency) return void 0;
+  const days = RECENCY_DAYS[recency];
+  return days ? new Date(Date.now() - days * 864e5).toISOString().slice(0, 10) : void 0;
+}
+async function fetchProviderJson(spec) {
+  const activityId = activityMonitor.logStart({ type: "api", query: spec.query });
+  const timeoutSignal = AbortSignal.timeout(spec.timeoutMs);
+  const requestSignal2 = spec.signal ? AbortSignal.any([timeoutSignal, spec.signal]) : timeoutSignal;
+  const requestInit = { ...spec.init, signal: requestSignal2 };
+  const runFetch = () => spec.credentialRedirects ? fetchWithCredentialRedirects(
+    spec.url,
+    requestInit,
+    spec.credentialRedirects.headers ?? [],
+    spec.credentialRedirects.queryParameters ?? []
+  ) : webFetch(spec.url, requestInit);
+  if (spec.timeoutMessage !== void 0) {
+    let response2;
+    let parsed2;
+    try {
+      response2 = await runFetch();
+      if (!response2.ok) {
+        const rawText = await response2.text();
+        const detail = spec.formatHttpError ? spec.formatHttpError(response2.status, rawText, spec.apiKey) : `${spec.errorLabel} error ${response2.status}: ${redactCredential(rawText, spec.apiKey).slice(0, 300)}`;
+        throw new SearchHttpError(response2.status, detail);
+      }
+      let rawData2;
+      try {
+        rawData2 = await response2.json();
+      } catch (err) {
+        if (spec.signal?.aborted || err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
+        throw spec.invalidJsonError ? spec.invalidJsonError(err) : new Error(`${spec.errorLabel} returned invalid JSON`);
+      }
+      parsed2 = spec.parse(rawData2);
+    } catch (err) {
+      if (spec.signal?.aborted || spec.treatNonTimeoutAbortAsAborted && err instanceof Error && err.name === "AbortError" && !timeoutSignal.aborted) {
+        activityMonitor.logComplete(activityId, 0);
+        throw new Error("Aborted");
+      }
+      const providerTimeout = timeoutSignal.aborted || err instanceof Error && err.name === "TimeoutError";
+      const message = errorMessage(err);
+      let outgoing;
+      if (providerTimeout) {
+        outgoing = new Error(spec.timeoutMessage);
+      } else if (spec.treatNonTimeoutAbortAsAborted) {
+        const safeMessage = redactCredential(message, spec.apiKey);
+        outgoing = safeMessage === message && err instanceof Error ? err : err instanceof SearchHttpError ? new SearchHttpError(err.status, safeMessage) : err instanceof TypeError ? new TypeError(safeMessage) : new Error(safeMessage);
+      } else {
+        outgoing = redactSearchFailure(err instanceof Error ? err : new Error(message), spec.apiKey).error;
+      }
+      if (spec.logHttpErrorAsComplete && outgoing instanceof SearchHttpError) {
+        activityMonitor.logComplete(activityId, outgoing.status);
+      } else {
+        activityMonitor.logError(activityId, redactCredential(errorMessage(outgoing), spec.apiKey));
+      }
+      throw outgoing;
+    }
+    activityMonitor.logComplete(activityId, response2.status);
+    return parsed2;
+  }
+  let response;
+  try {
+    response = await runFetch();
+  } catch (err) {
+    const failure = redactSearchFailure(err, spec.apiKey);
+    if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
+    else activityMonitor.logError(activityId, failure.message);
+    throw failure.error;
+  }
+  if (!response.ok) {
+    activityMonitor.logComplete(activityId, response.status);
+    const rawText = await response.text();
+    const detail = spec.formatHttpError ? spec.formatHttpError(response.status, rawText, spec.apiKey) : `${spec.errorLabel} error ${response.status}: ${redactCredential(rawText, spec.apiKey).slice(0, 300)}`;
+    throw new SearchHttpError(response.status, detail);
+  }
+  let rawData;
+  try {
+    rawData = await response.json();
+  } catch (err) {
+    activityMonitor.logComplete(activityId, response.status);
+    if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
+    throw spec.invalidJsonError ? spec.invalidJsonError(err) : new Error(`${spec.errorLabel} returned invalid JSON`);
+  }
+  let parsed;
+  try {
+    parsed = spec.parse(rawData);
+  } catch (err) {
+    if (spec.redactParseErrors) {
+      const failure = redactSearchFailure(err, spec.apiKey);
+      activityMonitor.logError(activityId, failure.message);
+      throw failure.error;
+    }
+    if (spec.logErrorsAsActivityError) activityMonitor.logError(activityId, errorMessage(err));
+    else activityMonitor.logComplete(activityId, response.status);
+    throw err;
+  }
+  activityMonitor.logComplete(activityId, response.status);
+  return parsed;
+}
+var RECENCY_DAYS;
+var init_search_http = __esm({
+  "src/pi-web-access/search-http.ts"() {
+    init_activity();
+    init_config();
+    init_credential_source();
+    init_proxy_transport();
+    init_search_error_redaction();
+    init_search_types();
+    init_utils();
+    RECENCY_DAYS = {
+      day: 1,
+      week: 7,
+      month: 30,
+      year: 365
+    };
+  }
+});
+
+// src/pi-web-access/perplexity.ts
 function checkRateLimit() {
   const now = Date.now();
   const windowStart = now - RATE_LIMIT.windowMs;
@@ -3613,15 +3751,11 @@ function checkRateLimit() {
   requestTimestamps.push(now);
 }
 function isPerplexityAvailable() {
-  return hasCredentialSource({
-    provider: "Perplexity",
-    configuredValue: loadConfig4().perplexityApiKey,
-    environmentValue: process.env.PERPLEXITY_API_KEY
-  });
+  return credentials.hasKey();
 }
 async function postPerplexity(url, body, options) {
   checkRateLimit();
-  const apiKey = await getApiKey2(options.signal);
+  const apiKey = await credentials.requireKey(options.signal);
   options.signal?.throwIfAborted();
   const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const signal = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;
@@ -3710,10 +3844,9 @@ async function askPerplexity(prompt, options = {}) {
   const content = data.choices?.[0]?.message?.content;
   return typeof content === "string" ? content : "";
 }
-var PERPLEXITY_SEARCH_URL, PERPLEXITY_CHAT_URL, CONFIG_PATH2, REQUEST_TIMEOUT_MS, RATE_LIMIT, requestTimestamps, cachedConfig5;
+var PERPLEXITY_SEARCH_URL, PERPLEXITY_CHAT_URL, REQUEST_TIMEOUT_MS, RATE_LIMIT, requestTimestamps, credentials;
 var init_perplexity = __esm({
   "src/pi-web-access/perplexity.ts"() {
-    init_config();
     init_utils();
     init_activity();
     init_search_types();
@@ -3721,22 +3854,27 @@ var init_perplexity = __esm({
     init_domain_filter_normalization();
     init_search_answer_formatting();
     init_search_result_count_normalization();
+    init_search_http();
     PERPLEXITY_SEARCH_URL = "https://api.perplexity.ai/search";
     PERPLEXITY_CHAT_URL = "https://api.perplexity.ai/chat/completions";
-    CONFIG_PATH2 = webCredentialsPath();
     REQUEST_TIMEOUT_MS = 6e4;
     RATE_LIMIT = {
       maxRequests: 10,
       windowMs: 60 * 1e3
     };
     requestTimestamps = [];
-    cachedConfig5 = null;
+    credentials = createProviderCredential({
+      provider: "Perplexity",
+      configKey: "perplexityApiKey",
+      envVar: "PERPLEXITY_API_KEY",
+      keyInstructions: "Get a key at https://perplexity.ai/settings/api"
+    });
   }
 });
 
 // src/pi-web-access/parallel.ts
-function loadConfig8() {
-  return cachedConfig9 ??= loadWebAccessConfig();
+function loadConfig6() {
+  return cachedConfig7 ??= loadWebAccessConfig();
 }
 function normalizeApiKey2(value) {
   if (typeof value !== "string") return null;
@@ -3748,7 +3886,7 @@ function isPlaceholderApiKey(key) {
   return normalized.length < MIN_PARALLEL_API_KEY_LENGTH || PLACEHOLDER_API_KEY_DENYLIST.has(normalized.toLowerCase());
 }
 async function resolveParallelApiKey(signal) {
-  const configKey = normalizeApiKey2(loadConfig8().parallelApiKey);
+  const configKey = normalizeApiKey2(loadConfig6().parallelApiKey);
   if (configKey?.startsWith("$") || configKey?.startsWith("!")) {
     const resolved = await resolveCredential({
       provider: "Parallel",
@@ -3764,7 +3902,7 @@ async function resolveParallelApiKey(signal) {
   return null;
 }
 function hasConfiguredApiKey() {
-  const configKey = normalizeApiKey2(loadConfig8().parallelApiKey);
+  const configKey = normalizeApiKey2(loadConfig6().parallelApiKey);
   if (configKey?.startsWith("$") || configKey?.startsWith("!")) {
     return hasCredentialSource({
       provider: "Parallel",
@@ -3775,12 +3913,12 @@ function hasConfiguredApiKey() {
   const envKey = normalizeApiKey2(process.env.PARALLEL_API_KEY);
   return envKey !== null && !isPlaceholderApiKey(envKey) || configKey !== null && !isPlaceholderApiKey(configKey);
 }
-async function getApiKey5(signal) {
+async function getApiKey3(signal) {
   const key = await resolveParallelApiKey(signal);
   if (!key) {
     throw new Error(
       `Parallel API key not found. Either:
-  1. Create ${CONFIG_PATH6} with { "parallelApiKey": "your-key" }
+  1. Create ${CONFIG_PATH5} with { "parallelApiKey": "your-key" }
   2. Set PARALLEL_API_KEY environment variable
 Get a key at https://platform.parallel.ai`
     );
@@ -3919,7 +4057,7 @@ async function extractWithParallel(url, signal, options = {}) {
   return retry.mapped;
 }
 async function parallelFetch(url, body, signal) {
-  const apiKey = await getApiKey5(signal);
+  const apiKey = await getApiKey3(signal);
   const activityId = activityMonitor.logStart(activityContext(url, body));
   let response;
   try {
@@ -3957,7 +4095,7 @@ async function parallelFetch(url, body, signal) {
     throw new Error("Parallel API returned invalid JSON");
   }
 }
-var PARALLEL_SEARCH_URL, PARALLEL_EXTRACT_URL, CONFIG_PATH6, MIN_PARALLEL_API_KEY_LENGTH, MIN_USEFUL_CONTENT, SEARCH_TIMEOUT_MS3, PLACEHOLDER_API_KEY_DENYLIST, cachedConfig9;
+var PARALLEL_SEARCH_URL, PARALLEL_EXTRACT_URL, CONFIG_PATH5, MIN_PARALLEL_API_KEY_LENGTH, MIN_USEFUL_CONTENT, SEARCH_TIMEOUT_MS3, PLACEHOLDER_API_KEY_DENYLIST, cachedConfig7;
 var init_parallel = __esm({
   "src/pi-web-access/parallel.ts"() {
     init_search_error_redaction();
@@ -3969,7 +4107,7 @@ var init_parallel = __esm({
     init_credential_source();
     PARALLEL_SEARCH_URL = "https://api.parallel.ai/v1/search";
     PARALLEL_EXTRACT_URL = "https://api.parallel.ai/v1/extract";
-    CONFIG_PATH6 = webCredentialsPath();
+    CONFIG_PATH5 = webCredentialsPath();
     MIN_PARALLEL_API_KEY_LENGTH = 8;
     MIN_USEFUL_CONTENT = 500;
     SEARCH_TIMEOUT_MS3 = 6e4;
@@ -3987,7 +4125,7 @@ var init_parallel = __esm({
       "api-key",
       "xxx"
     ]);
-    cachedConfig9 = null;
+    cachedConfig7 = null;
   }
 });
 
@@ -4035,7 +4173,7 @@ async function callParallelMcp(toolName, args, signal) {
   const safeBody = apiKey ? redactCredential(body, apiKey) : body;
   if (!response.ok) {
     if (response.status === 429) {
-      throw new SearchHttpError(response.status, `Parallel MCP rate limit reached (429). Add parallelApiKey to ${CONFIG_PATH7} or set PARALLEL_API_KEY for higher limits: ${safeBody.slice(0, 200)}`);
+      throw new SearchHttpError(response.status, `Parallel MCP rate limit reached (429). Add parallelApiKey to ${CONFIG_PATH6} or set PARALLEL_API_KEY for higher limits: ${safeBody.slice(0, 200)}`);
     }
     throw new SearchHttpError(response.status, `Parallel MCP error ${response.status}: ${safeBody.slice(0, 300)}`);
   }
@@ -4158,7 +4296,7 @@ async function extractWithParallelMcp(url, signal, options = {}) {
     throw err;
   }
 }
-var PARALLEL_MCP_URL, CONFIG_PATH7, REQUEST_TIMEOUT_MS2;
+var PARALLEL_MCP_URL, CONFIG_PATH6, REQUEST_TIMEOUT_MS2;
 var init_parallel_mcp = __esm({
   "src/pi-web-access/parallel-mcp.ts"() {
     init_search_error_redaction();
@@ -4171,38 +4309,14 @@ var init_parallel_mcp = __esm({
     init_search_types();
     init_config();
     PARALLEL_MCP_URL = "https://search.parallel.ai/mcp";
-    CONFIG_PATH7 = webCredentialsPath();
+    CONFIG_PATH6 = webCredentialsPath();
     REQUEST_TIMEOUT_MS2 = 6e4;
   }
 });
 
 // src/pi-web-access/tinyfish.ts
-function loadConfig9() {
-  return cachedConfig10 ??= loadWebAccessConfig();
-}
-async function getApiKey6(signal) {
-  const key = await resolveCredential({
-    provider: "TinyFish",
-    configuredValue: loadConfig9().tinyfishApiKey,
-    environmentValue: process.env.TINYFISH_API_KEY,
-    signal
-  });
-  if (!key) {
-    throw new Error(
-      `TinyFish API key not found. Either:
-  1. Create ${CONFIG_PATH8} with { "tinyfishApiKey": "your-key" }
-  2. Set TINYFISH_API_KEY environment variable
-Get a key at https://agent.tinyfish.ai/api-keys`
-    );
-  }
-  return key;
-}
 function isTinyFishAvailable() {
-  return hasCredentialSource({
-    provider: "TinyFish",
-    configuredValue: loadConfig9().tinyfishApiKey,
-    environmentValue: process.env.TINYFISH_API_KEY
-  });
+  return credentials3.hasKey();
 }
 function recencyMinutes(filter) {
   if (!filter) return void 0;
@@ -4337,7 +4451,7 @@ async function fetchInlineContent(urls, apiKey, signal) {
   return content;
 }
 async function searchWithTinyFish(query, options = {}) {
-  const apiKey = await getApiKey6(options.signal);
+  const apiKey = await getApiKey4(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const activityId = activityMonitor.logStart({ type: "api", query });
   try {
@@ -4377,7 +4491,7 @@ async function searchWithTinyFish(query, options = {}) {
   }
 }
 async function extractWithTinyFish(url, signal, options = {}) {
-  const apiKey = await getApiKey6(signal);
+  const apiKey = await getApiKey4(signal);
   const activityId = activityMonitor.logStart({ type: "fetch", url });
   try {
     const data = await fetchBatch([url], apiKey, signal, options);
@@ -4408,11 +4522,10 @@ async function extractWithTinyFish(url, signal, options = {}) {
     throw redactedError;
   }
 }
-var TINYFISH_SEARCH_URL, TINYFISH_FETCH_URL, CONFIG_PATH8, SEARCH_TIMEOUT_MS4, FETCH_TIMEOUT_MS, MAX_FETCH_URLS, MAX_FETCH_PER_URL_TIMEOUT_MS, cachedConfig10;
+var TINYFISH_SEARCH_URL, TINYFISH_FETCH_URL, SEARCH_TIMEOUT_MS4, FETCH_TIMEOUT_MS, MAX_FETCH_URLS, MAX_FETCH_PER_URL_TIMEOUT_MS, credentials3, getApiKey4;
 var init_tinyfish = __esm({
   "src/pi-web-access/tinyfish.ts"() {
     init_search_error_redaction();
-    init_config();
     init_utils();
     init_activity();
     init_domain_filter_normalization();
@@ -4420,32 +4533,30 @@ var init_tinyfish = __esm({
     init_search_answer_formatting();
     init_search_result_count_normalization();
     init_credential_source();
+    init_search_http();
     TINYFISH_SEARCH_URL = "https://api.search.tinyfish.ai";
     TINYFISH_FETCH_URL = "https://api.fetch.tinyfish.ai";
-    CONFIG_PATH8 = webCredentialsPath();
     SEARCH_TIMEOUT_MS4 = 6e4;
     FETCH_TIMEOUT_MS = 15e4;
     MAX_FETCH_URLS = 10;
     MAX_FETCH_PER_URL_TIMEOUT_MS = 11e4;
-    cachedConfig10 = null;
+    credentials3 = createProviderCredential({
+      provider: "TinyFish",
+      configKey: "tinyfishApiKey",
+      envVar: "TINYFISH_API_KEY",
+      keyInstructions: "Get a key at https://agent.tinyfish.ai/api-keys"
+    });
+    getApiKey4 = (signal) => credentials3.requireKey(signal);
   }
 });
 
 // src/pi-web-access/search1api.ts
-function loadConfig10() {
-  return cachedConfig11 ??= loadWebAccessConfig();
-}
-async function getApiKey7(signal) {
-  const key = await resolveCredential({
-    provider: "Search1API",
-    configuredValue: loadConfig10().search1apiApiKey,
-    environmentValue: process.env.SEARCH1API_KEY,
-    signal
-  });
+async function getApiKey5(signal) {
+  const key = await credentials4.resolveKey(signal);
   if (!key) {
     throw new Error(
       `Search1API key not found. Either:
-  1. Create ${CONFIG_PATH9} with { "search1apiApiKey": "your-key" }
+  1. Create ${CONFIG_PATH7} with { "search1apiApiKey": "your-key" }
   2. Set SEARCH1API_KEY environment variable
 Create a key at https://dashboard.search1api.com`
     );
@@ -4453,11 +4564,7 @@ Create a key at https://dashboard.search1api.com`
   return key;
 }
 function isSearch1APIAvailable() {
-  return hasCredentialSource({
-    provider: "Search1API",
-    configuredValue: loadConfig10().search1apiApiKey,
-    environmentValue: process.env.SEARCH1API_KEY
-  });
+  return credentials4.hasKey();
 }
 function buildSearchBody(query, options) {
   const numResults = normalizeSearchResultCount(options.numResults);
@@ -4524,7 +4631,7 @@ function mapInlineContent2(results) {
   });
 }
 async function searchWithSearch1API(query, options = {}) {
-  const apiKey = await getApiKey7(options.signal);
+  const apiKey = await getApiKey5(options.signal);
   const activityId = activityMonitor.logStart({ type: "api", query });
   try {
     const data = await search1APIJsonRequest(
@@ -4551,7 +4658,7 @@ async function searchWithSearch1API(query, options = {}) {
   }
 }
 async function extractWithSearch1API(url, signal, options = {}) {
-  const apiKey = await getApiKey7(signal);
+  const apiKey = await getApiKey5(signal);
   const activityId = activityMonitor.logStart({ type: "fetch", url });
   try {
     const data = await search1APIJsonRequest(
@@ -4585,7 +4692,7 @@ async function extractWithSearch1API(url, signal, options = {}) {
     throw failure.error;
   }
 }
-var SEARCH1API_SEARCH_URL, SEARCH1API_CRAWL_URL, CONFIG_PATH9, SEARCH_TIMEOUT_MS5, CRAWL_TIMEOUT_MS, cachedConfig11;
+var SEARCH1API_SEARCH_URL, SEARCH1API_CRAWL_URL, CONFIG_PATH7, SEARCH_TIMEOUT_MS5, CRAWL_TIMEOUT_MS, credentials4;
 var init_search1api = __esm({
   "src/pi-web-access/search1api.ts"() {
     init_search_error_redaction();
@@ -4598,42 +4705,23 @@ var init_search1api = __esm({
     init_credential_source();
     init_search_answer_formatting();
     init_search_result_count_normalization();
+    init_search_http();
     SEARCH1API_SEARCH_URL = "https://api.search1api.com/search";
     SEARCH1API_CRAWL_URL = "https://api.search1api.com/crawl";
-    CONFIG_PATH9 = webCredentialsPath();
+    CONFIG_PATH7 = webCredentialsPath();
     SEARCH_TIMEOUT_MS5 = 6e4;
     CRAWL_TIMEOUT_MS = 6e4;
-    cachedConfig11 = null;
+    credentials4 = createProviderCredential({
+      provider: "Search1API",
+      configKey: "search1apiApiKey",
+      envVar: "SEARCH1API_KEY"
+    });
   }
 });
 
 // src/pi-web-access/querit.ts
-function loadConfig12() {
-  return cachedConfig13 ??= loadWebAccessConfig();
-}
-async function getApiKey9(signal) {
-  const key = await resolveCredential({
-    provider: "Querit",
-    configuredValue: loadConfig12().queritApiKey,
-    environmentValue: process.env.QUERIT_API_KEY,
-    signal
-  });
-  if (!key) {
-    throw new Error(
-      `Querit API key not found. Either:
-  1. Create ${CONFIG_PATH11} with { "queritApiKey": "your-key" }
-  2. Set QUERIT_API_KEY environment variable
-Create a key at https://www.querit.ai/en/dashboard/api-keys`
-    );
-  }
-  return key;
-}
 function isQueritAvailable() {
-  return hasCredentialSource({
-    provider: "Querit",
-    configuredValue: loadConfig12().queritApiKey,
-    environmentValue: process.env.QUERIT_API_KEY
-  });
+  return credentials6.hasKey();
 }
 function mapRecencyFilter2(value) {
   if (value === "day") return "d1";
@@ -4785,7 +4873,7 @@ async function fetchInlineContent2(urls, apiKey, signal) {
   return content;
 }
 async function searchWithQuerit(query, options = {}) {
-  const apiKey = await getApiKey9(options.signal);
+  const apiKey = await getApiKey6(options.signal);
   const activityId = activityMonitor.logStart({ type: "api", query });
   try {
     const data = await queritJsonRequest(
@@ -4818,7 +4906,7 @@ async function searchWithQuerit(query, options = {}) {
   }
 }
 async function extractWithQuerit(url, signal, options = {}) {
-  const apiKey = await getApiKey9(signal);
+  const apiKey = await getApiKey6(signal);
   const activityId = activityMonitor.logStart({ type: "fetch", url });
   try {
     const data = await fetchContentsBatch([url], apiKey, signal, options);
@@ -4844,12 +4932,11 @@ async function extractWithQuerit(url, signal, options = {}) {
     throw redactedError;
   }
 }
-var QUERIT_SEARCH_URL, QUERIT_CONTENTS_URL, CONFIG_PATH11, SEARCH_TIMEOUT_MS7, CONTENTS_TIMEOUT_MS, MAX_CONTENT_URLS, cachedConfig13;
+var QUERIT_SEARCH_URL, QUERIT_CONTENTS_URL, SEARCH_TIMEOUT_MS7, CONTENTS_TIMEOUT_MS, MAX_CONTENT_URLS, credentials6, getApiKey6;
 var init_querit = __esm({
   "src/pi-web-access/querit.ts"() {
     init_search_error_redaction();
     init_utils();
-    init_config();
     init_proxy_transport();
     init_activity();
     init_domain_filter_normalization();
@@ -4857,13 +4944,19 @@ var init_querit = __esm({
     init_search_types();
     init_search_answer_formatting();
     init_search_result_count_normalization();
+    init_search_http();
     QUERIT_SEARCH_URL = "https://api.querit.ai/v1/search";
     QUERIT_CONTENTS_URL = "https://api.querit.ai/v1/contents";
-    CONFIG_PATH11 = webCredentialsPath();
     SEARCH_TIMEOUT_MS7 = 6e4;
     CONTENTS_TIMEOUT_MS = 6e4;
     MAX_CONTENT_URLS = 10;
-    cachedConfig13 = null;
+    credentials6 = createProviderCredential({
+      provider: "Querit",
+      configKey: "queritApiKey",
+      envVar: "QUERIT_API_KEY",
+      keyInstructions: "Create a key at https://www.querit.ai/en/dashboard/api-keys"
+    });
+    getApiKey6 = (signal) => credentials6.requireKey(signal);
   }
 });
 
@@ -5210,8 +5303,8 @@ var init_ssrf_protection = __esm({
 });
 
 // src/pi-web-access/firecrawl.ts
-function loadConfig15() {
-  return cachedConfig16 ??= loadWebAccessConfig();
+function loadConfig7() {
+  return cachedConfig8 ??= loadWebAccessConfig();
 }
 function normalizeBaseUrl2(value) {
   if (typeof value !== "string") return null;
@@ -5235,7 +5328,7 @@ function normalizeBaseUrl2(value) {
   return parsed.toString().replace(/\/+$/, "");
 }
 function getBaseUrl() {
-  return normalizeBaseUrl2(process.env.FIRECRAWL_BASE_URL) ?? normalizeBaseUrl2(loadConfig15().firecrawlBaseUrl);
+  return normalizeBaseUrl2(process.env.FIRECRAWL_BASE_URL) ?? normalizeBaseUrl2(loadConfig7().firecrawlBaseUrl);
 }
 function requireBaseUrl() {
   const baseUrl = getBaseUrl();
@@ -5250,7 +5343,7 @@ function requireBaseUrl() {
 }
 function getApiVersion() {
   const environmentValue = typeof process.env.FIRECRAWL_API_VERSION === "string" ? process.env.FIRECRAWL_API_VERSION.trim() : "";
-  const raw = environmentValue || loadConfig15().firecrawlApiVersion;
+  const raw = environmentValue || loadConfig7().firecrawlApiVersion;
   if (raw === void 0 || raw === null) return DEFAULT_API_VERSION;
   if (typeof raw !== "string") {
     throw new Error(`firecrawlApiVersion in ${webPreferencesPath()} must be a string ("v1" or "v2")`);
@@ -5265,13 +5358,13 @@ function getApiVersion() {
 function allowFreshScrape() {
   const environmentValue = process.env.FIRECRAWL_FRESH_SCRAPE;
   if (environmentValue !== void 0) return environmentValue === "1" || environmentValue.toLowerCase() === "true";
-  const configured = loadConfig15().firecrawlFreshScrape;
+  const configured = loadConfig7().firecrawlFreshScrape;
   if (configured === void 0 || configured === null) return false;
   if (typeof configured !== "boolean") throw new Error(`firecrawlFreshScrape in ${webPreferencesPath()} must be a boolean`);
   return configured;
 }
 function pdfParserOptions() {
-  const configured = loadConfig15().firecrawlPdfMaxPages;
+  const configured = loadConfig7().firecrawlPdfMaxPages;
   if (configured === void 0 || configured === null) return {};
   if (typeof configured !== "number" || !Number.isInteger(configured) || configured < 1) {
     throw new Error(`firecrawlPdfMaxPages in ${webPreferencesPath()} must be a positive integer`);
@@ -5293,8 +5386,8 @@ function withPdfTruncationNotice(content, metadata) {
 
 *[Truncated: Only first ${parsed} of ${total} PDF pages parsed by Firecrawl]*`;
 }
-async function getApiKey11(signal) {
-  const configKey = loadConfig15().firecrawlApiKey;
+async function getApiKey7(signal) {
+  const configKey = loadConfig7().firecrawlApiKey;
   return resolveCredential({
     provider: "Firecrawl",
     configuredValue: configKey,
@@ -5394,7 +5487,7 @@ function mapSearchResults5(data, numResults, filters, includeContent) {
 async function firecrawlFetch(endpoint, body, signal, options, label = endpoint, activity = void 0) {
   const baseUrl = requireBaseUrl();
   const version = getApiVersion();
-  const apiKey = await getApiKey11(signal);
+  const apiKey = await getApiKey7(signal);
   const headers = { "Content-Type": "application/json" };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   const requestUrl = `${baseUrl}/${version}/${endpoint}`;
@@ -5482,7 +5575,7 @@ async function extractWithFirecrawl(url, signal, options) {
   const title = typeof metadataTitle === "string" && metadataTitle.trim() ? metadataTitle.trim() : typeof scrape.title === "string" ? scrape.title.trim() : "";
   return { url, title, content: withPdfTruncationNotice(content, scrape.metadata), error: null };
 }
-var DEFAULT_API_VERSION, EXTRACT_TIMEOUT_MS, SEARCH_TIMEOUT_MS10, SUPPORTED_API_VERSIONS, cachedConfig16;
+var DEFAULT_API_VERSION, EXTRACT_TIMEOUT_MS, SEARCH_TIMEOUT_MS10, SUPPORTED_API_VERSIONS, cachedConfig8;
 var init_firecrawl = __esm({
   "src/pi-web-access/firecrawl.ts"() {
     init_search_error_redaction();
@@ -5500,31 +5593,11 @@ var init_firecrawl = __esm({
     EXTRACT_TIMEOUT_MS = 6e4;
     SEARCH_TIMEOUT_MS10 = 6e4;
     SUPPORTED_API_VERSIONS = ["v1", "v2"];
-    cachedConfig16 = null;
+    cachedConfig8 = null;
   }
 });
 
 // src/pi-web-access/kagi.ts
-function loadConfig18() {
-  return cachedConfig19 ??= loadWebAccessConfig();
-}
-async function getApiKey14(signal) {
-  return resolveCredential({
-    provider: "Kagi",
-    configuredValue: loadConfig18().kagiApiKey,
-    environmentValue: process.env.KAGI_API_KEY,
-    signal
-  });
-}
-async function requireApiKey5(signal) {
-  return requireProviderCredential(await getApiKey14(signal), {
-    provider: "Kagi",
-    configPath: CONFIG_PATH16,
-    configKey: "kagiApiKey",
-    envVar: "KAGI_API_KEY",
-    keyInstructions: "Create a key at https://kagi.com/settings?p=api"
-  });
-}
 function invalidResponse(message) {
   return new Error(`Kagi API returned invalid response: ${message}`);
 }
@@ -5590,19 +5663,18 @@ function parseExtractResponse(value, requestedUrl) {
   return null;
 }
 function isKagiAvailable() {
-  return hasCredentialSource({ provider: "Kagi", configuredValue: loadConfig18().kagiApiKey, environmentValue: process.env.KAGI_API_KEY });
+  return credentials11.hasKey();
 }
 async function searchWithKagi(query, options = {}) {
-  const apiKey = await requireApiKey5(options.signal);
+  const apiKey = await credentials11.requireKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const domains = normalizeDomainFilters(options.domainFilter);
   const hasDomains = domains.include.length > 0 || domains.exclude.length > 0;
-  const days = options.recencyFilter ? { day: 1, week: 7, month: 30, year: 365 }[options.recencyFilter] : void 0;
-  const after = days ? new Date(Date.now() - days * 864e5).toISOString().slice(0, 10) : void 0;
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS13);
-  try {
-    const response = await webFetch(KAGI_SEARCH_URL, {
+  const after = recencyToStartDate(options.recencyFilter);
+  const parsed = await fetchProviderJson({
+    query,
+    url: KAGI_SEARCH_URL,
+    init: {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify({
@@ -5613,42 +5685,25 @@ async function searchWithKagi(query, options = {}) {
           ...domains.include.length ? { sites_included: domains.include } : {},
           ...domains.exclude.length ? { sites_excluded: domains.exclude } : {}
         } } : {}
-      }),
-      signal: options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal
-    });
-    if (!response.ok) {
-      const errorText = redactCredential(await response.text(), apiKey);
-      throw new SearchHttpError(response.status, `Kagi API error ${response.status}: ${errorText.slice(0, 300)}`);
-    }
-    let rawData;
-    try {
-      rawData = await response.json();
-    } catch (err) {
-      if (options.signal?.aborted || err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-      throw new Error("Kagi API returned invalid JSON");
-    }
-    const parsed = parseSearchResponse(rawData, options.includeContent);
-    const results = parsed.results.filter((result) => matchesDomainFilter(result.url, domains)).slice(0, numResults);
-    const mapped = { answer: formatSearchResultsAsAnswer(results), results };
-    if (options.includeContent) {
-      const urls = new Set(results.map((result) => result.url));
-      const inlineContent = parsed.inlineContent.filter((content) => urls.has(content.url));
-      if (inlineContent.length > 0) mapped.inlineContent = inlineContent;
-    }
-    activityMonitor.logComplete(activityId, response.status);
-    return mapped;
-  } catch (err) {
-    if (options.signal?.aborted || err instanceof Error && err.name === "AbortError" && !timeoutSignal.aborted) {
-      activityMonitor.logComplete(activityId, 0);
-      throw new Error("Aborted");
-    }
-    const message = errorMessage(err);
-    const safeMessage = timeoutSignal.aborted || err instanceof Error && err.name === "TimeoutError" ? "Kagi request timed out after 60s" : redactCredential(message, apiKey);
-    const outgoing = safeMessage === message && err instanceof Error ? err : err instanceof SearchHttpError ? new SearchHttpError(err.status, safeMessage) : err instanceof TypeError ? new TypeError(safeMessage) : new Error(safeMessage);
-    if (outgoing instanceof SearchHttpError) activityMonitor.logComplete(activityId, outgoing.status);
-    else activityMonitor.logError(activityId, safeMessage);
-    throw outgoing;
+      })
+    },
+    timeoutMs: SEARCH_TIMEOUT_MS13,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "Kagi API",
+    timeoutMessage: "Kagi request timed out after 60s",
+    logHttpErrorAsComplete: true,
+    treatNonTimeoutAbortAsAborted: true,
+    parse: (rawData) => parseSearchResponse(rawData, options.includeContent)
+  });
+  const results = parsed.results.filter((result) => matchesDomainFilter(result.url, domains)).slice(0, numResults);
+  const mapped = { answer: formatSearchResultsAsAnswer(results), results };
+  if (options.includeContent) {
+    const urls = new Set(results.map((result) => result.url));
+    const inlineContent = parsed.inlineContent.filter((content) => urls.has(content.url));
+    if (inlineContent.length > 0) mapped.inlineContent = inlineContent;
   }
+  return mapped;
 }
 function isKagiExtractAvailable() {
   return isKagiAvailable();
@@ -5662,7 +5717,7 @@ async function extractWithKagi(url, signal, options = {}) {
     domainPolicy,
     ...options.lookup ? { lookup: options.lookup } : {}
   });
-  const apiKey = await requireApiKey5(signal);
+  const apiKey = await credentials11.requireKey(signal);
   const activityId = activityMonitor.logStart({ type: "api", query: `kagi extract: ${url}` });
   const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? SEARCH_TIMEOUT_MS13);
   try {
@@ -5705,49 +5760,32 @@ async function extractWithKagi(url, signal, options = {}) {
     throw outgoing;
   }
 }
-var KAGI_SEARCH_URL, KAGI_EXTRACT_URL, CONFIG_PATH16, SEARCH_TIMEOUT_MS13, cachedConfig19;
+var KAGI_SEARCH_URL, KAGI_EXTRACT_URL, SEARCH_TIMEOUT_MS13, credentials11;
 var init_kagi = __esm({
   "src/pi-web-access/kagi.ts"() {
-    init_search_error_redaction();
-    init_utils();
-    init_search_types();
-    init_proxy_transport();
-    init_config();
     init_activity();
-    init_search_answer_formatting();
-    init_search_result_count_normalization();
-    init_domain_filter_normalization();
     init_credential_source();
+    init_domain_filter_normalization();
+    init_search_answer_formatting();
+    init_search_error_redaction();
+    init_search_http();
+    init_search_result_count_normalization();
+    init_search_types();
     init_ssrf_protection();
+    init_utils();
     KAGI_SEARCH_URL = "https://kagi.com/api/v1/search";
     KAGI_EXTRACT_URL = "https://kagi.com/api/v1/extract";
-    CONFIG_PATH16 = webCredentialsPath();
     SEARCH_TIMEOUT_MS13 = 6e4;
-    cachedConfig19 = null;
+    credentials11 = createProviderCredential({
+      provider: "Kagi",
+      configKey: "kagiApiKey",
+      envVar: "KAGI_API_KEY",
+      keyInstructions: "Create a key at https://kagi.com/settings?p=api"
+    });
   }
 });
 
 // src/pi-web-access/ollama.ts
-function loadConfig20() {
-  return cachedConfig21 ??= loadWebAccessConfig();
-}
-async function getApiKey16(signal) {
-  return resolveCredential({
-    provider: "Ollama",
-    configuredValue: loadConfig20().ollamaApiKey,
-    environmentValue: process.env.OLLAMA_API_KEY,
-    signal
-  });
-}
-async function requireApiKey7(signal) {
-  return requireProviderCredential(await getApiKey16(signal), {
-    provider: "Ollama",
-    configPath: CONFIG_PATH18,
-    configKey: "ollamaApiKey",
-    envVar: "OLLAMA_API_KEY",
-    keyInstructions: "Create a key at https://ollama.com/settings/keys"
-  });
-}
 function invalidResponse3(message) {
   return new Error(`Ollama API returned invalid response: ${message}`);
 }
@@ -5774,53 +5812,30 @@ function parseFetchResponse(value) {
   return { title: envelope.title, content: envelope.content };
 }
 function isOllamaAvailable() {
-  return hasCredentialSource({ provider: "Ollama", configuredValue: loadConfig20().ollamaApiKey, environmentValue: process.env.OLLAMA_API_KEY });
+  return credentials13.hasKey();
 }
 async function searchWithOllama(query, options = {}) {
   if (options.recencyFilter) throw new SearchUnsupportedFilterError("Ollama web search does not support recencyFilter");
-  const apiKey = await requireApiKey7(options.signal);
+  const apiKey = await credentials13.requireKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults, { max: 10 });
   const filters = normalizeDomainFilters(options.domainFilter);
   const hasDomains = filters.include.length > 0 || filters.exclude.length > 0;
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  let response;
-  try {
-    response = await webFetch(OLLAMA_SEARCH_URL, {
+  const data = await fetchProviderJson({
+    query,
+    url: OLLAMA_SEARCH_URL,
+    init: {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ query, max_results: hasDomains ? 10 : numResults }),
-      signal: options.signal ? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS15), options.signal]) : AbortSignal.timeout(SEARCH_TIMEOUT_MS15)
-    });
-  } catch (err) {
-    const message = errorMessage(err);
-    const redactedMessage = redactCredential(message, apiKey);
-    if (redactedMessage.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-    else activityMonitor.logError(activityId, redactedMessage);
-    if (redactedMessage === message) throw err;
-    const redactedError = new Error(redactedMessage);
-    if (err instanceof Error) redactedError.name = err.name;
-    throw redactedError;
-  }
-  if (!response.ok) {
-    activityMonitor.logComplete(activityId, response.status);
-    const errorText = redactCredential(await response.text(), apiKey);
-    throw new SearchHttpError(response.status, `Ollama API error ${response.status}: ${errorText.slice(0, 300)}`);
-  }
-  let rawData;
-  try {
-    rawData = await response.json();
-  } catch (err) {
-    activityMonitor.logComplete(activityId, response.status);
-    throw new Error(`Ollama API returned invalid JSON: ${errorMessage(err)}`);
-  }
-  let data;
-  try {
-    data = parseSearchResponse3(rawData);
-  } catch (err) {
-    activityMonitor.logError(activityId, errorMessage(err));
-    throw err;
-  }
-  activityMonitor.logComplete(activityId, response.status);
+      body: JSON.stringify({ query, max_results: hasDomains ? 10 : numResults })
+    },
+    timeoutMs: SEARCH_TIMEOUT_MS15,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "Ollama API",
+    invalidJsonError: (err) => new Error(`Ollama API returned invalid JSON: ${redactCredential(errorMessage(err), apiKey)}`),
+    logErrorsAsActivityError: true,
+    parse: parseSearchResponse3
+  });
   const retained = data.results.filter((result) => matchesDomainFilter(result.url, filters)).slice(0, numResults);
   const results = retained.map((result) => ({ title: result.title, url: result.url, snippet: result.content }));
   const mapped = { answer: formatSearchResultsAsAnswer(results), results };
@@ -5842,7 +5857,7 @@ async function extractWithOllama(url, signal, options = {}) {
     domainPolicy,
     ...options.lookup ? { lookup: options.lookup } : {}
   });
-  const apiKey = await requireApiKey7(signal);
+  const apiKey = await credentials13.requireKey(signal);
   const activityId = activityMonitor.logStart({ type: "api", query: `ollama fetch: ${url}` });
   let response;
   try {
@@ -5859,14 +5874,10 @@ async function extractWithOllama(url, signal, options = {}) {
       ...options.lookup ? { lookup: options.lookup } : {}
     });
   } catch (err) {
-    const message = errorMessage(err);
-    const redactedMessage = redactCredential(message, apiKey);
-    if (redactedMessage.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-    else activityMonitor.logError(activityId, redactedMessage);
-    if (redactedMessage === message) throw err;
-    const redactedError = new Error(redactedMessage);
-    if (err instanceof Error) redactedError.name = err.name;
-    throw redactedError;
+    const failure = redactSearchFailure(err, apiKey);
+    if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
+    else activityMonitor.logError(activityId, failure.message);
+    throw failure.error;
   }
   if (!response.ok) {
     activityMonitor.logComplete(activityId, response.status);
@@ -5878,7 +5889,7 @@ async function extractWithOllama(url, signal, options = {}) {
     rawData = await response.json();
   } catch (err) {
     activityMonitor.logComplete(activityId, response.status);
-    throw new Error(`Ollama Web Fetch returned invalid JSON: ${errorMessage(err)}`);
+    throw new Error(`Ollama Web Fetch returned invalid JSON: ${redactCredential(errorMessage(err), apiKey)}`);
   }
   let data;
   try {
@@ -5892,24 +5903,106 @@ async function extractWithOllama(url, signal, options = {}) {
   if (!content) return null;
   return { url, title: data.title, content, error: null };
 }
-var OLLAMA_SEARCH_URL, OLLAMA_FETCH_URL, CONFIG_PATH18, SEARCH_TIMEOUT_MS15, cachedConfig21;
+var OLLAMA_SEARCH_URL, OLLAMA_FETCH_URL, SEARCH_TIMEOUT_MS15, credentials13;
 var init_ollama = __esm({
   "src/pi-web-access/ollama.ts"() {
-    init_search_error_redaction();
-    init_config();
-    init_proxy_transport();
     init_activity();
-    init_search_types();
+    init_credential_source();
     init_domain_filter_normalization();
     init_search_answer_formatting();
+    init_search_error_redaction();
+    init_search_http();
     init_search_result_count_normalization();
-    init_credential_source();
+    init_search_types();
     init_ssrf_protection();
     OLLAMA_SEARCH_URL = "https://ollama.com/api/web_search";
     OLLAMA_FETCH_URL = "https://ollama.com/api/web_fetch";
-    CONFIG_PATH18 = webCredentialsPath();
     SEARCH_TIMEOUT_MS15 = 6e4;
-    cachedConfig21 = null;
+    credentials13 = createProviderCredential({
+      provider: "Ollama",
+      configKey: "ollamaApiKey",
+      envVar: "OLLAMA_API_KEY",
+      keyInstructions: "Create a key at https://ollama.com/settings/keys"
+    });
+  }
+});
+
+// src/native-bin/resolve.mjs
+import { accessSync, constants, statSync as statSync2 } from "node:fs";
+import { createRequire as createRequire2 } from "node:module";
+import { dirname as dirname2, join as join6, resolve } from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+function nativePlatformKey(platform2 = process.platform, arch = process.arch) {
+  const key = `${platform2}-${arch}`;
+  return SUPPORTED_PLATFORMS.has(key) ? key : void 0;
+}
+function nativeExeName(stem, platform2 = process.platform) {
+  if (stem.endsWith(".node") || stem.endsWith(".exe")) return stem;
+  return platform2 === "win32" ? `${stem}.exe` : stem;
+}
+function isUsableFile(filePath, executable, platform2) {
+  try {
+    if (!statSync2(filePath).isFile()) return false;
+    if (executable && platform2 !== "win32") accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function ancestorDirs(startDir, maxLevels = 7) {
+  const dirs = [];
+  let cur = resolve(startDir);
+  for (let i = 0; i < maxLevels; i++) {
+    dirs.push(cur);
+    const parent = dirname2(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return dirs;
+}
+function findInNativePackage({ platform: platform2, arch, fromUrl, subParts, checkFile, executable = false }) {
+  const key = nativePlatformKey(platform2, arch);
+  if (!key) return void 0;
+  const pkgName = `@rycen7822/metis-native-${key}`;
+  const check = (dir) => {
+    const target = subParts.length ? join6(dir, ...subParts) : dir;
+    const probe = checkFile ? join6(dir, checkFile) : target;
+    return isUsableFile(probe, executable, platform2) ? target : void 0;
+  };
+  try {
+    const req = createRequire2(fromUrl);
+    const found = check(dirname2(req.resolve(`${pkgName}/package.json`)));
+    if (found) return found;
+  } catch {
+  }
+  const startDir = dirname2(fileURLToPath2(fromUrl));
+  const relNodeModules = join6("node_modules", "@rycen7822", `metis-native-${key}`);
+  const relLocal = join6("packages", `metis-native-${key}`);
+  for (const base of ancestorDirs(startDir, 7)) {
+    const found = check(join6(base, relNodeModules)) ?? check(join6(base, relLocal));
+    if (found) return found;
+  }
+  return void 0;
+}
+function resolveNativeBinary(stemOrFile, {
+  platform: platform2 = process.platform,
+  arch = process.arch,
+  fromUrl = import.meta.url,
+  executable = false
+} = {}) {
+  const fileName = nativeExeName(stemOrFile, platform2);
+  const envDir = process.env["METIS_NATIVE_BIN_DIR"]?.trim();
+  if (envDir) {
+    const candidate = join6(resolve(envDir), fileName);
+    if (isUsableFile(candidate, executable, platform2)) return candidate;
+  }
+  return findInNativePackage({ platform: platform2, arch, fromUrl, subParts: ["bin", fileName], executable });
+}
+var SUPPORTED_PLATFORMS;
+var init_resolve = __esm({
+  "src/native-bin/resolve.mjs"() {
+    "use strict";
+    SUPPORTED_PLATFORMS = /* @__PURE__ */ new Set(["linux-x64", "win32-x64"]);
   }
 });
 
@@ -5930,30 +6023,20 @@ __export(native_worker_exports, {
 });
 import { spawn as spawn3 } from "node:child_process";
 import { createHash as createHash2, randomBytes } from "node:crypto";
-import { accessSync, constants as fsConstants2, existsSync as existsSync5, statSync as statSync2, unlinkSync as unlinkSync2 } from "node:fs";
+import { accessSync as accessSync2, constants as fsConstants2, existsSync as existsSync5, statSync as statSync3, unlinkSync as unlinkSync2 } from "node:fs";
 import { unlink, writeFile as writeFile2 } from "node:fs/promises";
 import net2 from "node:net";
 import { tmpdir as tmpdir3, userInfo } from "node:os";
-import { join as join6 } from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { join as join7 } from "node:path";
 function isExecutableFile(path) {
   if (!existsSync5(path)) return false;
   if (process.platform === "win32") return true;
   try {
-    accessSync(path, fsConstants2.X_OK);
+    accessSync2(path, fsConstants2.X_OK);
     return true;
   } catch {
     return false;
   }
-}
-function bundledBinaryCandidates() {
-  const platformDir = `${process.platform}-${process.arch}`;
-  const binName = process.platform === "win32" ? "metis_web_worker.exe" : "metis_web_worker";
-  const rel = `assets/native-tools/web/${platformDir}/${binName}`;
-  return [
-    fileURLToPath2(new URL(`../../${rel}`, import.meta.url)),
-    fileURLToPath2(new URL(`../../../${rel}`, import.meta.url))
-  ];
 }
 function resolveNativeWebWorkerBin() {
   const envValue = process.env.METIS_WEB_WORKER_BIN;
@@ -5962,10 +6045,7 @@ function resolveNativeWebWorkerBin() {
     if (DISABLED_ENV_VALUES.has(trimmed.toLowerCase())) return null;
     return isExecutableFile(trimmed) ? trimmed : null;
   }
-  for (const candidate of bundledBinaryCandidates()) {
-    if (isExecutableFile(candidate)) return candidate;
-  }
-  return null;
+  return resolveNativeBinary("metis_web_worker", { fromUrl: import.meta.url, executable: true }) ?? null;
 }
 function isNativeWebWorkerAvailable() {
   return resolveNativeWebWorkerBin() !== null;
@@ -6021,7 +6101,7 @@ async function sweepDiscardedSpillPaths(worker) {
   })));
 }
 function waitWorkerExitBounded(worker, timeoutMs) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     let done = false;
     setHandleRef(worker.child, true);
     const finish = (exited) => {
@@ -6029,7 +6109,7 @@ function waitWorkerExitBounded(worker, timeoutMs) {
       done = true;
       clearTimeout(timer);
       setHandleRef(worker.child, false);
-      resolve3(exited);
+      resolve4(exited);
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
     void worker.exitPromise.then(() => finish(true), () => finish(true));
@@ -6186,8 +6266,8 @@ function spawnWorker(binPath, idleMs) {
     windowsHide: true
   });
   let resolveExit;
-  const exitPromise = new Promise((resolve3) => {
-    resolveExit = resolve3;
+  const exitPromise = new Promise((resolve4) => {
+    resolveExit = resolve4;
   });
   const worker = {
     binPath,
@@ -6255,7 +6335,7 @@ async function sendWorkerRequest(op, payload, options) {
     (_key, value) => typeof value === "string" && /[\uD800-\uDFFF]/.test(value) ? Buffer.from(value, "utf8").toString("utf8") : value
   )}
 `;
-  return await new Promise((resolve3, reject) => {
+  return await new Promise((resolve4, reject) => {
     let settled = false;
     let timeoutTimer = null;
     const cleanup = () => {
@@ -6303,7 +6383,7 @@ async function sendWorkerRequest(op, payload, options) {
       resolve: (val) => {
         if (settled) return;
         settled = true;
-        resolve3(val);
+        resolve4(val);
       },
       reject: (err) => {
         if (settled) return;
@@ -6398,7 +6478,7 @@ async function extractPdfWithNativeWorker(buffer, maxPages, options) {
     if (buffer.byteLength <= PDF_INLINE_MAX_BYTES) {
       payload.bytes_base64 = Buffer.from(buffer).toString("base64");
     } else {
-      tempPath = join6(tmpdir3(), `metis-pdf-${process.pid}-${randomBytes(12).toString("hex")}.pdf`);
+      tempPath = join7(tmpdir3(), `metis-pdf-${process.pid}-${randomBytes(12).toString("hex")}.pdf`);
       await writeFile2(tempPath, new Uint8Array(buffer), { mode: 384 });
       if (options?.signal?.aborted) throw createAbortError();
       payload.path = tempPath;
@@ -6463,7 +6543,7 @@ async function checkSsrfIpWithNativeWorker(ip, allowRanges, options) {
 async function fetchAndExtractWithNativeWorker(params, options) {
   if (options?.signal?.aborted) throw createAbortError();
   const wantsSpill = (params.pdfMaxBytes ?? 0) > 0 || (params.imageMaxBytes ?? 0) > 0;
-  const spillPath = wantsSpill ? join6(tmpdir3(), `metis-web-spill-${process.pid}-${randomBytes(12).toString("hex")}.bin`) : void 0;
+  const spillPath = wantsSpill ? join7(tmpdir3(), `metis-web-spill-${process.pid}-${randomBytes(12).toString("hex")}.bin`) : void 0;
   try {
     const payload = {
       url: params.url,
@@ -6536,7 +6616,7 @@ async function fetchAndExtractWithNativeWorker(params, options) {
 function resolveSharedWebWorkerEndpoint(binPath) {
   let fingerprint = binPath;
   try {
-    const st = statSync2(binPath);
+    const st = statSync3(binPath);
     fingerprint = `${binPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
   } catch {
   }
@@ -6546,10 +6626,10 @@ function resolveSharedWebWorkerEndpoint(binPath) {
     return `\\\\.\\pipe\\metis-web-${user}-${hash}`;
   }
   const uid = typeof process.getuid === "function" ? String(process.getuid()) : userInfo().username;
-  return join6(tmpdir3(), `metis-web-${uid}`, `worker-${hash}.sock`);
+  return join7(tmpdir3(), `metis-web-${uid}`, `worker-${hash}.sock`);
 }
 async function pingSharedWebWorker(endpoint, timeoutMs = 1500) {
-  return await new Promise((resolve3) => {
+  return await new Promise((resolve4) => {
     const socket = net2.createConnection(endpoint);
     let buf = "";
     let done = false;
@@ -6558,7 +6638,7 @@ async function pingSharedWebWorker(endpoint, timeoutMs = 1500) {
       done = true;
       clearTimeout(timer);
       socket.destroy();
-      resolve3(val);
+      resolve4(val);
     };
     const timer = setTimeout(() => finish(null), timeoutMs);
     timer.unref();
@@ -6598,6 +6678,7 @@ async function shutdownNativeWebWorker() {
 var DEFAULT_IDLE_MS, MIN_IDLE_MS, MAX_IDLE_MS, MAX_RESPONSE_LINE_BYTES, MAX_STDERR_BYTES, PDF_INLINE_MAX_BYTES, DISABLED_ENV_VALUES, activeWorker, liveWorkers, nextRequestId, exitHookRegistered;
 var init_native_worker = __esm({
   "src/pi-web-access/native-worker.ts"() {
+    init_resolve();
     DEFAULT_IDLE_MS = 6e4;
     MIN_IDLE_MS = 25;
     MAX_IDLE_MS = 6e5;
@@ -6791,9 +6872,9 @@ var init_feature_config = __esm({
 // src/pi-web-access/video-extract.ts
 import { execFile as execFile4 } from "node:child_process";
 import { promisify as promisify2 } from "node:util";
-import { existsSync as existsSync7, readdirSync as readdirSync4, statSync as statSync3 } from "node:fs";
+import { existsSync as existsSync7, readdirSync as readdirSync4, statSync as statSync4 } from "node:fs";
 import { readFile as readFile2 } from "node:fs/promises";
-import { resolve as resolve2, extname as extname2, basename as basename3, join as join9, dirname as dirname2, isAbsolute as isAbsolute2 } from "node:path";
+import { resolve as resolve3, extname as extname2, basename as basename3, join as join10, dirname as dirname3, isAbsolute as isAbsolute2 } from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 function shouldRethrow(err) {
   const message = err instanceof Error ? err.message : String(err);
@@ -6842,7 +6923,7 @@ function isVideoFile(input) {
   if (!absolutePath) return null;
   let stat;
   try {
-    stat = statSync3(absolutePath);
+    stat = statSync4(absolutePath);
   } catch {
     return null;
   }
@@ -6857,15 +6938,15 @@ function isVideoFile(input) {
   };
 }
 function resolveFilePath(filePath) {
-  const absolutePath = resolve2(filePath);
+  const absolutePath = resolve3(filePath);
   if (existsSync7(absolutePath)) return absolutePath;
-  const dir = dirname2(absolutePath);
+  const dir = dirname3(absolutePath);
   const base = basename3(absolutePath);
   if (!existsSync7(dir)) return null;
   try {
     const normalizedBase = normalizeSpaces(base);
     const match = readdirSync4(dir).find((f) => normalizeSpaces(f) === normalizedBase);
-    return match ? join9(dir, match) : null;
+    return match ? join10(dir, match) : null;
   } catch {
     return null;
   }
@@ -7118,14 +7199,14 @@ function normalizeEnabled3(value, fallback) {
   return typeof value === "boolean" ? value : fallback;
 }
 function loadYouTubeConfig() {
-  if (cachedConfig36) return cachedConfig36;
+  if (cachedConfig14) return cachedConfig14;
   const raw = loadWebAccessConfig();
   const yt = raw.youtube ?? {};
-  cachedConfig36 = {
+  cachedConfig14 = {
     enabled: normalizeEnabled3(yt.enabled, defaults.enabled),
     preferredModel: normalizePreferredModel2(yt.preferredModel, defaults.preferredModel)
   };
-  return cachedConfig36;
+  return cachedConfig14;
 }
 function isYouTubeURL(url) {
   try {
@@ -7318,7 +7399,7 @@ ${answer}
     return null;
   }
 }
-var execFileAsync2, YOUTUBE_PROMPT, YOUTUBE_REGEX, defaults, cachedConfig36;
+var execFileAsync2, YOUTUBE_PROMPT, YOUTUBE_REGEX, defaults, cachedConfig14;
 var init_youtube_extract = __esm({
   "src/pi-web-access/youtube-extract.ts"() {
     init_search_error_redaction();
@@ -7341,7 +7422,7 @@ var init_youtube_extract = __esm({
 Format as markdown.`;
     YOUTUBE_REGEX = /(?:(?:www\.|m\.)?youtube\.com\/(?:watch\?.*v=|shorts\/|live\/|embed\/|v\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
     defaults = { enabled: true, preferredModel: "gemini-3.6-flash" };
-    cachedConfig36 = null;
+    cachedConfig14 = null;
   }
 });
 
@@ -7782,8 +7863,8 @@ var init_rsc_extract = __esm({
 });
 
 // src/pi-web-access/datalab-pdf-extract.ts
-function loadConfig36() {
-  return cachedConfig37 ??= loadWebAccessConfig();
+function loadConfig13() {
+  return cachedConfig15 ??= loadWebAccessConfig();
 }
 function normalizeString(value) {
   if (typeof value !== "string") return null;
@@ -7797,27 +7878,27 @@ function normalizeFileId(value) {
 function isDatalabApiAvailable() {
   return hasCredentialSource({
     provider: "Datalab",
-    configuredValue: loadConfig36().datalabApiKey,
+    configuredValue: loadConfig13().datalabApiKey,
     environmentValue: process.env.DATALAB_API_KEY
   });
 }
 async function getDatalabApiKey(signal) {
   return resolveCredential({
     provider: "Datalab",
-    configuredValue: loadConfig36().datalabApiKey,
+    configuredValue: loadConfig13().datalabApiKey,
     environmentValue: process.env.DATALAB_API_KEY,
     signal
   });
 }
 function getDatalabApiBase() {
-  const normalized = (normalizeString(process.env.DATALAB_API_BASE) ?? normalizeString(loadConfig36().datalabApiBase))?.replace(
+  const normalized = (normalizeString(process.env.DATALAB_API_BASE) ?? normalizeString(loadConfig13().datalabApiBase))?.replace(
     /\/+$/,
     ""
   );
   return normalized || `${DEFAULT_API_HOST2}${API_PREFIX}`;
 }
 function getDatalabProcessingLocation() {
-  const value = normalizeString(process.env.DATALAB_PROCESSING_LOCATION) ?? normalizeString(loadConfig36().datalabProcessingLocation) ?? DEFAULT_PROCESSING_LOCATION;
+  const value = normalizeString(process.env.DATALAB_PROCESSING_LOCATION) ?? normalizeString(loadConfig13().datalabProcessingLocation) ?? DEFAULT_PROCESSING_LOCATION;
   const normalized = value.toLowerCase();
   if (!DATALAB_LOCATION_VALUES.has(normalized)) {
     throw new Error(
@@ -8039,12 +8120,12 @@ function remaining(deadline) {
   return Math.max(1, deadline - Date.now());
 }
 function sleep(ms, signal) {
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve4, reject) => {
     let timer;
     const cleanup = () => signal?.removeEventListener("abort", onAbort);
     const onTimeout = () => {
       cleanup();
-      resolve3();
+      resolve4();
     };
     const onAbort = () => {
       clearTimeout(timer);
@@ -8125,7 +8206,7 @@ async function readResponseText(response) {
 function datalabFilename(title) {
   return title.toLowerCase().replace(/[^a-z0-9\s-]/g, "").replace(/\s+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "document";
 }
-var DEFAULT_API_HOST2, API_PREFIX, DEFAULT_TIMEOUT_MS, DEFAULT_POLL_INTERVAL_MS, MAX_RESPONSE_BYTES, MAX_ERROR_BODY_BYTES, CLEANUP_TIMEOUT_MS, DATALAB_MODE_VALUES, DATALAB_LOCATION_VALUES, DEFAULT_DATALAB_MODE, DEFAULT_PROCESSING_LOCATION, DEFAULT_DATALAB_TIMEOUT_MS, cachedConfig37;
+var DEFAULT_API_HOST2, API_PREFIX, DEFAULT_TIMEOUT_MS, DEFAULT_POLL_INTERVAL_MS, MAX_RESPONSE_BYTES, MAX_ERROR_BODY_BYTES, CLEANUP_TIMEOUT_MS, DATALAB_MODE_VALUES, DATALAB_LOCATION_VALUES, DEFAULT_DATALAB_MODE, DEFAULT_PROCESSING_LOCATION, DEFAULT_DATALAB_TIMEOUT_MS, cachedConfig15;
 var init_datalab_pdf_extract = __esm({
   "src/pi-web-access/datalab-pdf-extract.ts"() {
     init_config();
@@ -8151,7 +8232,7 @@ var init_datalab_pdf_extract = __esm({
     DEFAULT_DATALAB_MODE = "balanced";
     DEFAULT_PROCESSING_LOCATION = "us";
     DEFAULT_DATALAB_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
-    cachedConfig37 = null;
+    cachedConfig15 = null;
   }
 });
 
@@ -8243,7 +8324,7 @@ var init_gemini_pdf_extract = __esm({
 // src/pi-web-access/pdf-extract.ts
 import { writeFile as writeFile3, mkdir } from "node:fs/promises";
 import { createHash as createHash4 } from "node:crypto";
-import { join as join10, basename as basename4 } from "node:path";
+import { join as join11, basename as basename4 } from "node:path";
 import { tmpdir as tmpdir4 } from "node:os";
 function loadPDFConfig() {
   const root = loadWebAccessConfig();
@@ -8375,7 +8456,7 @@ async function writeMarkdownResult(options) {
   }
   const content = lines.join("\n");
   const outputFilename = options.filename || `${sanitizeFilename(options.title)}-${createHash4("sha256").update(JSON.stringify([options.url, content])).digest("hex")}.md`;
-  const outputPath = join10(options.outputDir, outputFilename);
+  const outputPath = join11(options.outputDir, outputFilename);
   await mkdir(options.outputDir, { recursive: true });
   await writeFile3(outputPath, content, "utf-8");
   return {
@@ -8445,23 +8526,23 @@ var init_pdf_extract = __esm({
     MAX_PDF_MAX_SIZE_MB = 50;
     MAX_DATALAB_TIMEOUT_MS = 3e5;
     DEFAULT_MAX_PAGES = 100;
-    DEFAULT_OUTPUT_DIR = join10(tmpdir4(), "pi-web-pdf");
+    DEFAULT_OUTPUT_DIR = join11(tmpdir4(), "pi-web-pdf");
     PAGE_MARKER_PATTERN2 = /^<!-- Page (\d+) -->$/gm;
   }
 });
 
 // src/pi-web-access/github-issue-pr.ts
 import { execFile as execFile6 } from "node:child_process";
-function loadConfig37() {
-  if (cachedConfig38) return cachedConfig38;
+function loadConfig14() {
+  if (cachedConfig16) return cachedConfig16;
   const root = loadWebAccessConfig();
   const value = root.githubPrIssue;
   if (value !== void 0 && (typeof value !== "object" || value === null || Array.isArray(value))) {
     throw new Error(`githubPrIssue in ${webPreferencesPath()} must be an object`);
   }
   const enabled = typeof value?.enabled === "boolean" ? value.enabled : true;
-  cachedConfig38 = { enabled };
-  return cachedConfig38;
+  cachedConfig16 = { enabled };
+  return cachedConfig16;
 }
 function validOwner(owner) {
   return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(owner) && !owner.includes("--");
@@ -8504,7 +8585,7 @@ function parseGitHubIssuePrUrl(url) {
   return { owner, repo, kind: route === "pull" ? "pull" : "issue", number, ...anchor ? { anchor } : {} };
 }
 function runGh(args, timeoutMs = GH_TIMEOUT_MS, signal) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile6("gh", args, {
       timeout: timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
@@ -8512,7 +8593,7 @@ function runGh(args, timeoutMs = GH_TIMEOUT_MS, signal) {
       env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" }
     }, (err, stdout, stderr) => {
       const nodeErr = err;
-      resolve3({
+      resolve4({
         ok: !err,
         stdout,
         stderr,
@@ -8996,7 +9077,7 @@ function renderGitHubPrIssue(data) {
 async function extractGitHubIssuePr(url, signal, options) {
   const info = parseGitHubIssuePrUrl(url);
   if (!info) return null;
-  if (!loadConfig37().enabled) return null;
+  if (!loadConfig14().enabled) return null;
   if (signal?.aborted) return { url, title: "", content: "", error: "Aborted" };
   const ghAvailable2 = await checkGhAvailable(signal);
   if (signal?.aborted) return { url, title: "", content: "", error: "Aborted" };
@@ -9019,7 +9100,7 @@ async function extractGitHubIssuePr(url, signal, options) {
   if ("data" in fallback) return renderGitHubPrIssue(fallback.data);
   return fallback;
 }
-var GH_TIMEOUT_MS, GH_TOTAL_TIMEOUT_MS, MAX_DOC_CHARS, BODY_INLINE_CHARS, COMMENT_INLINE_CHARS, MAX_INLINE_COMMENTS, MAX_INLINE_REVIEWS, MAX_INLINE_CHECKS, MAX_INLINE_FILES, MAX_INLINE_COMMITS, MAX_INLINE_REVIEW_THREADS, REST_HEADERS, PR_SUBPATHS, PR_FIELDS, PR_CORE_FIELDS, ISSUE_FIELDS, ISSUE_CORE_FIELDS, cachedConfig38;
+var GH_TIMEOUT_MS, GH_TOTAL_TIMEOUT_MS, MAX_DOC_CHARS, BODY_INLINE_CHARS, COMMENT_INLINE_CHARS, MAX_INLINE_COMMENTS, MAX_INLINE_REVIEWS, MAX_INLINE_CHECKS, MAX_INLINE_FILES, MAX_INLINE_COMMITS, MAX_INLINE_REVIEW_THREADS, REST_HEADERS, PR_SUBPATHS, PR_FIELDS, PR_CORE_FIELDS, ISSUE_FIELDS, ISSUE_CORE_FIELDS, cachedConfig16;
 var init_github_issue_pr = __esm({
   "src/pi-web-access/github-issue-pr.ts"() {
     init_search_error_redaction();
@@ -9107,7 +9188,7 @@ var init_github_issue_pr = __esm({
       "url"
     ];
     ISSUE_CORE_FIELDS = ["title", "number", "state", "author", "createdAt", "closedAt", "labels", "assignees", "milestone", "comments", "body", "url"];
-    cachedConfig38 = null;
+    cachedConfig16 = null;
   }
 });
 
@@ -9209,8 +9290,8 @@ URL: `;
 });
 
 // src/pi-web-access/crawl4ai.ts
-function loadConfig38() {
-  return cachedConfig39 ??= loadWebAccessConfig();
+function loadConfig15() {
+  return cachedConfig17 ??= loadWebAccessConfig();
 }
 function normalizeBaseUrl3(value) {
   if (typeof value !== "string") return null;
@@ -9234,7 +9315,7 @@ function normalizeBaseUrl3(value) {
   return parsed.toString().replace(/\/+$/, "");
 }
 function getBaseUrl4() {
-  return normalizeBaseUrl3(process.env.CRAWL4AI_BASE_URL) ?? normalizeBaseUrl3(loadConfig38().crawl4aiBaseUrl);
+  return normalizeBaseUrl3(process.env.CRAWL4AI_BASE_URL) ?? normalizeBaseUrl3(loadConfig15().crawl4aiBaseUrl);
 }
 function requireBaseUrl4() {
   const baseUrl = getBaseUrl4();
@@ -9250,7 +9331,7 @@ function requireBaseUrl4() {
 async function getApiToken(signal) {
   return resolveCredential({
     provider: "Crawl4AI",
-    configuredValue: loadConfig38().crawl4aiApiToken,
+    configuredValue: loadConfig15().crawl4aiApiToken,
     environmentValue: process.env.CRAWL4AI_API_TOKEN,
     signal
   });
@@ -9334,7 +9415,7 @@ async function extractWithCrawl4ai(url, signal, options) {
     throw err;
   }
 }
-var EXTRACT_TIMEOUT_MS2, MARKDOWN_FILTER, cachedConfig39;
+var EXTRACT_TIMEOUT_MS2, MARKDOWN_FILTER, cachedConfig17;
 var init_crawl4ai = __esm({
   "src/pi-web-access/crawl4ai.ts"() {
     init_search_error_redaction();
@@ -9346,13 +9427,13 @@ var init_crawl4ai = __esm({
     init_ssrf_protection();
     EXTRACT_TIMEOUT_MS2 = 6e4;
     MARKDOWN_FILTER = "fit";
-    cachedConfig39 = null;
+    cachedConfig17 = null;
   }
 });
 
 // src/pi-web-access/brightdata-unlocker.ts
-function loadConfig39() {
-  return cachedConfig40 ??= loadWebAccessConfig();
+function loadConfig16() {
+  return cachedConfig18 ??= loadWebAccessConfig();
 }
 function normalizeZone2(value) {
   if (typeof value !== "string") return null;
@@ -9363,7 +9444,7 @@ function normalizeZone2(value) {
 function zoneSetting() {
   const fromEnv = process.env.BRIGHTDATA_UNLOCKER_ZONE;
   if (typeof fromEnv === "string" && fromEnv.trim()) return { raw: fromEnv.trim(), label: "BRIGHTDATA_UNLOCKER_ZONE" };
-  const configured = loadConfig39().brightdataUnlockerZone;
+  const configured = loadConfig16().brightdataUnlockerZone;
   if (typeof configured === "string" && configured.trim()) {
     return { raw: configured.trim(), label: `brightdataUnlockerZone in ${webPreferencesPath()}` };
   }
@@ -9389,17 +9470,17 @@ function requireZone() {
 The zone must be of type "unblocker"; a SERP zone will not serve Web Unlocker requests.`
   );
 }
-async function getApiKey27(signal) {
+async function getApiKey10(signal) {
   const apiKey = await resolveCredential({
     provider: "Bright Data",
-    configuredValue: loadConfig39().brightdataApiKey,
+    configuredValue: loadConfig16().brightdataApiKey,
     environmentValue: process.env.BRIGHTDATA_API_KEY,
     signal
   });
   if (!apiKey) {
     throw new Error(
       `Bright Data API key not found. Either:
-  1. Create ${CONFIG_PATH32} with { "brightdataApiKey": "your-key" }
+  1. Create ${CONFIG_PATH15} with { "brightdataApiKey": "your-key" }
   2. Set BRIGHTDATA_API_KEY environment variable
 Get a key at https://brightdata.com/cp/setting/users`
     );
@@ -9435,7 +9516,7 @@ function unlockerBody(url, zone) {
   };
 }
 async function brightDataRequest(url, zone, signal, options) {
-  const apiKey = await getApiKey27(signal);
+  const apiKey = await getApiKey10(signal);
   const headers = {
     "Content-Type": "application/json",
     Authorization: `Bearer ${apiKey}`
@@ -9475,7 +9556,7 @@ function isBrightDataUnlockerAvailable() {
   if (getZone() === null) return false;
   return hasCredentialSource({
     provider: "Bright Data",
-    configuredValue: loadConfig39().brightdataApiKey,
+    configuredValue: loadConfig16().brightdataApiKey,
     environmentValue: process.env.BRIGHTDATA_API_KEY
   });
 }
@@ -9487,7 +9568,7 @@ async function extractWithBrightDataUnlocker(url, signal, options) {
   if (!content) return null;
   return { url, title: headingTitle(content), content, error: null };
 }
-var CONFIG_PATH32, BRIGHTDATA_REQUEST_URL, EXTRACT_TIMEOUT_MS3, ZONE_PATTERN2, cachedConfig40;
+var CONFIG_PATH15, BRIGHTDATA_REQUEST_URL, EXTRACT_TIMEOUT_MS3, ZONE_PATTERN2, cachedConfig18;
 var init_brightdata_unlocker = __esm({
   "src/pi-web-access/brightdata-unlocker.ts"() {
     init_search_error_redaction();
@@ -9496,11 +9577,11 @@ var init_brightdata_unlocker = __esm({
     init_activity();
     init_credential_source();
     init_ssrf_protection();
-    CONFIG_PATH32 = webCredentialsPath();
+    CONFIG_PATH15 = webCredentialsPath();
     BRIGHTDATA_REQUEST_URL = "https://api.brightdata.com/request";
     EXTRACT_TIMEOUT_MS3 = 6e4;
     ZONE_PATTERN2 = /^[a-z0-9_-]+$/i;
-    cachedConfig40 = null;
+    cachedConfig18 = null;
   }
 });
 
@@ -10352,16 +10433,7 @@ async function extractContent(url, signal, options) {
     }
     return null;
   };
-  let firecrawlError = null;
-  let crawl4aiError = null;
-  let tinyfishError = null;
-  let search1apiError = null;
-  let queritError = null;
-  let kagiError = null;
-  let ollamaError = null;
-  let parallelError = null;
-  let parallelMcpError = null;
-  let brightdataError = null;
+  const fallbackErrors = /* @__PURE__ */ new Map();
   if (remoteUrl && providerOrder[0] !== "http") {
     const httpGateResult = await runHttpProvider();
     if (httpGateResult) return httpGateResult;
@@ -10373,167 +10445,9 @@ async function extractContent(url, signal, options) {
       if (result) return result;
       continue;
     }
-    if (provider === "firecrawl") {
-      try {
-        if (isFirecrawlAvailable()) {
-          const ssrf = loadSsrfConfig();
-          const firecrawlResult = await extractWithFirecrawl(url, signal, {
-            timeoutMs: options?.timeoutMs,
-            fetch: options?.fetch,
-            ...options?.lookup ? { lookup: options.lookup } : {},
-            ssrf
-          });
-          if (firecrawlResult) return withDeclaredLinks(firecrawlResult);
-        }
-      } catch (err) {
-        if (isAbortError(err)) return abortedResult(url);
-        firecrawlError = errorMessage(err);
-        if (isConfigParseError(err)) return parseErrorResult(firecrawlError);
-      }
-      continue;
-    }
-    if (provider === "crawl4ai") {
-      try {
-        if (isCrawl4aiAvailable()) {
-          const ssrf = loadSsrfConfig();
-          const crawl4aiResult = await extractWithCrawl4ai(url, signal, {
-            timeoutMs: options?.timeoutMs,
-            fetch: options?.fetch,
-            ...options?.lookup ? { lookup: options.lookup } : {},
-            ssrf
-          });
-          if (crawl4aiResult) return withDeclaredLinks(crawl4aiResult);
-        }
-      } catch (err) {
-        if (signal?.aborted || isAbortException2(err)) return abortedResult(url);
-        crawl4aiError = errorMessage(err);
-        if (isConfigParseError(err)) return parseErrorResult(crawl4aiError);
-      }
-      continue;
-    }
     if (provider === "jina") {
       const jinaResult = await extractWithJinaReader(url, fetchTimeoutMs, signal, options?.lookup);
       if (jinaResult) return withDeclaredLinks(jinaResult);
-      continue;
-    }
-    if (provider === "tinyfish") {
-      try {
-        if (isTinyFishAvailable()) {
-          const tinyfishResult = await extractWithTinyFish(url, signal, options);
-          if (tinyfishResult) return withDeclaredLinks(tinyfishResult);
-        }
-      } catch (err) {
-        if (isAbortError(err)) return abortedResult(url);
-        tinyfishError = errorMessage(err);
-        if (isConfigParseError(err)) return parseErrorResult(tinyfishError);
-      }
-      continue;
-    }
-    if (provider === "search1api") {
-      try {
-        if (isSearch1APIAvailable()) {
-          const search1apiResult = await extractWithSearch1API(url, signal, options);
-          if (search1apiResult) return withDeclaredLinks(search1apiResult);
-        }
-      } catch (err) {
-        if (isAbortError(err)) return abortedResult(url);
-        search1apiError = errorMessage(err);
-        if (isConfigParseError(err)) return parseErrorResult(search1apiError);
-      }
-      continue;
-    }
-    if (provider === "querit") {
-      try {
-        if (isQueritAvailable()) {
-          const queritResult = await extractWithQuerit(url, signal, options);
-          if (queritResult) return withDeclaredLinks(queritResult);
-        }
-      } catch (err) {
-        if (isAbortError(err)) return abortedResult(url);
-        queritError = errorMessage(err);
-        if (isConfigParseError(err)) return parseErrorResult(queritError);
-      }
-      continue;
-    }
-    if (provider === "kagi") {
-      try {
-        if (isKagiExtractAvailable()) {
-          const ssrf = loadSsrfConfig();
-          const kagiResult = await extractWithKagi(url, signal, {
-            timeoutMs: options?.timeoutMs,
-            fetch: options?.fetch,
-            ...options?.lookup ? { lookup: options.lookup } : {},
-            ssrf
-          });
-          if (kagiResult) return withDeclaredLinks(kagiResult);
-        }
-      } catch (err) {
-        if (isAbortError(err)) return abortedResult(url);
-        kagiError = errorMessage(err);
-        if (isConfigParseError(err)) return parseErrorResult(kagiError);
-      }
-      continue;
-    }
-    if (provider === "ollama") {
-      try {
-        if (isOllamaFetchAvailable()) {
-          const ssrf = loadSsrfConfig();
-          const ollamaResult = await extractWithOllama(url, signal, {
-            timeoutMs: options?.timeoutMs,
-            fetch: options?.fetch,
-            ...options?.lookup ? { lookup: options.lookup } : {},
-            ssrf
-          });
-          if (ollamaResult) return withDeclaredLinks(ollamaResult);
-        }
-      } catch (err) {
-        if (isAbortError(err)) return abortedResult(url);
-        ollamaError = errorMessage(err);
-        if (isConfigParseError(err)) return parseErrorResult(ollamaError);
-      }
-      continue;
-    }
-    if (provider === "parallel") {
-      try {
-        if (isParallelAvailable()) {
-          const parallelResult = await extractWithParallel(url, signal, options);
-          if (parallelResult) return withDeclaredLinks(parallelResult);
-        }
-      } catch (err) {
-        if (isAbortError(err)) return abortedResult(url);
-        parallelError = errorMessage(err);
-        if (isConfigParseError(err)) return parseErrorResult(parallelError);
-      }
-      continue;
-    }
-    if (provider === "parallel-mcp") {
-      try {
-        const parallelMcpResult = await extractWithParallelMcp(url, signal, options);
-        if (parallelMcpResult) return withDeclaredLinks(parallelMcpResult);
-      } catch (err) {
-        if (isAbortError(err)) return abortedResult(url);
-        parallelMcpError = errorMessage(err);
-        if (isConfigParseError(err)) return parseErrorResult(parallelMcpError);
-      }
-      continue;
-    }
-    if (provider === "brightdata") {
-      try {
-        if (isBrightDataUnlockerAvailable()) {
-          const ssrf = loadSsrfConfig();
-          const brightdataResult = await extractWithBrightDataUnlocker(url, signal, {
-            timeoutMs: options?.timeoutMs,
-            fetch: options?.fetch,
-            ...options?.lookup ? { lookup: options.lookup } : {},
-            ssrf
-          });
-          if (brightdataResult) return withDeclaredLinks(brightdataResult);
-        }
-      } catch (err) {
-        if (isAbortError(err)) return abortedResult(url);
-        brightdataError = errorMessage(err);
-        if (isConfigParseError(err)) return parseErrorResult(brightdataError);
-      }
       continue;
     }
     if (provider === "gemini") {
@@ -10547,6 +10461,19 @@ async function extractContent(url, signal, options) {
         }
       }
       if (geminiResult) return withDeclaredLinks(geminiResult);
+      continue;
+    }
+    const extractor = FALLBACK_EXTRACTORS[provider];
+    try {
+      if (!extractor.isAvailable || extractor.isAvailable()) {
+        const extracted = await extractor.extract(url, signal, options);
+        if (extracted) return withDeclaredLinks(extracted);
+      }
+    } catch (err) {
+      if (extractor.isAbort ? extractor.isAbort(err, signal) : isAbortError(err)) return abortedResult(url);
+      const message = errorMessage(err);
+      fallbackErrors.set(provider, message);
+      if (isConfigParseError(err)) return parseErrorResult(message);
     }
   }
   if (signal?.aborted) return abortedResult(url);
@@ -10559,16 +10486,10 @@ async function extractContent(url, signal, options) {
   const jinaHint = jinaReaderGuidance(fetchRouting, providerOrder, Boolean(remoteUrl) && !fetchRouting.allowRemoteHostedProviders);
   const guidance = [
     finalHttpResult?.error ?? "No fetch_content provider returned content",
-    ...firecrawlError ? [`Firecrawl fallback failed: ${firecrawlError}`] : [],
-    ...crawl4aiError ? [`Crawl4AI fallback failed: ${crawl4aiError}`] : [],
-    ...tinyfishError ? [`TinyFish fallback failed: ${tinyfishError}`] : [],
-    ...search1apiError ? [`Search1API fallback failed: ${search1apiError}`] : [],
-    ...queritError ? [`Querit fallback failed: ${queritError}`] : [],
-    ...kagiError ? [`Kagi fallback failed: ${kagiError}`] : [],
-    ...ollamaError ? [`Ollama fallback failed: ${ollamaError}`] : [],
-    ...parallelError ? [`Parallel fallback failed: ${parallelError}`] : [],
-    ...parallelMcpError ? [`Parallel MCP fallback failed: ${parallelMcpError}`] : [],
-    ...brightdataError ? [`Bright Data fallback failed: ${brightdataError}`] : [],
+    ...FALLBACK_ERROR_ORDER.flatMap((provider) => {
+      const message = fallbackErrors.get(provider);
+      return message ? [`${FALLBACK_EXTRACTORS[provider].label} fallback failed: ${message}`] : [];
+    }),
     "",
     "Fallback options:",
     ...jinaHint ? [jinaHint] : [],
@@ -11175,7 +11096,7 @@ async function fetchAllContent(urls, signal, options) {
     return sanitized.omissions.length > 0 ? { ...result, content: sanitized.text } : result;
   });
 }
-var DEFAULT_TIMEOUT_MS3, MAX_CONFIGURED_TIMEOUT_MS, CONCURRENT_LIMIT, WEB_PREFERENCES_PATH3, NON_RECOVERABLE_ERRORS, MIN_USEFUL_CONTENT2, SUPPORTED_IMAGE_TYPES, FETCH_PROVIDERS, DEFAULT_FETCH_PROVIDER_ORDER, REMOTE_HOSTED_FETCH_PROVIDERS, fetchLimit, PDFSizeLimitError, JINA_READER_BASE, BROWSER_ACCEPT, MARKDOWN_FIRST_ACCEPT;
+var DEFAULT_TIMEOUT_MS3, MAX_CONFIGURED_TIMEOUT_MS, CONCURRENT_LIMIT, WEB_PREFERENCES_PATH3, NON_RECOVERABLE_ERRORS, MIN_USEFUL_CONTENT2, SUPPORTED_IMAGE_TYPES, FETCH_PROVIDERS, DEFAULT_FETCH_PROVIDER_ORDER, REMOTE_HOSTED_FETCH_PROVIDERS, ssrfExtractOptions, FALLBACK_EXTRACTORS, FALLBACK_ERROR_ORDER, fetchLimit, PDFSizeLimitError, JINA_READER_BASE, BROWSER_ACCEPT, MARKDOWN_FIRST_ACCEPT;
 var init_extract = __esm({
   "src/pi-web-access/extract.ts"() {
     init_utils();
@@ -11221,6 +11142,41 @@ var init_extract = __esm({
     FETCH_PROVIDERS = ["http", "firecrawl", "crawl4ai", "jina", "tinyfish", "search1api", "querit", "kagi", "ollama", "parallel", "parallel-mcp", "brightdata", "gemini"];
     DEFAULT_FETCH_PROVIDER_ORDER = ["http", "firecrawl", "crawl4ai", "jina", "tinyfish", "search1api", "querit", "kagi", "ollama", "parallel", "brightdata", "gemini"];
     REMOTE_HOSTED_FETCH_PROVIDERS = /* @__PURE__ */ new Set(["jina", "tinyfish", "search1api", "querit", "kagi", "ollama", "parallel", "parallel-mcp", "brightdata", "gemini"]);
+    ssrfExtractOptions = (options) => ({
+      timeoutMs: options?.timeoutMs,
+      fetch: options?.fetch,
+      ...options?.lookup ? { lookup: options.lookup } : {},
+      ssrf: loadSsrfConfig()
+    });
+    FALLBACK_EXTRACTORS = {
+      firecrawl: { label: "Firecrawl", isAvailable: isFirecrawlAvailable, extract: (url, signal, options) => extractWithFirecrawl(url, signal, ssrfExtractOptions(options)) },
+      crawl4ai: {
+        label: "Crawl4AI",
+        isAvailable: isCrawl4aiAvailable,
+        isAbort: (err, signal) => Boolean(signal?.aborted) || isAbortException2(err),
+        extract: (url, signal, options) => extractWithCrawl4ai(url, signal, ssrfExtractOptions(options))
+      },
+      tinyfish: { label: "TinyFish", isAvailable: isTinyFishAvailable, extract: extractWithTinyFish },
+      search1api: { label: "Search1API", isAvailable: isSearch1APIAvailable, extract: extractWithSearch1API },
+      querit: { label: "Querit", isAvailable: isQueritAvailable, extract: extractWithQuerit },
+      kagi: { label: "Kagi", isAvailable: isKagiExtractAvailable, extract: (url, signal, options) => extractWithKagi(url, signal, ssrfExtractOptions(options)) },
+      ollama: { label: "Ollama", isAvailable: isOllamaFetchAvailable, extract: (url, signal, options) => extractWithOllama(url, signal, ssrfExtractOptions(options)) },
+      parallel: { label: "Parallel", isAvailable: isParallelAvailable, extract: extractWithParallel },
+      "parallel-mcp": { label: "Parallel MCP", extract: extractWithParallelMcp },
+      brightdata: { label: "Bright Data", isAvailable: isBrightDataUnlockerAvailable, extract: (url, signal, options) => extractWithBrightDataUnlocker(url, signal, ssrfExtractOptions(options)) }
+    };
+    FALLBACK_ERROR_ORDER = [
+      "firecrawl",
+      "crawl4ai",
+      "tinyfish",
+      "search1api",
+      "querit",
+      "kagi",
+      "ollama",
+      "parallel",
+      "parallel-mcp",
+      "brightdata"
+    ];
     fetchLimit = pLimit(CONCURRENT_LIMIT);
     PDFSizeLimitError = class extends Error {
       limitMB;
@@ -14772,7 +14728,7 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 function parseJSONBody(req) {
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve4, reject) => {
     let body = "";
     let size = 0;
     req.on("data", (chunk) => {
@@ -14786,7 +14742,7 @@ function parseJSONBody(req) {
     });
     req.on("end", () => {
       try {
-        resolve3(JSON.parse(body));
+        resolve4(JSON.parse(body));
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         reject(new Error(`Invalid JSON: ${message}`));
@@ -15305,7 +15261,7 @@ data: ${JSON.stringify(data)}
       else sendJson(res, 500, { ok: false, error: error.message });
     });
   });
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve4, reject) => {
     const onError = (err) => {
       reject(new Error(`Curator server failed to start: ${err.message}`));
     };
@@ -15339,7 +15295,7 @@ data: ${JSON.stringify(data)}
         if (!markCompleted()) return;
         setImmediate(() => callbacks.onCancel(staleReason));
       }, WATCHDOG_INTERVAL_MS);
-      resolve3({
+      resolve4({
         server,
         url,
         close: () => {
@@ -16088,17 +16044,17 @@ init_search_types();
 init_credential_source();
 var EXA_API_BASE_URL = "https://api.exa.ai";
 var EXA_MCP_URL = "https://mcp.exa.ai/mcp";
-var CONFIG_PATH3 = webCredentialsPath();
+var CONFIG_PATH2 = webCredentialsPath();
 var EXA_MCP_ADVANCED_TOOL = "web_search_advanced_exa";
 var EXA_MCP_BASIC_TOOL = "web_search_exa";
-var cachedConfig6 = null;
-function loadConfig5() {
-  return cachedConfig6 ??= loadWebAccessConfig();
+var cachedConfig5 = null;
+function loadConfig4() {
+  return cachedConfig5 ??= loadWebAccessConfig();
 }
-async function getApiKey3(signal) {
+async function getApiKey2(signal) {
   return resolveCredential({
     provider: "Exa",
-    configuredValue: loadConfig5().exaApiKey,
+    configuredValue: loadConfig4().exaApiKey,
     environmentValue: process.env.EXA_API_KEY,
     signal
   });
@@ -16106,7 +16062,7 @@ async function getApiKey3(signal) {
 function getApiBaseUrl() {
   return resolveApiBaseUrl({
     configKey: "exaBaseUrl",
-    configuredValue: loadConfig5().exaBaseUrl,
+    configuredValue: loadConfig4().exaBaseUrl,
     defaultValue: EXA_API_BASE_URL,
     environmentKey: "EXA_BASE_URL",
     environmentValue: process.env.EXA_BASE_URL
@@ -16119,7 +16075,7 @@ function exaApiHeaders(apiKey) {
     "x-exa-integration": "pi-web-access"
   };
 }
-function recencyToStartDate(filter) {
+function recencyToStartDate2(filter) {
   const now = /* @__PURE__ */ new Date();
   const offsets = {
     day: 1,
@@ -16140,7 +16096,7 @@ function mapDomainFilter(domainFilter) {
   };
 }
 function exaSearchArgs(query, options) {
-  const startDate = options.recencyFilter ? recencyToStartDate(options.recencyFilter) : null;
+  const startDate = options.recencyFilter ? recencyToStartDate2(options.recencyFilter) : null;
   return {
     query,
     type: "auto",
@@ -16224,7 +16180,7 @@ async function callExaMcp(toolName, args, signal) {
     if (response.status === 429) {
       throw new SearchHttpError(
         response.status,
-        `Exa MCP rate limit reached (429). Add "exaApiKey" to ${CONFIG_PATH3} for unthrottled Exa search: ${errorText.slice(0, 200)}`
+        `Exa MCP rate limit reached (429). Add "exaApiKey" to ${CONFIG_PATH2} for unthrottled Exa search: ${errorText.slice(0, 200)}`
       );
     }
     throw new SearchHttpError(response.status, `Exa MCP error ${response.status}: ${errorText.slice(0, 300)}`);
@@ -16397,7 +16353,7 @@ function isExaAvailable() {
   return true;
 }
 async function searchWithExa(query, options = {}) {
-  const apiKey = await getApiKey3(options.signal);
+  const apiKey = await getApiKey2(options.signal);
   if (!apiKey) {
     return searchWithExaMcp(query, options);
   }
@@ -16503,11 +16459,11 @@ function exhaustedBuckets(headers) {
 }
 function defaultSleep(ms, signal) {
   if (signal?.aborted) return Promise.reject(new Error("Aborted"));
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve4, reject) => {
     const cleanup = () => signal?.removeEventListener("abort", onAbort);
     const timer = setTimeout(() => {
       cleanup();
-      resolve3();
+      resolve4();
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
@@ -16547,10 +16503,10 @@ var BraveRateLimitCoordinator = class {
     this.queue = scheduled.then(() => void 0, () => void 0);
     if (!signal) return scheduled;
     if (signal.aborted) return Promise.reject(new Error("Aborted"));
-    return new Promise((resolve3, reject) => {
+    return new Promise((resolve4, reject) => {
       const onAbort = () => reject(new Error("Aborted"));
       signal.addEventListener("abort", onAbort, { once: true });
-      scheduled.then(resolve3, reject).finally(() => signal.removeEventListener("abort", onAbort));
+      scheduled.then(resolve4, reject).finally(() => signal.removeEventListener("abort", onAbort));
     });
   }
   observe(headers) {
@@ -16591,26 +16547,20 @@ var BraveRateLimitCoordinator = class {
 // src/pi-web-access/brave.ts
 init_search_result_count_normalization();
 init_credential_source();
+init_search_http();
 var BRAVE_API_BASE_URL = "https://api.search.brave.com/res/v1";
-var CONFIG_PATH4 = webCredentialsPath();
+var CONFIG_PATH3 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS = 3e4;
 var braveRateLimit = new BraveRateLimitCoordinator();
-var cachedConfig7 = null;
-function loadConfig6() {
-  return cachedConfig7 ??= loadWebAccessConfig();
-}
-async function getApiKey4(signal) {
-  return resolveCredential({
-    provider: "Brave",
-    configuredValue: loadConfig6().braveApiKey,
-    environmentValue: process.env.BRAVE_API_KEY,
-    signal
-  });
-}
+var credentials2 = createProviderCredential({
+  provider: "Brave",
+  configKey: "braveApiKey",
+  envVar: "BRAVE_API_KEY"
+});
 function getApiUrl() {
   return `${resolveApiBaseUrl({
     configKey: "braveBaseUrl",
-    configuredValue: loadConfig6().braveBaseUrl,
+    configuredValue: credentials2.loadConfig().braveBaseUrl,
     defaultValue: BRAVE_API_BASE_URL,
     environmentKey: "BRAVE_BASE_URL",
     environmentValue: process.env.BRAVE_BASE_URL
@@ -16629,19 +16579,15 @@ function buildBraveQuery(query, filters) {
   return parts.join(" ");
 }
 function isBraveAvailable() {
-  return hasCredentialSource({
-    provider: "Brave",
-    configuredValue: loadConfig6().braveApiKey,
-    environmentValue: process.env.BRAVE_API_KEY
-  });
+  return credentials2.hasKey();
 }
 async function searchWithBrave(query, options = {}) {
   const apiUrl = getApiUrl();
-  const apiKey = await getApiKey4(options.signal);
+  const apiKey = await credentials2.resolveKey(options.signal);
   if (!apiKey) {
     throw new Error(
       `Brave Search API key not found. Either:
-  1. Create ${CONFIG_PATH4} with { "braveApiKey": "your-key" }
+  1. Create ${CONFIG_PATH3} with { "braveApiKey": "your-key" }
   2. Set BRAVE_API_KEY environment variable
 Get a key at https://brave.com/search/api/`
     );
@@ -16769,7 +16715,7 @@ function forEachSearchCallSource(output, callTypes, add) {
 // src/pi-web-access/openai-search.ts
 var OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
 var CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
-var CONFIG_PATH5 = webCredentialsPath();
+var CONFIG_PATH4 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS2 = 6e4;
 var EXCLUDED_MODEL_SEGMENTS = /* @__PURE__ */ new Set(["pro", "ultra"]);
 var MODEL_PREFERENCE = [
@@ -16823,9 +16769,9 @@ function isCurrentModelHostedSearchEligible(ctx) {
     return false;
   }
 }
-var cachedConfig8 = null;
-function loadConfig7() {
-  return cachedConfig8 ??= loadWebAccessConfig();
+var cachedConfig6 = null;
+function loadConfig5() {
+  return cachedConfig6 ??= loadWebAccessConfig();
 }
 function normalizeDomainFilters2(domainFilter) {
   const { include, exclude } = normalizeDomainFilters(domainFilter);
@@ -16992,7 +16938,7 @@ async function resolvePiAuth(ctx, responsesUrl, providers, modelOverride, hasExp
   return void 0;
 }
 async function resolveOpenAIAuth(ctx, signal) {
-  const config = loadConfig7();
+  const config = loadConfig5();
   const responsesUrl = resolveConfiguredResponsesUrl(config.openaiResponsesUrl);
   const useProviderBaseUrl = resolveUseProviderBaseUrl(config);
   const modelOverride = resolveConfiguredSearchModel(config.openaiSearchModel);
@@ -17019,7 +16965,7 @@ async function resolveOpenAIAuth(ctx, signal) {
   return apiKey ? { provider: "openai", apiKey, model: modelOverride ?? "gpt-6-luna", headers: {}, responsesUrl } : void 0;
 }
 async function isOpenAISearchAvailable(ctx) {
-  const config = loadConfig7();
+  const config = loadConfig5();
   const responsesUrl = resolveConfiguredResponsesUrl(config.openaiResponsesUrl);
   const useProviderBaseUrl = resolveUseProviderBaseUrl(config);
   const providers = resolveConfiguredSearchProviders(config.openaiSearchProviders);
@@ -17204,7 +17150,7 @@ function extractSearchResults(output, numResults, domainFilter) {
   return filtered;
 }
 function isAlphaSearchEnabled() {
-  const value = loadConfig7().openaiUseAlphaSearch;
+  const value = loadConfig5().openaiUseAlphaSearch;
   if (value === void 0) return false;
   if (typeof value !== "boolean") {
     throw new Error(`openaiUseAlphaSearch in ${webPreferencesPath()} must be a boolean`);
@@ -17367,7 +17313,7 @@ async function searchWithOpenAI(query, options = {}, ctx) {
     throw new Error(
       `OpenAI web search unavailable. Either:
   1. Use /login to sign in with a Codex subscription
-  2. Create ${CONFIG_PATH5} with { "openaiApiKey": "your-key" }
+  2. Create ${CONFIG_PATH4} with { "openaiApiKey": "your-key" }
   3. Set OPENAI_API_KEY environment variable`
     );
   }
@@ -17391,41 +17337,21 @@ init_utils();
 init_search_types();
 init_proxy_transport();
 init_domain_filter_normalization();
-init_config();
 init_activity();
 init_credential_source();
 init_search_answer_formatting();
 init_search_result_count_normalization();
+init_search_http();
 var SEARCHINFINITY_SEARCH_URL = "https://torchlight.byteintlapi.com/search_api/web_search";
-var CONFIG_PATH10 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS6 = 3e4;
-var cachedConfig12 = null;
-function loadConfig11() {
-  return cachedConfig12 ??= loadWebAccessConfig();
-}
-async function getApiKey8(signal) {
-  const key = await resolveCredential({
-    provider: "Searchinfinity",
-    configuredValue: loadConfig11().searchinfinityApiKey,
-    environmentValue: process.env.SEARCHINFINITY_API_KEY,
-    signal
-  });
-  if (!key) {
-    throw new Error(
-      `Searchinfinity API key not found. Either:
-  1. Create ${CONFIG_PATH10} with { "searchinfinityApiKey": "your-key" }
-  2. Set SEARCHINFINITY_API_KEY environment variable
-Create a key at https://console.byteplus.com/search-infinity/api-key`
-    );
-  }
-  return key;
-}
+var credentials5 = createProviderCredential({
+  provider: "Searchinfinity",
+  configKey: "searchinfinityApiKey",
+  envVar: "SEARCHINFINITY_API_KEY",
+  keyInstructions: "Create a key at https://console.byteplus.com/search-infinity/api-key"
+});
 function isSearchinfinityAvailable() {
-  return hasCredentialSource({
-    provider: "Searchinfinity",
-    configuredValue: loadConfig11().searchinfinityApiKey,
-    environmentValue: process.env.SEARCHINFINITY_API_KEY
-  });
+  return credentials5.hasKey();
 }
 function mapRecencyFilter(recency) {
   if (recency === "day") return "OneDay";
@@ -17510,7 +17436,7 @@ function mapSearchResults3(results) {
   });
 }
 async function searchWithSearchinfinity(query, options = {}) {
-  const apiKey = await getApiKey8(options.signal);
+  const apiKey = await credentials5.requireKey(options.signal);
   const activityId = activityMonitor.logStart({ type: "api", query });
   try {
     const data = await searchinfinityJsonRequest(apiKey, buildSearchBody2(query, options), options.signal);
@@ -17533,26 +17459,19 @@ init_querit();
 init_search_error_redaction();
 init_search_types();
 init_domain_filter_normalization();
-init_config();
 init_utils();
 init_activity();
 init_search_result_count_normalization();
 init_credential_source();
+init_search_http();
 var TAVILY_API_BASE_URL = "https://api.tavily.com";
-var CONFIG_PATH12 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS8 = 6e4;
-var cachedConfig14 = null;
-function loadConfig13() {
-  return cachedConfig14 ??= loadWebAccessConfig();
-}
-async function getApiKey10(signal) {
-  return resolveCredential({
-    provider: "Tavily",
-    configuredValue: loadConfig13().tavilyApiKey,
-    environmentValue: process.env.TAVILY_API_KEY,
-    signal
-  });
-}
+var credentials7 = createProviderCredential({
+  provider: "Tavily",
+  configKey: "tavilyApiKey",
+  envVar: "TAVILY_API_KEY",
+  keyInstructions: "Get a key at https://app.tavily.com/"
+});
 var TAVILY_KEY_POOL_RETRIES = /* @__PURE__ */ new Set([401, 402, 403, 429, 432]);
 function tavilyKeyPool() {
   const slots = [];
@@ -17567,20 +17486,11 @@ function tavilyKeyPool() {
 function getApiUrl2() {
   return `${resolveApiBaseUrl({
     configKey: "tavilyBaseUrl",
-    configuredValue: loadConfig13().tavilyBaseUrl,
+    configuredValue: credentials7.loadConfig().tavilyBaseUrl,
     defaultValue: TAVILY_API_BASE_URL,
     environmentKey: "TAVILY_BASE_URL",
     environmentValue: process.env.TAVILY_BASE_URL
   })}/search`;
-}
-async function requireApiKey(signal) {
-  return requireProviderCredential(await getApiKey10(signal), {
-    provider: "Tavily",
-    configPath: CONFIG_PATH12,
-    configKey: "tavilyApiKey",
-    envVar: "TAVILY_API_KEY",
-    keyInstructions: "Get a key at https://app.tavily.com/"
-  });
 }
 function mapDomainFilter3(domainFilter) {
   const { include: include_domains, exclude: exclude_domains } = normalizeDomainFilters(domainFilter);
@@ -17616,11 +17526,7 @@ function mapInlineContent3(results) {
   });
 }
 function isTavilyAvailable() {
-  return hasCredentialSource({
-    provider: "Tavily",
-    configuredValue: loadConfig13().tavilyApiKey,
-    environmentValue: process.env.TAVILY_API_KEY
-  }) || tavilyKeyPool().length > 0;
+  return credentials7.hasKey() || tavilyKeyPool().length > 0;
 }
 async function searchWithTavily(query, options = {}) {
   const apiUrl = getApiUrl2();
@@ -17664,7 +17570,7 @@ function tavilyErrorStatus(err) {
 }
 async function requestWithKeyFailover(apiUrl, body, signal) {
   const pool = tavilyKeyPool();
-  const keys = pool.length > 0 ? pool : [await requireApiKey(signal)];
+  const keys = pool.length > 0 ? pool : [await credentials7.requireKey(signal)];
   let fallbackChecked = pool.length === 0;
   for (let i = 0; ; i++) {
     try {
@@ -17674,7 +17580,7 @@ async function requestWithKeyFailover(apiUrl, body, signal) {
       if (i + 1 < keys.length) continue;
       if (fallbackChecked) throw err;
       fallbackChecked = true;
-      const fallback = await getApiKey10(signal);
+      const fallback = await credentials7.resolveKey(signal);
       if (!fallback || keys.includes(fallback)) throw err;
       keys.push(fallback);
     }
@@ -17713,36 +17619,18 @@ async function tavilyRequest(apiUrl, apiKey, body, signal) {
 }
 
 // src/pi-web-access/you.ts
-init_search_error_redaction();
-init_search_types();
 init_domain_filter_normalization();
-init_config();
-init_utils();
-init_activity();
 init_search_answer_formatting();
+init_search_http();
 init_search_result_count_normalization();
-init_credential_source();
 var YOU_SEARCH_URL = "https://ydc-index.io/v1/search";
-var CONFIG_PATH13 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS9 = 6e4;
-var cachedConfig15 = null;
-function loadConfig14() {
-  return cachedConfig15 ??= loadWebAccessConfig();
-}
-async function requireApiKey2(signal) {
-  return requireProviderCredential(await resolveCredential({
-    provider: "You.com",
-    configuredValue: loadConfig14().youApiKey,
-    environmentValue: process.env.YDC_API_KEY,
-    signal
-  }), {
-    provider: "You.com",
-    configPath: CONFIG_PATH13,
-    configKey: "youApiKey",
-    envVar: "YDC_API_KEY",
-    keyInstructions: "Get a key at https://you.com/platform/api-keys"
-  });
-}
+var credentials8 = createProviderCredential({
+  provider: "You.com",
+  configKey: "youApiKey",
+  envVar: "YDC_API_KEY",
+  keyInstructions: "Get a key at https://you.com/platform/api-keys"
+});
 function mapDomainFilter4(domainFilter) {
   const { include: include_domains, exclude: exclude_domains } = normalizeDomainFilters(domainFilter);
   return {
@@ -17757,63 +17645,38 @@ function parseWebResults(value) {
   return web;
 }
 function isYouAvailable() {
-  return hasCredentialSource({ provider: "You.com", configuredValue: loadConfig14().youApiKey, environmentValue: process.env.YDC_API_KEY });
+  return credentials8.hasKey();
 }
 async function searchWithYou(query, options = {}) {
-  const apiKey = await requireApiKey2(options.signal);
+  const apiKey = await credentials8.requireKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
-  const body = {
+  const entries = await fetchProviderJson({
     query,
-    count: numResults,
-    ...options.recencyFilter ? { freshness: options.recencyFilter } : {},
-    ...mapDomainFilter4(options.domainFilter)
-  };
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS9);
-  let response;
-  let entries;
-  try {
-    response = await fetchWithCredentialRedirects(YOU_SEARCH_URL, {
+    url: YOU_SEARCH_URL,
+    init: {
       method: "POST",
       headers: { Accept: "application/json", "Content-Type": "application/json", "X-API-Key": apiKey },
-      body: JSON.stringify(body),
-      signal: options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal
-    }, ["X-API-Key"]);
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new SearchHttpError(response.status, `You.com error ${response.status}: ${redactCredential(errorText, apiKey).slice(0, 300)}`);
-    }
-    let rawData;
-    try {
-      rawData = await response.json();
-    } catch (err) {
-      if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-      throw new Error("You.com returned invalid JSON");
-    }
-    entries = parseWebResults(rawData);
-  } catch (err) {
-    if (options.signal?.aborted) {
-      activityMonitor.logComplete(activityId, 0);
-      throw new Error("Aborted");
-    }
-    const providerTimeout = timeoutSignal.aborted || err instanceof Error && err.name === "TimeoutError";
-    const outgoing = providerTimeout ? new Error(`You.com request timed out after ${Math.round(SEARCH_TIMEOUT_MS9 / 1e3)}s`) : redactSearchFailure(err instanceof Error ? err : new Error(errorMessage(err)), apiKey).error;
-    activityMonitor.logError(activityId, redactCredential(errorMessage(outgoing), apiKey));
-    throw outgoing;
-  }
-  activityMonitor.logComplete(activityId, response.status);
+      body: JSON.stringify({
+        query,
+        count: numResults,
+        ...options.recencyFilter ? { freshness: options.recencyFilter } : {},
+        ...mapDomainFilter4(options.domainFilter)
+      })
+    },
+    timeoutMs: SEARCH_TIMEOUT_MS9,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "You.com",
+    timeoutMessage: `You.com request timed out after ${Math.round(SEARCH_TIMEOUT_MS9 / 1e3)}s`,
+    credentialRedirects: { headers: ["X-API-Key"] },
+    parse: parseWebResults
+  });
   const results = [];
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
     const { url, title, description, snippets } = entry;
-    if (typeof url !== "string" || !url) continue;
-    let resultUrl;
-    try {
-      resultUrl = new URL(url);
-    } catch {
-      continue;
-    }
-    if (resultUrl.protocol !== "http:" && resultUrl.protocol !== "https:") continue;
+    const resultUrl = parseHttpUrl(url);
+    if (!resultUrl) continue;
     const snippet = typeof description === "string" && description.trim() ? description : Array.isArray(snippets) && typeof snippets[0] === "string" ? snippets[0] : "";
     results.push({
       title: typeof title === "string" && title.trim() ? title.trim() : `Source ${results.length + 1}`,
@@ -17830,7 +17693,6 @@ init_firecrawl();
 
 // src/pi-web-access/jina-search.ts
 init_search_error_redaction();
-init_config();
 init_proxy_transport();
 init_activity();
 init_credential_source();
@@ -17838,30 +17700,15 @@ init_search_types();
 init_domain_filter_normalization();
 init_search_answer_formatting();
 init_search_result_count_normalization();
+init_search_http();
 var JINA_SEARCH_BASE_URL = "https://s.jina.ai/";
-var CONFIG_PATH14 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS11 = 6e4;
-var cachedConfig17 = null;
-function loadConfig16() {
-  return cachedConfig17 ??= loadWebAccessConfig();
-}
-async function getApiKey12(signal) {
-  return resolveCredential({
-    provider: "Jina Search",
-    configuredValue: loadConfig16().jinaApiKey,
-    environmentValue: process.env.JINA_API_KEY,
-    signal
-  });
-}
-async function requireApiKey3(signal) {
-  return requireProviderCredential(await getApiKey12(signal), {
-    provider: "Jina Search",
-    configPath: CONFIG_PATH14,
-    configKey: "jinaApiKey",
-    envVar: "JINA_API_KEY",
-    keyInstructions: "Get a key at https://jina.ai/api-dashboard"
-  });
-}
+var credentials9 = createProviderCredential({
+  provider: "Jina Search",
+  configKey: "jinaApiKey",
+  envVar: "JINA_API_KEY",
+  keyInstructions: "Get a key at https://jina.ai/api-dashboard"
+});
 function buildSearchRequest(query, options, numResults) {
   const filters = normalizeDomainFilters(options.domainFilter);
   const recency = options.recencyFilter ? ` published in the past ${options.recencyFilter}` : "";
@@ -17926,14 +17773,10 @@ function rethrowRequestError(err, apiKey, activityId, request, callerSignal) {
   throw redactedError;
 }
 function isJinaSearchAvailable() {
-  return hasCredentialSource({
-    provider: "Jina Search",
-    configuredValue: loadConfig16().jinaApiKey,
-    environmentValue: process.env.JINA_API_KEY
-  });
+  return credentials9.hasKey();
 }
 async function searchWithJina(query, options = {}) {
-  const apiKey = await requireApiKey3(options.signal);
+  const apiKey = await credentials9.requireKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const { url, filters } = buildSearchRequest(query, options, numResults);
   const activityId = activityMonitor.logStart({ type: "api", query });
@@ -17995,44 +17838,22 @@ async function searchWithJina(query, options = {}) {
 }
 
 // src/pi-web-access/serpdive.ts
-init_search_error_redaction();
-init_utils();
-init_search_types();
-init_proxy_transport();
 init_domain_filter_normalization();
 init_search_answer_formatting();
-init_config();
-init_activity();
+init_search_http();
 init_search_result_count_normalization();
-init_credential_source();
 var SERPDIVE_API_URL = "https://api.serpdive.com/v1/search";
-var CONFIG_PATH15 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS12 = 6e4;
 var MODELS = ["krill", "mako", "moby"];
 var DEFAULT_MODEL2 = "krill";
-var cachedConfig18 = null;
-function loadConfig17() {
-  return cachedConfig18 ??= loadWebAccessConfig();
-}
-async function getApiKey13(signal) {
-  return resolveCredential({
-    provider: "SERPdive",
-    configuredValue: loadConfig17().serpdiveApiKey,
-    environmentValue: process.env.SERPDIVE_API_KEY,
-    signal
-  });
-}
-async function requireApiKey4(signal) {
-  return requireProviderCredential(await getApiKey13(signal), {
-    provider: "SERPdive",
-    configPath: CONFIG_PATH15,
-    configKey: "serpdiveApiKey",
-    envVar: "SERPDIVE_API_KEY",
-    keyInstructions: "Get a key at https://serpdive.com/dashboard/keys"
-  });
-}
+var credentials10 = createProviderCredential({
+  provider: "SERPdive",
+  configKey: "serpdiveApiKey",
+  envVar: "SERPDIVE_API_KEY",
+  keyInstructions: "Get a key at https://serpdive.com/dashboard/keys"
+});
 function resolveModel2() {
-  const raw = process.env.SERPDIVE_MODEL ?? loadConfig17().serpdiveModel;
+  const raw = process.env.SERPDIVE_MODEL ?? credentials10.loadConfig().serpdiveModel;
   if (typeof raw !== "string") return DEFAULT_MODEL2;
   const value = raw.trim().toLowerCase();
   return MODELS.includes(value) ? value : DEFAULT_MODEL2;
@@ -18080,59 +17901,39 @@ function buildAnswer(apiAnswer, results) {
   return formatSearchResultsAsAnswer(results);
 }
 function isSerpdiveAvailable() {
-  return hasCredentialSource({
-    provider: "SERPdive",
-    configuredValue: loadConfig17().serpdiveApiKey,
-    environmentValue: process.env.SERPDIVE_API_KEY
-  });
+  return credentials10.hasKey();
 }
 async function searchWithSerpdive(query, options = {}) {
-  const apiKey = await requireApiKey4(options.signal);
+  const apiKey = await credentials10.requireKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults, { max: 10 });
   const filters = normalizeDomainFilters(options.domainFilter);
   const model = resolveModel2();
-  const body = {
-    query: applyRecencyHint(query, options.recencyFilter),
-    model,
-    // max_results is a CAP, never a minimum: the engine returns what it
-    // judges relevant, up to this many. Asking for more does not produce more.
-    max_results: numResults,
-    // krill has no answer synthesis — asking for one there is silently ignored
-    // by the API, so it is not asked for at all.
-    ...model === "krill" ? {} : { answer: true }
-  };
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  let response;
-  try {
-    response = await webFetch(SERPDIVE_API_URL, {
+  const data = await fetchProviderJson({
+    query,
+    url: SERPDIVE_API_URL,
+    init: {
       method: "POST",
       headers: {
-        "Authorization": `Bearer ${apiKey}`,
+        Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify(body),
-      signal: withTimeout(options.signal, SEARCH_TIMEOUT_MS12)
-    });
-  } catch (err) {
-    const failure = redactSearchFailure(err, apiKey);
-    if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-    else activityMonitor.logError(activityId, failure.message);
-    throw failure.error;
-  }
-  if (!response.ok) {
-    activityMonitor.logComplete(activityId, response.status);
-    const errorText = redactCredential(await response.text(), apiKey);
-    throw new SearchHttpError(response.status, `SERPdive API error ${response.status}: ${errorText.slice(0, 300)}`);
-  }
-  let data;
-  try {
-    data = await response.json();
-  } catch (err) {
-    activityMonitor.logComplete(activityId, response.status);
-    if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-    throw new Error("SERPdive API returned invalid JSON");
-  }
-  activityMonitor.logComplete(activityId, response.status);
+      body: JSON.stringify({
+        query: applyRecencyHint(query, options.recencyFilter),
+        model,
+        // max_results is a CAP, never a minimum: the engine returns what it
+        // judges relevant, up to this many. Asking for more does not produce more.
+        max_results: numResults,
+        // krill has no answer synthesis — asking for one there is silently ignored
+        // by the API, so it is not asked for at all.
+        ...model === "krill" ? {} : { answer: true }
+      })
+    },
+    timeoutMs: SEARCH_TIMEOUT_MS12,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "SERPdive API",
+    parse: (rawData) => rawData
+  });
   const results = mapResults3(data.results, numResults, filters);
   const result = {
     answer: buildAnswer(data.answer, results),
@@ -18149,40 +17950,19 @@ async function searchWithSerpdive(query, options = {}) {
 init_kagi();
 
 // src/pi-web-access/bocha.ts
-init_search_error_redaction();
-init_utils();
-init_search_types();
-init_proxy_transport();
 init_domain_filter_normalization();
-init_search_result_count_normalization();
-init_config();
-init_activity();
 init_search_answer_formatting();
-init_credential_source();
+init_search_http();
+init_search_result_count_normalization();
+init_utils();
 var BOCHA_SEARCH_URL = "https://api.bochaai.com/v1/web-search";
-var CONFIG_PATH17 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS14 = 6e4;
-var cachedConfig20 = null;
-function loadConfig19() {
-  return cachedConfig20 ??= loadWebAccessConfig();
-}
-async function getApiKey15(signal) {
-  return resolveCredential({
-    provider: "Bocha",
-    configuredValue: loadConfig19().bochaApiKey,
-    environmentValue: process.env.BOCHA_API_KEY,
-    signal
-  });
-}
-async function requireApiKey6(signal) {
-  return requireProviderCredential(await getApiKey15(signal), {
-    provider: "Bocha",
-    configPath: CONFIG_PATH17,
-    configKey: "bochaApiKey",
-    envVar: "BOCHA_API_KEY",
-    keyInstructions: "Create a key at https://open.bochaai.com/"
-  });
-}
+var credentials12 = createProviderCredential({
+  provider: "Bocha",
+  configKey: "bochaApiKey",
+  envVar: "BOCHA_API_KEY",
+  keyInstructions: "Create a key at https://open.bochaai.com/"
+});
 function mapFreshness(value) {
   switch (value) {
     case "day":
@@ -18223,49 +18003,27 @@ function parseSearchResponse2(value) {
   return { results };
 }
 function isBochaAvailable() {
-  return hasCredentialSource({ provider: "Bocha", configuredValue: loadConfig19().bochaApiKey, environmentValue: process.env.BOCHA_API_KEY });
+  return credentials12.hasKey();
 }
 async function searchWithBocha(query, options = {}) {
-  const apiKey = await requireApiKey6(options.signal);
+  const apiKey = await credentials12.requireKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const filters = normalizeDomainFilters(options.domainFilter);
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  let response;
-  try {
-    response = await webFetch(BOCHA_SEARCH_URL, {
+  const parsed = await fetchProviderJson({
+    query,
+    url: BOCHA_SEARCH_URL,
+    init: {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ query, count: numResults, freshness: mapFreshness(options.recencyFilter), summary: true }),
-      signal: options.signal ? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS14), options.signal]) : AbortSignal.timeout(SEARCH_TIMEOUT_MS14)
-    });
-  } catch (err) {
-    const failure = redactSearchFailure(err, apiKey);
-    if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-    else activityMonitor.logError(activityId, failure.message);
-    throw failure.error;
-  }
-  if (!response.ok) {
-    activityMonitor.logComplete(activityId, response.status);
-    const errorText = redactCredential(await response.text(), apiKey);
-    throw new SearchHttpError(response.status, `Bocha API error ${response.status}: ${errorText.slice(0, 300)}`);
-  }
-  let rawData;
-  try {
-    rawData = await response.json();
-  } catch (err) {
-    activityMonitor.logComplete(activityId, response.status);
-    if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-    throw new Error("Bocha API returned invalid JSON");
-  }
-  let parsed;
-  try {
-    parsed = parseSearchResponse2(rawData);
-  } catch (err) {
-    const failure = redactSearchFailure(err, apiKey);
-    activityMonitor.logError(activityId, failure.message);
-    throw failure.error;
-  }
-  activityMonitor.logComplete(activityId, response.status);
+      body: JSON.stringify({ query, count: numResults, freshness: mapFreshness(options.recencyFilter), summary: true })
+    },
+    timeoutMs: SEARCH_TIMEOUT_MS14,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "Bocha API",
+    redactParseErrors: true,
+    parse: parseSearchResponse2
+  });
   const results = parsed.results.filter((result) => matchesDomainFilter(result.url, filters)).slice(0, numResults);
   return { answer: formatSearchResultsAsAnswer(results), results };
 }
@@ -18282,18 +18040,18 @@ init_activity();
 init_ssrf_protection();
 init_search_result_count_normalization();
 init_credential_source();
-var CONFIG_PATH19 = webPreferencesPath();
+var CONFIG_PATH8 = webPreferencesPath();
 var SEARCH_TIMEOUT_MS16 = 3e4;
-var cachedConfig22 = null;
-function loadConfig21() {
-  return cachedConfig22 ??= loadWebAccessConfig();
+var cachedConfig9 = null;
+function loadConfig8() {
+  return cachedConfig9 ??= loadWebAccessConfig();
 }
 function getBaseUrl2() {
   const configured = process.env.SEARXNG_BASE_URL;
-  return configured !== void 0 ? normalizeSearchBaseUrl(configured) : normalizeSearchBaseUrl(loadConfig21().searxngBaseUrl);
+  return configured !== void 0 ? normalizeSearchBaseUrl(configured) : normalizeSearchBaseUrl(loadConfig8().searxngBaseUrl);
 }
 function getConfiguredHeaders() {
-  return normalizeSearchHeaders(loadConfig21().searxngHeaders);
+  return normalizeSearchHeaders(loadConfig8().searxngHeaders);
 }
 function mergeDefaultHeaders(configured) {
   const headers = { Accept: "application/json" };
@@ -18310,7 +18068,7 @@ function requireBaseUrl2() {
   if (!baseUrl) {
     throw new Error(
       `SearXNG base URL is invalid or missing. Either:
-  1. Set webAccess.searxngBaseUrl = "https://search.example.com" in ${CONFIG_PATH19}
+  1. Set webAccess.searxngBaseUrl = "https://search.example.com" in ${CONFIG_PATH8}
   2. Set SEARXNG_BASE_URL to an HTTP(S) URL`
     );
   }
@@ -18399,16 +18157,16 @@ init_credential_source();
 init_ssrf_protection();
 init_search_answer_formatting();
 init_search_result_count_normalization();
-var CONFIG_PATH20 = webCredentialsPath();
+var CONFIG_PATH9 = webCredentialsPath();
 var DEFAULT_BASE_URL = "https://degoog.org";
 var SEARCH_TIMEOUT_MS17 = 3e4;
-var cachedConfig23 = null;
-function loadConfig22() {
-  return cachedConfig23 ??= loadWebAccessConfig();
+var cachedConfig10 = null;
+function loadConfig9() {
+  return cachedConfig10 ??= loadWebAccessConfig();
 }
 function getBaseUrl3() {
   if (process.env.DEGOOG_URL !== void 0) return normalizeSearchBaseUrl(process.env.DEGOOG_URL);
-  const configured = loadConfig22().degoogBaseUrl;
+  const configured = loadConfig9().degoogBaseUrl;
   if (configured !== void 0) return normalizeSearchBaseUrl(configured);
   return DEFAULT_BASE_URL;
 }
@@ -18469,14 +18227,14 @@ async function searchWithDegoog(query, options = {}) {
   const numResults = normalizeSearchResultCount(options.numResults);
   const filters = normalizeDomainFilters(options.domainFilter);
   const searchQuery = buildSiteFilteredQuery(query, filters);
-  const engines = normalizeEngines(loadConfig22().degoogEngines);
+  const engines = normalizeEngines(loadConfig9().degoogEngines);
   const apiKey = await resolveCredential({
     provider: "degoog",
-    configuredValue: loadConfig22().degoogApiKey,
+    configuredValue: loadConfig9().degoogApiKey,
     environmentValue: process.env.DEGOOG_API_KEY,
     signal: options.signal
   });
-  const customHeaders = normalizeSearchHeaders(loadConfig22().degoogHeaders);
+  const customHeaders = normalizeSearchHeaders(loadConfig9().degoogHeaders);
   const headers = mergeHeaders(customHeaders);
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   const secrets = [apiKey, ...Object.values(customHeaders)];
@@ -18506,7 +18264,7 @@ async function searchWithDegoog(query, options = {}) {
       if (response.status === 401) {
         throw new SearchHttpError(
           response.status,
-          `degoog search error 401: this instance protects search routes. Set degoogApiKey in ${CONFIG_PATH20} or DEGOOG_API_KEY. ${errorText.slice(0, 200)}`
+          `degoog search error 401: this instance protects search routes. Set degoogApiKey in ${CONFIG_PATH9} or DEGOOG_API_KEY. ${errorText.slice(0, 200)}`
         );
       }
       throw new SearchHttpError(response.status, `degoog search error ${response.status}: ${errorText}`);
@@ -18665,29 +18423,18 @@ async function searchWithDuckDuckGo(query, options = {}) {
 }
 
 // src/pi-web-access/anysearch.ts
-init_search_error_redaction();
-init_search_types();
 init_domain_filter_normalization();
-init_proxy_transport();
-init_config();
-init_activity();
 init_search_answer_formatting();
+init_search_http();
 init_search_result_count_normalization();
-init_credential_source();
+init_search_types();
 var ANYSEARCH_API_URL = "https://api.anysearch.com/v1/search";
 var SEARCH_TIMEOUT_MS19 = 3e4;
-var cachedConfig24 = null;
-function loadConfig23() {
-  return cachedConfig24 ??= loadWebAccessConfig();
-}
-async function getApiKey17(signal) {
-  return resolveCredential({
-    provider: "AnySearch",
-    configuredValue: loadConfig23().anysearchApiKey,
-    environmentValue: process.env.ANYSEARCH_API_KEY,
-    signal
-  });
-}
+var credentials14 = createProviderCredential({
+  provider: "AnySearch",
+  configKey: "anysearchApiKey",
+  envVar: "ANYSEARCH_API_KEY"
+});
 function invalidResponse5(message) {
   return new Error(`AnySearch API returned invalid response: ${message}`);
 }
@@ -18728,50 +18475,27 @@ function isAnySearchAvailable() {
 }
 async function searchWithAnySearch(query, options = {}) {
   if (options.recencyFilter) throw new SearchUnsupportedFilterError("AnySearch search adapter does not support recencyFilter");
-  const apiKey = await getApiKey17(options.signal);
+  const apiKey = await credentials14.resolveKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const filters = normalizeDomainFilters(options.domainFilter);
   const hasDomains = filters.include.length > 0 || filters.exclude.length > 0;
-  const body = { query, max_results: hasDomains ? 20 : numResults };
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  let response;
-  try {
-    response = await webFetch(ANYSEARCH_API_URL, {
+  const data = await fetchProviderJson({
+    query,
+    url: ANYSEARCH_API_URL,
+    init: {
       method: "POST",
       headers: {
         ...apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
         "Content-Type": "application/json"
       },
-      body: JSON.stringify(body),
-      signal: options.signal ? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS19), options.signal]) : AbortSignal.timeout(SEARCH_TIMEOUT_MS19)
-    });
-  } catch (err) {
-    const failure = redactSearchFailure(err, apiKey);
-    if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-    else activityMonitor.logError(activityId, failure.message);
-    throw failure.error;
-  }
-  if (!response.ok) {
-    activityMonitor.logComplete(activityId, response.status);
-    const errorText = redactCredential(await response.text(), apiKey);
-    throw new SearchHttpError(response.status, `AnySearch API error ${response.status}: ${errorText.slice(0, 300)}`);
-  }
-  let rawData;
-  try {
-    rawData = await response.json();
-  } catch (err) {
-    activityMonitor.logComplete(activityId, response.status);
-    if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-    throw new Error("AnySearch API returned invalid JSON");
-  }
-  let data;
-  try {
-    data = parseResponse2(rawData);
-  } catch (err) {
-    activityMonitor.logComplete(activityId, response.status);
-    throw err;
-  }
-  activityMonitor.logComplete(activityId, response.status);
+      body: JSON.stringify({ query, max_results: hasDomains ? 20 : numResults })
+    },
+    timeoutMs: SEARCH_TIMEOUT_MS19,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "AnySearch API",
+    parse: parseResponse2
+  });
   const retained = data.filter((result) => matchesDomainFilter(result.url, filters)).slice(0, numResults);
   const results = retained.map((result) => ({
     title: result.title,
@@ -18787,32 +18511,22 @@ async function searchWithAnySearch(query, options = {}) {
 }
 
 // src/pi-web-access/xcrawl.ts
-init_search_error_redaction();
-init_search_types();
-init_proxy_transport();
-init_domain_filter_normalization();
 init_config();
-init_activity();
-init_search_answer_formatting();
-init_search_result_count_normalization();
 init_credential_source();
+init_domain_filter_normalization();
+init_search_answer_formatting();
+init_search_http();
+init_search_result_count_normalization();
 var XCRAWL_API_URL = "https://run.xcrawl.com/v1/serp";
-var CONFIG_PATH21 = webCredentialsPath();
+var CONFIG_PATH10 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS20 = 6e4;
-var cachedConfig25 = null;
-function loadConfig24() {
-  return cachedConfig25 ??= loadWebAccessConfig();
-}
-async function getApiKey18(signal) {
-  return resolveCredential({
-    provider: "XCrawl",
-    configuredValue: loadConfig24().xcrawlApiKey,
-    environmentValue: process.env.XCRAWL_API_KEY,
-    signal
-  });
-}
+var credentials15 = createProviderCredential({
+  provider: "XCrawl",
+  configKey: "xcrawlApiKey",
+  envVar: "XCRAWL_API_KEY"
+});
 function isXcrawlAvailable() {
-  return hasCredentialSource({ provider: "XCrawl", configuredValue: loadConfig24().xcrawlApiKey, environmentValue: process.env.XCRAWL_API_KEY });
+  return credentials15.hasKey();
 }
 function invalidResponse6(message) {
   return new Error(`XCrawl API returned invalid response: ${message}`);
@@ -18863,67 +18577,45 @@ function parseResponse3(value) {
   return results;
 }
 async function searchWithXCrawl(query, options = {}) {
-  const apiKey = await getApiKey18(options.signal);
+  const apiKey = await credentials15.resolveKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const filters = normalizeDomainFilters(options.domainFilter);
   if (!apiKey) {
     throw new Error(
-      "XCrawl search requires an API key. Set xcrawlApiKey in " + CONFIG_PATH21 + " or export XCRAWL_API_KEY. Get one at https://dash.xcrawl.com/"
+      "XCrawl search requires an API key. Set xcrawlApiKey in " + CONFIG_PATH10 + " or export XCRAWL_API_KEY. Get one at https://dash.xcrawl.com/"
     );
   }
-  const body = { engine: "google_search", q: query };
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS20);
-  let response;
-  try {
-    response = await webFetch(XCRAWL_API_URL, {
+  const results = await fetchProviderJson({
+    query,
+    url: XCRAWL_API_URL,
+    init: {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify(body),
-      signal: options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal
-    });
-  } catch (err) {
-    const message = errorMessage(err);
-    if (options.signal?.aborted) {
-      activityMonitor.logComplete(activityId, 0);
-      throw new Error("Aborted");
-    }
-    const providerTimeout = timeoutSignal.aborted || err instanceof Error && err.name === "TimeoutError";
-    let outgoing;
-    if (providerTimeout) {
-      outgoing = new Error(`XCrawl search request timed out after ${Math.round(SEARCH_TIMEOUT_MS20 / 1e3)}s`);
-    } else {
-      const redactedMessage = redactCredential(message, apiKey);
-      outgoing = redactedMessage === message && err instanceof Error ? err : new Error(redactedMessage);
-      if (err instanceof Error && outgoing.name === "Error") outgoing.name = err.name;
-    }
-    activityMonitor.logError(activityId, redactCredential(errorMessage(outgoing), apiKey));
-    throw outgoing;
-  }
-  if (!response.ok) {
-    activityMonitor.logComplete(activityId, response.status);
-    const errorText = redactCredential(await response.text(), apiKey);
-    let detail = errorText.slice(0, 300);
-    try {
-      const parsed = JSON.parse(errorText);
-      if (typeof parsed.message === "string") detail = parsed.message.slice(0, 300);
-      else if (typeof parsed.error === "string") detail = parsed.error.slice(0, 300);
-    } catch {
-    }
-    throw new SearchHttpError(response.status, `XCrawl API error (${response.status}): ${detail}`);
-  }
-  activityMonitor.logComplete(activityId, response.status);
-  let payload;
-  try {
-    payload = await response.json();
-  } catch (err) {
-    if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-    throw invalidResponse6("response body is not valid JSON");
-  }
-  const results = parseResponse3(payload);
+      body: JSON.stringify({ engine: "google_search", q: query })
+    },
+    timeoutMs: SEARCH_TIMEOUT_MS20,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "XCrawl API",
+    timeoutMessage: `XCrawl search request timed out after ${Math.round(SEARCH_TIMEOUT_MS20 / 1e3)}s`,
+    logHttpErrorAsComplete: true,
+    formatHttpError: (status, rawBody, key) => {
+      const errorText = redactCredential(rawBody, key);
+      let detail = errorText.slice(0, 300);
+      try {
+        const parsed = JSON.parse(errorText);
+        if (typeof parsed.message === "string") detail = parsed.message.slice(0, 300);
+        else if (typeof parsed.error === "string") detail = parsed.error.slice(0, 300);
+      } catch {
+      }
+      return `XCrawl API error (${status}): ${detail}`;
+    },
+    invalidJsonError: () => invalidResponse6("response body is not valid JSON"),
+    parse: parseResponse3
+  });
   const filtered = results.filter((result) => matchesDomainFilter(result.url, filters)).slice(0, numResults);
   return {
     answer: formatSearchResultsAsAnswer(filtered),
@@ -18940,14 +18632,14 @@ init_domain_filter_normalization();
 init_search_types();
 init_credential_source();
 var XAI_RESPONSES_URL = "https://api.x.ai/v1/responses";
-var CONFIG_PATH22 = webCredentialsPath();
+var CONFIG_PATH11 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS21 = 6e4;
 var WEB_SEARCH_AUTH_MODEL_CANDIDATES = ["grok-4.5", "grok-4.3", "grok-build-0.1"];
 var X_SEARCH_AUTH_MODEL_CANDIDATES = ["grok-4.6", ...WEB_SEARCH_AUTH_MODEL_CANDIDATES];
 var DEFAULT_XAI_SEARCH_TOOLS = ["web_search"];
-var cachedConfig26 = null;
-function loadConfig25() {
-  return cachedConfig26 ??= loadWebAccessConfig();
+var cachedConfig11 = null;
+function loadConfig10() {
+  return cachedConfig11 ??= loadWebAccessConfig();
 }
 function resolveConfiguredSearchModel2(value) {
   if (value == null) return void 0;
@@ -18993,7 +18685,7 @@ async function resolvePiAuth2(ctx, modelOverride, tools) {
   return void 0;
 }
 async function resolveXaiAuth(ctx, signal) {
-  const config = loadConfig25();
+  const config = loadConfig10();
   const modelOverride = resolveConfiguredSearchModel2(config.xaiSearchModel);
   const tools = resolveConfiguredSearchTools(config.xaiSearchTools);
   if (ctx) {
@@ -19019,7 +18711,7 @@ async function isXaiSearchAvailable(ctx) {
   let tools;
   let modelOverride;
   try {
-    config = loadConfig25();
+    config = loadConfig10();
     tools = resolveConfiguredSearchTools(config.xaiSearchTools);
     modelOverride = resolveConfiguredSearchModel2(config.xaiSearchModel);
   } catch {
@@ -19110,13 +18802,13 @@ function extractSearchResults2(output, citations, numResults, domainFilter) {
   return filtered;
 }
 async function searchWithXai(query, options = {}, ctx) {
-  const tools = resolveConfiguredSearchTools(loadConfig25().xaiSearchTools);
+  const tools = resolveConfiguredSearchTools(loadConfig10().xaiSearchTools);
   const auth = await resolveXaiAuth(ctx, options.signal);
   if (!auth) {
     throw new Error(
       `xAI search unavailable. Either:
   1. Use /login to sign in with a SuperGrok or X Premium subscription
-  2. Create ${CONFIG_PATH22} with { "xaiApiKey": "your-key" }
+  2. Create ${CONFIG_PATH11} with { "xaiApiKey": "your-key" }
   3. Set XAI_API_KEY environment variable`
     );
   }
@@ -19183,25 +18875,25 @@ init_search_result_count_normalization();
 init_search_types();
 init_credential_source();
 var BRIGHTDATA_API_URL = "https://api.brightdata.com/request";
-var CONFIG_PATH23 = webCredentialsPath();
+var CONFIG_PATH12 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS22 = 6e4;
 var ZONE_PATTERN = /^[A-Za-z0-9_-]+$/;
-var cachedConfig27 = null;
-function loadConfig26() {
-  return cachedConfig27 ??= loadWebAccessConfig();
+var cachedConfig12 = null;
+function loadConfig11() {
+  return cachedConfig12 ??= loadWebAccessConfig();
 }
-async function getApiKey19(signal) {
+async function getApiKey8(signal) {
   return resolveCredential({
     provider: "Bright Data",
-    configuredValue: loadConfig26().brightdataApiKey,
+    configuredValue: loadConfig11().brightdataApiKey,
     environmentValue: process.env.BRIGHTDATA_API_KEY,
     signal
   });
 }
-async function requireApiKey8(signal) {
-  return requireProviderCredential(await getApiKey19(signal), {
+async function requireApiKey(signal) {
+  return requireProviderCredential(await getApiKey8(signal), {
     provider: "Bright Data",
-    configPath: CONFIG_PATH23,
+    configPath: CONFIG_PATH12,
     configKey: "brightdataApiKey",
     envVar: "BRIGHTDATA_API_KEY",
     keyInstructions: "Get a key at https://brightdata.com/cp/setting/users"
@@ -19218,7 +18910,7 @@ function serpZoneSetting() {
   if (typeof fromEnv === "string" && fromEnv.trim()) {
     return { raw: fromEnv.trim(), label: "BRIGHTDATA_SERP_ZONE" };
   }
-  const configured = loadConfig26().brightdataSerpZone;
+  const configured = loadConfig11().brightdataSerpZone;
   if (typeof configured === "string" && configured.trim()) {
     return { raw: configured.trim(), label: `brightdataSerpZone in ${webPreferencesPath()}` };
   }
@@ -19321,7 +19013,7 @@ function isBrightDataAvailable() {
     if (getSerpZone() === null) return false;
     return hasCredentialSource({
       provider: "Bright Data",
-      configuredValue: loadConfig26().brightdataApiKey,
+      configuredValue: loadConfig11().brightdataApiKey,
       environmentValue: process.env.BRIGHTDATA_API_KEY
     });
   } catch {
@@ -19330,7 +19022,7 @@ function isBrightDataAvailable() {
 }
 async function searchWithBrightData(query, options = {}) {
   const zone = requireSerpZone();
-  const apiKey = await requireApiKey8(options.signal);
+  const apiKey = await requireApiKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const filters = normalizeDomainFilters(options.domainFilter);
   const searchQuery = buildSiteFilteredQuery(query, filters);
@@ -19396,39 +19088,19 @@ async function searchWithBrightData(query, options = {}) {
 }
 
 // src/pi-web-access/serpbase.ts
-init_search_error_redaction();
-init_search_types();
 init_domain_filter_normalization();
-init_search_result_count_normalization();
-init_config();
-init_utils();
-init_activity();
 init_search_answer_formatting();
-init_credential_source();
+init_search_http();
+init_search_result_count_normalization();
+init_utils();
 var SERPBASE_API_URL = "https://api.serpbase.dev/google/search";
-var CONFIG_PATH24 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS23 = 6e4;
-var cachedConfig28 = null;
-function loadConfig27() {
-  return cachedConfig28 ??= loadWebAccessConfig();
-}
-async function getApiKey20(signal) {
-  return resolveCredential({
-    provider: "SerpBase",
-    configuredValue: loadConfig27().serpbaseApiKey,
-    environmentValue: process.env.SERPBASE_API_KEY,
-    signal
-  });
-}
-async function requireApiKey9(signal) {
-  return requireProviderCredential(await getApiKey20(signal), {
-    provider: "SerpBase",
-    configPath: CONFIG_PATH24,
-    configKey: "serpbaseApiKey",
-    envVar: "SERPBASE_API_KEY",
-    keyInstructions: "Get a key at https://serpbase.dev"
-  });
-}
+var credentials16 = createProviderCredential({
+  provider: "SerpBase",
+  configKey: "serpbaseApiKey",
+  envVar: "SERPBASE_API_KEY",
+  keyInstructions: "Get a key at https://serpbase.dev"
+});
 function invalidResponse8(message) {
   return new Error(`SerpBase API returned invalid response: ${message}`);
 }
@@ -19444,10 +19116,10 @@ function parseResponse4(value) {
   return organic;
 }
 function isSerpBaseAvailable() {
-  return hasCredentialSource({ provider: "SerpBase", configuredValue: loadConfig27().serpbaseApiKey, environmentValue: process.env.SERPBASE_API_KEY });
+  return credentials16.hasKey();
 }
 async function searchWithSerpBase(query, options = {}) {
-  const apiKey = await requireApiKey9(options.signal);
+  const apiKey = await credentials16.requireKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const filters = normalizeDomainFilters(options.domainFilter);
   const url = new URL(SERPBASE_API_URL);
@@ -19455,87 +19127,49 @@ async function searchWithSerpBase(query, options = {}) {
   url.searchParams.set("api_key", apiKey);
   url.searchParams.set("num", String(numResults));
   if (options.recencyFilter && GOOGLE_RECENCY_TBS[options.recencyFilter]) url.searchParams.set("tbs", GOOGLE_RECENCY_TBS[options.recencyFilter]);
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS23);
-  try {
-    const response = await fetchWithCredentialRedirects(url.toString(), {
-      headers: { Accept: "application/json" },
-      signal: options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal
-    }, [], ["api_key"]);
-    if (!response.ok) {
-      const errorText = redactCredential(await response.text(), apiKey);
-      throw new SearchHttpError(response.status, `SerpBase API error ${response.status}: ${errorText.slice(0, 300)}`);
-    }
-    let rawData;
-    try {
-      rawData = await response.json();
-    } catch (err) {
-      if (options.signal?.aborted || err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-      throw new Error("SerpBase API returned invalid JSON");
-    }
-    const data = parseResponse4(rawData);
-    const results = [];
-    for (const item of data) {
-      if (!item || typeof item !== "object") continue;
-      const resultUrl = typeof item.link === "string" ? item.link : typeof item.url === "string" ? item.url : "";
-      if (!resultUrl || !matchesDomainFilter(resultUrl, filters)) continue;
-      results.push({
-        title: typeof item.title === "string" && item.title.trim() ? item.title : `Source ${results.length + 1}`,
-        url: resultUrl,
-        snippet: typeof item.snippet === "string" ? item.snippet : typeof item.description === "string" ? item.description : ""
-      });
-      if (results.length >= numResults) break;
-    }
-    activityMonitor.logComplete(activityId, response.status);
-    return { answer: formatSearchResultsAsAnswer(results), results };
-  } catch (err) {
-    if (options.signal?.aborted || err instanceof Error && err.name === "AbortError" && !timeoutSignal.aborted) {
-      activityMonitor.logComplete(activityId, 0);
-      throw new Error("Aborted");
-    }
-    const message = errorMessage(err);
-    const safeMessage = timeoutSignal.aborted || err instanceof Error && err.name === "TimeoutError" ? "SerpBase request timed out after 60s" : redactCredential(message, apiKey);
-    const outgoing = safeMessage === message && err instanceof Error ? err : err instanceof SearchHttpError ? new SearchHttpError(err.status, safeMessage) : err instanceof TypeError ? new TypeError(safeMessage) : new Error(safeMessage);
-    if (outgoing instanceof SearchHttpError) activityMonitor.logComplete(activityId, outgoing.status);
-    else activityMonitor.logError(activityId, safeMessage);
-    throw outgoing;
+  const data = await fetchProviderJson({
+    query,
+    url: url.toString(),
+    init: { headers: { Accept: "application/json" } },
+    timeoutMs: SEARCH_TIMEOUT_MS23,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "SerpBase API",
+    timeoutMessage: "SerpBase request timed out after 60s",
+    credentialRedirects: { queryParameters: ["api_key"] },
+    logHttpErrorAsComplete: true,
+    treatNonTimeoutAbortAsAborted: true,
+    parse: parseResponse4
+  });
+  const results = [];
+  for (const item of data) {
+    if (!item || typeof item !== "object") continue;
+    const resultUrl = typeof item.link === "string" ? item.link : typeof item.url === "string" ? item.url : "";
+    if (!resultUrl || !matchesDomainFilter(resultUrl, filters)) continue;
+    results.push({
+      title: typeof item.title === "string" && item.title.trim() ? item.title : `Source ${results.length + 1}`,
+      url: resultUrl,
+      snippet: typeof item.snippet === "string" ? item.snippet : typeof item.description === "string" ? item.description : ""
+    });
+    if (results.length >= numResults) break;
   }
+  return { answer: formatSearchResultsAsAnswer(results), results };
 }
 
 // src/pi-web-access/serpapi.ts
-init_search_error_redaction();
-init_search_types();
 init_domain_filter_normalization();
-init_config();
-init_utils();
-init_activity();
 init_search_answer_formatting();
+init_search_http();
 init_search_result_count_normalization();
-init_credential_source();
+init_utils();
 var SERPAPI_SEARCH_URL = "https://serpapi.com/search.json";
-var CONFIG_PATH25 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS24 = 6e4;
-var cachedConfig29 = null;
-function loadConfig28() {
-  return cachedConfig29 ??= loadWebAccessConfig();
-}
-async function getApiKey21(signal) {
-  return resolveCredential({
-    provider: "SerpApi",
-    configuredValue: loadConfig28().serpapiApiKey,
-    environmentValue: process.env.SERPAPI_KEY,
-    signal
-  });
-}
-async function requireApiKey10(signal) {
-  return requireProviderCredential(await getApiKey21(signal), {
-    provider: "SerpApi",
-    configPath: CONFIG_PATH25,
-    configKey: "serpapiApiKey",
-    envVar: "SERPAPI_KEY",
-    keyInstructions: "Get a key at https://serpapi.com/manage-api-key"
-  });
-}
+var credentials17 = createProviderCredential({
+  provider: "SerpApi",
+  configKey: "serpapiApiKey",
+  envVar: "SERPAPI_KEY",
+  keyInstructions: "Get a key at https://serpapi.com/manage-api-key"
+});
 function invalidResponse9(message) {
   return new Error(`SerpApi returned invalid response: ${message}`);
 }
@@ -19547,10 +19181,10 @@ function parseResponse5(value) {
   return envelope.organic_results;
 }
 function isSerpApiAvailable() {
-  return hasCredentialSource({ provider: "SerpApi", configuredValue: loadConfig28().serpapiApiKey, environmentValue: process.env.SERPAPI_KEY });
+  return credentials17.hasKey();
 }
 async function searchWithSerpApi(query, options = {}) {
-  const apiKey = await requireApiKey10(options.signal);
+  const apiKey = await credentials17.requireKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const filters = normalizeDomainFilters(options.domainFilter);
   const requestCount = options.domainFilter?.length ? Math.min(20, numResults + 5) : numResults;
@@ -19560,38 +19194,18 @@ async function searchWithSerpApi(query, options = {}) {
   url.searchParams.set("api_key", apiKey);
   url.searchParams.set("num", String(requestCount));
   if (options.recencyFilter) url.searchParams.set("tbs", GOOGLE_RECENCY_TBS[options.recencyFilter]);
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS24);
-  let response;
-  let entries;
-  try {
-    response = await fetchWithCredentialRedirects(url.toString(), {
-      headers: { Accept: "application/json" },
-      signal: options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal
-    }, [], ["api_key"]);
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new SearchHttpError(response.status, `SerpApi error ${response.status}: ${redactCredential(errorText, apiKey).slice(0, 300)}`);
-    }
-    let rawData;
-    try {
-      rawData = await response.json();
-    } catch (err) {
-      if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-      throw new Error("SerpApi returned invalid JSON");
-    }
-    entries = parseResponse5(rawData);
-  } catch (err) {
-    if (options.signal?.aborted) {
-      activityMonitor.logComplete(activityId, 0);
-      throw new Error("Aborted");
-    }
-    const providerTimeout = timeoutSignal.aborted || err instanceof Error && err.name === "TimeoutError";
-    const outgoing = providerTimeout ? new Error(`SerpApi request timed out after ${Math.round(SEARCH_TIMEOUT_MS24 / 1e3)}s`) : redactSearchFailure(err instanceof Error ? err : new Error(errorMessage(err)), apiKey).error;
-    activityMonitor.logError(activityId, redactCredential(errorMessage(outgoing), apiKey));
-    throw outgoing;
-  }
-  activityMonitor.logComplete(activityId, response.status);
+  const entries = await fetchProviderJson({
+    query,
+    url: url.toString(),
+    init: { headers: { Accept: "application/json" } },
+    timeoutMs: SEARCH_TIMEOUT_MS24,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "SerpApi",
+    timeoutMessage: `SerpApi request timed out after ${Math.round(SEARCH_TIMEOUT_MS24 / 1e3)}s`,
+    credentialRedirects: { queryParameters: ["api_key"] },
+    parse: parseResponse5
+  });
   const results = [];
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
@@ -19608,39 +19222,19 @@ async function searchWithSerpApi(query, options = {}) {
 }
 
 // src/pi-web-access/serper.ts
-init_search_error_redaction();
-init_search_types();
 init_domain_filter_normalization();
-init_config();
-init_utils();
-init_activity();
 init_search_answer_formatting();
+init_search_http();
 init_search_result_count_normalization();
-init_credential_source();
+init_utils();
 var SERPER_SEARCH_URL = "https://google.serper.dev/search";
-var CONFIG_PATH26 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS25 = 6e4;
-var cachedConfig30 = null;
-function loadConfig29() {
-  return cachedConfig30 ??= loadWebAccessConfig();
-}
-async function getApiKey22(signal) {
-  return resolveCredential({
-    provider: "Serper",
-    configuredValue: loadConfig29().serperApiKey,
-    environmentValue: process.env.SERPER_API_KEY,
-    signal
-  });
-}
-async function requireApiKey11(signal) {
-  return requireProviderCredential(await getApiKey22(signal), {
-    provider: "Serper",
-    configPath: CONFIG_PATH26,
-    configKey: "serperApiKey",
-    envVar: "SERPER_API_KEY",
-    keyInstructions: "Get a key at https://serper.dev"
-  });
-}
+var credentials18 = createProviderCredential({
+  provider: "Serper",
+  configKey: "serperApiKey",
+  envVar: "SERPER_API_KEY",
+  keyInstructions: "Get a key at https://serper.dev"
+});
 function invalidResponse10(message) {
   return new Error(`Serper API returned invalid response: ${message}`);
 }
@@ -19651,53 +19245,32 @@ function parseResponse6(value) {
   return envelope.organic;
 }
 function isSerperAvailable() {
-  return hasCredentialSource({ provider: "Serper", configuredValue: loadConfig29().serperApiKey, environmentValue: process.env.SERPER_API_KEY });
+  return credentials18.hasKey();
 }
 async function searchWithSerper(query, options = {}) {
-  const apiKey = await requireApiKey11(options.signal);
+  const apiKey = await credentials18.requireKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const filters = normalizeDomainFilters(options.domainFilter);
   const requestCount = options.domainFilter?.length ? Math.min(20, numResults + 5) : numResults;
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  let response;
-  try {
-    response = await fetchWithCredentialRedirects(SERPER_SEARCH_URL, {
+  const entries = await fetchProviderJson({
+    query,
+    url: SERPER_SEARCH_URL,
+    init: {
       method: "POST",
       headers: { "X-API-KEY": apiKey, "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify({
         q: buildSiteFilteredQuery(query, filters),
         num: requestCount,
         ...options.recencyFilter ? { tbs: GOOGLE_RECENCY_TBS[options.recencyFilter] } : {}
-      }),
-      signal: options.signal ? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS25), options.signal]) : AbortSignal.timeout(SEARCH_TIMEOUT_MS25)
-    }, ["X-API-KEY"]);
-  } catch (err) {
-    const failure = redactSearchFailure(err, apiKey);
-    if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-    else activityMonitor.logError(activityId, failure.message);
-    throw failure.error;
-  }
-  if (!response.ok) {
-    activityMonitor.logComplete(activityId, response.status);
-    const errorText = redactCredential(await response.text(), apiKey);
-    throw new SearchHttpError(response.status, `Serper API error ${response.status}: ${errorText.slice(0, 300)}`);
-  }
-  let rawData;
-  try {
-    rawData = await response.json();
-  } catch (err) {
-    activityMonitor.logComplete(activityId, response.status);
-    if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-    throw new Error("Serper API returned invalid JSON");
-  }
-  let entries;
-  try {
-    entries = parseResponse6(rawData);
-  } catch (err) {
-    activityMonitor.logComplete(activityId, response.status);
-    throw err;
-  }
-  activityMonitor.logComplete(activityId, response.status);
+      })
+    },
+    timeoutMs: SEARCH_TIMEOUT_MS25,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "Serper API",
+    credentialRedirects: { headers: ["X-API-KEY"] },
+    parse: parseResponse6
+  });
   const results = [];
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
@@ -19714,39 +19287,19 @@ async function searchWithSerper(query, options = {}) {
 }
 
 // src/pi-web-access/serply.ts
-init_search_error_redaction();
-init_search_types();
 init_domain_filter_normalization();
-init_config();
-init_utils();
-init_activity();
 init_search_answer_formatting();
+init_search_http();
 init_search_result_count_normalization();
-init_credential_source();
+init_utils();
 var SERPLY_SEARCH_URL = "https://api.serply.io/v1/search";
-var CONFIG_PATH27 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS26 = 6e4;
-var cachedConfig31 = null;
-function loadConfig30() {
-  return cachedConfig31 ??= loadWebAccessConfig();
-}
-async function getApiKey23(signal) {
-  return resolveCredential({
-    provider: "Serply",
-    configuredValue: loadConfig30().serplyApiKey,
-    environmentValue: process.env.SERPLY_API_KEY,
-    signal
-  });
-}
-async function requireApiKey12(signal) {
-  return requireProviderCredential(await getApiKey23(signal), {
-    provider: "Serply",
-    configPath: CONFIG_PATH27,
-    configKey: "serplyApiKey",
-    envVar: "SERPLY_API_KEY",
-    keyInstructions: "Get a key at https://serply.io"
-  });
-}
+var credentials19 = createProviderCredential({
+  provider: "Serply",
+  configKey: "serplyApiKey",
+  envVar: "SERPLY_API_KEY",
+  keyInstructions: "Get a key at https://serply.io"
+});
 function invalidResponse11(message) {
   return new Error(`Serply returned invalid response: ${message}`);
 }
@@ -19758,10 +19311,10 @@ function parseResponse7(value) {
   return envelope.results;
 }
 function isSerplyAvailable() {
-  return hasCredentialSource({ provider: "Serply", configuredValue: loadConfig30().serplyApiKey, environmentValue: process.env.SERPLY_API_KEY });
+  return credentials19.hasKey();
 }
 async function searchWithSerply(query, options = {}) {
-  const apiKey = await requireApiKey12(options.signal);
+  const apiKey = await credentials19.requireKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const filters = normalizeDomainFilters(options.domainFilter);
   const requestCount = options.domainFilter?.length ? Math.min(20, numResults + 5) : numResults;
@@ -19769,50 +19322,23 @@ async function searchWithSerply(query, options = {}) {
   url.searchParams.set("q", buildSiteFilteredQuery(query, filters));
   url.searchParams.set("num", String(requestCount));
   if (options.recencyFilter) url.searchParams.set("tbs", GOOGLE_RECENCY_TBS[options.recencyFilter]);
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS26);
-  let response;
-  let entries;
-  try {
-    response = await fetchWithCredentialRedirects(String(url), {
-      headers: { Accept: "application/json", "X-Api-Key": apiKey },
-      signal: options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal
-    }, ["X-Api-Key"]);
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new SearchHttpError(response.status, `Serply error ${response.status}: ${redactCredential(errorText, apiKey).slice(0, 300)}`);
-    }
-    let rawData;
-    try {
-      rawData = await response.json();
-    } catch (err) {
-      if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-      throw new Error("Serply returned invalid JSON");
-    }
-    entries = parseResponse7(rawData);
-  } catch (err) {
-    if (options.signal?.aborted) {
-      activityMonitor.logComplete(activityId, 0);
-      throw new Error("Aborted");
-    }
-    const providerTimeout = timeoutSignal.aborted || err instanceof Error && err.name === "TimeoutError";
-    const outgoing = providerTimeout ? new Error(`Serply request timed out after ${Math.round(SEARCH_TIMEOUT_MS26 / 1e3)}s`) : redactSearchFailure(err instanceof Error ? err : new Error(errorMessage(err)), apiKey).error;
-    activityMonitor.logError(activityId, redactCredential(errorMessage(outgoing), apiKey));
-    throw outgoing;
-  }
-  activityMonitor.logComplete(activityId, response.status);
+  const entries = await fetchProviderJson({
+    query,
+    url: String(url),
+    init: { headers: { Accept: "application/json", "X-Api-Key": apiKey } },
+    timeoutMs: SEARCH_TIMEOUT_MS26,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "Serply",
+    timeoutMessage: `Serply request timed out after ${Math.round(SEARCH_TIMEOUT_MS26 / 1e3)}s`,
+    credentialRedirects: { headers: ["X-Api-Key"] },
+    parse: parseResponse7
+  });
   const results = [];
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
-    if (typeof entry.link !== "string" || !entry.link) continue;
-    let resultUrl;
-    try {
-      resultUrl = new URL(entry.link);
-    } catch {
-      continue;
-    }
-    if (resultUrl.protocol !== "http:" && resultUrl.protocol !== "https:") continue;
-    if (!matchesDomainFilter(resultUrl, filters)) continue;
+    const resultUrl = parseHttpUrl(entry.link);
+    if (!resultUrl || !matchesDomainFilter(resultUrl, filters)) continue;
     results.push({
       title: typeof entry.title === "string" && entry.title.trim() ? entry.title.trim() : `Source ${results.length + 1}`,
       url: resultUrl.href,
@@ -19824,22 +19350,86 @@ async function searchWithSerply(query, options = {}) {
 }
 
 // src/pi-web-access/baizhi.ts
-init_search_types();
-init_proxy_transport();
+init_credential_source();
 init_domain_filter_normalization();
-init_config();
+import { isIP as isIP2 } from "node:net";
+
+// src/pi-web-access/mcp-search.ts
 init_activity();
 init_credential_source();
+init_proxy_transport();
+init_search_types();
+async function runMcpSearch(spec) {
+  const timeoutSignal = AbortSignal.timeout(spec.timeoutMs);
+  const signal = spec.signal ? AbortSignal.any([timeoutSignal, spec.signal]) : timeoutSignal;
+  if (signal.aborted) throw new Error("Aborted");
+  const apiKey = await spec.resolveApiKey(signal);
+  let headers;
+  try {
+    headers = new Headers({ Authorization: `Bearer ${apiKey}` });
+  } catch {
+    throw new Error(`${spec.provider} credential resolution failed: invalid-header-value`);
+  }
+  const [{ Client: McpClient }, { StreamableHTTPClientTransport }] = await Promise.all([
+    import("@modelcontextprotocol/sdk/client/index.js"),
+    import("@modelcontextprotocol/sdk/client/streamableHttp.js")
+  ]);
+  let cleaningUp = false;
+  const transport = new StreamableHTTPClientTransport(new URL(spec.mcpUrl), {
+    requestInit: { headers },
+    fetch: async (url, init) => {
+      if (String(url) !== spec.mcpUrl) throw new Error(`${spec.provider} endpoint changed unexpectedly`);
+      const requestSignal2 = cleaningUp ? AbortSignal.timeout(1500) : signal;
+      return webFetch(url, {
+        ...init,
+        redirect: "error",
+        signal: !cleaningUp && init?.signal ? AbortSignal.any([init.signal, requestSignal2]) : requestSignal2
+      });
+    },
+    reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1e3, maxReconnectionDelay: 1e3, reconnectionDelayGrowFactor: 1 }
+  });
+  const client = new McpClient({ name: spec.clientName, version: "1.0.0" });
+  const activityId = activityMonitor.logStart({ type: "api", query: spec.query });
+  try {
+    await client.connect(transport, { signal, timeout: spec.timeoutMs });
+    const result = await spec.run(client, { signal, timeout: spec.timeoutMs, apiKey });
+    activityMonitor.logComplete(activityId, 200);
+    return result;
+  } catch (err) {
+    let message;
+    let httpStatus;
+    if (spec.signal?.aborted) message = "Aborted";
+    else if (timeoutSignal.aborted) message = `${spec.provider} request timed out after ${Math.round(spec.timeoutMs / 1e3)}s`;
+    else {
+      const code = err && typeof err === "object" && "code" in err ? err.code : void 0;
+      if (typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599) httpStatus = code;
+      message = httpStatus !== void 0 ? spec.httpErrorMessage(httpStatus) : err instanceof TypeError ? `${spec.provider} network request failed` : err instanceof SyntaxError || code === -32700 || code === -32602 ? `${spec.provider} returned invalid response` : err instanceof Error && spec.passthroughErrorPattern.test(err.message) ? err.message : spec.defaultErrorMessage;
+    }
+    activityMonitor.logError(activityId, spec.redactErrorLog ? redactCredential(message, apiKey) : message);
+    throw httpStatus === void 0 ? new Error(message) : new SearchHttpError(httpStatus, message);
+  } finally {
+    cleaningUp = true;
+    try {
+      await transport.terminateSession();
+    } catch {
+    }
+    await client.close();
+  }
+}
+
+// src/pi-web-access/baizhi.ts
+init_search_http();
 init_search_result_count_normalization();
-import { isIP as isIP2 } from "node:net";
 var MCP_URL = "https://agent-toolkit.app.baizhi.cloud/mcp";
 var SEARCH_TIMEOUT_MS27 = 6e4;
-function credentialOptions() {
-  const config = loadWebAccessConfig();
-  return { provider: "Baizhi", configuredValue: config.baizhiApiKey, environmentValue: process.env.BAIZHI_API_KEY };
-}
+var credentials20 = createProviderCredential({
+  provider: "Baizhi",
+  configKey: "baizhiApiKey",
+  envVar: "BAIZHI_API_KEY",
+  cacheConfig: false
+});
 function isBaizhiAvailable() {
-  return hasCredentialSource(credentialOptions());
+  return credentials20.hasKey();
 }
 function searchArguments(query, options) {
   if (!query.trim()) throw new Error("Baizhi search query must not be empty");
@@ -19866,76 +19456,42 @@ function searchArguments(query, options) {
 }
 async function searchWithBaizhi(query, options = {}) {
   const args = searchArguments(query, options);
-  const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS27);
-  const signal = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;
-  if (signal.aborted) throw new Error("Aborted");
-  const apiKey = await resolveCredential({ ...credentialOptions(), signal });
-  if (!apiKey) throw new Error("Baizhi API key not found. Set BAIZHI_API_KEY or baizhiApiKey in web-search.json. Get your own key at https://agent-toolkit.app.baizhi.cloud/");
-  let headers;
-  try {
-    headers = new Headers({ Authorization: `Bearer ${apiKey}` });
-  } catch {
-    throw new Error("Baizhi credential resolution failed: invalid-header-value");
-  }
-  const [{ Client }, { StreamableHTTPClientTransport }] = await Promise.all([
-    import("@modelcontextprotocol/sdk/client/index.js"),
-    import("@modelcontextprotocol/sdk/client/streamableHttp.js")
-  ]);
-  let cleaningUp = false;
-  const transport = new StreamableHTTPClientTransport(new URL(MCP_URL), {
-    requestInit: { headers },
-    fetch: async (url, init) => {
-      if (String(url) !== MCP_URL) throw new Error("Baizhi endpoint changed unexpectedly");
-      const requestSignal2 = cleaningUp ? AbortSignal.timeout(1500) : signal;
-      return webFetch(url, { ...init, redirect: "error", signal: !cleaningUp && init?.signal ? AbortSignal.any([init.signal, requestSignal2]) : requestSignal2 });
+  return runMcpSearch({
+    provider: "Baizhi",
+    clientName: "pi-web-access-baizhi",
+    mcpUrl: MCP_URL,
+    query,
+    timeoutMs: SEARCH_TIMEOUT_MS27,
+    signal: options.signal,
+    async resolveApiKey(signal) {
+      const apiKey = await credentials20.resolveKey(signal);
+      if (!apiKey) throw new Error("Baizhi API key not found. Set BAIZHI_API_KEY or baizhiApiKey in web-search.json. Get your own key at https://agent-toolkit.app.baizhi.cloud/");
+      return apiKey;
     },
-    reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1e3, maxReconnectionDelay: 1e3, reconnectionDelayGrowFactor: 1 }
+    httpErrorMessage: (code) => `Baizhi HTTP ${code} request failed; check your API key, account and service status`,
+    defaultErrorMessage: "Baizhi MCP request failed; check your connection, API key and account status",
+    passthroughErrorPattern: /^Baizhi (search tool returned an error|returned invalid response:)/,
+    async run(client, { signal, timeout, apiKey }) {
+      const result = await client.callTool({ name: "websearch_search", arguments: args }, void 0, { signal, timeout });
+      if (result.isError) throw new Error("Baizhi search tool returned an error");
+      const parts = [];
+      if (result.structuredContent !== void 0) parts.push(JSON.stringify(result.structuredContent, null, 2));
+      for (const item of Array.isArray(result.content) ? result.content : []) {
+        if (item.type === "text" && typeof item.text === "string" && item.text.trim()) parts.push(item.text);
+      }
+      if (!parts.length) throw new Error("Baizhi returned invalid response: no search text or structured content");
+      const answer = redactCredential(redactCredential(parts.join("\n\n"), apiKey), JSON.stringify(apiKey).slice(1, -1));
+      return { answer, results: [] };
+    }
   });
-  const client = new Client({ name: "pi-web-access-baizhi", version: "1.0.0" });
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  try {
-    await client.connect(transport, { signal, timeout: SEARCH_TIMEOUT_MS27 });
-    const result = await client.callTool({ name: "websearch_search", arguments: args }, void 0, { signal, timeout: SEARCH_TIMEOUT_MS27 });
-    if (result.isError) throw new Error("Baizhi search tool returned an error");
-    const parts = [];
-    if (result.structuredContent !== void 0) parts.push(JSON.stringify(result.structuredContent, null, 2));
-    for (const item of Array.isArray(result.content) ? result.content : []) {
-      if (item.type === "text" && typeof item.text === "string" && item.text.trim()) parts.push(item.text);
-    }
-    if (!parts.length) throw new Error("Baizhi returned invalid response: no search text or structured content");
-    const answer = redactCredential(redactCredential(parts.join("\n\n"), apiKey), JSON.stringify(apiKey).slice(1, -1));
-    activityMonitor.logComplete(activityId, 200);
-    return { answer, results: [] };
-  } catch (err) {
-    let message;
-    let httpStatus;
-    if (options.signal?.aborted) message = "Aborted";
-    else if (timeoutSignal.aborted) message = "Baizhi request timed out after 60s";
-    else {
-      const code = err && typeof err === "object" && "code" in err ? err.code : void 0;
-      if (typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599) httpStatus = code;
-      message = typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599 ? `Baizhi HTTP ${code} request failed; check your API key, account and service status` : err instanceof TypeError ? "Baizhi network request failed" : err instanceof SyntaxError || code === -32700 || code === -32602 ? "Baizhi returned invalid response" : err instanceof Error && /^Baizhi (search tool returned an error|returned invalid response:)/.test(err.message) ? err.message : "Baizhi MCP request failed; check your connection, API key and account status";
-    }
-    activityMonitor.logError(activityId, message);
-    throw httpStatus === void 0 ? new Error(message) : new SearchHttpError(httpStatus, message);
-  } finally {
-    cleaningUp = true;
-    try {
-      await transport.terminateSession();
-    } catch {
-    }
-    await client.close();
-  }
 }
 
 // src/pi-web-access/zai.ts
-init_search_types();
-init_proxy_transport();
-init_domain_filter_normalization();
 init_config();
-init_activity();
 init_credential_source();
+init_domain_filter_normalization();
 init_search_answer_formatting();
+init_search_http();
 init_search_result_count_normalization();
 var MCP_URLS = {
   global: "https://api.z.ai/api/mcp/web_search_prime/mcp",
@@ -19943,12 +19499,12 @@ var MCP_URLS = {
 };
 var RECENCY = { day: "oneDay", week: "oneWeek", month: "oneMonth", year: "oneYear" };
 var SEARCH_TIMEOUT_MS28 = 6e4;
-function loadConfig31() {
-  return loadWebAccessConfig();
-}
-function credentialOptions2(config) {
-  return { provider: "Z.ai", configuredValue: config.zaiApiKey, environmentValue: process.env.ZAI_API_KEY };
-}
+var credentials21 = createProviderCredential({
+  provider: "Z.ai",
+  configKey: "zaiApiKey",
+  envVar: "ZAI_API_KEY",
+  cacheConfig: false
+});
 function endpointUrl(config) {
   const endpoint = config.zaiEndpoint ?? "global";
   if (endpoint !== "global" && endpoint !== "china") {
@@ -19957,7 +19513,7 @@ function endpointUrl(config) {
   return MCP_URLS[endpoint];
 }
 function isZaiAvailable() {
-  return hasCredentialSource(credentialOptions2(loadConfig31()));
+  return hasCredentialSource({ provider: "Z.ai", configuredValue: credentials21.loadConfig().zaiApiKey, environmentValue: process.env.ZAI_API_KEY });
 }
 function searchArguments2(query, options) {
   if (!query.trim()) throw new Error("Z.ai search query must not be empty");
@@ -19982,15 +19538,8 @@ function parseResults(text, limit, domain) {
   for (const entry of value) {
     if (!entry || typeof entry !== "object") continue;
     const { link, title, content } = entry;
-    if (typeof link !== "string") continue;
-    let url;
-    try {
-      url = new URL(link);
-    } catch {
-      continue;
-    }
-    if (url.protocol !== "http:" && url.protocol !== "https:") continue;
-    if (!matchesDomainFilter(url, filters)) continue;
+    const url = parseHttpUrl(link);
+    if (!url || !matchesDomainFilter(url, filters)) continue;
     results.push({
       title: typeof title === "string" && title.trim() ? title.trim() : `Source ${results.length + 1}`,
       url: url.href,
@@ -20001,118 +19550,61 @@ function parseResults(text, limit, domain) {
   return results;
 }
 async function searchWithZai(query, options = {}) {
-  const config = loadConfig31();
+  const config = credentials21.loadConfig();
   const mcpUrl = endpointUrl(config);
   const args = searchArguments2(query, options);
   const limit = normalizeSearchResultCount(options.numResults);
-  const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS28);
-  const signal = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;
-  if (signal.aborted) throw new Error("Aborted");
-  const apiKey = await resolveCredential({ ...credentialOptions2(config), signal });
-  if (!apiKey) throw new Error("Z.ai API key not found. Set ZAI_API_KEY or zaiApiKey in web-search.json with a GLM Coding Plan key.");
-  let headers;
-  try {
-    headers = new Headers({ Authorization: `Bearer ${apiKey}` });
-  } catch {
-    throw new Error("Z.ai credential resolution failed: invalid-header-value");
-  }
-  const [{ Client }, { StreamableHTTPClientTransport }] = await Promise.all([
-    import("@modelcontextprotocol/sdk/client/index.js"),
-    import("@modelcontextprotocol/sdk/client/streamableHttp.js")
-  ]);
-  let cleaningUp = false;
-  const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
-    requestInit: { headers },
-    fetch: async (url, init) => {
-      if (String(url) !== mcpUrl) throw new Error("Z.ai endpoint changed unexpectedly");
-      const requestSignal2 = cleaningUp ? AbortSignal.timeout(1500) : signal;
-      return webFetch(url, { ...init, redirect: "error", signal: !cleaningUp && init?.signal ? AbortSignal.any([init.signal, requestSignal2]) : requestSignal2 });
+  return runMcpSearch({
+    provider: "Z.ai",
+    clientName: "pi-web-access-zai",
+    mcpUrl,
+    query,
+    timeoutMs: SEARCH_TIMEOUT_MS28,
+    signal: options.signal,
+    redactErrorLog: true,
+    async resolveApiKey(signal) {
+      const apiKey = await resolveCredential({ provider: "Z.ai", configuredValue: config.zaiApiKey, environmentValue: process.env.ZAI_API_KEY, signal });
+      if (!apiKey) throw new Error("Z.ai API key not found. Set ZAI_API_KEY or zaiApiKey in web-search.json with a GLM Coding Plan key.");
+      return apiKey;
     },
-    reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1e3, maxReconnectionDelay: 1e3, reconnectionDelayGrowFactor: 1 }
+    httpErrorMessage: (code) => `Z.ai HTTP ${code} request failed; check your GLM Coding Plan key, zaiEndpoint and plan quota`,
+    defaultErrorMessage: "Z.ai MCP request failed; check your connection and GLM Coding Plan key",
+    passthroughErrorPattern: /^Z\.ai (search tool returned an error|returned invalid response:)/,
+    async run(client, { signal, timeout }) {
+      const { tools } = await client.listTools(void 0, { signal, timeout });
+      const toolName = tools.find((tool) => tool.name === "web_search_prime" || tool.name === "webSearchPrime")?.name;
+      if (!toolName) throw new Error("Z.ai returned invalid response: web search tool not listed");
+      const result = await client.callTool({ name: toolName, arguments: args }, void 0, { signal, timeout });
+      if (result.isError) throw new Error("Z.ai search tool returned an error");
+      const text = (Array.isArray(result.content) ? result.content : []).find((item) => item.type === "text" && typeof item.text === "string");
+      if (!text) throw new Error("Z.ai returned invalid response: no search text");
+      const results = parseResults(text.text, limit, args.search_domain_filter);
+      return { answer: formatSearchResultsAsAnswer(results), results };
+    }
   });
-  const client = new Client({ name: "pi-web-access-zai", version: "1.0.0" });
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  try {
-    await client.connect(transport, { signal, timeout: SEARCH_TIMEOUT_MS28 });
-    const { tools } = await client.listTools(void 0, { signal, timeout: SEARCH_TIMEOUT_MS28 });
-    const toolName = tools.find((tool) => tool.name === "web_search_prime" || tool.name === "webSearchPrime")?.name;
-    if (!toolName) throw new Error("Z.ai returned invalid response: web search tool not listed");
-    const result = await client.callTool({ name: toolName, arguments: args }, void 0, { signal, timeout: SEARCH_TIMEOUT_MS28 });
-    if (result.isError) throw new Error("Z.ai search tool returned an error");
-    const text = (Array.isArray(result.content) ? result.content : []).find((item) => item.type === "text" && typeof item.text === "string");
-    if (!text) throw new Error("Z.ai returned invalid response: no search text");
-    const results = parseResults(text.text, limit, args.search_domain_filter);
-    activityMonitor.logComplete(activityId, 200);
-    return { answer: formatSearchResultsAsAnswer(results), results };
-  } catch (err) {
-    let message;
-    let httpStatus;
-    if (options.signal?.aborted) message = "Aborted";
-    else if (timeoutSignal.aborted) message = "Z.ai request timed out after 60s";
-    else {
-      const code = err && typeof err === "object" && "code" in err ? err.code : void 0;
-      if (typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599) httpStatus = code;
-      message = typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599 ? `Z.ai HTTP ${code} request failed; check your GLM Coding Plan key, zaiEndpoint and plan quota` : err instanceof TypeError ? "Z.ai network request failed" : err instanceof SyntaxError || code === -32700 || code === -32602 ? "Z.ai returned invalid response" : err instanceof Error && /^Z\.ai (search tool returned an error|returned invalid response:)/.test(err.message) ? err.message : "Z.ai MCP request failed; check your connection and GLM Coding Plan key";
-    }
-    activityMonitor.logError(activityId, redactCredential(message, apiKey));
-    throw httpStatus === void 0 ? new Error(message) : new SearchHttpError(httpStatus, message);
-  } finally {
-    cleaningUp = true;
-    try {
-      await transport.terminateSession();
-    } catch {
-    }
-    await client.close();
-  }
 }
 
 // src/pi-web-access/valyu.ts
-init_search_error_redaction();
-init_search_types();
 init_domain_filter_normalization();
-init_config();
-init_utils();
-init_activity();
 init_search_answer_formatting();
+init_search_http();
 init_search_result_count_normalization();
-init_credential_source();
 var VALYU_SEARCH_URL = "https://api.valyu.ai/v1/search";
-var CONFIG_PATH28 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS29 = 6e4;
 var MAX_SNIPPET_CHARS = 2500;
 var MAX_CONTENT_CHARS = 4e3;
-var cachedConfig32 = null;
-function loadConfig32() {
-  return cachedConfig32 ??= loadWebAccessConfig();
-}
-async function getApiKey24(signal) {
-  return resolveCredential({
-    provider: "Valyu",
-    configuredValue: loadConfig32().valyuApiKey,
-    environmentValue: process.env.VALYU_API_KEY,
-    signal
-  });
-}
-async function requireApiKey13(signal) {
-  return requireProviderCredential(await getApiKey24(signal), {
-    provider: "Valyu",
-    configPath: CONFIG_PATH28,
-    configKey: "valyuApiKey",
-    envVar: "VALYU_API_KEY",
-    keyInstructions: "Get a key at https://platform.valyu.ai"
-  });
-}
+var credentials22 = createProviderCredential({
+  provider: "Valyu",
+  configKey: "valyuApiKey",
+  envVar: "VALYU_API_KEY",
+  keyInstructions: "Get a key at https://platform.valyu.ai"
+});
 function mapDomainFilter5(domains) {
   const { include: included_sources, exclude: excluded_sources } = domains;
   return {
     ...included_sources.length > 0 ? { included_sources } : {},
     ...excluded_sources.length > 0 ? { excluded_sources } : {}
   };
-}
-function recencyToStartDate2(filter) {
-  if (!filter) return void 0;
-  const days = { day: 1, week: 7, month: 30, year: 365 }[filter];
-  return days ? new Date(Date.now() - days * 864e5).toISOString().slice(0, 10) : void 0;
 }
 function invalidResponse12(message) {
   return new Error(`Valyu API returned invalid response: ${message}`);
@@ -20125,49 +19617,28 @@ function parseResponse8(value) {
   return envelope.results;
 }
 function isValyuAvailable() {
-  return hasCredentialSource({ provider: "Valyu", configuredValue: loadConfig32().valyuApiKey, environmentValue: process.env.VALYU_API_KEY });
+  return credentials22.hasKey();
 }
 async function searchWithValyu(query, options = {}) {
-  const apiKey = await requireApiKey13(options.signal);
+  const apiKey = await credentials22.requireKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const domains = normalizeDomainFilters(options.domainFilter);
-  const startDate = recencyToStartDate2(options.recencyFilter);
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  let response;
-  try {
-    response = await fetchWithCredentialRedirects(VALYU_SEARCH_URL, {
+  const startDate = recencyToStartDate(options.recencyFilter);
+  const entries = await fetchProviderJson({
+    query,
+    url: VALYU_SEARCH_URL,
+    init: {
       method: "POST",
       headers: { "x-api-key": apiKey, "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ query, max_num_results: numResults, ...mapDomainFilter5(domains), ...startDate ? { start_date: startDate } : {} }),
-      signal: options.signal ? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS29), options.signal]) : AbortSignal.timeout(SEARCH_TIMEOUT_MS29)
-    }, ["x-api-key"]);
-  } catch (err) {
-    const failure = redactSearchFailure(err, apiKey);
-    if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-    else activityMonitor.logError(activityId, failure.message);
-    throw failure.error;
-  }
-  if (!response.ok) {
-    activityMonitor.logComplete(activityId, response.status);
-    const errorText = redactCredential(await response.text(), apiKey);
-    throw new SearchHttpError(response.status, `Valyu API error ${response.status}: ${errorText.slice(0, 300)}`);
-  }
-  let rawData;
-  try {
-    rawData = await response.json();
-  } catch (err) {
-    activityMonitor.logComplete(activityId, response.status);
-    if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-    throw new Error("Valyu API returned invalid JSON");
-  }
-  let entries;
-  try {
-    entries = parseResponse8(rawData);
-  } catch (err) {
-    activityMonitor.logComplete(activityId, response.status);
-    throw err;
-  }
-  activityMonitor.logComplete(activityId, response.status);
+      body: JSON.stringify({ query, max_num_results: numResults, ...mapDomainFilter5(domains), ...startDate ? { start_date: startDate } : {} })
+    },
+    timeoutMs: SEARCH_TIMEOUT_MS29,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "Valyu API",
+    credentialRedirects: { headers: ["x-api-key"] },
+    parse: parseResponse8
+  });
   const results = [];
   const inlineContent = [];
   for (const entry of entries) {
@@ -20185,47 +19656,27 @@ async function searchWithValyu(query, options = {}) {
 }
 
 // src/pi-web-access/keenable.ts
-init_search_error_redaction();
-init_search_types();
-init_domain_filter_normalization();
-init_config();
-init_utils();
-init_activity();
-init_search_answer_formatting();
-init_search_result_count_normalization();
 init_credential_source();
+init_domain_filter_normalization();
+init_search_answer_formatting();
+init_search_http();
+init_search_result_count_normalization();
 var KEENABLE_SEARCH_URL = "https://api.keenable.ai/v1/search";
 var KEENABLE_PUBLIC_SEARCH_URL = "https://api.keenable.ai/v1/search/public";
 var KEENABLE_CLIENT_TITLE = "pi-web-access";
 var SEARCH_TIMEOUT_MS30 = 3e4;
 var MAX_REQUEST_RESULTS = 50;
 var MAX_SNIPPET_CHARS2 = 500;
-var RECENCY_DAYS = {
-  day: 1,
-  week: 7,
-  month: 30,
-  year: 365
-};
-var cachedConfig33 = null;
-function loadConfig33() {
-  return cachedConfig33 ??= loadWebAccessConfig();
-}
-async function getApiKey25(signal) {
-  return resolveCredential({
-    provider: "Keenable",
-    configuredValue: loadConfig33().keenableApiKey,
-    environmentValue: process.env.KEENABLE_API_KEY,
-    signal
-  });
-}
+var credentials23 = createProviderCredential({
+  provider: "Keenable",
+  configKey: "keenableApiKey",
+  envVar: "KEENABLE_API_KEY"
+});
 function buildQuery(query, filters, site) {
   const parts = [query];
   if (!site && filters.include.length > 1) parts.push(`(${filters.include.map((domain) => `site:${domain}`).join(" OR ")})`);
   for (const domain of filters.exclude) parts.push(`-site:${domain}`);
   return parts.join(" ");
-}
-function publishedAfter(recency) {
-  return new Date(Date.now() - RECENCY_DAYS[recency] * 864e5).toISOString().slice(0, 10);
 }
 function invalidResponse13(message) {
   return new Error(`Keenable returned invalid response: ${message}`);
@@ -20240,73 +19691,50 @@ function isKeenableAvailable() {
   return true;
 }
 async function searchWithKeenable(query, options = {}) {
-  const apiKey = await getApiKey25(options.signal);
+  const apiKey = await credentials23.resolveKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const filters = normalizeDomainFilters(options.domainFilter);
   const site = filters.include.length === 1 ? filters.include[0] : void 0;
   const hasDomainClauses = filters.include.length > 1 || filters.exclude.length > 0;
-  const body = {
-    query: buildQuery(query, filters, site),
-    max_results: hasDomainClauses ? Math.min(MAX_REQUEST_RESULTS, numResults + 5) : numResults,
-    snippet_max_length: MAX_SNIPPET_CHARS2,
-    ...site ? { site } : {},
-    ...options.recencyFilter ? { published_after: publishedAfter(options.recencyFilter) } : {}
-  };
-  const headers = {
-    Accept: "application/json",
-    "Content-Type": "application/json",
-    "X-Keenable-Title": KEENABLE_CLIENT_TITLE,
-    ...apiKey ? { "X-API-Key": apiKey } : {}
-  };
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS30);
-  let response;
-  let entries;
-  try {
-    response = await fetchWithCredentialRedirects(apiKey ? KEENABLE_SEARCH_URL : KEENABLE_PUBLIC_SEARCH_URL, {
+  const publishedAfter = recencyToStartDate(options.recencyFilter);
+  const entries = await fetchProviderJson({
+    query,
+    url: apiKey ? KEENABLE_SEARCH_URL : KEENABLE_PUBLIC_SEARCH_URL,
+    init: {
       method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal: options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal
-    }, ["X-API-Key"]);
-    if (!response.ok) {
-      const errorText = redactCredential(await response.text(), apiKey).slice(0, 300);
-      const hint = response.status === 429 && !apiKey ? ` (keyless rate limit; set keenableApiKey or KEENABLE_API_KEY to raise it)` : "";
-      throw new SearchHttpError(response.status, `Keenable error ${response.status}: ${errorText}${hint}`);
-    }
-    let rawData;
-    try {
-      rawData = await response.json();
-    } catch (err) {
-      if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-      throw new Error("Keenable returned invalid JSON");
-    }
-    entries = parseResponse9(rawData);
-  } catch (err) {
-    if (options.signal?.aborted) {
-      activityMonitor.logComplete(activityId, 0);
-      throw new Error("Aborted");
-    }
-    const providerTimeout = timeoutSignal.aborted || err instanceof Error && err.name === "TimeoutError";
-    const outgoing = providerTimeout ? new Error(`Keenable request timed out after ${Math.round(SEARCH_TIMEOUT_MS30 / 1e3)}s`) : redactSearchFailure(err instanceof Error ? err : new Error(errorMessage(err)), apiKey).error;
-    activityMonitor.logError(activityId, redactCredential(errorMessage(outgoing), apiKey));
-    throw outgoing;
-  }
-  activityMonitor.logComplete(activityId, response.status);
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-Keenable-Title": KEENABLE_CLIENT_TITLE,
+        ...apiKey ? { "X-API-Key": apiKey } : {}
+      },
+      body: JSON.stringify({
+        query: buildQuery(query, filters, site),
+        max_results: hasDomainClauses ? Math.min(MAX_REQUEST_RESULTS, numResults + 5) : numResults,
+        snippet_max_length: MAX_SNIPPET_CHARS2,
+        ...site ? { site } : {},
+        ...publishedAfter ? { published_after: publishedAfter } : {}
+      })
+    },
+    timeoutMs: SEARCH_TIMEOUT_MS30,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "Keenable",
+    timeoutMessage: `Keenable request timed out after ${Math.round(SEARCH_TIMEOUT_MS30 / 1e3)}s`,
+    credentialRedirects: { headers: ["X-API-Key"] },
+    formatHttpError: (status, rawBody, key) => {
+      const errorText = redactCredential(rawBody, key).slice(0, 300);
+      const hint = status === 429 && !key ? ` (keyless rate limit; set keenableApiKey or KEENABLE_API_KEY to raise it)` : "";
+      return `Keenable error ${status}: ${errorText}${hint}`;
+    },
+    parse: parseResponse9
+  });
   const results = [];
   const seen = /* @__PURE__ */ new Set();
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
-    if (typeof entry.url !== "string" || !entry.url) continue;
-    let resultUrl;
-    try {
-      resultUrl = new URL(entry.url);
-    } catch {
-      continue;
-    }
-    if (resultUrl.protocol !== "http:" && resultUrl.protocol !== "https:") continue;
-    if (!matchesDomainFilter(resultUrl, filters)) continue;
-    if (seen.has(resultUrl.href)) continue;
+    const resultUrl = parseHttpUrl(entry.url);
+    if (!resultUrl || !matchesDomainFilter(resultUrl, filters) || seen.has(resultUrl.href)) continue;
     seen.add(resultUrl.href);
     const snippet = normalizeSearchText(entry.snippet) || normalizeSearchText(entry.description);
     results.push({
@@ -20320,39 +19748,23 @@ async function searchWithKeenable(query, options = {}) {
 }
 
 // src/pi-web-access/ceramic.ts
-init_search_error_redaction();
-init_search_types();
-init_domain_filter_normalization();
-init_config();
-init_utils();
-init_activity();
-init_search_answer_formatting();
-init_search_result_count_normalization();
 init_credential_source();
+init_domain_filter_normalization();
+init_search_answer_formatting();
+init_search_http();
+init_search_result_count_normalization();
+init_search_types();
 var CERAMIC_SEARCH_URL = "https://api.ceramic.ai/search";
-var CONFIG_PATH29 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS31 = 3e4;
 var MAX_REQUEST_RESULTS2 = 20;
 var REQUEST_DESCRIPTION_CHARS = 1e3;
 var MAX_SNIPPET_CHARS3 = 500;
-var cachedConfig34 = null;
-function loadConfig34() {
-  return cachedConfig34 ??= loadWebAccessConfig();
-}
-async function requireApiKey14(signal) {
-  return requireProviderCredential(await resolveCredential({
-    provider: "Ceramic",
-    configuredValue: loadConfig34().ceramicApiKey,
-    environmentValue: process.env.CERAMIC_API_KEY,
-    signal
-  }), {
-    provider: "Ceramic",
-    configPath: CONFIG_PATH29,
-    configKey: "ceramicApiKey",
-    envVar: "CERAMIC_API_KEY",
-    keyInstructions: "Get a key at https://platform.ceramic.ai/keys"
-  });
-}
+var credentials24 = createProviderCredential({
+  provider: "Ceramic",
+  configKey: "ceramicApiKey",
+  envVar: "CERAMIC_API_KEY",
+  keyInstructions: "Get a key at https://platform.ceramic.ai/keys"
+});
 function buildQuery2(query, filters) {
   if (filters.include.length === 0) return query;
   const sites = filters.include.map((domain) => `site:${domain}`);
@@ -20379,71 +19791,45 @@ function describeError(body) {
   return body;
 }
 function isCeramicAvailable() {
-  return hasCredentialSource({ provider: "Ceramic", configuredValue: loadConfig34().ceramicApiKey, environmentValue: process.env.CERAMIC_API_KEY });
+  return credentials24.hasKey();
 }
 async function searchWithCeramic(query, options = {}) {
   if (options.recencyFilter) throw new SearchUnsupportedFilterError("Ceramic search adapter does not support recencyFilter");
-  const apiKey = await requireApiKey14(options.signal);
+  const apiKey = await credentials24.requireKey(options.signal);
   const numResults = normalizeSearchResultCount(options.numResults);
   const filters = normalizeDomainFilters(options.domainFilter);
   const hasDomainFilters = filters.include.length > 0 || filters.exclude.length > 0;
-  const body = {
-    query: buildQuery2(query, filters),
-    maxResults: hasDomainFilters ? Math.min(MAX_REQUEST_RESULTS2, numResults + 5) : numResults,
-    maxDescriptionLength: REQUEST_DESCRIPTION_CHARS
-  };
-  const activityId = activityMonitor.logStart({ type: "api", query });
-  const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS31);
-  let response;
-  let entries;
-  try {
-    response = await fetchWithCredentialRedirects(CERAMIC_SEARCH_URL, {
+  const entries = await fetchProviderJson({
+    query,
+    url: CERAMIC_SEARCH_URL,
+    init: {
       method: "POST",
       headers: {
         Accept: "application/json",
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKey}`
       },
-      body: JSON.stringify(body),
-      signal: options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal
-    }, ["Authorization"]);
-    if (!response.ok) {
-      const errorText = redactCredential(describeError(await response.text()), apiKey).slice(0, 300);
-      throw new SearchHttpError(response.status, `Ceramic error ${response.status}: ${errorText}`);
-    }
-    let rawData;
-    try {
-      rawData = await response.json();
-    } catch (err) {
-      if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-      throw new Error("Ceramic returned invalid JSON");
-    }
-    entries = parseResponse10(rawData);
-  } catch (err) {
-    if (options.signal?.aborted) {
-      activityMonitor.logComplete(activityId, 0);
-      throw new Error("Aborted");
-    }
-    const providerTimeout = timeoutSignal.aborted || err instanceof Error && err.name === "TimeoutError";
-    const outgoing = providerTimeout ? new Error(`Ceramic request timed out after ${Math.round(SEARCH_TIMEOUT_MS31 / 1e3)}s`) : redactSearchFailure(err instanceof Error ? err : new Error(errorMessage(err)), apiKey).error;
-    activityMonitor.logError(activityId, redactCredential(errorMessage(outgoing), apiKey));
-    throw outgoing;
-  }
-  activityMonitor.logComplete(activityId, response.status);
+      body: JSON.stringify({
+        query: buildQuery2(query, filters),
+        maxResults: hasDomainFilters ? Math.min(MAX_REQUEST_RESULTS2, numResults + 5) : numResults,
+        maxDescriptionLength: REQUEST_DESCRIPTION_CHARS
+      })
+    },
+    timeoutMs: SEARCH_TIMEOUT_MS31,
+    signal: options.signal,
+    apiKey,
+    errorLabel: "Ceramic",
+    timeoutMessage: `Ceramic request timed out after ${Math.round(SEARCH_TIMEOUT_MS31 / 1e3)}s`,
+    credentialRedirects: { headers: ["Authorization"] },
+    formatHttpError: (status, rawBody, key) => `Ceramic error ${status}: ${redactCredential(describeError(rawBody), key).slice(0, 300)}`,
+    parse: parseResponse10
+  });
   const results = [];
   const seen = /* @__PURE__ */ new Set();
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
-    if (typeof entry.url !== "string" || !entry.url) continue;
-    let resultUrl;
-    try {
-      resultUrl = new URL(entry.url);
-    } catch {
-      continue;
-    }
-    if (resultUrl.protocol !== "http:" && resultUrl.protocol !== "https:") continue;
-    if (!matchesDomainFilter(resultUrl, filters)) continue;
-    if (seen.has(resultUrl.href)) continue;
+    const resultUrl = parseHttpUrl(entry.url);
+    if (!resultUrl || !matchesDomainFilter(resultUrl, filters) || seen.has(resultUrl.href)) continue;
     seen.add(resultUrl.href);
     results.push({
       title: normalizeSearchText(entry.title) || `Source ${results.length + 1}`,
@@ -20457,23 +19843,24 @@ async function searchWithCeramic(query, options = {}) {
 
 // src/pi-web-access/deepseek.ts
 init_activity();
-init_config();
-init_credential_source();
 init_domain_filter_normalization();
 init_proxy_transport();
 init_search_answer_formatting();
 init_search_error_redaction();
+init_search_http();
 init_search_result_count_normalization();
 init_search_types();
 var SEARCH_URL2 = "https://api.deepseek.com/v1/tools/search";
 var TIMEOUT_SECONDS = 60;
-var RECENCY_DAYS2 = { day: 1, week: 7, month: 30, year: 365 };
-function credentialOptions3() {
-  const { deepseekApiKey } = loadWebAccessConfig();
-  return { provider: "DeepSeek", configuredValue: deepseekApiKey, environmentValue: process.env.DEEPSEEK_API_KEY };
-}
+var credentials25 = createProviderCredential({
+  provider: "DeepSeek",
+  configKey: "deepseekApiKey",
+  envVar: "DEEPSEEK_API_KEY",
+  keyInstructions: "Get a key at https://platform.deepseek.com/api_keys",
+  cacheConfig: false
+});
 function isDeepSeekAvailable() {
-  return hasCredentialSource(credentialOptions3());
+  return credentials25.hasKey();
 }
 function buildQuery3(query, filters, recency) {
   const terms = query.trim();
@@ -20481,10 +19868,8 @@ function buildQuery3(query, filters, recency) {
   const parts = [terms];
   if (filters.include.length) parts.push(filters.include.map((domain) => `site:${domain}`).join(" OR "));
   for (const domain of filters.exclude) parts.push(`-site:${domain}`);
-  if (recency) {
-    const cutoff = new Date(Date.now() - RECENCY_DAYS2[recency] * 864e5).toISOString().slice(0, 10);
-    parts.push(`after:${cutoff}`);
-  }
+  const cutoff = recencyToStartDate(recency);
+  if (cutoff) parts.push(`after:${cutoff}`);
   const filteredQuery = parts.join(" ");
   if ([...filteredQuery].length > 128) throw new Error("DeepSeek invalid request: query including filters exceeds 128 Unicode characters");
   return filteredQuery;
@@ -20521,13 +19906,7 @@ async function searchWithDeepSeek(query, options = {}) {
   const wireQuery = buildQuery3(query, filters, options.recencyFilter);
   const count = normalizeSearchResultCount(options.numResults);
   const includeContent = options.includeContent === true;
-  const apiKey = requireProviderCredential(await resolveCredential({ ...credentialOptions3(), signal: options.signal }), {
-    provider: "DeepSeek",
-    configPath: webCredentialsPath(),
-    configKey: "deepseekApiKey",
-    envVar: "DEEPSEEK_API_KEY",
-    keyInstructions: "Get a key at https://platform.deepseek.com/api_keys"
-  });
+  const apiKey = await credentials25.requireKey(options.signal);
   const timeout = AbortSignal.timeout(TIMEOUT_SECONDS * 1e3);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   const activity = activityMonitor.logStart({ type: "api", query });
@@ -20717,13 +20096,13 @@ init_search_types();
 init_credential_source();
 init_search_result_count_normalization();
 var MISTRAL_CONVERSATIONS_URL = "https://api.mistral.ai/v1/conversations";
-var CONFIG_PATH30 = webCredentialsPath();
+var CONFIG_PATH13 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS33 = 6e4;
 var DEFAULT_SEARCH_MODEL = "mistral-small-latest";
 var DEFAULT_SEARCH_TOOL = "web_search";
-var cachedConfig35 = null;
-function loadConfig35() {
-  return cachedConfig35 ??= loadWebAccessConfig();
+var cachedConfig13 = null;
+function loadConfig12() {
+  return cachedConfig13 ??= loadWebAccessConfig();
 }
 function resolveSearchModel(value) {
   if (value === void 0) return DEFAULT_SEARCH_MODEL;
@@ -20815,17 +20194,17 @@ function parseConversationResponse(value, options, numResults) {
   if (!answer && results.length === 0) throw invalidResponse15("no answer or sources");
   return filterSearchResponseByDomain({ answer, results }, options.domainFilter);
 }
-async function getApiKey26(signal) {
+async function getApiKey9(signal) {
   const apiKey = await resolveCredential({
     provider: "Mistral",
-    configuredValue: loadConfig35().mistralApiKey,
+    configuredValue: loadConfig12().mistralApiKey,
     environmentValue: process.env.MISTRAL_API_KEY,
     signal
   });
   if (!apiKey) {
     throw new Error(
       `Mistral API key not found. Either:
-  1. Create ${CONFIG_PATH30} with { "mistralApiKey": "your-key" }
+  1. Create ${CONFIG_PATH13} with { "mistralApiKey": "your-key" }
   2. Set MISTRAL_API_KEY environment variable
 Get a key at https://console.mistral.ai/api-keys`
     );
@@ -20834,7 +20213,7 @@ Get a key at https://console.mistral.ai/api-keys`
 }
 function isMistralAvailable() {
   try {
-    const config = loadConfig35();
+    const config = loadConfig12();
     resolveSearchModel(config.mistralSearchModel);
     resolveSearchTool(config.mistralSearchTool);
     return hasCredentialSource({
@@ -20847,11 +20226,11 @@ function isMistralAvailable() {
   }
 }
 async function searchWithMistral(query, options = {}) {
-  const config = loadConfig35();
+  const config = loadConfig12();
   const model = resolveSearchModel(config.mistralSearchModel);
   const tool = resolveSearchTool(config.mistralSearchTool);
   const numResults = normalizeSearchResultCount(options.numResults);
-  const apiKey = await getApiKey26(options.signal);
+  const apiKey = await getApiKey9(options.signal);
   const requestSignal2 = options.signal ? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS33), options.signal]) : AbortSignal.timeout(SEARCH_TIMEOUT_MS33);
   const activityId = activityMonitor.logStart({ type: "api", query });
   try {
@@ -20912,7 +20291,7 @@ var SearchProviderError = class extends Error {
     this.causeError = cause;
   }
 };
-var CONFIG_PATH31 = webCredentialsPath();
+var CONFIG_PATH14 = webCredentialsPath();
 var VALID_ROUTING_KINDS = ["transient", "quota", "network", "invalid-response", "unsupported"];
 var cachedSearchConfig = null;
 function getSearchConfig() {
@@ -21013,15 +20392,102 @@ function normalizeSearchProviderSelection(value, label = "provider") {
 function stopsAutomaticFallback(err) {
   return err instanceof SearchUnsupportedFilterError || isAbortError(err);
 }
-async function tryOpenAIInAuto(query, options, fallbackErrors) {
-  try {
-    if (await isOpenAISearchAvailable(options.extensionContext)) {
-      const result = await searchWithOpenAI(query, options, options.extensionContext);
-      return { ...result, provider: "openai" };
+var simpleAdapter = (isAvailable, run) => ({ isAvailable, search: (query, options) => run(query, options) });
+var PROVIDER_ADAPTERS = {
+  openai: {
+    isAvailable: (options, useCurrentModel) => useCurrentModel ? isCurrentModelHostedSearchEligible(options.extensionContext) : isOpenAISearchAvailable(options.extensionContext),
+    search: (query, options, useCurrentModel) => useCurrentModel ? searchWithCurrentModelOpenAI(query, options, options.extensionContext) : searchWithOpenAI(query, options, options.extensionContext)
+  },
+  brave: simpleAdapter(isBraveAvailable, searchWithBrave),
+  parallel: simpleAdapter(isParallelAvailable, searchWithParallel),
+  "parallel-mcp": simpleAdapter(isParallelMcpAvailable, searchWithParallelMcp),
+  tinyfish: simpleAdapter(isTinyFishAvailable, searchWithTinyFish),
+  search1api: simpleAdapter(isSearch1APIAvailable, searchWithSearch1API),
+  searchinfinity: simpleAdapter(isSearchinfinityAvailable, searchWithSearchinfinity),
+  querit: simpleAdapter(isQueritAvailable, searchWithQuerit),
+  tavily: simpleAdapter(isTavilyAvailable, searchWithTavily),
+  you: simpleAdapter(isYouAvailable, searchWithYou),
+  firecrawl: simpleAdapter(isFirecrawlAvailable, searchWithFirecrawl),
+  jina: simpleAdapter(isJinaSearchAvailable, searchWithJina),
+  serpdive: simpleAdapter(isSerpdiveAvailable, searchWithSerpdive),
+  kagi: simpleAdapter(isKagiAvailable, searchWithKagi),
+  bocha: simpleAdapter(isBochaAvailable, searchWithBocha),
+  ollama: simpleAdapter(isOllamaAvailable, searchWithOllama),
+  anysearch: simpleAdapter(isAnySearchAvailable, searchWithAnySearch),
+  xai: {
+    isAvailable: (options) => isXaiSearchAvailable(options.extensionContext),
+    search: (query, options) => searchWithXai(query, options, options.extensionContext)
+  },
+  mistral: simpleAdapter(isMistralAvailable, searchWithMistral),
+  brightdata: simpleAdapter(isBrightDataAvailable, searchWithBrightData),
+  serpbase: simpleAdapter(isSerpBaseAvailable, searchWithSerpBase),
+  serpapi: simpleAdapter(isSerpApiAvailable, searchWithSerpApi),
+  serper: simpleAdapter(isSerperAvailable, searchWithSerper),
+  serply: simpleAdapter(isSerplyAvailable, searchWithSerply),
+  baizhi: simpleAdapter(isBaizhiAvailable, searchWithBaizhi),
+  zai: simpleAdapter(isZaiAvailable, searchWithZai),
+  valyu: simpleAdapter(isValyuAvailable, searchWithValyu),
+  keenable: simpleAdapter(isKeenableAvailable, searchWithKeenable),
+  ceramic: simpleAdapter(isCeramicAvailable, searchWithCeramic),
+  deepseek: simpleAdapter(isDeepSeekAvailable, searchWithDeepSeek),
+  xcrawl: simpleAdapter(isXcrawlAvailable, searchWithXCrawl),
+  perplexity: simpleAdapter(isPerplexityAvailable, searchWithPerplexity),
+  searxng: simpleAdapter(isSearXNGAvailable, searchWithSearXNG),
+  degoog: simpleAdapter(isDegoogAvailable, searchWithDegoog),
+  duckduckgo: simpleAdapter(isDuckDuckGoAvailable, searchWithDuckDuckGo),
+  kimi: {
+    isAvailable: (options) => isKimiSearchAvailable(options.extensionContext),
+    search: (query, options) => searchWithKimi(query, options, options.extensionContext)
+  },
+  gemini: {
+    isAvailable: async () => isGeminiApiAvailable() || await isGeminiWebOptionallyAvailable(),
+    search: async (query, options) => {
+      const result = await searchWithGemini(query, options, true);
+      if (result) return result;
+      throw new Error(
+        `Gemini search unavailable. Either:
+  1. Configure geminiApiKey in ${CONFIG_PATH14} or set GEMINI_API_KEY
+  2. Set GOOGLE_GEMINI_BASE_URL + CLOUDFLARE_API_KEY for Cloudflare AI Gateway routing
+  3. Set webAccess.geminiAuth to "adc" in metis-pi.toml with a Google Cloud ADC + project/location
+  4. Sign into gemini.google.com in a supported Chromium-based browser`
+      );
     }
+  },
+  exa: {
+    isAvailable: isExaAvailable,
+    search: async (query, options) => {
+      const result = await searchWithExa(query, options);
+      if (result) return result;
+      throw new Error("Exa search returned no results.");
+    }
+  }
+};
+var AUTO_FALLBACK_PROVIDERS = [
+  "brave",
+  "parallel",
+  "tinyfish",
+  "search1api",
+  "searchinfinity",
+  "querit",
+  "tavily",
+  "firecrawl",
+  "jina",
+  "serpdive",
+  "kagi",
+  "bocha",
+  "ollama",
+  "perplexity"
+];
+async function tryAutoProvider(provider, query, options, allowed, fallbackErrors, catchAvailability = false) {
+  if (!allowed.has(provider)) return null;
+  if (!catchAvailability && !await PROVIDER_ADAPTERS[provider].isAvailable(options, false)) return null;
+  try {
+    if (catchAvailability && !await PROVIDER_ADAPTERS[provider].isAvailable(options, false)) return null;
+    const result = await PROVIDER_ADAPTERS[provider].search(query, options, false);
+    return { ...result, provider };
   } catch (err) {
     if (stopsAutomaticFallback(err)) throw err;
-    fallbackErrors.push(`OpenAI: ${errorMessage(err)}`);
+    fallbackErrors.push(`${providerLabel(provider)}: ${errorMessage(err)}`);
   }
   return null;
 }
@@ -21078,109 +20544,11 @@ function classifyProviderError(provider, err) {
   }
   return new SearchProviderError(provider, kind, message, status, err);
 }
-function unhandledProvider(provider) {
-  throw new Error(`Unhandled search provider: ${provider}`);
-}
 async function searchWithResolvedProvider(provider, query, options, useCurrentModel = false) {
-  if (provider === "openai") {
-    const result = useCurrentModel ? await searchWithCurrentModelOpenAI(query, options, options.extensionContext) : await searchWithOpenAI(query, options, options.extensionContext);
-    return { ...result, provider };
-  }
-  if (provider === "brave") return { ...await searchWithBrave(query, options), provider };
-  if (provider === "parallel") return { ...await searchWithParallel(query, options), provider };
-  if (provider === "parallel-mcp") return { ...await searchWithParallelMcp(query, options), provider };
-  if (provider === "tinyfish") return { ...await searchWithTinyFish(query, options), provider };
-  if (provider === "search1api") return { ...await searchWithSearch1API(query, options), provider };
-  if (provider === "searchinfinity") return { ...await searchWithSearchinfinity(query, options), provider };
-  if (provider === "querit") return { ...await searchWithQuerit(query, options), provider };
-  if (provider === "tavily") return { ...await searchWithTavily(query, options), provider };
-  if (provider === "you") return { ...await searchWithYou(query, options), provider };
-  if (provider === "firecrawl") return { ...await searchWithFirecrawl(query, options), provider };
-  if (provider === "jina") return { ...await searchWithJina(query, options), provider };
-  if (provider === "serpdive") return { ...await searchWithSerpdive(query, options), provider };
-  if (provider === "kagi") return { ...await searchWithKagi(query, options), provider };
-  if (provider === "bocha") return { ...await searchWithBocha(query, options), provider };
-  if (provider === "ollama") return { ...await searchWithOllama(query, options), provider };
-  if (provider === "anysearch") return { ...await searchWithAnySearch(query, options), provider };
-  if (provider === "xai") return { ...await searchWithXai(query, options, options.extensionContext), provider };
-  if (provider === "mistral") return { ...await searchWithMistral(query, options), provider };
-  if (provider === "brightdata") return { ...await searchWithBrightData(query, options), provider };
-  if (provider === "serpbase") return { ...await searchWithSerpBase(query, options), provider };
-  if (provider === "serpapi") return { ...await searchWithSerpApi(query, options), provider };
-  if (provider === "serper") return { ...await searchWithSerper(query, options), provider };
-  if (provider === "serply") return { ...await searchWithSerply(query, options), provider };
-  if (provider === "baizhi") return { ...await searchWithBaizhi(query, options), provider };
-  if (provider === "zai") return { ...await searchWithZai(query, options), provider };
-  if (provider === "valyu") return { ...await searchWithValyu(query, options), provider };
-  if (provider === "keenable") return { ...await searchWithKeenable(query, options), provider };
-  if (provider === "ceramic") return { ...await searchWithCeramic(query, options), provider };
-  if (provider === "deepseek") return { ...await searchWithDeepSeek(query, options), provider };
-  if (provider === "xcrawl") return { ...await searchWithXCrawl(query, options), provider };
-  if (provider === "perplexity") return { ...await searchWithPerplexity(query, options), provider };
-  if (provider === "searxng") return { ...await searchWithSearXNG(query, options), provider };
-  if (provider === "degoog") return { ...await searchWithDegoog(query, options), provider };
-  if (provider === "duckduckgo") return { ...await searchWithDuckDuckGo(query, options), provider };
-  if (provider === "kimi") return { ...await searchWithKimi(query, options, options.extensionContext), provider };
-  if (provider === "gemini") {
-    const result = await searchWithGemini(query, options, true);
-    if (result) return { ...result, provider };
-    throw new Error(
-      `Gemini search unavailable. Either:
-  1. Configure geminiApiKey in ${CONFIG_PATH31} or set GEMINI_API_KEY
-  2. Set GOOGLE_GEMINI_BASE_URL + CLOUDFLARE_API_KEY for Cloudflare AI Gateway routing
-  3. Set webAccess.geminiAuth to "adc" in metis-pi.toml with a Google Cloud ADC + project/location
-  4. Sign into gemini.google.com in a supported Chromium-based browser`
-    );
-  }
-  if (provider === "exa") {
-    const result = await searchWithExa(query, options);
-    if (result) return { ...result, provider };
-    throw new Error("Exa search returned no results.");
-  }
-  return unhandledProvider(provider);
+  return { ...await PROVIDER_ADAPTERS[provider].search(query, options, useCurrentModel), provider };
 }
 async function isResolvedProviderAvailable(provider, options, useCurrentModel = false) {
-  if (provider === "openai") {
-    return useCurrentModel ? isCurrentModelHostedSearchEligible(options.extensionContext) : isOpenAISearchAvailable(options.extensionContext);
-  }
-  if (provider === "brave") return isBraveAvailable();
-  if (provider === "parallel") return isParallelAvailable();
-  if (provider === "parallel-mcp") return isParallelMcpAvailable();
-  if (provider === "tinyfish") return isTinyFishAvailable();
-  if (provider === "search1api") return isSearch1APIAvailable();
-  if (provider === "searchinfinity") return isSearchinfinityAvailable();
-  if (provider === "querit") return isQueritAvailable();
-  if (provider === "tavily") return isTavilyAvailable();
-  if (provider === "you") return isYouAvailable();
-  if (provider === "firecrawl") return isFirecrawlAvailable();
-  if (provider === "jina") return isJinaSearchAvailable();
-  if (provider === "serpdive") return isSerpdiveAvailable();
-  if (provider === "kagi") return isKagiAvailable();
-  if (provider === "bocha") return isBochaAvailable();
-  if (provider === "ollama") return isOllamaAvailable();
-  if (provider === "anysearch") return isAnySearchAvailable();
-  if (provider === "xai") return isXaiSearchAvailable(options.extensionContext);
-  if (provider === "mistral") return isMistralAvailable();
-  if (provider === "brightdata") return isBrightDataAvailable();
-  if (provider === "serpbase") return isSerpBaseAvailable();
-  if (provider === "serpapi") return isSerpApiAvailable();
-  if (provider === "serper") return isSerperAvailable();
-  if (provider === "serply") return isSerplyAvailable();
-  if (provider === "baizhi") return isBaizhiAvailable();
-  if (provider === "zai") return isZaiAvailable();
-  if (provider === "valyu") return isValyuAvailable();
-  if (provider === "keenable") return isKeenableAvailable();
-  if (provider === "ceramic") return isCeramicAvailable();
-  if (provider === "deepseek") return isDeepSeekAvailable();
-  if (provider === "xcrawl") return isXcrawlAvailable();
-  if (provider === "perplexity") return isPerplexityAvailable();
-  if (provider === "searxng") return isSearXNGAvailable();
-  if (provider === "degoog") return isDegoogAvailable();
-  if (provider === "duckduckgo") return isDuckDuckGoAvailable();
-  if (provider === "gemini") return isGeminiApiAvailable() || await isGeminiWebOptionallyAvailable();
-  if (provider === "kimi") return isKimiSearchAvailable(options.extensionContext);
-  if (provider === "exa") return isExaAvailable();
-  return unhandledProvider(provider);
+  return PROVIDER_ADAPTERS[provider].isAvailable(options, useCurrentModel);
 }
 async function getProviderAvailability(ctx) {
   const allowed = new Set(getAllowedSearchProviders());
@@ -21303,19 +20671,12 @@ async function searchWithoutDomainProjection(query, options) {
   }
   const fallbackErrors = [];
   const allowed = new Set(config.allowedProviders ?? RESOLVED_SEARCH_PROVIDERS);
-  if (allowed.has("searxng") && isSearXNGAvailable()) {
-    try {
-      const result = await searchWithSearXNG(query, options);
-      return { ...result, provider: "searxng" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`SearXNG: ${errorMessage(err)}`);
-    }
-  }
+  const searxngResult = await tryAutoProvider("searxng", query, options, allowed, fallbackErrors);
+  if (searxngResult) return searxngResult;
   let triedOpenAI = false;
   if (allowed.has("openai") && (!options.extensionContext || isOpenAISubscriptionModelSelected(options.extensionContext))) {
     triedOpenAI = true;
-    const result = await tryOpenAIInAuto(query, options, fallbackErrors);
+    const result = await tryAutoProvider("openai", query, options, allowed, fallbackErrors, true);
     if (result) return result;
   }
   if (allowed.has("exa") && isExaAvailable()) {
@@ -21327,135 +20688,13 @@ async function searchWithoutDomainProjection(query, options) {
       fallbackErrors.push(`Exa: ${errorMessage(err)}`);
     }
   }
-  if (allowed.has("openai") && !triedOpenAI) {
-    const result = await tryOpenAIInAuto(query, options, fallbackErrors);
+  if (!triedOpenAI) {
+    const result = await tryAutoProvider("openai", query, options, allowed, fallbackErrors, true);
     if (result) return result;
   }
-  if (allowed.has("brave") && isBraveAvailable()) {
-    try {
-      const result = await searchWithBrave(query, options);
-      return { ...result, provider: "brave" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`Brave: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("parallel") && isParallelAvailable()) {
-    try {
-      const result = await searchWithParallel(query, options);
-      return { ...result, provider: "parallel" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`Parallel: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("tinyfish") && isTinyFishAvailable()) {
-    try {
-      const result = await searchWithTinyFish(query, options);
-      return { ...result, provider: "tinyfish" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`TinyFish: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("search1api") && isSearch1APIAvailable()) {
-    try {
-      const result = await searchWithSearch1API(query, options);
-      return { ...result, provider: "search1api" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`Search1API: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("searchinfinity") && isSearchinfinityAvailable()) {
-    try {
-      const result = await searchWithSearchinfinity(query, options);
-      return { ...result, provider: "searchinfinity" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`Searchinfinity: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("querit") && isQueritAvailable()) {
-    try {
-      const result = await searchWithQuerit(query, options);
-      return { ...result, provider: "querit" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`Querit: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("tavily") && isTavilyAvailable()) {
-    try {
-      const result = await searchWithTavily(query, options);
-      return { ...result, provider: "tavily" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`Tavily: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("firecrawl") && isFirecrawlAvailable()) {
-    try {
-      const result = await searchWithFirecrawl(query, options);
-      return { ...result, provider: "firecrawl" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`Firecrawl: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("jina") && isJinaSearchAvailable()) {
-    try {
-      const result = await searchWithJina(query, options);
-      return { ...result, provider: "jina" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`Jina: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("serpdive") && isSerpdiveAvailable()) {
-    try {
-      const result = await searchWithSerpdive(query, options);
-      return { ...result, provider: "serpdive" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`SERPdive: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("kagi") && isKagiAvailable()) {
-    try {
-      const result = await searchWithKagi(query, options);
-      return { ...result, provider: "kagi" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`Kagi: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("bocha") && isBochaAvailable()) {
-    try {
-      const result = await searchWithBocha(query, options);
-      return { ...result, provider: "bocha" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`Bocha: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("ollama") && isOllamaAvailable()) {
-    try {
-      const result = await searchWithOllama(query, options);
-      return { ...result, provider: "ollama" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`Ollama: ${errorMessage(err)}`);
-    }
-  }
-  if (allowed.has("perplexity") && isPerplexityAvailable()) {
-    try {
-      const result = await searchWithPerplexity(query, options);
-      return { ...result, provider: "perplexity" };
-    } catch (err) {
-      if (stopsAutomaticFallback(err)) throw err;
-      fallbackErrors.push(`Perplexity: ${errorMessage(err)}`);
-    }
+  for (const candidate of AUTO_FALLBACK_PROVIDERS) {
+    const result = await tryAutoProvider(candidate, query, options, allowed, fallbackErrors);
+    if (result) return result;
   }
   if (allowed.has("gemini")) try {
     const geminiResult = await searchWithGemini(query, options, false);
@@ -21471,7 +20710,7 @@ async function searchWithoutDomainProjection(query, options) {
   throw new Error(
     `No search provider available. Either:
   1. Use /login to sign in with a Codex subscription for OpenAI web search
-  2. Set openaiApiKey, braveApiKey, parallelApiKey, tinyfishApiKey, search1apiApiKey, searchinfinityApiKey, queritApiKey, tavilyApiKey, jinaApiKey, serpdiveApiKey, kagiApiKey, ollamaApiKey, perplexityApiKey, exaApiKey, geminiApiKey, bochaApiKey, or cloudflareApiKey in ${CONFIG_PATH31}
+  2. Set openaiApiKey, braveApiKey, parallelApiKey, tinyfishApiKey, search1apiApiKey, searchinfinityApiKey, queritApiKey, tavilyApiKey, jinaApiKey, serpdiveApiKey, kagiApiKey, ollamaApiKey, perplexityApiKey, exaApiKey, geminiApiKey, bochaApiKey, or cloudflareApiKey in ${CONFIG_PATH14}
   3. Set OPENAI_API_KEY, BRAVE_API_KEY, PARALLEL_API_KEY, TINYFISH_API_KEY, SEARCH1API_KEY, SEARCHINFINITY_API_KEY, QUERIT_API_KEY, TAVILY_API_KEY, FIRECRAWL_BASE_URL, JINA_API_KEY, SERPDIVE_API_KEY, KAGI_API_KEY, BOCHA_API_KEY, OLLAMA_API_KEY, SEARXNG_BASE_URL, EXA_API_KEY, PERPLEXITY_API_KEY, GEMINI_API_KEY, or CLOUDFLARE_API_KEY env vars
   4. Set GOOGLE_GEMINI_BASE_URL with CLOUDFLARE_API_KEY for Cloudflare AI Gateway routing
   5. Sign into gemini.google.com in a supported Chromium-based browser
@@ -21490,7 +20729,7 @@ async function search(query, options = {}) {
 // src/pi-web-access/storage.ts
 import {
   closeSync as closeSync2,
-  constants,
+  constants as constants2,
   fchmodSync,
   fstatSync,
   fsyncSync,
@@ -21504,7 +20743,7 @@ import {
   writeFileSync as writeFileSync2
 } from "node:fs";
 import { randomBytes as randomBytes2 } from "node:crypto";
-import { join as join7, resolve } from "node:path";
+import { join as join8, resolve as resolve2 } from "node:path";
 
 // src/session-history.ts
 function* readHistoryEntries(reader, scope, select, options) {
@@ -21535,8 +20774,8 @@ var DEFAULT_CACHE_LIMITS = { maxEntries: 128, maxBytes: 128 * 1024 * 1024 };
 var MIN_NATIVE_PAGE_BODY_CHARS = 512 * 1024;
 var MAX_NATIVE_PAGE_FILE_BYTES = 32 * 1024 * 1024;
 var NATIVE_PAGE_TIMEOUT_MS = 500;
-var O_DIRECTORY = process.platform === "win32" ? 0 : constants.O_DIRECTORY ?? 0;
-var O_NOFOLLOW = process.platform === "win32" ? 0 : constants.O_NOFOLLOW ?? 0;
+var O_DIRECTORY = process.platform === "win32" ? 0 : constants2.O_DIRECTORY ?? 0;
+var O_NOFOLLOW = process.platform === "win32" ? 0 : constants2.O_NOFOLLOW ?? 0;
 var storedResults = /* @__PURE__ */ new Map();
 var resultHolders = /* @__PURE__ */ new Map();
 function generateId() {
@@ -21547,11 +20786,11 @@ function getFetchCacheDir() {
   if (configured !== void 0 && (typeof configured !== "string" || !configured.trim())) {
     throw new Error("webAccess.cacheRoot must be a non-empty directory path");
   }
-  return join7(configured || webAccessAgentDir3(), FETCH_CACHE_DIR);
+  return join8(configured || webAccessAgentDir3(), FETCH_CACHE_DIR);
 }
 function fetchCachePath(key) {
   if (!CACHE_KEY_PATTERN.test(key)) return null;
-  return join7(getFetchCacheDir(), key);
+  return join8(getFetchCacheDir(), key);
 }
 function cacheKeyForId(id) {
   if (!CACHE_ID_PATTERN.test(id)) {
@@ -21623,7 +20862,7 @@ function safeFetchCacheDir(create) {
     throw new Error("Fetched content cache path is not a safe directory");
   }
   if (process.platform !== "win32") {
-    const fd = openSync2(dir, constants.O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    const fd = openSync2(dir, constants2.O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     try {
       const opened = fstatSync(fd);
       if (!opened.isDirectory() || opened.dev !== before.dev || opened.ino !== before.ino) {
@@ -21643,7 +20882,7 @@ function safeFetchCacheDir(create) {
 function openRegularFile(path) {
   const before = lstatSync2(path);
   if (before.isSymbolicLink() || !before.isFile()) throw new Error("Fetched content cache entry is not a regular file");
-  const fd = openSync2(path, constants.O_RDONLY | O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
+  const fd = openSync2(path, constants2.O_RDONLY | O_NOFOLLOW | (constants2.O_NONBLOCK ?? 0));
   try {
     const info = fstatSync(fd);
     if (!info.isFile() || info.dev !== before.dev || info.ino !== before.ino) {
@@ -21663,7 +20902,7 @@ function unlinkCacheFile(dir, file) {
     return false;
   }
   try {
-    const path = join7(dir, file.name);
+    const path = join8(dir, file.name);
     const current = lstatSync2(path);
     if (current.isSymbolicLink() || !current.isFile() || current.dev !== file.dev || current.ino !== file.ino) return false;
     unlinkSync3(path);
@@ -21691,7 +20930,7 @@ function pruneFetchCache(now, limits, preferredKey, reservation) {
     if (!CACHE_KEY_PATTERN.test(entry) && !CACHE_TMP_PATTERN.test(entry)) continue;
     let info;
     try {
-      const opened = openRegularFile(join7(dir, entry));
+      const opened = openRegularFile(join8(dir, entry));
       info = opened.info;
       try {
         enforceMode(opened.fd, 384);
@@ -21738,14 +20977,14 @@ function writeFetchCache(data) {
   if (!pruneFetchCache(Date.now(), limits, key, { key, bytes: size })) {
     throw new Error("Fetched content cache could not reserve space for a new entry");
   }
-  const finalPath = join7(dir, key);
+  const finalPath = join8(dir, key);
   const tmpName = `${key}.${process.pid}.${Date.now()}.${randomBytes2(16).toString("hex")}.tmp`;
-  const tmpPath = join7(dir, tmpName);
+  const tmpPath = join8(dir, tmpName);
   let fd = null;
   let tmpFile = null;
   let renamed = false;
   try {
-    fd = openSync2(tmpPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | O_NOFOLLOW, 384);
+    fd = openSync2(tmpPath, constants2.O_CREAT | constants2.O_EXCL | constants2.O_WRONLY | O_NOFOLLOW, 384);
     const tmpInfo = fstatSync(fd);
     tmpFile = { dev: tmpInfo.dev, ino: tmpInfo.ino };
     enforceMode(fd, 384);
@@ -21914,10 +21153,10 @@ async function readCachedFetchPage(data, ref, meta, selection, signal) {
   try {
     const cacheDir = safeFetchCacheDir(false);
     if (!cacheDir) return null;
-    const dir = resolve(cacheDir);
+    const dir = resolve2(cacheDir);
     const directory = lstatSync2(dir, { bigint: true });
     if (!directory.isDirectory()) return null;
-    const path = join7(dir, ref.key);
+    const path = join8(dir, ref.key);
     const opened = openRegularFile(path);
     fd = opened.fd;
     if (opened.info.size > MAX_NATIVE_PAGE_FILE_BYTES || opened.info.size < meta.contentLength) return null;
@@ -21934,7 +21173,7 @@ async function readCachedFetchPage(data, ref, meta, selection, signal) {
       limit: selection.limit
     }, { signal, timeoutMs: NATIVE_PAGE_TIMEOUT_MS });
     signal?.throwIfAborted();
-    if (!page || page.url !== meta.url || page.contentLength !== meta.contentLength || Date.now() - data.timestamp >= CACHE_TTL_MS || storedResults.get(data.id) !== data || resolve(getFetchCacheDir()) !== dir) return null;
+    if (!page || page.url !== meta.url || page.contentLength !== meta.contentLength || Date.now() - data.timestamp >= CACHE_TTL_MS || storedResults.get(data.id) !== data || resolve2(getFetchCacheDir()) !== dir) return null;
     const currentDir = lstatSync2(dir, { bigint: true });
     if (!currentDir.isDirectory() || currentDir.dev !== directory.dev || currentDir.ino !== directory.ino || !sameCacheFile(info, lstatSync2(path, { bigint: true }))) return null;
     return page;
@@ -22314,10 +21553,10 @@ async function generateSummaryDraft(results, ctx, signal, modelOverride, feedbac
   const deadlineController = new AbortController();
   const deadlineMarker = /* @__PURE__ */ Symbol("summary-generation-deadline");
   let deadlineTimer;
-  const deadlinePromise = new Promise((resolve3) => {
+  const deadlinePromise = new Promise((resolve4) => {
     deadlineTimer = setTimeout(() => {
       deadlineController.abort();
-      resolve3(deadlineMarker);
+      resolve4(deadlineMarker);
     }, deadlineMs);
   });
   let callerAbortListener;
@@ -22762,10 +22001,10 @@ function indexedCuratorEntryToQueryResult(entry) {
 init_config();
 init_curator_network();
 import { execFileSync, spawn as spawn4 } from "node:child_process";
-import { createRequire as createRequire2 } from "node:module";
+import { createRequire as createRequire3 } from "node:module";
 import { platform } from "node:os";
 import { existsSync as existsSync6 } from "node:fs";
-import { join as join8 } from "node:path";
+import { join as join9 } from "node:path";
 function shouldAutoOpenCuratorBrowser(config = loadWebAccessConfig()) {
   if (config.autoOpenBrowser === false) return false;
   if (resolveCuratorNetworkConfig().enabled && config.autoOpenBrowser !== true) return false;
@@ -22774,16 +22013,16 @@ function shouldAutoOpenCuratorBrowser(config = loadWebAccessConfig()) {
 async function openInBrowser(pi, url) {
   const plat = platform();
   if (plat !== "darwin" && plat !== "win32") {
-    await new Promise((resolve3, reject) => {
+    await new Promise((resolve4, reject) => {
       const child = spawn4("xdg-open", [url], { detached: true, stdio: "ignore" });
-      const timer = setTimeout(resolve3, 100);
+      const timer = setTimeout(resolve4, 100);
       child.once("error", (err) => {
         clearTimeout(timer);
         reject(err);
       });
       child.once("exit", (code) => {
         clearTimeout(timer);
-        if (code === 0) resolve3();
+        if (code === 0) resolve4();
         else reject(new Error(`Failed to open browser (exit code ${code ?? "unknown"})`));
       });
       child.unref();
@@ -22798,13 +22037,13 @@ async function openInBrowser(pi, url) {
 var glimpseOpen;
 function findGlimpseMjs() {
   try {
-    const req = createRequire2(import.meta.url);
+    const req = createRequire3(import.meta.url);
     return req.resolve("glimpseui");
   } catch {
   }
   try {
     const globalRoot = execFileSync("npm", ["root", "-g"], { encoding: "utf-8" }).trim();
-    const entry = join8(globalRoot, "glimpseui", "src", "glimpse.mjs");
+    const entry = join9(globalRoot, "glimpseui", "src", "glimpse.mjs");
     if (existsSync6(entry)) return entry;
   } catch {
   }
@@ -23261,7 +22500,7 @@ function getResearchArtifact(id) {
 }
 
 // src/pi-web-access/web-tool-core.ts
-function loadConfig40() {
+function loadConfig17() {
   return loadWebAccessConfig();
 }
 var DEFAULT_TOOL_NAMES = {
@@ -23321,7 +22560,7 @@ function resolveRequestedProvider(requested) {
     assertSearchProviderSelectionAllowed(normalizedRequested, "Requested provider");
     return normalizedRequested;
   }
-  const config = loadConfig40();
+  const config = loadConfig17();
   const path = webPreferencesPath();
   const provider = normalizeProviderInput(config.searchProvider ?? config.provider, `provider in ${path}`) ?? "auto";
   assertSearchProviderSelectionAllowed(provider, `configured provider in ${path}`);
@@ -23382,7 +22621,7 @@ function withRegisteredFetchOptions(options, toolNames, proxy) {
 var DEFAULT_MAX_INLINE_CONTENT_CHARS = 3e4;
 var MIN_INLINE_CONTENT_CHARS = 1e3;
 var MAX_INLINE_CONTENT_CHARS = 2e5;
-function getMaxInlineContentChars(config = loadConfig40()) {
+function getMaxInlineContentChars(config = loadConfig17()) {
   const value = config.maxInlineContentChars;
   if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value) || value < MIN_INLINE_CONTENT_CHARS) {
     return DEFAULT_MAX_INLINE_CONTENT_CHARS;
@@ -24827,7 +24066,7 @@ function resolveToolNames(config, enabledTools) {
 }
 function loadConfigForExtensionInit() {
   try {
-    return loadConfig40();
+    return loadConfig17();
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[pi-web-access] ${message}`);
@@ -25273,7 +24512,7 @@ Open manually: ${handle.url}` }],
           shortcut: curateKey
         }
       });
-      if (!shouldAutoOpenCuratorBrowser(loadConfig40())) {
+      if (!shouldAutoOpenCuratorBrowser(loadConfig17())) {
         sendCuratorFallbackUpdate("Search curator is running. Open the curator URL manually.");
         return;
       }
@@ -25407,8 +24646,8 @@ Open manually: ${handle.url}` }],
           closeCurator(callId);
           let resolvePromise = () => {
           };
-          const promise = new Promise((resolve3) => {
-            resolvePromise = resolve3;
+          const promise = new Promise((resolve4) => {
+            resolvePromise = resolve4;
           });
           const includeContent = params.includeContent ?? false;
           const searchResults = /* @__PURE__ */ new Map();

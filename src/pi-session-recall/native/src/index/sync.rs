@@ -9,8 +9,10 @@ use jiff::Timestamp;
 use metis_bekko::{DOCUMENT_BYTES, Document, Encoder};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    ffi::OsString,
     fs::Metadata,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
@@ -151,7 +153,7 @@ impl Index {
                 return Ok(Some(CoverageGap::Unavailable));
             }
         };
-        let stamp = stamp(&file.metadata()?);
+        let stamp = source_stamp(&self.root, path, &file.metadata()?);
         let previous = previous(&self.db, path_key)?;
         if let Some(state) = &previous
             && state.finished
@@ -162,7 +164,8 @@ impl Index {
         }
         // Header parsing reads at most one bounded record; check cancellation separately
         // so a cancelled request is not classified as an invalid file.
-        let mut reader = match SessionReader::open(file, || Ok(())) {
+        let full_path = self.root.path.join(path);
+        let mut reader = match SessionReader::open_authorized(&full_path, file, || Ok(())) {
             Ok(reader) => reader,
             Err(_) => {
                 check()?;
@@ -268,10 +271,39 @@ pub(super) fn stamp(stat: &Metadata) -> [u8; 56] {
     bytes
 }
 
+pub(super) fn source_stamp(root: &Tree, path: &Path, stat: &Metadata) -> [u8; 56] {
+    let base = stamp(stat);
+    if !metis_session_store::is_sqlite_session_path(path) {
+        return base;
+    }
+    let mut wal_name = OsString::from(path.as_os_str());
+    wal_name.push("-wal");
+    let wal_bytes = root
+        .file(Path::new(&wal_name))
+        .and_then(|wal| Ok(stamp(&wal.metadata()?)))
+        .ok();
+    let Some(wal_stamp) = wal_bytes else {
+        return base;
+    };
+    let mut h1 = Sha256::new();
+    h1.update(b"metis-recall-sqlite-stamp-v1\0");
+    h1.update(base);
+    h1.update(wal_stamp);
+    let d1: [u8; 32] = h1.finalize().into();
+    let mut h2 = Sha256::new();
+    h2.update(b"metis-recall-sqlite-stamp-v1-hi\0");
+    h2.update(d1);
+    let d2: [u8; 32] = h2.finalize().into();
+    let mut out = [0u8; 56];
+    out[..32].copy_from_slice(&d1);
+    out[32..].copy_from_slice(&d2[..24]);
+    out
+}
+
 fn verify_stamp(root: &Tree, path: &Path, expected: &[u8; 56]) -> Result<()> {
     let current = root
         .file(path)
-        .and_then(|file| Ok(stamp(&file.metadata()?)));
+        .and_then(|file| Ok(source_stamp(root, path, &file.metadata()?)));
     if !current.is_ok_and(|value| &value == expected) {
         return Err(IndexState::SourceChanged.into());
     }

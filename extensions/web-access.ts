@@ -12,6 +12,7 @@ import {
 } from "../src/deferred-action-tool.ts";
 import {
   createEventProxy,
+  forwardEvents,
   lazyModule,
   loadHostPackageSync,
   placeholderAction,
@@ -138,24 +139,15 @@ export default function webAccess(pi: ExtensionAPI): void {
     return initPromise;
   };
 
-  pi.on("before_agent_start", async (event, ctx) => {
-    if (initialized) await runHandlers("before_agent_start", event, ctx);
-  });
-  pi.on("agent_settled", async (event, ctx) => {
-    if (initialized) await runHandlers("agent_settled", event, ctx);
-  });
-  pi.on("session_start", async (event, ctx) => {
+  forwardEvents(pi, ["before_agent_start", "agent_settled"], () => initialized, runHandlers);
+  const onSession = async (type: "session_start" | "session_tree", event: unknown, ctx: ExtensionContext): Promise<void> => {
     pendingToolCalls.length = 0;
     if (initPromise) await initPromise.catch(() => {});
-    if (initialized) await runHandlers("session_start", event, ctx);
-    else pendingSession = { type: "session_start", event, ctx };
-  });
-  pi.on("session_tree", async (event, ctx) => {
-    pendingToolCalls.length = 0;
-    if (initPromise) await initPromise.catch(() => {});
-    if (initialized) await runHandlers("session_tree", event, ctx);
-    else pendingSession = { type: "session_tree", event, ctx };
-  });
+    if (initialized) await runHandlers(type, event, ctx);
+    else pendingSession = { type, event, ctx };
+  };
+  pi.on("session_start", (event, ctx) => onSession("session_start", event, ctx));
+  pi.on("session_tree", (event, ctx) => onSession("session_tree", event, ctx));
   pi.on("session_shutdown", async (event, ctx) => {
     generation++;
     pendingSession = undefined;
@@ -198,40 +190,24 @@ export default function webAccess(pi: ExtensionAPI): void {
     },
   });
 
-  if (isCommandEnabled(bootConfig, "websearch")) {
-    pi.registerCommand("websearch", {
-      description: "Open web search curator",
-      handler: async (args, ctx) => {
-        await ensureInitialized();
-        await innerCommands.get("websearch")?.handler(args, ctx);
-      },
-    });
-  }
-  if (isCommandEnabled(bootConfig, "curator")) {
-    pi.registerCommand("curator", {
+  const commands = [
+    { name: "websearch", description: "Open web search curator" },
+    {
+      name: "curator",
       description: "Toggle or configure the search curator workflow",
       getArgumentCompletions: commandChoices(["on", "off", "summary-review", "auto-summary", "none"]),
+    },
+    { name: "google-account", description: "Show the active Google account for Gemini Web" },
+    { name: "search", description: "Browse stored web search results" },
+  ];
+  for (const { name, description, getArgumentCompletions } of commands) {
+    if (!isCommandEnabled(bootConfig, name)) continue;
+    pi.registerCommand(name, {
+      description,
+      ...(getArgumentCompletions ? { getArgumentCompletions } : {}),
       handler: async (args, ctx) => {
         await ensureInitialized();
-        await innerCommands.get("curator")?.handler(args, ctx);
-      },
-    });
-  }
-  if (isCommandEnabled(bootConfig, "google-account")) {
-    pi.registerCommand("google-account", {
-      description: "Show the active Google account for Gemini Web",
-      handler: async (args, ctx) => {
-        await ensureInitialized();
-        await innerCommands.get("google-account")?.handler(args, ctx);
-      },
-    });
-  }
-  if (isCommandEnabled(bootConfig, "search")) {
-    pi.registerCommand("search", {
-      description: "Browse stored web search results",
-      handler: async (args, ctx) => {
-        await ensureInitialized();
-        await innerCommands.get("search")?.handler(args, ctx);
+        await innerCommands.get(name)?.handler(args, ctx);
       },
     });
   }

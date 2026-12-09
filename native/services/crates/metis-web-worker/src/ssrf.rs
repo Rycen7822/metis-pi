@@ -178,75 +178,54 @@ pub fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
     false
 }
 
+impl SsrfCheckResult {
+    fn allow(normalized_ip: String, family: u8) -> Self {
+        Self {
+            allowed: true,
+            normalized_ip,
+            family,
+            reason: None,
+            fake_ip_hint: false,
+        }
+    }
+
+    fn block(normalized_ip: String, family: u8, reason: String, fake_ip_hint: bool) -> Self {
+        Self {
+            allowed: false,
+            normalized_ip,
+            family,
+            reason: Some(reason),
+            fake_ip_hint,
+        }
+    }
+}
+
 pub fn check_ssrf_ip(raw_ip: &str, allow_ranges: &[String]) -> Result<SsrfCheckResult, String> {
     let rules = parse_allow_ranges(allow_ranges)?;
     let normalized = normalize_ip_input(raw_ip);
     let ip = IpAddr::from_str(&normalized)
         .map_err(|_| format!("Invalid IP address: {raw_ip}"))?;
-    let family = match ip {
-        IpAddr::V4(_) => 4,
-        IpAddr::V6(_) => 6,
-    };
+    let family = if ip.is_ipv4() { 4 } else { 6 };
 
     if is_in_allowed_range(ip, &rules) {
-        return Ok(SsrfCheckResult {
-            allowed: true,
-            normalized_ip: normalized,
-            family,
-            reason: None,
-            fake_ip_hint: false,
-        });
+        return Ok(SsrfCheckResult::allow(normalized, family));
     }
 
-    match ip {
-        IpAddr::V4(v4) => {
-            if is_blocked_ipv4(v4) {
-                let fake_ip_hint = is_fake_ip_proxy_v4(v4);
-                let reason = if fake_ip_hint {
-                    format!(
-                        "Blocked internal address: {normalized}. This address is in 198.18.0.0/15, commonly used by TUN/fake-IP proxies."
-                    )
-                } else {
-                    format!("Blocked internal address: {normalized}")
-                };
-                Ok(SsrfCheckResult {
-                    allowed: false,
-                    normalized_ip: normalized,
-                    family,
-                    reason: Some(reason),
-                    fake_ip_hint,
-                })
-            } else {
-                Ok(SsrfCheckResult {
-                    allowed: true,
-                    normalized_ip: normalized,
-                    family,
-                    reason: None,
-                    fake_ip_hint: false,
-                })
-            }
-        }
-        IpAddr::V6(v6) => {
-            if is_blocked_ipv6(v6) {
-                let reason = format!("Blocked internal address: {normalized}");
-                Ok(SsrfCheckResult {
-                    allowed: false,
-                    normalized_ip: normalized,
-                    family,
-                    reason: Some(reason),
-                    fake_ip_hint: false,
-                })
-            } else {
-                Ok(SsrfCheckResult {
-                    allowed: true,
-                    normalized_ip: normalized,
-                    family,
-                    reason: None,
-                    fake_ip_hint: false,
-                })
-            }
-        }
+    let (blocked, fake_ip_hint) = match ip {
+        IpAddr::V4(v4) => (is_blocked_ipv4(v4), is_fake_ip_proxy_v4(v4)),
+        IpAddr::V6(v6) => (is_blocked_ipv6(v6), false),
+    };
+    if !blocked {
+        return Ok(SsrfCheckResult::allow(normalized, family));
     }
+    let reason = if fake_ip_hint {
+        format!(
+            "Blocked internal address: {normalized}. This address is in 198.18.0.0/15, commonly used by TUN/fake-IP proxies."
+        )
+    } else {
+        format!("Blocked internal address: {normalized}")
+    };
+    Ok(SsrfCheckResult::block(normalized, family, reason, fake_ip_hint))
 }
 
 #[cfg(test)]

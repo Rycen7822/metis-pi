@@ -148,8 +148,7 @@ fn current_uid() -> Option<u32> {
 
 /// Verify a Windows named pipe endpoint strictly targets the local machine (`\\.\pipe\...`).
 pub fn is_local_named_pipe(endpoint: &str) -> bool {
-    let lower = endpoint.to_ascii_lowercase();
-    (lower.starts_with(r"\\.\pipe\") || lower.starts_with("//./pipe/")) && endpoint.len() > 9
+    metis_ipc::is_local_named_pipe(endpoint)
 }
 
 /// Walk upward from `cwd` to find a `.git` repo root and parse `.git/HEAD` branch name
@@ -750,39 +749,14 @@ impl Write for IpcStream {
 }
 
 fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<String> {
-    let mut raw = Vec::new();
-    let mut total = 0usize;
-    loop {
-        let chunk = reader.fill_buf()?;
-        if chunk.is_empty() {
-            if raw.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "IPC closed"));
-            }
-            break;
-        }
-        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
-            if total + pos > max_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "IPC response exceeded max line size",
-                ));
-            }
-            raw.extend_from_slice(&chunk[..pos]);
-            reader.consume(pos + 1);
-            break;
-        }
-        let len = chunk.len();
-        if total + len > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "IPC response exceeded max line size",
-            ));
-        }
-        raw.extend_from_slice(chunk);
-        total += len;
-        reader.consume(len);
+    match metis_ipc::read_bounded_line(reader, max_bytes)? {
+        metis_ipc::ReadLineStatus::Line(line) => Ok(line),
+        metis_ipc::ReadLineStatus::Eof => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "IPC closed")),
+        metis_ipc::ReadLineStatus::TooLong => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IPC response exceeded max line size",
+        )),
     }
-    String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn write_ndjson_line(writer: &mut impl Write, payload: &Value) -> Result<(), String> {

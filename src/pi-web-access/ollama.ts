@@ -1,23 +1,17 @@
-import { errorMessage } from "./search-error-redaction.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { webFetch as fetch } from "./proxy-transport.ts";
 import { activityMonitor } from "./activity.ts";
 import type { ExtractedContent, ExtractOptions } from "./content.ts";
-import { SearchHttpError, SearchUnsupportedFilterError, type SearchOptions, type SearchResponse } from "./search-types.ts";
-import { normalizeDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
+import { redactCredential } from "./credential-source.ts";
+import { matchesDomainFilter, normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
+import { errorMessage, redactSearchFailure } from "./search-error-redaction.ts";
+import { createProviderCredential, fetchProviderJson } from "./search-http.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { hasCredentialSource, redactCredential, resolveCredential, requireProviderCredential } from "./credential-source.ts";
+import { SearchUnsupportedFilterError, type SearchOptions, type SearchResponse } from "./search-types.ts";
 import { fetchRemoteUrl, loadFetchContentDomainPolicy, loadSsrfConfig, validateRemoteUrl, type SsrfConfig } from "./ssrf-protection.ts";
 
 const OLLAMA_SEARCH_URL = "https://ollama.com/api/web_search";
 const OLLAMA_FETCH_URL = "https://ollama.com/api/web_fetch";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
-
-interface WebSearchConfig {
-	ollamaApiKey?: unknown;
-}
 
 interface OllamaSearchResult {
 	title: string;
@@ -42,28 +36,12 @@ export interface OllamaExtractOptions extends Pick<ExtractOptions, "timeoutMs" |
 	ssrf?: SsrfConfig;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "Ollama",
-		configuredValue: loadConfig().ollamaApiKey,
-		environmentValue: process.env.OLLAMA_API_KEY,
-		signal,
-	});
-}
-
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	return requireProviderCredential(await getApiKey(signal), {
-		provider: "Ollama", configPath: CONFIG_PATH,
-		configKey: "ollamaApiKey", envVar: "OLLAMA_API_KEY",
-		keyInstructions: "Create a key at https://ollama.com/settings/keys",
-	});
-}
+const credentials = createProviderCredential({
+	provider: "Ollama",
+	configKey: "ollamaApiKey",
+	envVar: "OLLAMA_API_KEY",
+	keyInstructions: "Create a key at https://ollama.com/settings/keys",
+});
 
 function invalidResponse(message: string): Error {
 	return new Error(`Ollama API returned invalid response: ${message}`);
@@ -94,57 +72,31 @@ function parseFetchResponse(value: unknown): OllamaFetchResponse {
 }
 
 export function isOllamaAvailable(): boolean {
-	return hasCredentialSource({ provider: "Ollama", configuredValue: loadConfig().ollamaApiKey, environmentValue: process.env.OLLAMA_API_KEY });
+	return credentials.hasKey();
 }
 
 export async function searchWithOllama(query: string, options: OllamaSearchOptions = {}): Promise<SearchResponse> {
 	if (options.recencyFilter) throw new SearchUnsupportedFilterError("Ollama web search does not support recencyFilter");
-	const apiKey = await requireApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults, { max: 10 });
 	const filters = normalizeDomainFilters(options.domainFilter);
 	const hasDomains = filters.include.length > 0 || filters.exclude.length > 0;
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	let response: Response;
-	try {
-		response = await fetch(OLLAMA_SEARCH_URL, {
+	const data = await fetchProviderJson({
+		query,
+		url: OLLAMA_SEARCH_URL,
+		init: {
 			method: "POST",
 			headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
 			body: JSON.stringify({ query, max_results: hasDomains ? 10 : numResults }),
-			signal: options.signal ? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS), options.signal]) : AbortSignal.timeout(SEARCH_TIMEOUT_MS),
-		});
-	} catch (err) {
-		const message = errorMessage(err);
-		const redactedMessage = redactCredential(message, apiKey);
-		if (redactedMessage.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, redactedMessage);
-		if (redactedMessage === message) throw err;
-		const redactedError = new Error(redactedMessage);
-		if (err instanceof Error) redactedError.name = err.name;
-		throw redactedError;
-	}
-
-	if (!response.ok) {
-		activityMonitor.logComplete(activityId, response.status);
-		const errorText = redactCredential(await response.text(), apiKey);
-		throw new SearchHttpError(response.status, `Ollama API error ${response.status}: ${errorText.slice(0, 300)}`);
-	}
-
-	let rawData: unknown;
-	try {
-		rawData = await response.json();
-	} catch (err) {
-		activityMonitor.logComplete(activityId, response.status);
-		throw new Error(`Ollama API returned invalid JSON: ${errorMessage(err)}`);
-	}
-
-	let data: OllamaSearchResponse;
-	try {
-		data = parseSearchResponse(rawData);
-	} catch (err) {
-		activityMonitor.logError(activityId, errorMessage(err));
-		throw err;
-	}
-	activityMonitor.logComplete(activityId, response.status);
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "Ollama API",
+		invalidJsonError: (err) => new Error(`Ollama API returned invalid JSON: ${redactCredential(errorMessage(err), apiKey)}`),
+		logErrorsAsActivityError: true,
+		parse: parseSearchResponse,
+	});
 	const retained = data.results.filter(result => matchesDomainFilter(result.url, filters)).slice(0, numResults);
 	const results = retained.map((result) => ({ title: result.title, url: result.url, snippet: result.content }));
 	const mapped: SearchResponse = { answer: formatSearchResultsAsAnswer(results), results };
@@ -170,7 +122,7 @@ export async function extractWithOllama(url: string, signal?: AbortSignal, optio
 		domainPolicy,
 		...(options.lookup ? { lookup: options.lookup } : {}),
 	});
-	const apiKey = await requireApiKey(signal);
+	const apiKey = await credentials.requireKey(signal);
 	const activityId = activityMonitor.logStart({ type: "api", query: `ollama fetch: ${url}` });
 	let response: Response;
 	try {
@@ -187,14 +139,10 @@ export async function extractWithOllama(url: string, signal?: AbortSignal, optio
 			...(options.lookup ? { lookup: options.lookup } : {}),
 		});
 	} catch (err) {
-		const message = errorMessage(err);
-		const redactedMessage = redactCredential(message, apiKey);
-		if (redactedMessage.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, redactedMessage);
-		if (redactedMessage === message) throw err;
-		const redactedError = new Error(redactedMessage);
-		if (err instanceof Error) redactedError.name = err.name;
-		throw redactedError;
+		const failure = redactSearchFailure(err, apiKey);
+		if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
+		else activityMonitor.logError(activityId, failure.message);
+		throw failure.error;
 	}
 
 	if (!response.ok) {
@@ -207,7 +155,7 @@ export async function extractWithOllama(url: string, signal?: AbortSignal, optio
 		rawData = await response.json();
 	} catch (err) {
 		activityMonitor.logComplete(activityId, response.status);
-		throw new Error(`Ollama Web Fetch returned invalid JSON: ${errorMessage(err)}`);
+		throw new Error(`Ollama Web Fetch returned invalid JSON: ${redactCredential(errorMessage(err), apiKey)}`);
 	}
 	let data: OllamaFetchResponse;
 	try {

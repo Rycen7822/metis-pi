@@ -1,16 +1,11 @@
-import { errorMessage, redactSearchFailure } from "./search-error-redaction.ts";
-import { SearchHttpError, SearchUnsupportedFilterError } from "./search-types.ts";
-import { normalizeDomainFilters, matchesDomainFilter, type DomainFilters } from "./domain-filter-normalization.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { fetchWithCredentialRedirects } from "./utils.ts";
-import { activityMonitor } from "./activity.ts";
-import type { SearchOptions, SearchResponse } from "./search-types.ts";
+import { redactCredential } from "./credential-source.ts";
+import { matchesDomainFilter, normalizeDomainFilters, type DomainFilters } from "./domain-filter-normalization.ts";
 import { formatSearchResultsAsAnswer, normalizeSearchText } from "./search-answer-formatting.ts";
+import { createProviderCredential, fetchProviderJson, parseHttpUrl } from "./search-http.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { hasCredentialSource, redactCredential, resolveCredential, requireProviderCredential } from "./credential-source.ts";
+import { SearchUnsupportedFilterError, type SearchOptions, type SearchResponse } from "./search-types.ts";
 
 const CERAMIC_SEARCH_URL = "https://api.ceramic.ai/search";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 30_000;
 const MAX_REQUEST_RESULTS = 20;
 // Descriptions default to 3,000 characters; 1,000 is the smallest the API accepts. Results
@@ -18,34 +13,18 @@ const MAX_REQUEST_RESULTS = 20;
 const REQUEST_DESCRIPTION_CHARS = 1_000;
 const MAX_SNIPPET_CHARS = 500;
 
-interface WebSearchConfig {
-	ceramicApiKey?: unknown;
-}
-
 interface CeramicResult {
 	title?: unknown;
 	url?: unknown;
 	description?: unknown;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	return requireProviderCredential(await resolveCredential({
-		provider: "Ceramic",
-		configuredValue: loadConfig().ceramicApiKey,
-		environmentValue: process.env.CERAMIC_API_KEY,
-		signal,
-	}), {
-		provider: "Ceramic", configPath: CONFIG_PATH,
-		configKey: "ceramicApiKey", envVar: "CERAMIC_API_KEY",
-		keyInstructions: "Get a key at https://platform.ceramic.ai/keys",
-	});
-}
+const credentials = createProviderCredential({
+	provider: "Ceramic",
+	configKey: "ceramicApiKey",
+	envVar: "CERAMIC_API_KEY",
+	keyInstructions: "Get a key at https://platform.ceramic.ai/keys",
+});
 
 // Ceramic documents `site:`, uppercase `OR`, and parentheses, but not `-site:`, so
 // excluded domains are only filtered out of the returned results.
@@ -79,76 +58,48 @@ function describeError(body: string): string {
 }
 
 export function isCeramicAvailable(): boolean {
-	return hasCredentialSource({ provider: "Ceramic", configuredValue: loadConfig().ceramicApiKey, environmentValue: process.env.CERAMIC_API_KEY });
+	return credentials.hasKey();
 }
 
 // Ceramic has no date filter and returns no dates for a local date check.
 export async function searchWithCeramic(query: string, options: SearchOptions = {}): Promise<SearchResponse> {
 	if (options.recencyFilter) throw new SearchUnsupportedFilterError("Ceramic search adapter does not support recencyFilter");
-	const apiKey = await requireApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const filters = normalizeDomainFilters(options.domainFilter);
 	// Results are reapplied to the domain filters locally, so leave a little headroom.
 	const hasDomainFilters = filters.include.length > 0 || filters.exclude.length > 0;
-	const body = {
-		query: buildQuery(query, filters),
-		maxResults: hasDomainFilters ? Math.min(MAX_REQUEST_RESULTS, numResults + 5) : numResults,
-		maxDescriptionLength: REQUEST_DESCRIPTION_CHARS,
-	};
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-	let response: Response;
-	let entries: CeramicResult[];
-	try {
-		response = await fetchWithCredentialRedirects(CERAMIC_SEARCH_URL, {
+	const entries = await fetchProviderJson({
+		query,
+		url: CERAMIC_SEARCH_URL,
+		init: {
 			method: "POST",
 			headers: {
 				Accept: "application/json",
 				"Content-Type": "application/json",
 				Authorization: `Bearer ${apiKey}`,
 			},
-			body: JSON.stringify(body),
-			signal: options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal,
-		}, ["Authorization"]);
-		if (!response.ok) {
-			const errorText = redactCredential(describeError(await response.text()), apiKey).slice(0, 300);
-			throw new SearchHttpError(response.status, `Ceramic error ${response.status}: ${errorText}`);
-		}
-		let rawData: unknown;
-		try {
-			rawData = await response.json();
-		} catch (err) {
-			if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-			throw new Error("Ceramic returned invalid JSON");
-		}
-		entries = parseResponse(rawData);
-	} catch (err) {
-		if (options.signal?.aborted) {
-			activityMonitor.logComplete(activityId, 0);
-			throw new Error("Aborted");
-		}
-		const providerTimeout = timeoutSignal.aborted || (err instanceof Error && err.name === "TimeoutError");
-		const outgoing = providerTimeout
-			? new Error(`Ceramic request timed out after ${Math.round(SEARCH_TIMEOUT_MS / 1000)}s`)
-			: redactSearchFailure(err instanceof Error ? err : new Error(errorMessage(err)), apiKey).error;
-		activityMonitor.logError(activityId, redactCredential(errorMessage(outgoing), apiKey));
-		throw outgoing;
-	}
-	activityMonitor.logComplete(activityId, response.status);
+			body: JSON.stringify({
+				query: buildQuery(query, filters),
+				maxResults: hasDomainFilters ? Math.min(MAX_REQUEST_RESULTS, numResults + 5) : numResults,
+				maxDescriptionLength: REQUEST_DESCRIPTION_CHARS,
+			}),
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "Ceramic",
+		timeoutMessage: `Ceramic request timed out after ${Math.round(SEARCH_TIMEOUT_MS / 1000)}s`,
+		credentialRedirects: { headers: ["Authorization"] },
+		formatHttpError: (status, rawBody, key) => `Ceramic error ${status}: ${redactCredential(describeError(rawBody), key).slice(0, 300)}`,
+		parse: parseResponse,
+	});
 	const results: SearchResponse["results"] = [];
 	const seen = new Set<string>();
 	for (const entry of entries) {
 		if (!entry || typeof entry !== "object") continue;
-		if (typeof entry.url !== "string" || !entry.url) continue;
-		let resultUrl: URL;
-		try {
-			resultUrl = new URL(entry.url);
-		} catch {
-			continue;
-		}
-		if (resultUrl.protocol !== "http:" && resultUrl.protocol !== "https:") continue;
-		if (!matchesDomainFilter(resultUrl, filters)) continue;
-		if (seen.has(resultUrl.href)) continue;
+		const resultUrl = parseHttpUrl(entry.url);
+		if (!resultUrl || !matchesDomainFilter(resultUrl, filters) || seen.has(resultUrl.href)) continue;
 		seen.add(resultUrl.href);
 		results.push({
 			title: normalizeSearchText(entry.title) || `Source ${results.length + 1}`,

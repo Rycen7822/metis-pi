@@ -422,3 +422,4 @@ provider 缓存用 `/reload` 刷新；独立 MCP 需重启。普通环境变量�
 | `[customProviders].enabled` / `autoSync` | 启用 `/providers` 自定义 Provider 管理及会话启动后台 `models.dev` 目录同步。 |
 | `[usage].enabled` / `rememberView` / `rememberPeriod` / `exportDir` | 启用 `/usage` 用量仪表盘；可选跨会话记忆上次视图与时间窗口，并指定 `[e]` 导出 CSV/JSON 的目录（留空默认系统临时目录）。 |
 | `[contextView].enabled` / `iconStyle` / `mapCols` / `mapRows` | 启用 `/context [usage\|injections]` 上下文透视；`iconStyle` 支持 `Square` / `Circle` / `CC` / `Nerd`（面板内按 `i` 自动保存），网格维度范围 `4..64`。 |
+| `[sessionStorage].format` / `synchronous` | 新建会话存储格式：`format` 支持 `"jsonl"`（默认）或 `"sqlite"`（单文件 `.db`，启用 Zstd 字典、冷区合块与二进制附件内联）；`synchronous` 支持 `"normal"`（默认，WAL + 空闲 `PASSIVE` checkpoint）或 `"full"`。已有 `.jsonl` 与 `.db` 均透明可读，亦可用 `metis session dump / export / migrate` 处理。 |

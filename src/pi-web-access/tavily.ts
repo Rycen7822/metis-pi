@@ -1,22 +1,16 @@
 import { errorMessage } from "./search-error-redaction.ts";
 import { SearchHttpError } from "./search-types.ts";
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
 import { fetchWithCredentialRedirects, resolveApiBaseUrl, withTimeout } from "./utils.ts";
 import { activityMonitor } from "./activity.ts";
 import type { ExtractedContent } from "./content.ts";
 import type { SearchOptions, SearchResponse } from "./search-types.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { hasCredentialSource, redactCredential, resolveCredential, requireProviderCredential } from "./credential-source.ts";
+import { redactCredential } from "./credential-source.ts";
+import { createProviderCredential } from "./search-http.ts";
 
 const TAVILY_API_BASE_URL = "https://api.tavily.com";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
-
-interface WebSearchConfig {
-	tavilyApiKey?: unknown;
-	tavilyBaseUrl?: unknown;
-}
 
 interface TavilyResult {
 	title?: string;
@@ -34,20 +28,12 @@ interface TavilySearchOptions extends SearchOptions {
 	includeContent?: boolean;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "Tavily",
-		configuredValue: loadConfig().tavilyApiKey,
-		environmentValue: process.env.TAVILY_API_KEY,
-		signal,
-	});
-}
+const credentials = createProviderCredential<{ tavilyApiKey?: unknown; tavilyBaseUrl?: unknown }>({
+	provider: "Tavily",
+	configKey: "tavilyApiKey",
+	envVar: "TAVILY_API_KEY",
+	keyInstructions: "Get a key at https://app.tavily.com/",
+});
 
 const TAVILY_KEY_POOL_RETRIES = new Set([401, 402, 403, 429, 432]);
 
@@ -65,19 +51,11 @@ function tavilyKeyPool(): string[] {
 function getApiUrl(): string {
 	return `${resolveApiBaseUrl({
 		configKey: "tavilyBaseUrl",
-		configuredValue: loadConfig().tavilyBaseUrl,
+		configuredValue: credentials.loadConfig().tavilyBaseUrl,
 		defaultValue: TAVILY_API_BASE_URL,
 		environmentKey: "TAVILY_BASE_URL",
 		environmentValue: process.env.TAVILY_BASE_URL,
 	})}/search`;
-}
-
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	return requireProviderCredential(await getApiKey(signal), {
-		provider: "Tavily", configPath: CONFIG_PATH,
-		configKey: "tavilyApiKey", envVar: "TAVILY_API_KEY",
-		keyInstructions: "Get a key at https://app.tavily.com/",
-	});
 }
 
 function mapDomainFilter(domainFilter: string[] | undefined): { include_domains?: string[]; exclude_domains?: string[] } {
@@ -118,11 +96,7 @@ function mapInlineContent(results: TavilyResult[] | undefined): ExtractedContent
 }
 
 export function isTavilyAvailable(): boolean {
-	return hasCredentialSource({
-		provider: "Tavily",
-		configuredValue: loadConfig().tavilyApiKey,
-		environmentValue: process.env.TAVILY_API_KEY,
-	}) || tavilyKeyPool().length > 0;
+	return credentials.hasKey() || tavilyKeyPool().length > 0;
 }
 
 export async function searchWithTavily(query: string, options: TavilySearchOptions = {}): Promise<SearchResponse> {
@@ -171,7 +145,7 @@ function tavilyErrorStatus(err: unknown): number {
 
 async function requestWithKeyFailover(apiUrl: string, body: Record<string, unknown>, signal: AbortSignal): Promise<TavilyResponse> {
 	const pool = tavilyKeyPool();
-	const keys = pool.length > 0 ? pool : [await requireApiKey(signal)];
+	const keys = pool.length > 0 ? pool : [await credentials.requireKey(signal)];
 	let fallbackChecked = pool.length === 0;
 	for (let i = 0; ; i++) {
 		try {
@@ -182,7 +156,7 @@ async function requestWithKeyFailover(apiUrl: string, body: Record<string, unkno
 			if (fallbackChecked) throw err;
 			// Resolve the standalone credential only after every numbered pool key failed.
 			fallbackChecked = true;
-			const fallback = await getApiKey(signal);
+			const fallback = await credentials.resolveKey(signal);
 			if (!fallback || keys.includes(fallback)) throw err;
 			keys.push(fallback);
 		}

@@ -1,23 +1,16 @@
-import { errorMessage } from "./search-error-redaction.ts";
-import { SearchHttpError } from "./search-types.ts";
-import { webFetch as fetch } from "./proxy-transport.ts";
-import { normalizeDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { activityMonitor } from "./activity.ts";
-import type { SearchOptions, SearchResponse } from "./search-types.ts";
+import { webCredentialsPath } from "./config.ts";
+import { redactCredential } from "./credential-source.ts";
+import { matchesDomainFilter, normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
+import { createProviderCredential, fetchProviderJson } from "./search-http.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
+import type { SearchOptions, SearchResponse } from "./search-types.ts";
 
 const XCRAWL_API_URL = "https://run.xcrawl.com/v1/serp";
 const CONFIG_PATH = webCredentialsPath();
 // The SERP API is usually fast (a few seconds, cached responses are quicker),
 // but leave generous headroom before treating a slow job as a provider failure.
 const SEARCH_TIMEOUT_MS = 60_000;
-
-interface WebSearchConfig {
-	xcrawlApiKey?: unknown;
-}
 
 interface XCrawlSerpResult {
 	title?: unknown;
@@ -30,23 +23,14 @@ interface XCrawlSerpResponse {
 	organic_results?: unknown;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "XCrawl",
-		configuredValue: loadConfig().xcrawlApiKey,
-		environmentValue: process.env.XCRAWL_API_KEY,
-		signal,
-	});
-}
+const credentials = createProviderCredential({
+	provider: "XCrawl",
+	configKey: "xcrawlApiKey",
+	envVar: "XCRAWL_API_KEY",
+});
 
 export function isXcrawlAvailable(): boolean {
-	return hasCredentialSource({ provider: "XCrawl", configuredValue: loadConfig().xcrawlApiKey, environmentValue: process.env.XCRAWL_API_KEY });
+	return credentials.hasKey();
 }
 
 function invalidResponse(message: string): Error {
@@ -110,7 +94,7 @@ function parseResponse(value: unknown): SearchResponse["results"] {
 }
 
 export async function searchWithXCrawl(query: string, options: SearchOptions = {}): Promise<SearchResponse> {
-	const apiKey = await getApiKey(options.signal);
+	const apiKey = await credentials.resolveKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const filters = normalizeDomainFilters(options.domainFilter);
 	if (!apiKey) {
@@ -119,69 +103,36 @@ export async function searchWithXCrawl(query: string, options: SearchOptions = {
 			" or export XCRAWL_API_KEY. Get one at https://dash.xcrawl.com/",
 		);
 	}
-	const body = { engine: "google_search", q: query };
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	// Distinguishing caller cancellation from a provider-side timeout lets the
-	// timeout surface as a retriable failure instead of looking like an abort.
-	const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-	let response: Response;
-
-	try {
-		response = await fetch(XCRAWL_API_URL, {
+	const results = await fetchProviderJson({
+		query,
+		url: XCRAWL_API_URL,
+		init: {
 			method: "POST",
 			headers: {
 				Authorization: `Bearer ${apiKey}`,
 				"Content-Type": "application/json",
 			},
-			body: JSON.stringify(body),
-			signal: options.signal
-				? AbortSignal.any([timeoutSignal, options.signal])
-				: timeoutSignal,
-		});
-	} catch (err) {
-		const message = errorMessage(err);
-		if (options.signal?.aborted) {
-			activityMonitor.logComplete(activityId, 0);
-			throw new Error("Aborted");
-		}
-		// AbortSignal.timeout rejects with a TimeoutError; treat either that
-		// shape or our own fired timer as a retriable provider-side timeout so
-		// routing fallback still applies.
-		const providerTimeout = timeoutSignal.aborted || (err instanceof Error && err.name === "TimeoutError");
-		let outgoing: Error;
-		if (providerTimeout) {
-			outgoing = new Error(`XCrawl search request timed out after ${Math.round(SEARCH_TIMEOUT_MS / 1000)}s`);
-		} else {
-			const redactedMessage = redactCredential(message, apiKey);
-			outgoing = redactedMessage === message && err instanceof Error ? err : new Error(redactedMessage);
-			if (err instanceof Error && outgoing.name === "Error") outgoing.name = err.name;
-		}
-		activityMonitor.logError(activityId, redactCredential(errorMessage(outgoing), apiKey));
-		throw outgoing;
-	}
-
-	if (!response.ok) {
-		activityMonitor.logComplete(activityId, response.status);
-		const errorText = redactCredential(await response.text(), apiKey);
-		let detail = errorText.slice(0, 300);
-		try {
-			const parsed = JSON.parse(errorText) as { message?: unknown; error?: unknown };
-			if (typeof parsed.message === "string") detail = parsed.message.slice(0, 300);
-			else if (typeof parsed.error === "string") detail = parsed.error.slice(0, 300);
-		} catch {
-		}
-		throw new SearchHttpError(response.status, `XCrawl API error (${response.status}): ${detail}`);
-	}
-	activityMonitor.logComplete(activityId, response.status);
-
-	let payload: unknown;
-	try {
-		payload = await response.json();
-	} catch (err) {
-		if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-		throw invalidResponse("response body is not valid JSON");
-	}
-	const results = parseResponse(payload);
+			body: JSON.stringify({ engine: "google_search", q: query }),
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "XCrawl API",
+		timeoutMessage: `XCrawl search request timed out after ${Math.round(SEARCH_TIMEOUT_MS / 1000)}s`,
+		logHttpErrorAsComplete: true,
+		formatHttpError: (status, rawBody, key) => {
+			const errorText = redactCredential(rawBody, key);
+			let detail = errorText.slice(0, 300);
+			try {
+				const parsed = JSON.parse(errorText) as { message?: unknown; error?: unknown };
+				if (typeof parsed.message === "string") detail = parsed.message.slice(0, 300);
+				else if (typeof parsed.error === "string") detail = parsed.error.slice(0, 300);
+			} catch {}
+			return `XCrawl API error (${status}): ${detail}`;
+		},
+		invalidJsonError: () => invalidResponse("response body is not valid JSON"),
+		parse: parseResponse,
+	});
 	const filtered = results.filter(result => matchesDomainFilter(result.url, filters)).slice(0, numResults);
 
 	return {

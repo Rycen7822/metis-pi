@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 import time
 
-from .common import TERMINAL, DEFAULT_WAIT_SECONDS, AgentError, crop, dumps, identifier, integer, label
+from .common import TERMINAL, TERMINAL_SQL, DEFAULT_WAIT_SECONDS, AgentError, crop, dumps, identifier, integer, label
+from .worker import resolve_native_binary
 
 
 VIEW_PAGE_BYTES = 256 * 1024
@@ -51,7 +52,83 @@ def brief_run(r):
     return result
 
 
-def conversation(store, worker_for, p):
+def _append_message_entry(result: dict, line: bytes | str) -> None:
+    try:
+        entry = json.loads(line)
+    except (ValueError, UnicodeDecodeError):
+        result["history_pruned"] = True
+        return
+    if not isinstance(entry, dict) or entry.get("type") != "message":
+        return
+    message = entry.get("message", {})
+    if not isinstance(message, dict):
+        return
+    content = message.get("content", [])
+    if isinstance(content, list):
+        content = [
+            {k: block[k] for k in ("type", "text", "thinking", "id", "name", "arguments") if k in block}
+            for block in content
+            if isinstance(block, dict)
+        ]
+    display = {
+        k: message[k]
+        for k in ("role", "toolCallId", "toolName", "isError", "details", "errorMessage", "nestedCalls", "durationMs")
+        if k in message
+    }
+    display["content"] = content
+    result["messages"].append({"id": entry.get("id"), "message": display})
+
+
+async def _read_sqlite_conversation(session_path: Path, after: int | None, limit: int, result: dict) -> dict:
+    if not session_path.is_file():
+        return result
+    metis_bin = resolve_native_binary("metis")
+    if metis_bin is None:
+        raise AgentError("sqlite_reader_unavailable", "Native metis binary is unavailable to read SQLite session")
+    cmd = [str(metis_bin), "session", "page", str(session_path), "--max-bytes", str(limit)]
+    if after is not None:
+        cmd.extend(["--after-seq", str(after)])
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise AgentError("sqlite_read_failed", f"Failed to start metis session reader: {exc}") from exc
+    try:
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=15)
+    except asyncio.TimeoutError as exc:
+        try:
+            proc.kill()
+            await proc.wait()
+        except ProcessLookupError:
+            pass
+        raise AgentError("sqlite_read_timeout", "Timed out reading SQLite session page") from exc
+    if proc.returncode != 0:
+        detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+        raise AgentError("sqlite_read_failed", f"Failed to read SQLite session (exit {proc.returncode}): {detail or 'unknown error'}")
+    try:
+        page = json.loads(stdout_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise AgentError("sqlite_read_failed", f"Invalid JSON from metis session reader: {exc}") from exc
+    if not isinstance(page, dict):
+        raise AgentError("sqlite_read_failed", "Unexpected non-object payload from metis session reader")
+    if page.get("reset"):
+        result.update(reset=True, next_cursor=0)
+        return result
+    result["history_pruned"] = bool(page.get("historyPruned", False))
+    for line in page.get("lines", []):
+        if isinstance(line, str):
+            _append_message_entry(result, line)
+    result.update(
+        next_cursor=int(page.get("nextCursor", result["next_cursor"])),
+        has_more=bool(page.get("hasMore", False)),
+    )
+    return result
+
+
+async def conversation(store, worker_for, p):
     """Private Pi transcript: no cursor opens the tail; an explicit cursor reads forward."""
     a = store.resolve_agent(p["scope"], label(p.get("agent_id"), "agent_id"))
     after = integer(p["after"], "after", 0, 2**53 - 1) if "after" in p else None
@@ -70,8 +147,11 @@ def conversation(store, worker_for, p):
     if run:
         result["run"] = brief_run({**run, "name": a["name"]})
     limit = VIEW_TAIL_BYTES if latest else VIEW_PAGE_BYTES
+    session_path = Path(a["session_file"])
+    if session_path.suffix.lower() == ".db":
+        return await _read_sqlite_conversation(session_path, after, limit, result)
     try:
-        with Path(a["session_file"]).open("rb") as stream:
+        with session_path.open("rb") as stream:
             size = stream.seek(0, 2)
             start = max(0, size - limit) if after is None else after
             if start > size:
@@ -91,30 +171,7 @@ def conversation(store, worker_for, p):
     first = raw.index(b"\n") + 1 if continued else 0
     result["history_pruned"] |= continued
     for line in raw[first:end].split(b"\n")[:-1]:
-        try:
-            entry = json.loads(line)
-        except (ValueError, UnicodeDecodeError):
-            result["history_pruned"] = True
-            continue
-        if not isinstance(entry, dict) or entry.get("type") != "message":
-            continue
-        message = entry.get("message", {})
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content", [])
-        if isinstance(content, list):
-            content = [
-                {k: block[k] for k in ("type", "text", "thinking", "id", "name", "arguments") if k in block}
-                for block in content
-                if isinstance(block, dict)
-            ]
-        display = {
-            k: message[k]
-            for k in ("role", "toolCallId", "toolName", "isError", "details", "errorMessage", "nestedCalls", "durationMs")
-            if k in message
-        }
-        display["content"] = content
-        result["messages"].append({"id": entry.get("id"), "message": display})
+        _append_message_entry(result, line)
     result.update(next_cursor=start + end, has_more=not latest and len(raw) == limit and start + end < size)
     return result
 
@@ -140,11 +197,7 @@ def agent_run_ids(store, sid, targets):
     for target in targets:
         a = store.resolve_agent(sid, label(target, "agent_id"))
         active = store.all(
-            (
-                "SELECT id FROM runs WHERE agent_id=? AND state NOT IN "
-                "('completed','failed','interrupted','crashed','cancelled','timed_out') ORDER BY "
-                "created"
-            ),
+            f"SELECT id FROM runs WHERE agent_id=? AND state NOT IN ({TERMINAL_SQL}) ORDER BY created",
             (a["id"],),
         )
         if len(active) > 1:
@@ -222,9 +275,9 @@ def wait_run_ids(store, p):
         ids = [
             r["id"]
             for r in store.all(
-                """SELECT r.id FROM runs r LEFT JOIN parent_notifications n
+                f"""SELECT r.id FROM runs r LEFT JOIN parent_notifications n
             ON n.run_id=r.id AND n.kind='terminal' WHERE r.scope=?
-            AND (r.state NOT IN ('completed','failed','interrupted','crashed','cancelled','timed_out') OR COALESCE(n.handled,0)=0)
+            AND (r.state NOT IN ({TERMINAL_SQL}) OR COALESCE(n.handled,0)=0)
             ORDER BY r.created LIMIT 100""",
                 (sid,),
             )
@@ -347,8 +400,8 @@ class ReadViews:
         }
 
     def outstanding(self, sid, limit=20):
-        selection = """FROM runs r LEFT JOIN parent_notifications n ON n.run_id=r.id AND n.kind='terminal'
-            WHERE r.scope=? AND (r.state NOT IN ('completed','failed','interrupted','crashed','cancelled','timed_out') OR COALESCE(n.handled,0)=0)"""
+        selection = f"""FROM runs r LEFT JOIN parent_notifications n ON n.run_id=r.id AND n.kind='terminal'
+            WHERE r.scope=? AND (r.state NOT IN ({TERMINAL_SQL}) OR COALESCE(n.handled,0)=0)"""
         rows = self.store.all(
             "SELECT r.*, (SELECT name FROM agents WHERE id=r.agent_id) name "
             + selection
@@ -386,12 +439,15 @@ class ReadViews:
                 result["run"].update(artifact_path=run["result_path"], usage=json.loads(run["usage"]))
         if detail == "full":
             result["parent_notifications"] = self.parent_status(p["scope"])
-        # Large diagnostic metadata must not consume the event page's budget.
-        if len(dumps(result).encode()) > budget:
+        def trim_diagnostics():
             if run:
                 result["run"] = {k: run[k] for k in ("id", "state")}
             result.pop("parent_notifications", None)
             result["diagnostics_truncated"] = True
+
+        # Large diagnostic metadata must not consume the event page's budget.
+        if len(dumps(result).encode()) > budget:
+            trim_diagnostics()
         earliest = self.store.one("SELECT MIN(seq) n FROM events WHERE agent_id=?", (a["id"],))["n"]
         result["history_pruned"] = bool(after and earliest and after < earliest - 1)
         # Grow the page one event at a time and measure the increment, so the byte
@@ -417,10 +473,7 @@ class ReadViews:
             result["agent"] = {k: a[k] for k in ("id", "state", "generation", "current_run")}
             result["receipts"] = result["receipts"][:1]
             if detail == "full":
-                if run:
-                    result["run"] = {k: run[k] for k in ("id", "state")}
-                result.pop("parent_notifications", None)
-                result["diagnostics_truncated"] = True
+                trim_diagnostics()
         while len(dumps(result).encode()) > budget and result["events"]:
             if len(result["events"]) == 1:
                 result["events"][0]["data"] = {"truncated": True}

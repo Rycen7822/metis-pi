@@ -259,6 +259,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "metis-ipc"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "metis-sys",
+]
+
+[[package]]
+name = "metis-sys"
+version = "0.1.0"
+
+[[package]]
 name = "metis-web-worker"
 version = "0.1.0"
 dependencies = [
@@ -267,6 +279,7 @@ dependencies = [
  "flate2",
  "libc",
  "memchr",
+ "metis-ipc",
  "serde",
  "serde_json",
  "ureq",

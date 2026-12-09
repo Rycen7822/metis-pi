@@ -3,21 +3,16 @@ import { withTimeout } from "./utils.ts";
 import { SearchHttpError } from "./search-types.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
 import { activityMonitor } from "./activity.ts";
-import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
+import { redactCredential } from "./credential-source.ts";
 import type { SearchOptions, SearchResponse } from "./search-types.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
+import { createProviderCredential } from "./search-http.ts";
 
 const SEARCHINFINITY_SEARCH_URL = "https://torchlight.byteintlapi.com/search_api/web_search";
-const CONFIG_PATH = webCredentialsPath();
 // API Key authenticated requests time out server-side after 30 seconds.
 const SEARCH_TIMEOUT_MS = 30_000;
-
-interface WebSearchConfig {
-	searchinfinityApiKey?: unknown;
-}
 
 interface SearchinfinityWebResult {
 	Id?: string;
@@ -56,36 +51,15 @@ interface SearchinfinitySearchOptions extends SearchOptions {
 	includeContent?: boolean;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string> {
-	const key = await resolveCredential({
-		provider: "Searchinfinity",
-		configuredValue: loadConfig().searchinfinityApiKey,
-		environmentValue: process.env.SEARCHINFINITY_API_KEY,
-		signal,
-	});
-	if (!key) {
-		throw new Error(
-			"Searchinfinity API key not found. Either:\n" +
-			`  1. Create ${CONFIG_PATH} with { "searchinfinityApiKey": "your-key" }\n` +
-			"  2. Set SEARCHINFINITY_API_KEY environment variable\n" +
-			"Create a key at https://console.byteplus.com/search-infinity/api-key",
-		);
-	}
-	return key;
-}
+const credentials = createProviderCredential({
+	provider: "Searchinfinity",
+	configKey: "searchinfinityApiKey",
+	envVar: "SEARCHINFINITY_API_KEY",
+	keyInstructions: "Create a key at https://console.byteplus.com/search-infinity/api-key",
+});
 
 export function isSearchinfinityAvailable(): boolean {
-	return hasCredentialSource({
-		provider: "Searchinfinity",
-		configuredValue: loadConfig().searchinfinityApiKey,
-		environmentValue: process.env.SEARCHINFINITY_API_KEY,
-	});
+	return credentials.hasKey();
 }
 
 
@@ -190,7 +164,7 @@ export async function searchWithSearchinfinity(
 	query: string,
 	options: SearchinfinitySearchOptions = {},
 ): Promise<SearchResponse> {
-	const apiKey = await getApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	const activityId = activityMonitor.logStart({ type: "api", query });
 	try {
 		const data = await searchinfinityJsonRequest(apiKey, buildSearchBody(query, options), options.signal);

@@ -85,6 +85,44 @@ export function loadSsrfAllowRanges(): string[] {
 	return loadSsrfConfig().allowRanges;
 }
 
+type FallbackExtractProvider = Exclude<FetchProvider, "http" | "jina" | "gemini">;
+
+interface FallbackExtractorSpec {
+	label: string;
+	isAvailable?: () => boolean;
+	isAbort?: (err: unknown, signal?: AbortSignal) => boolean;
+	extract: (url: string, signal: AbortSignal | undefined, options: ExtractOptions | undefined) => Promise<ExtractedContent | null>;
+}
+
+const ssrfExtractOptions = (options?: ExtractOptions) => ({
+	timeoutMs: options?.timeoutMs,
+	fetch: options?.fetch,
+	...(options?.lookup ? { lookup: options.lookup } : {}),
+	ssrf: loadSsrfConfig(),
+});
+
+const FALLBACK_EXTRACTORS: Record<FallbackExtractProvider, FallbackExtractorSpec> = {
+	firecrawl: { label: "Firecrawl", isAvailable: isFirecrawlAvailable, extract: (url, signal, options) => extractWithFirecrawl(url, signal, ssrfExtractOptions(options)) },
+	crawl4ai: {
+		label: "Crawl4AI",
+		isAvailable: isCrawl4aiAvailable,
+		isAbort: (err, signal) => Boolean(signal?.aborted) || isAbortException(err),
+		extract: (url, signal, options) => extractWithCrawl4ai(url, signal, ssrfExtractOptions(options)),
+	},
+	tinyfish: { label: "TinyFish", isAvailable: isTinyFishAvailable, extract: extractWithTinyFish },
+	search1api: { label: "Search1API", isAvailable: isSearch1APIAvailable, extract: extractWithSearch1API },
+	querit: { label: "Querit", isAvailable: isQueritAvailable, extract: extractWithQuerit },
+	kagi: { label: "Kagi", isAvailable: isKagiExtractAvailable, extract: (url, signal, options) => extractWithKagi(url, signal, ssrfExtractOptions(options)) },
+	ollama: { label: "Ollama", isAvailable: isOllamaFetchAvailable, extract: (url, signal, options) => extractWithOllama(url, signal, ssrfExtractOptions(options)) },
+	parallel: { label: "Parallel", isAvailable: isParallelAvailable, extract: extractWithParallel },
+	"parallel-mcp": { label: "Parallel MCP", extract: extractWithParallelMcp },
+	brightdata: { label: "Bright Data", isAvailable: isBrightDataUnlockerAvailable, extract: (url, signal, options) => extractWithBrightDataUnlocker(url, signal, ssrfExtractOptions(options)) },
+};
+
+const FALLBACK_ERROR_ORDER: readonly FallbackExtractProvider[] = [
+	"firecrawl", "crawl4ai", "tinyfish", "search1api", "querit", "kagi", "ollama", "parallel", "parallel-mcp", "brightdata",
+];
+
 function isConfigParseError(err: unknown): boolean {
 	return errorMessage(err).startsWith("Failed to parse ");
 }
@@ -569,16 +607,7 @@ export async function extractContent(
 		return null;
 	};
 
-	let firecrawlError: string | null = null;
-	let crawl4aiError: string | null = null;
-	let tinyfishError: string | null = null;
-	let search1apiError: string | null = null;
-	let queritError: string | null = null;
-	let kagiError: string | null = null;
-	let ollamaError: string | null = null;
-	let parallelError: string | null = null;
-	let parallelMcpError: string | null = null;
-	let brightdataError: string | null = null;
+	const fallbackErrors = new Map<FallbackExtractProvider, string>();
 
 	if (remoteUrl && providerOrder[0] !== "http") {
 		const httpGateResult = await runHttpProvider();
@@ -594,177 +623,9 @@ export async function extractContent(
 			continue;
 		}
 
-		if (provider === "firecrawl") {
-			try {
-				if (isFirecrawlAvailable()) {
-					const ssrf = loadSsrfConfig();
-					const firecrawlResult = await extractWithFirecrawl(url, signal, {
-						timeoutMs: options?.timeoutMs,
-						fetch: options?.fetch,
-						...(options?.lookup ? { lookup: options.lookup } : {}),
-						ssrf,
-					});
-					if (firecrawlResult) return withDeclaredLinks(firecrawlResult);
-				}
-			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
-				firecrawlError = errorMessage(err);
-				if (isConfigParseError(err)) return parseErrorResult(firecrawlError);
-			}
-			continue;
-		}
-
-		if (provider === "crawl4ai") {
-			try {
-				if (isCrawl4aiAvailable()) {
-					const ssrf = loadSsrfConfig();
-					const crawl4aiResult = await extractWithCrawl4ai(url, signal, {
-						timeoutMs: options?.timeoutMs,
-						fetch: options?.fetch,
-						...(options?.lookup ? { lookup: options.lookup } : {}),
-						ssrf,
-					});
-					if (crawl4aiResult) return withDeclaredLinks(crawl4aiResult);
-				}
-			} catch (err) {
-				if (signal?.aborted || isAbortException(err)) return abortedResult(url);
-				crawl4aiError = errorMessage(err);
-				if (isConfigParseError(err)) return parseErrorResult(crawl4aiError);
-			}
-			continue;
-		}
-
 		if (provider === "jina") {
 			const jinaResult = await extractWithJinaReader(url, fetchTimeoutMs, signal, options?.lookup);
 			if (jinaResult) return withDeclaredLinks(jinaResult);
-			continue;
-		}
-
-		if (provider === "tinyfish") {
-			try {
-				if (isTinyFishAvailable()) {
-					const tinyfishResult = await extractWithTinyFish(url, signal, options);
-					if (tinyfishResult) return withDeclaredLinks(tinyfishResult);
-				}
-			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
-				tinyfishError = errorMessage(err);
-				if (isConfigParseError(err)) return parseErrorResult(tinyfishError);
-			}
-			continue;
-		}
-
-		if (provider === "search1api") {
-			try {
-				if (isSearch1APIAvailable()) {
-					const search1apiResult = await extractWithSearch1API(url, signal, options);
-					if (search1apiResult) return withDeclaredLinks(search1apiResult);
-				}
-			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
-				search1apiError = errorMessage(err);
-				if (isConfigParseError(err)) return parseErrorResult(search1apiError);
-			}
-			continue;
-		}
-
-		if (provider === "querit") {
-			try {
-				if (isQueritAvailable()) {
-					const queritResult = await extractWithQuerit(url, signal, options);
-					if (queritResult) return withDeclaredLinks(queritResult);
-				}
-			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
-				queritError = errorMessage(err);
-				if (isConfigParseError(err)) return parseErrorResult(queritError);
-			}
-			continue;
-		}
-
-		if (provider === "kagi") {
-			try {
-				if (isKagiExtractAvailable()) {
-					const ssrf = loadSsrfConfig();
-					const kagiResult = await extractWithKagi(url, signal, {
-						timeoutMs: options?.timeoutMs,
-						fetch: options?.fetch,
-						...(options?.lookup ? { lookup: options.lookup } : {}),
-						ssrf,
-					});
-					if (kagiResult) return withDeclaredLinks(kagiResult);
-				}
-			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
-				kagiError = errorMessage(err);
-				if (isConfigParseError(err)) return parseErrorResult(kagiError);
-			}
-			continue;
-		}
-
-		if (provider === "ollama") {
-			try {
-				if (isOllamaFetchAvailable()) {
-					const ssrf = loadSsrfConfig();
-					const ollamaResult = await extractWithOllama(url, signal, {
-						timeoutMs: options?.timeoutMs,
-						fetch: options?.fetch,
-						...(options?.lookup ? { lookup: options.lookup } : {}),
-						ssrf,
-					});
-					if (ollamaResult) return withDeclaredLinks(ollamaResult);
-				}
-			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
-				ollamaError = errorMessage(err);
-				if (isConfigParseError(err)) return parseErrorResult(ollamaError);
-			}
-			continue;
-		}
-
-		if (provider === "parallel") {
-			try {
-				if (isParallelAvailable()) {
-					const parallelResult = await extractWithParallel(url, signal, options);
-					if (parallelResult) return withDeclaredLinks(parallelResult);
-				}
-			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
-				parallelError = errorMessage(err);
-				if (isConfigParseError(err)) return parseErrorResult(parallelError);
-			}
-			continue;
-		}
-
-		if (provider === "parallel-mcp") {
-			try {
-				const parallelMcpResult = await extractWithParallelMcp(url, signal, options);
-				if (parallelMcpResult) return withDeclaredLinks(parallelMcpResult);
-			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
-				parallelMcpError = errorMessage(err);
-				if (isConfigParseError(err)) return parseErrorResult(parallelMcpError);
-			}
-			continue;
-		}
-
-		if (provider === "brightdata") {
-			try {
-				if (isBrightDataUnlockerAvailable()) {
-					const ssrf = loadSsrfConfig();
-					const brightdataResult = await extractWithBrightDataUnlocker(url, signal, {
-						timeoutMs: options?.timeoutMs,
-						fetch: options?.fetch,
-						...(options?.lookup ? { lookup: options.lookup } : {}),
-						ssrf,
-					});
-					if (brightdataResult) return withDeclaredLinks(brightdataResult);
-				}
-			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
-				brightdataError = errorMessage(err);
-				if (isConfigParseError(err)) return parseErrorResult(brightdataError);
-			}
 			continue;
 		}
 
@@ -780,6 +641,20 @@ export async function extractContent(
 				}
 			}
 			if (geminiResult) return withDeclaredLinks(geminiResult);
+			continue;
+		}
+
+		const extractor = FALLBACK_EXTRACTORS[provider];
+		try {
+			if (!extractor.isAvailable || extractor.isAvailable()) {
+				const extracted = await extractor.extract(url, signal, options);
+				if (extracted) return withDeclaredLinks(extracted);
+			}
+		} catch (err) {
+			if (extractor.isAbort ? extractor.isAbort(err, signal) : isAbortError(err)) return abortedResult(url);
+			const message = errorMessage(err);
+			fallbackErrors.set(provider, message);
+			if (isConfigParseError(err)) return parseErrorResult(message);
 		}
 	}
 
@@ -798,16 +673,10 @@ export async function extractContent(
 	const jinaHint = jinaReaderGuidance(fetchRouting, providerOrder, Boolean(remoteUrl) && !fetchRouting.allowRemoteHostedProviders);
 	const guidance = [
 		finalHttpResult?.error ?? "No fetch_content provider returned content",
-		...(firecrawlError ? [`Firecrawl fallback failed: ${firecrawlError}`] : []),
-		...(crawl4aiError ? [`Crawl4AI fallback failed: ${crawl4aiError}`] : []),
-		...(tinyfishError ? [`TinyFish fallback failed: ${tinyfishError}`] : []),
-		...(search1apiError ? [`Search1API fallback failed: ${search1apiError}`] : []),
-		...(queritError ? [`Querit fallback failed: ${queritError}`] : []),
-		...(kagiError ? [`Kagi fallback failed: ${kagiError}`] : []),
-		...(ollamaError ? [`Ollama fallback failed: ${ollamaError}`] : []),
-		...(parallelError ? [`Parallel fallback failed: ${parallelError}`] : []),
-		...(parallelMcpError ? [`Parallel MCP fallback failed: ${parallelMcpError}`] : []),
-		...(brightdataError ? [`Bright Data fallback failed: ${brightdataError}`] : []),
+		...FALLBACK_ERROR_ORDER.flatMap((provider) => {
+			const message = fallbackErrors.get(provider);
+			return message ? [`${FALLBACK_EXTRACTORS[provider].label} fallback failed: ${message}`] : [];
+		}),
 		"",
 		"Fallback options:",
 		...(jinaHint ? [jinaHint] : []),

@@ -557,33 +557,11 @@ pub fn dispatch_op_raw(op: &str, raw: &str) -> Option<Result<Box<serde_json::val
 /// allowing the IPC server to compose multiple op handlers.
 #[cfg(test)]
 pub fn dispatch_op(op: &str, payload: Value) -> Option<Result<Value, BlobError>> {
-    match op {
-        "condense_copy_archive" => Some(
-            serde_json::from_value::<CopyArchiveRequest>(payload)
-                .map_err(|e| BlobError::with_code(format!("Invalid condense_copy_archive params: {e}"), "EINVAL"))
-                .and_then(|req| condense_copy_archive(&req))
-                .and_then(|res| {
-                    serde_json::to_value(res).map_err(|e| BlobError::new(format!("Serialization failed: {e}")))
-                }),
-        ),
-        "condense_write_blob" => Some(
-            serde_json::from_value::<WriteBlobRequest>(payload)
-                .map_err(|e| BlobError::with_code(format!("Invalid condense_write_blob params: {e}"), "EINVAL"))
-                .and_then(|req| condense_write_blob(&req))
-                .and_then(|res| {
-                    serde_json::to_value(res).map_err(|e| BlobError::new(format!("Serialization failed: {e}")))
-                }),
-        ),
-        "condense_read_page" => Some(
-            serde_json::from_value::<ReadPageRequest>(payload)
-                .map_err(|e| BlobError::with_code(format!("Invalid condense_read_page params: {e}"), "EINVAL"))
-                .and_then(|req| condense_read_page(&req))
-                .and_then(|res| {
-                    serde_json::to_value(res).map_err(|e| BlobError::new(format!("Serialization failed: {e}")))
-                }),
-        ),
-        _ => None,
-    }
+    dispatch_op_raw(op, &payload.to_string()).map(|res| {
+        res.and_then(|raw| {
+            serde_json::from_str(raw.get()).map_err(|e| BlobError::new(format!("Serialization failed: {e}")))
+        })
+    })
 }
 
 #[cfg(test)]

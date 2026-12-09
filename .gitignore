@@ -23,11 +23,19 @@ skills-lock.json
 
 .worktree/
 
-# Local native build outputs; packaged binaries stay tracked with their component.
+# Local native build outputs and staged platform optional-package binaries (never committed to Git).
+native/core/target/
+native/services/crates/*/target/
+native/storage/target/
 native/tools/target/
 src/neural-search/engine/target/
 src/neural-search/semantic/target/
 src/pi-session-recall/native/target/
+packages/metis-native-*/bin/
+packages/metis-native-*/manifest.json
+packages/metis-native-*/THIRD_PARTY_NOTICES.txt
+assets/native-tools/
+src/pi-session-recall/assets/linux-x64/
 
 # Condense retains its public entry; runtime sources are TS.
 

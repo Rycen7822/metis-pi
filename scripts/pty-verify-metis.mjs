@@ -21,7 +21,7 @@ execFileSync("git", ["--version"], { stdio: "ignore" });
 
 const METIS_COPY_ITEMS = [
 	"package.json", "CHANGELOG.md", "metis-pi.toml", "metis-pi-config.md", "README.md", "LICENSE",
-	"extensions", "src", "skills", "themes", "docs", "assets", "vendor",
+	"extensions", "src", "skills", "themes", "docs", "assets", "packages", "vendor",
 ];
 const EXCLUDED_DIRS = new Set(["target", "evidence", "test", ".work", "node_modules", "__pycache__"]);
 

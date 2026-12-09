@@ -11,11 +11,13 @@
 // never rewritten in either direction.
 
 import type { InteractionSnapshot } from "./ui-metrics.ts";
-import { formatDuration, formatTokensCompact } from "../../presentation/segments.ts";
 import type { InteractionOutcome, TerminalEvidence } from "./interaction-outcome.ts";
+import { formatSummaryLine, type SummaryLineSnapshot } from "./summary-format.ts";
 import { resolveThemePainter } from "../../presentation/palette.ts";
 import { clipLine } from "../../presentation/segments.ts";
 import { formatBeijingTime } from "../transcript/message-timestamp.ts";
+
+export { formatSummaryLine, type SummaryLineSnapshot };
 
 export const SUMMARY_CUSTOM_TYPE = "metis-pi:interaction-summary:v1";
 
@@ -67,39 +69,6 @@ function legacyOutcome(outcome: SummaryOutcome): { outcome: InteractionOutcome; 
   if (outcome === "failed") return { outcome: "failed", legacyUnverified: true };
   if (outcome === "completed-estimate") return { outcome: "completed", legacyUnverified: false };
   return { outcome, legacyUnverified: false };
-}
-
-/** What the summary LINE reads: duration, thinking, uncached I/O. The
- * persisted entry carries the cache amounts too (schema v2); the renderer
- * never displays them, so they are not part of its input contract. */
-export interface SummaryLineSnapshot {
-  elapsedMs: number;
-  thinkingMs: number;
-  usage: { input: number; output: number };
-}
-
-/** Build the summary line text (Codex grammar). Unknown pieces are omitted.
- * "Worked for" states the RUN ended normally — never business acceptance. */
-export function formatSummaryLine(
-  snapshot: SummaryLineSnapshot,
-  outcome: InteractionOutcome,
-  options: { legacyUnverified?: boolean } = {},
-): string {
-  const parts: string[] = [];
-  const dur = formatDuration(snapshot.elapsedMs);
-  if (options.legacyUnverified) {
-    parts.push(`Ended after ${dur}`);
-    parts.push("legacy status unverified");
-  } else if (outcome === "interrupted") parts.push(`Interrupted after ${dur}`);
-  else if (outcome === "failed") parts.push(`Failed after ${dur}`);
-  else if (outcome === "incomplete") parts.push(`Ended after ${dur} · output limit`);
-  else if (outcome === "unknown") parts.push(`Ended after ${dur}`);
-  else parts.push(`Worked for ${dur}`);
-  if (snapshot.thinkingMs > 0) parts.push(`thought for ${formatDuration(snapshot.thinkingMs)}`);
-  const { input, output } = snapshot.usage;
-  if (output > 0) parts.push(`↓${formatTokensCompact(output)}`);
-  if (input > 0) parts.push(`↑${formatTokensCompact(input)}`);
-  return parts.join(" · ");
 }
 
 /** A returned append call acknowledges host acceptance, not independent disk

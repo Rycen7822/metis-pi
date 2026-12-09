@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/metis-session-idx",
     "crates/metis-tui-protocol",
     "crates/metis-tui-tty",
     "crates/metis-tui-render",

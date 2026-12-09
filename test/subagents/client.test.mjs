@@ -177,7 +177,7 @@ test('linux x64 resolves METIS_SUBAGENT_BRIDGE_BIN, bundled bridge, and explicit
   const bundledClient = new SubagentClient({ root, tools: [], scopeEnvKeys: [], maxFrame: 1024 }, ctx, root, undefined, () => {});
   await bundledClient.call('work', {});
   await bundledClient.close();
-  assert.ok(calls[1].cmd.endsWith('/assets/native-tools/subagent/linux-x64/metis_subagent_bridge'));
+  assert.ok(calls[1].cmd.endsWith('/metis-native-linux-x64/bin/metis_subagent_bridge'));
 
   process.env.METIS_SUBAGENT_BRIDGE_BIN = '';
   const pyClient = new SubagentClient({ root, tools: [], scopeEnvKeys: [], maxFrame: 1024 }, ctx, root, undefined, () => {});

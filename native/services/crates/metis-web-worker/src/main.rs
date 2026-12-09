@@ -90,31 +90,32 @@ struct CliConfig {
     notify_ready: bool,
 }
 
+fn take_flag_value(
+    arg: &str,
+    flag: &str,
+    prefix: &str,
+    args: &mut impl Iterator<Item = String>,
+) -> Option<String> {
+    if arg == flag {
+        args.next()
+    } else {
+        arg.strip_prefix(prefix).map(str::to_string)
+    }
+}
+
 fn parse_cli_config() -> CliConfig {
     let mut idle_ms = 0u64;
     let mut serve_ipc = None;
     let mut notify_ready = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--idle-ms" {
-            if let Some(val) = args.next() {
-                if let Ok(ms) = val.parse::<u64>() {
-                    idle_ms = ms;
-                }
-            }
-        } else if let Some(val) = arg.strip_prefix("--idle-ms=") {
+        if let Some(val) = take_flag_value(&arg, "--idle-ms", "--idle-ms=", &mut args) {
             if let Ok(ms) = val.parse::<u64>() {
                 idle_ms = ms;
             }
-        } else if arg == "--serve-ipc" {
-            if let Some(val) = args.next() {
-                if !val.trim().is_empty() {
-                    serve_ipc = Some(val);
-                }
-            }
-        } else if let Some(val) = arg.strip_prefix("--serve-ipc=") {
+        } else if let Some(val) = take_flag_value(&arg, "--serve-ipc", "--serve-ipc=", &mut args) {
             if !val.trim().is_empty() {
-                serve_ipc = Some(val.to_string());
+                serve_ipc = Some(val);
             }
         } else if arg == "--notify-ready" {
             notify_ready = true;
@@ -128,49 +129,10 @@ fn parse_cli_config() -> CliConfig {
 }
 
 pub(crate) fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<StdinEvent> {
-    let mut buf = Vec::new();
-    let mut exceeded = false;
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            if exceeded {
-                return Ok(StdinEvent::TooLong);
-            }
-            if buf.is_empty() {
-                return Ok(StdinEvent::Eof);
-            }
-            return Ok(StdinEvent::Line(buf));
-        }
-
-        if let Some(nl) = memchr::memchr(b'\n', available) {
-            if !exceeded {
-                if buf.len().saturating_add(nl) > limit {
-                    exceeded = true;
-                } else {
-                    buf.extend_from_slice(&available[..nl]);
-                }
-            }
-            reader.consume(nl + 1);
-            if exceeded {
-                return Ok(StdinEvent::TooLong);
-            }
-            if buf.ends_with(b"\r") {
-                buf.pop();
-            }
-            return Ok(StdinEvent::Line(buf));
-        }
-
-        let chunk_len = available.len();
-        if !exceeded {
-            if buf.len().saturating_add(chunk_len) > limit {
-                exceeded = true;
-                buf.clear();
-                buf.shrink_to_fit();
-            } else {
-                buf.extend_from_slice(available);
-            }
-        }
-        reader.consume(chunk_len);
+    match metis_ipc::read_bounded_line_bytes(reader, limit)? {
+        metis_ipc::ReadBytesStatus::Eof => Ok(StdinEvent::Eof),
+        metis_ipc::ReadBytesStatus::TooLong => Ok(StdinEvent::TooLong),
+        metis_ipc::ReadBytesStatus::Line(buf) => Ok(StdinEvent::Line(buf)),
     }
 }
 
@@ -220,122 +182,92 @@ fn read_pdf_file_bounded(path: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn handle_request(req: RequestEnvelope) -> (Result<Value, String>, bool) {
-    match req.op.as_str() {
-        "ping" => (
-            Ok(serde_json::json!({
-                "pong": true,
-                "pid": std::process::id(),
-                "version": env!("CARGO_PKG_VERSION"),
-            })),
-            false,
+pub(crate) fn write_too_long_error<W: Write>(writer: &Arc<Mutex<W>>) -> bool {
+    let resp = ErrResponse {
+        id: Value::Null,
+        ok: false,
+        error: format!(
+            "Request exceeds maximum line limit ({MAX_REQUEST_LINE_BYTES} bytes)"
         ),
-        "shutdown" => (Ok(serde_json::json!({ "shuttingDown": true })), true),
-        #[cfg(target_os = "linux")]
-        "read_fetch_cache_page" => (
-            serde_json::from_value(req.payload)
-                .map_err(|e| format!("Invalid cache page payload: {e}"))
-                .and_then(cache_page::read_page),
-            false,
-        ),
-        "extract_html" => {
-            let parsed: Result<ExtractHtmlPayload, _> = serde_json::from_value(req.payload);
-            match parsed {
-                Ok(p) => {
-                    let html_res = if let Some(html) = p.html {
-                        Ok(html)
-                    } else if let Some(b64) = p.html_base64.as_deref() {
-                        base64::engine::general_purpose::STANDARD
-                            .decode(b64.trim())
-                            .map_err(|e| format!("Invalid base64 HTML payload: {e}"))
-                            .map(|bytes| decode_html_bytes(&bytes, p.charset.as_deref()))
-                    } else {
-                        Err("extract_html requires either 'html' or 'html_base64'".to_string())
-                    };
-                    match html_res {
-                        Ok(html) => {
-                            let res =
-                                html_md::extract_html(&html, &p.url, p.link_header.as_deref());
-                            (
-                                serde_json::to_value(res).map_err(|e| {
-                                    format!("Failed to serialize extract_html result: {e}")
-                                }),
-                                false,
-                            )
-                        }
-                        Err(e) => (Err(e), false),
-                    }
-                }
-                Err(e) => (Err(format!("Invalid extract_html payload: {e}")), false),
-            }
-        }
-        "extract_pdf" => {
-            let parsed: Result<ExtractPdfPayload, _> = serde_json::from_value(req.payload);
-            match parsed {
-                Ok(p) => {
-                    let max_pages = p.max_pages.unwrap_or(DEFAULT_MAX_PDF_PAGES).max(1);
-                    let bytes_res = if let Some(b64) = p.bytes_base64.as_deref() {
-                        base64::engine::general_purpose::STANDARD
-                            .decode(b64.trim())
-                            .map_err(|e| format!("Invalid base64 PDF payload: {e}"))
-                    } else if let Some(path) = p.path.as_deref() {
-                        read_pdf_file_bounded(path)
-                    } else {
-                        Err("extract_pdf requires either 'bytes_base64' or 'path'".to_string())
-                    };
-                    match bytes_res {
-                        Ok(bytes) => {
-                            let res = pdf::extract_pdf(&bytes, max_pages);
-                            (
-                                serde_json::to_value(res).map_err(|e| {
-                                    format!("Failed to serialize extract_pdf result: {e}")
-                                }),
-                                false,
-                            )
-                        }
-                        Err(e) => (Err(e), false),
-                    }
-                }
-                Err(e) => (Err(format!("Invalid extract_pdf payload: {e}")), false),
-            }
-        }
-        "check_ssrf_ip" => {
-            let parsed: Result<CheckSsrfIpPayload, _> = serde_json::from_value(req.payload);
-            match parsed {
-                Ok(p) => match ssrf::check_ssrf_ip(&p.ip, &p.allow_ranges) {
-                    Ok(res) => (
-                        serde_json::to_value(res).map_err(|e| {
-                            format!("Failed to serialize check_ssrf_ip result: {e}")
-                        }),
-                        false,
-                    ),
-                    Err(e) => (Err(e), false),
-                },
-                Err(e) => (Err(format!("Invalid check_ssrf_ip payload: {e}")), false),
-            }
-        }
-        "fetch_and_extract" => {
-            let parsed: Result<http_fetch::FetchAndExtractPayload, _> =
-                serde_json::from_value(req.payload);
-            match parsed {
-                Ok(p) => match http_fetch::fetch_and_extract(p) {
-                    Ok(res) => (
-                        serde_json::to_value(res).map_err(|e| {
-                            format!("Failed to serialize fetch_and_extract result: {e}")
-                        }),
-                        false,
-                    ),
-                    Err(e) => (Err(e), false),
-                },
-                Err(e) => (Err(format!("Invalid fetch_and_extract payload: {e}")), false),
-            }
-        }
-        other => (Err(format!("Unknown op: {other}")), false),
+    };
+    match writer.lock() {
+        Ok(mut w) => write_json_line(&mut *w, &resp).is_ok(),
+        Err(_) => false,
     }
 }
 
+fn run_typed_op<P, R>(
+    op: &str,
+    payload: Value,
+    handler: impl FnOnce(P) -> Result<R, String>,
+) -> Result<Value, String>
+where
+    P: serde::de::DeserializeOwned,
+    R: Serialize,
+{
+    let parsed: P = serde_json::from_value(payload)
+        .map_err(|e| format!("Invalid {op} payload: {e}"))?;
+    let res = handler(parsed)?;
+    serde_json::to_value(res).map_err(|e| format!("Failed to serialize {op} result: {e}"))
+}
+
+fn handle_extract_html(p: ExtractHtmlPayload) -> Result<html_md::HtmlExtractResult, String> {
+    let html = if let Some(html) = p.html {
+        html
+    } else if let Some(b64) = p.html_base64.as_deref() {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| format!("Invalid base64 HTML payload: {e}"))?;
+        decode_html_bytes(&bytes, p.charset.as_deref())
+    } else {
+        return Err("extract_html requires either 'html' or 'html_base64'".to_string());
+    };
+    Ok(html_md::extract_html(&html, &p.url, p.link_header.as_deref()))
+}
+
+fn handle_extract_pdf(p: ExtractPdfPayload) -> Result<pdf::PdfExtractResult, String> {
+    let max_pages = p.max_pages.unwrap_or(DEFAULT_MAX_PDF_PAGES).max(1);
+    let bytes = if let Some(b64) = p.bytes_base64.as_deref() {
+        base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| format!("Invalid base64 PDF payload: {e}"))?
+    } else if let Some(path) = p.path.as_deref() {
+        read_pdf_file_bounded(path)?
+    } else {
+        return Err("extract_pdf requires either 'bytes_base64' or 'path'".to_string());
+    };
+    Ok(pdf::extract_pdf(&bytes, max_pages))
+}
+
+fn handle_request(req: RequestEnvelope) -> (Result<Value, String>, bool) {
+    if req.op == "shutdown" {
+        return (Ok(serde_json::json!({ "shuttingDown": true })), true);
+    }
+    let result = match req.op.as_str() {
+        "ping" => Ok(serde_json::json!({
+            "pong": true,
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+        #[cfg(target_os = "linux")]
+        "read_fetch_cache_page" => serde_json::from_value(req.payload)
+            .map_err(|e| format!("Invalid cache page payload: {e}"))
+            .and_then(cache_page::read_page),
+        "extract_html" => run_typed_op("extract_html", req.payload, handle_extract_html),
+        "extract_pdf" => run_typed_op("extract_pdf", req.payload, handle_extract_pdf),
+        "check_ssrf_ip" => run_typed_op("check_ssrf_ip", req.payload, |p: CheckSsrfIpPayload| {
+            ssrf::check_ssrf_ip(&p.ip, &p.allow_ranges)
+        }),
+        "fetch_and_extract" => {
+            run_typed_op("fetch_and_extract", req.payload, http_fetch::fetch_and_extract)
+        }
+        other => Err(format!("Unknown op: {other}")),
+    };
+    (result, false)
+}
+
 pub(crate) fn process_line(line: &[u8]) -> (Option<Value>, bool) {
-    let trimmed = trim_ascii_ws(line);
+    let trimmed = line.trim_ascii();
     if trimmed.is_empty() {
         return (None, false);
     }
@@ -384,24 +316,6 @@ pub(crate) fn process_line(line: &[u8]) -> (Option<Value>, bool) {
             false,
         ),
     }
-}
-
-fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
-    while let Some(&first) = s.first() {
-        if first.is_ascii_whitespace() {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&last) = s.last() {
-        if last.is_ascii_whitespace() {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
 }
 
 pub(crate) struct ConcurrentDispatcher {
@@ -569,18 +483,7 @@ fn main() {
         match ev {
             StdinEvent::Eof | StdinEvent::IoError => break,
             StdinEvent::TooLong => {
-                let resp = ErrResponse {
-                    id: Value::Null,
-                    ok: false,
-                    error: format!(
-                        "Request exceeds maximum line limit ({MAX_REQUEST_LINE_BYTES} bytes)"
-                    ),
-                };
-                let failed = match writer.lock() {
-                    Ok(mut w) => write_json_line(&mut *w, &resp).is_err(),
-                    Err(_) => true,
-                };
-                if failed {
+                if !write_too_long_error(&writer) {
                     break;
                 }
             }

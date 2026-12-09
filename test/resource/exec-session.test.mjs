@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { describe } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { getBundledToolBinaryPath } from "../../src/execution/native/binary.ts";
 import { createExecSessionManager } from "../../src/execution/exec/session-manager.ts";
 import { createBridgeSessionRuntime } from "../../src/execution/exec/bridge-session.ts";
 import { createExecCommandTool } from "../../src/execution/exec/command-tool.ts";
@@ -17,10 +18,8 @@ import { trackExecSpools } from "../helpers/exec.mjs";
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
 
 const Mi = 1024 * 1024;
-const binary = process.env.METIS_TEST_EXEC_BRIDGE ?? fileURLToPath(new URL(process.platform === "win32"
-  ? "../../assets/native-tools/exec/win32-x64/metis_exec_bridge.exe"
-  : "../../assets/native-tools/exec/linux-x64/metis_exec_bridge", import.meta.url));
-const nativeTest = ["linux", "win32"].includes(process.platform) && process.arch === "x64" && fs.existsSync(binary);
+const binary = process.env.METIS_TEST_EXEC_BRIDGE ?? getBundledToolBinaryPath("metis_exec_bridge") ?? "";
+const nativeTest = ["linux", "win32"].includes(process.platform) && process.arch === "x64" && Boolean(binary) && fs.existsSync(binary);
 const nativeShell = () => process.platform === "win32" ? getShellConfig().shell : "/bin/sh";
 
 function nativeExec(t, options = {}) {

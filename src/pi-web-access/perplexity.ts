@@ -1,15 +1,14 @@
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
 import { fetchWithCredentialRedirects } from "./utils.ts";
 import { activityMonitor } from "./activity.ts";
 import { SearchHttpError, type SearchResult, type SearchResponse, type SearchOptions } from "./search-types.ts";
-import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
+import { redactCredential } from "./credential-source.ts";
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
+import { createProviderCredential } from "./search-http.ts";
 
 const PERPLEXITY_SEARCH_URL = "https://api.perplexity.ai/search";
 const PERPLEXITY_CHAT_URL = "https://api.perplexity.ai/chat/completions";
-const CONFIG_PATH = webCredentialsPath();
 const REQUEST_TIMEOUT_MS = 60_000;
 
 const RATE_LIMIT = {
@@ -19,33 +18,12 @@ const RATE_LIMIT = {
 
 const requestTimestamps: number[] = [];
 
-interface WebSearchConfig {
-	perplexityApiKey?: unknown;
-}
-
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string> {
-	const key = await resolveCredential({
-		provider: "Perplexity",
-		configuredValue: loadConfig().perplexityApiKey,
-		environmentValue: process.env.PERPLEXITY_API_KEY,
-		signal,
-	});
-	if (!key) {
-		throw new Error(
-			"Perplexity API key not found. Either:\n" +
-			`  1. Create ${CONFIG_PATH} with { "perplexityApiKey": "your-key" }\n` +
-			"  2. Set PERPLEXITY_API_KEY environment variable\n" +
-			"Get a key at https://perplexity.ai/settings/api"
-		);
-	}
-	return key;
-}
+const credentials = createProviderCredential({
+	provider: "Perplexity",
+	configKey: "perplexityApiKey",
+	envVar: "PERPLEXITY_API_KEY",
+	keyInstructions: "Get a key at https://perplexity.ai/settings/api",
+});
 
 function checkRateLimit(): void {
 	const now = Date.now();
@@ -64,11 +42,7 @@ function checkRateLimit(): void {
 }
 
 export function isPerplexityAvailable(): boolean {
-	return hasCredentialSource({
-		provider: "Perplexity",
-		configuredValue: loadConfig().perplexityApiKey,
-		environmentValue: process.env.PERPLEXITY_API_KEY,
-	});
+	return credentials.hasKey();
 }
 
 interface PerplexityRequestOptions {
@@ -83,7 +57,7 @@ async function postPerplexity(
 ): Promise<Record<string, unknown>> {
 	checkRateLimit();
 
-	const apiKey = await getApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	options.signal?.throwIfAborted();
 	const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;

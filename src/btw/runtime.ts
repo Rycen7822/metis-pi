@@ -193,49 +193,17 @@ export default function (pi: ExtensionAPI) {
 			summarizeThread: (items) =>
 				summarizeThread(
 					ctx,
-					items.map((item) => ({
-						question: item.question,
-						answer: item.answer,
-						timestamp: item.timestamp,
-						provider: item.provider,
-						model: item.model,
-						thinkingLevel: (item.thinkingLevel || "off") as SessionThinkingLevel,
-						...(item.error ? { error: item.error } : {}),
-					})),
+					items.map(toBtwDetails),
 				),
 			sendHandoffMessage: (message) => {
 				if (ctx.isIdle()) pi.sendUserMessage(message);
 				else pi.sendUserMessage(message, { deliverAs: "followUp" });
 			},
 			createSideSession: async ({ getAccess, seedThread }) => {
-				const selected = ctx.model;
-				if (!selected) return null;
-				const guarded = await loadBtwAccessGuard(ctx.cwd, getAccess);
-				const resources = createBtwResourceLoader(ctx);
-				resources.getExtensions = () => guarded;
-				const model = ctx.model;
-				if (!model) return null;
-				const sessionManager = SessionManager.inMemory(ctx.cwd);
-				const seededDetails: BtwDetails[] = seedThread.map((item) => ({
-					question: item.question,
-					answer: item.answer,
-					timestamp: item.timestamp,
-					provider: item.provider,
-					model: item.model,
-					thinkingLevel: (item.thinkingLevel || "off") as SessionThinkingLevel,
-				}));
-				for (const message of convertToLlm(buildSeedMessages(ctx, seededDetails))) {
-					sessionManager.appendMessage(message);
-				}
-				const { session } = await createAgentSession({
-					cwd: ctx.cwd,
-					sessionManager,
-					model,
-					modelRuntime: parentModelRuntime(ctx),
-					thinkingLevel: pi.getThinkingLevel() as SessionThinkingLevel,
-					tools: btwTools("write"),
-					resourceLoader: resources,
-				});
+				if (!ctx.model) return null;
+				const created = await createGuardedSideSession(ctx, getAccess, seedThread.map(toBtwDetails));
+				if (!created) return null;
+				const { session } = created;
 				session.setActiveToolsByName(btwTools(getAccess()));
 				const adapter: BtwSideSession = {
 					sessionId: session.sessionManager.getSessionId(),
@@ -261,6 +229,65 @@ export default function (pi: ExtensionAPI) {
 			},
 		});
 		return bridge;
+	}
+
+	function toBtwDetails(item: BtwThreadItem): BtwDetails {
+		return {
+			question: item.question,
+			answer: item.answer,
+			timestamp: item.timestamp,
+			provider: item.provider,
+			model: item.model,
+			thinkingLevel: (item.thinkingLevel || "off") as SessionThinkingLevel,
+			...(item.error ? { error: item.error } : {}),
+		};
+	}
+
+	function toThreadItem(item: BtwDetails): BtwThreadItem {
+		return {
+			question: item.question,
+			answer: item.answer,
+			timestamp: item.timestamp,
+			provider: item.provider,
+			model: item.model,
+			thinkingLevel: item.thinkingLevel,
+			...(item.error ? { error: item.error } : {}),
+		};
+	}
+
+	async function createGuardedSideSession(
+		ctx: ExtensionContext,
+		getAccess: () => BtwAccess,
+		seedDetails: BtwDetails[],
+	): Promise<{ session: AgentSession; modelKey: string } | null> {
+		const guarded = await loadBtwAccessGuard(ctx.cwd, getAccess);
+		const resources = createBtwResourceLoader(ctx);
+		resources.getExtensions = () => guarded;
+		// Pi command-context getters stay live across the abort and resource load above.
+		const model = ctx.model;
+		if (!model) return null;
+		const sessionManager = SessionManager.inMemory(ctx.cwd);
+		for (const message of convertToLlm(buildSeedMessages(ctx, seedDetails))) {
+			sessionManager.appendMessage(message);
+		}
+		const { session } = await createAgentSession({
+			cwd: ctx.cwd,
+			sessionManager,
+			model,
+			modelRuntime: parentModelRuntime(ctx),
+			thinkingLevel: pi.getThinkingLevel() as SessionThinkingLevel,
+			tools: btwTools("write"),
+			resourceLoader: resources,
+		});
+		return { session, modelKey: `${model.provider}/${model.id}` };
+	}
+
+	async function selectBtwOpenMode(ctx: ExtensionContext, hasHistory: boolean): Promise<"continue" | "fresh" | undefined> {
+		if (!hasHistory || !ctx.hasUI) return "fresh";
+		const choice = await ctx.ui.select("BTW side chat:", ["Continue previous conversation", "Start fresh"]);
+		if (choice === "Continue previous conversation") return "continue";
+		if (choice === "Start fresh") return "fresh";
+		return undefined;
 	}
 
 	async function toggleAccess(ctx: ExtensionContext): Promise<void> {
@@ -382,17 +409,7 @@ export default function (pi: ExtensionAPI) {
 
 		syncOverlay();
 		if (isNativeUiMode(ctx)) {
-			const bridge = ensureNativeBridge(ctx);
-			const items: BtwThreadItem[] = thread.map((item) => ({
-				question: item.question,
-				answer: item.answer,
-				timestamp: item.timestamp,
-				provider: item.provider,
-				model: item.model,
-				thinkingLevel: item.thinkingLevel,
-				...(item.error ? { error: item.error } : {}),
-			}));
-			bridge.restoreThread(items);
+			ensureNativeBridge(ctx).restoreThread(thread.map(toThreadItem));
 		}
 	}
 
@@ -404,24 +421,9 @@ export default function (pi: ExtensionAPI) {
 
 		await disposeSideSession();
 		const generation = sideGeneration;
-		const guarded = await loadBtwAccessGuard(ctx.cwd, () => access);
-		const resources = createBtwResourceLoader(ctx);
-		resources.getExtensions = () => guarded;
-		// Pi command-context getters stay live across the abort and resource load above.
-		const model = ctx.model;
-		if (!model) return null;
-		const modelKey = `${model.provider}/${model.id}`;
-		const sessionManager = SessionManager.inMemory(ctx.cwd);
-		for (const message of convertToLlm(buildSeedMessages(ctx, thread))) sessionManager.appendMessage(message);
-		const { session } = await createAgentSession({
-			cwd: ctx.cwd,
-			sessionManager,
-			model,
-			modelRuntime: parentModelRuntime(ctx),
-			thinkingLevel: pi.getThinkingLevel() as SessionThinkingLevel,
-			tools: btwTools("write"),
-			resourceLoader: resources,
-		});
+		const created = await createGuardedSideSession(ctx, () => access, thread);
+		if (!created) return null;
+		const { session, modelKey } = created;
 
 		const sourceInfoFor = (name: string) => session.getAllTools().find(tool => tool.name === name)?.sourceInfo;
 		const presentation = await requestEmbeddedTranscript(pi.events, sourceInfoFor).catch(error => {
@@ -714,20 +716,9 @@ export default function (pi: ExtensionAPI) {
 			if (isNativeUiMode(ctx)) {
 				const bridge = ensureNativeBridge(ctx);
 				if (!question) {
-					const hasHistory = bridge.getState().thread.length > 0;
-					if (hasHistory && ctx.hasUI) {
-						const choice = await ctx.ui.select("BTW side chat:", [
-							"Continue previous conversation",
-							"Start fresh",
-						]);
-						if (choice === "Continue previous conversation") {
-							await bridge.open();
-						} else if (choice === "Start fresh") {
-							await bridge.open({ reset: true });
-						}
-					} else {
-						await bridge.open({ reset: true });
-					}
+					const mode = await selectBtwOpenMode(ctx, bridge.getState().thread.length > 0);
+					if (mode === "continue") await bridge.open();
+					else if (mode === "fresh") await bridge.open({ reset: true });
 					return;
 				}
 				await bridge.open({ question });
@@ -735,21 +726,12 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (!question) {
-				if (thread.length > 0 && ctx.hasUI) {
-					const choice = await ctx.ui.select("BTW side chat:", [
-						"Continue previous conversation",
-						"Start fresh",
-					]);
-					if (choice === "Continue previous conversation") {
-						await disposeSideSession();
-						setOverlayStatus("Continuing BTW thread.");
-						await ensureOverlay(ctx);
-					} else if (choice === "Start fresh") {
-						await resetThread();
-						setOverlayStatus("Ready");
-						await ensureOverlay(ctx);
-					}
-				} else {
+				const mode = await selectBtwOpenMode(ctx, thread.length > 0);
+				if (mode === "continue") {
+					await disposeSideSession();
+					setOverlayStatus("Continuing BTW thread.");
+					await ensureOverlay(ctx);
+				} else if (mode === "fresh") {
 					await resetThread();
 					setOverlayStatus("Ready");
 					await ensureOverlay(ctx);

@@ -53,10 +53,6 @@
   "extensions/web-access.ts": [
     "90367692dad1aa7b88b5d629bcf889c13b16e5235ffc514c9df1b3c40b1b1d54"
   ],
-  "native/tui/build-win32-x64.mjs": [
-    "9bb90e03bd3cb1128f3d67cf8b83230a04e9e892be125b5d12aee6298b87c6db",
-    "def0fa3b168a402f4acd85456851920a8bc50a583913da573e6a66e002e41ba1"
-  ],
   "scripts/pty-verify-metis.mjs": [
     "db25d5d1ceb09a69d6a0df4dd4b828ff3a0a8a596e4433e388274b2b0e73db87"
   ],

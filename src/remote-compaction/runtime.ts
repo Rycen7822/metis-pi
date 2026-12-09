@@ -66,28 +66,19 @@ function active({ sessionManager }: { sessionManager: ActiveSessionManager }): A
   let compactionId: string | undefined;
   let editSig = "";
   let cachedBranch: ReturnType<CodexCompactionOwnerRequest["sessionManager"]["getBranchMetadata"]> | undefined;
-  if (typeof sessionManager.getLeafId === "function" && typeof sessionManager.getEntryMetadata === "function") {
-    const reader = sessionManager as Pick<ExtensionContext["sessionManager"], "getLeafId" | "getEntryMetadata">;
-    for (const item of reverseBranchEntryReferences(reader)) {
-      if (item.type === "compaction") {
-        compactionId = item.id;
-        break;
-      }
-      if (item.type === "context_edit" || item.type === "branch_summary") {
-        editSig += `${item.id},`;
-      }
+  const reverseItems = typeof sessionManager.getLeafId === "function" && typeof sessionManager.getEntryMetadata === "function"
+    ? reverseBranchEntryReferences(sessionManager as Pick<ExtensionContext["sessionManager"], "getLeafId" | "getEntryMetadata">)
+    : (function* () {
+        cachedBranch = sessionManager.getBranchMetadata();
+        for (let i = cachedBranch.length - 1; i >= 0; i--) yield cachedBranch[i]!;
+      })();
+  for (const item of reverseItems) {
+    if (item.type === "compaction") {
+      compactionId = item.id;
+      break;
     }
-  } else {
-    cachedBranch = sessionManager.getBranchMetadata();
-    for (let i = cachedBranch.length - 1; i >= 0; i--) {
-      const item = cachedBranch[i]!;
-      if (item.type === "compaction") {
-        compactionId = item.id;
-        break;
-      }
-      if (item.type === "context_edit" || item.type === "branch_summary") {
-        editSig += `${item.id},`;
-      }
+    if (item.type === "context_edit" || item.type === "branch_summary") {
+      editSig += `${item.id},`;
     }
   }
   if (!compactionId) return;

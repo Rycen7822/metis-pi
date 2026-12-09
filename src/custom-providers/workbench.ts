@@ -32,6 +32,7 @@ const STYLE_OPTIONS: ReadonlyArray<{ value: ProviderStyle; label: string; api: P
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const findModel = (p: CustomProviderEntry | undefined, id: string) => p?.models?.find((m) => m.id === id);
+const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 interface ModelOverridesDraft { baseUrl?: string | null; api?: ProviderApi | null; headers?: Record<string, string> | null }
 interface ModelDraft { base: CustomModelEntry; edits: ModelEdits; overrides?: ModelOverridesDraft }
@@ -145,6 +146,10 @@ export class CustomProvidersWorkbench {
     try { return await run(); } finally { this.busyMessage = undefined; }
   }
   private modelsScreen = () => [...this.stack].reverse().find((s): s is Extract<Screen, { kind: "models" }> => s.kind === "models");
+  private providerOf(id: string): CustomProviderEntry | undefined { return this.store.loadConfig().providers[id]; }
+  private pushManualModels(target: ManualAdd["target"], style: ProviderStyle): void {
+    this.push({ kind: "manual_models", state: { target, style, idText: "", ids: [], infos: new Map(), edits: {} } });
+  }
 
   private mutateProvider(id: string, fn: (p: CustomProviderEntry) => boolean | void): boolean {
     const config = this.store.loadConfig();
@@ -215,7 +220,7 @@ export class CustomProvidersWorkbench {
         else { err = "This field cannot be edited."; return false; }
       });
       return found ? err : "Provider no longer exists.";
-    } catch (e) { return e instanceof Error ? e.message : String(e); }
+    } catch (e) { return errMsg(e); }
   }
 
   private validateEdits(ids: Iterable<string>, getDef: (id: string) => EditorDefaults | undefined, getEdits: (id: string) => ModelEdits): string {
@@ -306,7 +311,7 @@ export class CustomProvidersWorkbench {
           providers = this.store.loadConfig().providers;
         } catch (e) {
           return view("providers", "Custom providers", [], [], {
-            error: `Could not read store: ${e instanceof Error ? e.message : String(e)}`,
+            error: `Could not read store: ${errMsg(e)}`,
           });
         }
         const legacy = this.store.readLegacyProviders();
@@ -720,7 +725,7 @@ export class CustomProvidersWorkbench {
             fetchModelsDevProviders(this.store.paths.agentDir, { signal, catalogUrl: this.catalogUrl }),
           );
           this.push({ kind: "add_catalog", providers: [...map.values()].sort((a, b) => a.name.localeCompare(b.name)) });
-        } catch (e) { this.lastError = `Could not fetch catalog: ${e instanceof Error ? e.message : String(e)}`; }
+        } catch (e) { this.lastError = `Could not fetch catalog: ${errMsg(e)}`; }
       }
     } else if (s.kind === "add_catalog") {
       const picked = s.providers.find((p) => p.id === value);
@@ -751,7 +756,7 @@ export class CustomProvidersWorkbench {
       w.catalogIds = w.catalogProvider ? batch.ids : [];
       w.infos = new Map(batch.infoById);
       if (!w.infos.size) w.issue = "No models returned. Press Ctrl+N to add by ID or Ctrl+B to go back.";
-    } catch (e) { w.issue = `Discovery failed: ${e instanceof Error ? e.message : String(e)}`; }
+    } catch (e) { w.issue = `Discovery failed: ${errMsg(e)}`; }
   }
 
   private async handleAction(s: Screen, actionId: string, itemValue: string | undefined, signal?: AbortSignal): Promise<void> {
@@ -803,7 +808,7 @@ export class CustomProvidersWorkbench {
       const w = s.wizard;
       if (actionId === "discover") return this.runWizardDiscover(w, signal);
       if (actionId === "manual") {
-        this.push({ kind: "manual_models", state: { target: { kind: "wizard" }, style: w.style, idText: "", ids: [], infos: new Map(), edits: {} } });
+        this.pushManualModels({ kind: "wizard" }, w.style);
         return;
       }
       if (actionId === "create_provider" && w.selected.size) {
@@ -896,18 +901,12 @@ export class CustomProvidersWorkbench {
       if (actionId === "refresh" && itemValue) return this.refreshSingleModel(s, itemValue, signal);
       if (s.drafts.size) { this.push({ kind: "unsaved_drafts", providerId: s.providerId, nextAction: actionId, itemValue }); return; }
       if (actionId === "add") {
-        const p = this.store.loadConfig().providers[s.providerId];
-        this.push({
-          kind: "manual_models",
-          state: {
-            target: { kind: "provider", providerId: s.providerId },
-            style: providerStyleOf(p), idText: "", ids: [], infos: new Map(), edits: {},
-          },
-        });
+        const p = this.providerOf(s.providerId);
+        this.pushManualModels({ kind: "provider", providerId: s.providerId }, providerStyleOf(p));
       } else if (actionId === "probe") return this.startReprobe(s.providerId, signal);
       else if (actionId === "remove") this.push({ kind: "remove_models", providerId: s.providerId, selected: new Set() });
       else if (actionId === "settings") {
-        const p = this.store.loadConfig().providers[s.providerId];
+        const p = this.providerOf(s.providerId);
         if (p) this.push({ kind: "settings", providerId: s.providerId, defaults: structuredClone(p) });
       }
       return;
@@ -1034,7 +1033,7 @@ export class CustomProvidersWorkbench {
         if (draft) draft.base = structuredClone(updated);
         this.notify("info", `"${modelId}": refreshed ${changes} metadata field(s).`);
       } else this.notify("info", `"${modelId}": no metadata changes.`);
-    } catch (e) { this.notify("warning", `Could not refresh "${modelId}": ${e instanceof Error ? e.message : String(e)}`); }
+    } catch (e) { this.notify("warning", `Could not refresh "${modelId}": ${errMsg(e)}`); }
   }
 
   private async startReprobe(providerId: string, signal?: AbortSignal): Promise<void> {
@@ -1053,7 +1052,7 @@ export class CustomProvidersWorkbench {
           catalogUrl: this.catalogUrl,
         }),
       );
-    } catch (e) { this.lastError = `Probe failed: ${e instanceof Error ? e.message : String(e)}`; return; }
+    } catch (e) { this.lastError = `Probe failed: ${errMsg(e)}`; return; }
     const byId = new Map((p.models ?? []).map((m) => [m.id, m]));
     const seen = new Set(probed.ids);
     const changed: ReviewItem[] = [];

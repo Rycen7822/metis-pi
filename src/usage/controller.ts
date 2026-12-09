@@ -47,6 +47,42 @@ const DAY_MS = 24 * HOUR_MS;
 const MAX_HOURLY_BUCKETS = 8 * 24;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
+type TokenCounts = TotalStats["tokens"];
+type StatsBucket = { sessions: Set<string>; messages: number; cost: number; tokens: TokenCounts };
+
+function accumulateStats(target: { messages: number; cost: number; tokens: TokenCounts }, sessions: Set<string>, src: StatsBucket): void {
+  for (const sid of src.sessions) sessions.add(sid);
+  target.messages += src.messages;
+  target.cost += src.cost;
+  target.tokens.total += src.tokens.total;
+  target.tokens.input += src.tokens.input;
+  target.tokens.output += src.tokens.output;
+  target.tokens.cacheRead += src.tokens.cacheRead;
+  target.tokens.cacheWrite += src.tokens.cacheWrite;
+}
+
+function toTableMetrics(sessions: number, messages: number, cost: number, tokens: TokenCounts) {
+  return {
+    sessions,
+    messages,
+    cost,
+    tokens: tokens.total,
+    inTokens: tokens.input + tokens.cacheWrite,
+    outTokens: tokens.output,
+    cacheTokens: tokens.cacheRead + tokens.cacheWrite,
+  };
+}
+
+function cycleInOrder<T>(order: readonly T[], current: T, delta = 1): T {
+  const idx = order.indexOf(current);
+  return order[(idx + delta + order.length) % order.length]!;
+}
+
+function toggleSetItem<T>(set: Set<T>, item: T): void {
+  if (set.has(item)) set.delete(item);
+  else set.add(item);
+}
+
 const METRIC_LABELS: Record<GraphMetric, string> = {
   cost: "cost",
   tokens: "tokens",
@@ -371,16 +407,7 @@ export class UsageController {
         tokens: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         models: matchedModels,
       };
-      for (const m of matchedModels.values()) {
-        for (const sid of m.sessions) synth.sessions.add(sid);
-        synth.messages += m.messages;
-        synth.cost += m.cost;
-        synth.tokens.total += m.tokens.total;
-        synth.tokens.input += m.tokens.input;
-        synth.tokens.output += m.tokens.output;
-        synth.tokens.cacheRead += m.tokens.cacheRead;
-        synth.tokens.cacheWrite += m.tokens.cacheWrite;
-      }
+      for (const m of matchedModels.values()) accumulateStats(synth, synth.sessions, m);
       providers.set(pName, synth);
     }
 
@@ -391,16 +418,7 @@ export class UsageController {
       totals.cost = periodStats.totals.cost;
       totals.tokens = { ...periodStats.totals.tokens };
     } else {
-      for (const p of providers.values()) {
-        for (const sid of p.sessions) totalSessions.add(sid);
-        totals.messages += p.messages;
-        totals.cost += p.cost;
-        totals.tokens.total += p.tokens.total;
-        totals.tokens.input += p.tokens.input;
-        totals.tokens.output += p.tokens.output;
-        totals.tokens.cacheRead += p.tokens.cacheRead;
-        totals.tokens.cacheWrite += p.tokens.cacheWrite;
-      }
+      for (const p of providers.values()) accumulateStats(totals, totalSessions, p);
       totals.sessions = totalSessions.size;
     }
 
@@ -408,25 +426,13 @@ export class UsageController {
       .sort((a, b) => b[1].cost - a[1].cost)
       .map(([pName, p]) => ({
         provider: pName,
-        sessions: p.sessions.size,
-        messages: p.messages,
-        cost: p.cost,
-        tokens: p.tokens.total,
-        inTokens: p.tokens.input + p.tokens.cacheWrite,
-        outTokens: p.tokens.output,
-        cacheTokens: p.tokens.cacheRead + p.tokens.cacheWrite,
+        ...toTableMetrics(p.sessions.size, p.messages, p.cost, p.tokens),
         expanded: this.expandedProviders.has(pName),
         models: Array.from(p.models.entries())
           .sort((a, b) => b[1].cost - a[1].cost)
           .map(([mName, m]) => ({
             model: mName,
-            sessions: m.sessions.size,
-            messages: m.messages,
-            cost: m.cost,
-            tokens: m.tokens.total,
-            inTokens: m.tokens.input + m.tokens.cacheWrite,
-            outTokens: m.tokens.output,
-            cacheTokens: m.tokens.cacheRead + m.tokens.cacheWrite,
+            ...toTableMetrics(m.sessions.size, m.messages, m.cost, m.tokens),
           })),
       }));
 
@@ -435,15 +441,7 @@ export class UsageController {
       hiddenCount: this.hiddenProviders.size,
       sliced,
       rows,
-      totals: {
-        sessions: totals.sessions,
-        messages: totals.messages,
-        cost: totals.cost,
-        tokens: totals.tokens.total,
-        inTokens: totals.tokens.input + totals.tokens.cacheWrite,
-        outTokens: totals.tokens.output,
-        cacheTokens: totals.tokens.cacheRead + totals.tokens.cacheWrite,
-      },
+      totals: toTableMetrics(totals.sessions, totals.messages, totals.cost, totals.tokens),
     };
     this.tableCacheKey = key;
     this.tableCache = { providers, totals, payload };
@@ -562,8 +560,7 @@ export class UsageController {
         this.persistSelection();
       }
     } else if (kind === "cycle_view") {
-      const idx = VIEW_ORDER.indexOf(this.view);
-      this.view = VIEW_ORDER[(idx + 1) % VIEW_ORDER.length]!;
+      this.view = cycleInOrder(VIEW_ORDER, this.view);
       this.persistSelection();
     } else if (kind === "set_period") {
       const next = payload?.period;
@@ -572,33 +569,21 @@ export class UsageController {
         this.persistSelection();
       }
     } else if (kind === "step_period") {
-      const delta = payload?.delta === -1 ? -1 : 1;
-      const idx = TAB_ORDER.indexOf(this.period);
-      this.period = TAB_ORDER[(idx + delta + TAB_ORDER.length) % TAB_ORDER.length]!;
+      this.period = cycleInOrder(TAB_ORDER, this.period, payload?.delta === -1 ? -1 : 1);
       this.persistSelection();
     } else if (kind === "cycle_metric") {
-      const idx = METRIC_ORDER.indexOf(this.metric);
-      this.metric = METRIC_ORDER[(idx + 1) % METRIC_ORDER.length]!;
+      this.metric = cycleInOrder(METRIC_ORDER, this.metric);
     } else if (kind === "cycle_group") {
-      const idx = GROUP_ORDER.indexOf(this.groupBy);
-      this.groupBy = GROUP_ORDER[(idx + 1) % GROUP_ORDER.length]!;
+      this.groupBy = cycleInOrder(GROUP_ORDER, this.groupBy);
       this.hiddenSeries.clear();
     } else if (kind === "toggle_cumulative") {
       this.cumulative = !this.cumulative;
     } else if (kind === "toggle_series") {
-      const key = payload?.key;
-      if (typeof key === "string") {
-        if (this.hiddenSeries.has(key)) this.hiddenSeries.delete(key);
-        else this.hiddenSeries.add(key);
-      }
+      if (typeof payload?.key === "string") toggleSetItem(this.hiddenSeries, payload.key);
     } else if (kind === "show_all_series") {
       this.hiddenSeries.clear();
     } else if (kind === "toggle_provider") {
-      const provider = payload?.provider;
-      if (typeof provider === "string") {
-        if (this.expandedProviders.has(provider)) this.expandedProviders.delete(provider);
-        else this.expandedProviders.add(provider);
-      }
+      if (typeof payload?.provider === "string") toggleSetItem(this.expandedProviders, payload.provider);
     } else if (kind === "set_filter") {
       this.filter = typeof payload?.filter === "string" ? payload.filter : "";
     } else if (kind === "hide_provider") {

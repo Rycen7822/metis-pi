@@ -81,28 +81,19 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
     return initPromise;
   };
 
-  pi.on("session_start", async (event, ctx) => {
+  const onSession = async (type: "session_start" | "session_tree", event: unknown, ctx: ExtensionContext): Promise<void> => {
     if (initPromise) await initPromise.catch(() => {});
     if (initialized) {
-      await runHandlers("session_start", event, ctx);
+      await runHandlers(type, event, ctx);
       return;
     }
-    pendingSession = { type: "session_start", event, ctx };
+    pendingSession = { type, event, ctx };
     if (isConfigured() || (branchHasState = hasBranchState(ctx))) {
       await ensureInitialized();
     }
-  });
-  pi.on("session_tree", async (event, ctx) => {
-    if (initPromise) await initPromise.catch(() => {});
-    if (initialized) {
-      await runHandlers("session_tree", event, ctx);
-      return;
-    }
-    pendingSession = { type: "session_tree", event, ctx };
-    if (isConfigured() || (branchHasState = hasBranchState(ctx))) {
-      await ensureInitialized();
-    }
-  });
+  };
+  pi.on("session_start", (event, ctx) => onSession("session_start", event, ctx));
+  pi.on("session_tree", (event, ctx) => onSession("session_tree", event, ctx));
   pi.on("before_agent_start", async (event, ctx) => {
     if (!initialized) {
       const hasState = branchHasState ?? (branchHasState = hasBranchState(ctx));

@@ -1,0 +1,1368 @@
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index b3f99459c..b50849633 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -1657,6 +1657,11 @@ export class AgentSession {
+ 	 */
+ 	dispose(): void {
+ 		this.sessionManager.discardPreparedRestore();
++		try {
++			this.sessionManager.close();
++		} catch {
++			// Best-effort SQLite TRUNCATE checkpoint and handle close.
++		}
+ 		try {
+ 			this.abortRetry();
+ 			this.abortCompaction();
+diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
+index a4cdc6684..afb0aa9f0 100644
+--- a/packages/coding-agent/src/core/session-entry-store.ts
++++ b/packages/coding-agent/src/core/session-entry-store.ts
+@@ -1,6 +1,6 @@
+ import { type FileHandle, open } from "node:fs/promises";
+ import { setImmediate } from "node:timers/promises";
+-import { appendFileSync, closeSync, openSync, readSync, statSync, writeFileSync } from "fs";
++import { appendFileSync, closeSync, existsSync, openSync, readSync, statSync, writeFileSync } from "fs";
+ import {
+ 	type BinaryIndexActiveSettings,
+ 	type BinaryIndexLabel,
+@@ -17,6 +17,12 @@ import {
+ 	writeSessionIndexCache,
+ } from "./session-index-cache.ts";
+ import { createSessionTreeMessagePreview, type SessionTreeMessagePreview } from "./session-tree-preview.ts";
++import {
++	isSqliteSessionPath,
++	resolveSessionStoreBridge,
++	SqliteSessionHandle,
++	thinRowToMetadata,
++} from "./session-sqlite-store.ts";
+ import type { FileEntry, SessionEntry, SessionHeader } from "./session-types.ts";
+ 
+ // Serialized UTF-8 bytes, not a JS heap limit; the measured active context is about 4.4 MiB.
+@@ -37,6 +43,7 @@ interface StoredSessionEntry {
+ 	body?: SessionEntry;
+ 	offset?: number;
+ 	length?: number;
++	sqliteSeq?: number;
+ }
+ 
+ type StoredRecord = StoredSessionEntry | { kind: "header"; header: SessionHeader };
+@@ -87,6 +94,8 @@ export class SessionEntryStore {
+ 	private retainTreePreviews = true;
+ 	private sourceIsCurrent?: () => boolean;
+ 	private binaryIdx?: BinarySessionIndex;
++	private sqlite?: SqliteSessionHandle;
++	private sqliteOwner = true;
+ 	private _preTailCount = 0;
+ 	private hotTailOnly = false;
+ 	private postIndexRecords: StoredSessionEntry[] = [];
+@@ -102,6 +111,10 @@ export class SessionEntryStore {
+ 	static open(path: string, options?: SessionEntryStoreOpenOptions): SessionEntryStore {
+ 		const retainTreePreviews = options?.retainTreePreviews ?? true;
+ 		const store = new SessionEntryStore([], path, { retainTreePreviews });
++		if (isSqliteSessionPath(path)) {
++			store.loadFromSqlite(path);
++			return store;
++		}
+ 		if (!retainTreePreviews) {
+ 			const binIdx = BinarySessionIndex.open(path);
+ 			if (binIdx) {
+@@ -134,6 +147,86 @@ export class SessionEntryStore {
+ 		return store;
+ 	}
+ 
++	private loadFromSqlite(path: string): void {
++		const bridge = resolveSessionStoreBridge();
++		if (!bridge) {
++			throw new Error(`Native SQLite session bridge unavailable for ${path}`);
++		}
++		const handle = new SqliteSessionHandle(bridge, path, { create: false, readOnly: true });
++		this.sqlite = handle;
++		this.sqliteOwner = true;
++		const header = handle.getHeader();
++		if (header) {
++			this.records.push({ kind: "header", header });
++		}
++		const rows = handle.readMetaAll();
++		if (rows.length === 0) return;
++
++		const seqToId = new Map<number, string>();
++		for (const row of rows) seqToId.set(row.seq, row.id);
++
++		const MAX_HYDRATE_ROW_BYTES = 16 * 1024 * 1024;
++		const chunkSize = 512;
++		for (let i = 0; i < rows.length; i += chunkSize) {
++			const rowChunk = rows.slice(i, i + chunkSize);
++			const eligibleIndices: number[] = [];
++			const eligibleSeqs: number[] = [];
++			for (let j = 0; j < rowChunk.length; j++) {
++				const row = rowChunk[j]!;
++				if (row.rawLen <= MAX_HYDRATE_ROW_BYTES) {
++					eligibleIndices.push(j);
++					eligibleSeqs.push(row.seq);
++				}
++			}
++			const lines: (string | null)[] = new Array(rowChunk.length).fill(null);
++			if (eligibleSeqs.length > 0) {
++				let batchLines: (string | null)[];
++				try {
++					batchLines = handle.readEntriesBySeqs(eligibleSeqs, false);
++				} catch {
++					batchLines = eligibleSeqs.map((seq) => {
++						try {
++							return handle.readEntryBySeq(seq, false);
++						} catch {
++							return null;
++						}
++					});
++				}
++				for (let k = 0; k < eligibleIndices.length; k++) {
++					lines[eligibleIndices[k]!] = batchLines[k] ?? null;
++				}
++			}
++			for (let j = 0; j < rowChunk.length; j++) {
++				const row = rowChunk[j]!;
++				const raw = lines[j];
++				let parsed: SessionEntry | undefined;
++				if (raw) {
++					try {
++						parsed = JSON.parse(raw) as SessionEntry;
++					} catch {
++						// Keep thin metadata if entry contains malformed JSON.
++					}
++				}
++				const treePreview =
++					this.retainTreePreviews && parsed?.type === "message"
++						? createSessionTreeMessagePreview(parsed.message)
++						: undefined;
++				const metadata = parsed
++					? toSessionEntryMetadata(parsed, treePreview?.toolCalls.length)
++					: thinRowToMetadata(row, seqToId);
++				const record: StoredSessionEntry = {
++					kind: "entry",
++					metadata,
++					...(treePreview ? { treePreview } : {}),
++					length: row.rawLen,
++					sqliteSeq: row.seq,
++				};
++				this.records.push(record);
++				this.byId.set(metadata.id, record);
++			}
++		}
++	}
++
+ 	private loadFromBinaryIndex(binIdx: BinarySessionIndex): void {
+ 		this.binaryIdx = binIdx;
+ 		this._preTailCount = binIdx.header.hotTailStartIdx;
+@@ -408,6 +501,10 @@ export class SessionEntryStore {
+ 	/** A non-persistent branch fork keeps locations and currently cached bodies, not the complete history. */
+ 	createBranchPreview(branch: readonly SessionEntryMetadata[], sourceCurrent?: () => boolean): SessionEntryStore {
+ 		const preview = new SessionEntryStore([], this.path);
++		if (this.sqlite) {
++			preview.sqlite = this.sqlite;
++			preview.sqliteOwner = false;
++		}
+ 		const epoch = this.rewriteEpoch;
+ 		preview.sourceIsCurrent = () =>
+ 			epoch === this.rewriteEpoch &&
+@@ -450,7 +547,21 @@ export class SessionEntryStore {
+ 		maxBytes: number,
+ 	): { bytes: Buffer; totalBytes: number; eof: boolean } | undefined {
+ 		const record = this.resolveRecord(id);
+-		if (!record || !this.path || record.offset === undefined || record.length === undefined) return undefined;
++		if (!record) return undefined;
++		if (this.sqlite && record.sqliteSeq !== undefined) {
++			this.assertReadableSource();
++			const raw = this.sqlite.readEntryBySeq(record.sqliteSeq, true);
++			if (raw === null) return undefined;
++			const full = Buffer.from(raw, "utf8");
++			const totalBytes = full.length;
++			const start = Math.max(0, Math.min(Math.floor(byteOffset), totalBytes));
++			const limit = Math.max(0, Math.min(Math.floor(maxBytes), totalBytes - start));
++			if (limit === 0) return { bytes: Buffer.alloc(0), totalBytes, eof: start >= totalBytes };
++			const rawEof = start + limit >= totalBytes;
++			const bytes = trimIncompleteUtf8Tail(full.subarray(start, start + limit), rawEof);
++			return { bytes, totalBytes, eof: start + bytes.length >= totalBytes };
++		}
++		if (!this.path || record.offset === undefined || record.length === undefined) return undefined;
+ 		this.assertReadableSource();
+ 		const totalBytes = record.length;
+ 		const start = Math.max(0, Math.min(Math.floor(byteOffset), totalBytes));
+@@ -639,7 +750,14 @@ export class SessionEntryStore {
+ 				if (!record) throw new Error(`Session entry not found: ${reference.id}`);
+ 				const cached = this.cachedEntry(record);
+ 				if (cached) entries.push(cached);
+-				else {
++				else if (this.sqlite && record.sqliteSeq !== undefined) {
++					this.assertReadableSource();
++					const raw = this.sqlite.readEntryBySeq(record.sqliteSeq, true);
++					if (raw === null) throw new Error(`Session entry missing from SQLite store: ${record.metadata.id}`);
++					const rawBuf = Buffer.from(raw, "utf8");
++					admitMisses ||= admitted.has(record);
++					entries.push(this.decode(record, rawBuf, rawBuf.length, "transient"));
++				} else {
+ 					if (!this.path || record.offset === undefined || record.length === undefined)
+ 						throw new Error(`Session entry has no body: ${record.metadata.id}`);
+ 					const offset = record.offset;
+@@ -763,6 +881,18 @@ export class SessionEntryStore {
+ 	close(): void {
+ 		this.closeReadFd();
+ 		this.binaryIdx?.close();
++		if (this.sqlite && this.sqliteOwner) {
++			this.sqlite.close(true);
++		}
++		this.sqlite = undefined;
++	}
++
++	checkpointSqlite(mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE" = "PASSIVE"): void {
++		this.sqlite?.checkpoint(mode);
++	}
++
++	sealSqliteCold(maxBlocks = 10, ignoreCompaction = false): void {
++		this.sqlite?.sealCold(maxBlocks, ignoreCompaction);
+ 	}
+ 
+ 	closeReadFd(): void {
+@@ -814,6 +944,12 @@ export class SessionEntryStore {
+ 		const cached = this.cachedEntry(record);
+ 		if (cached) return cached;
+ 		this.assertReadableSource();
++		if (this.sqlite && record.sqliteSeq !== undefined) {
++			const raw = this.sqlite.readEntryBySeq(record.sqliteSeq, true);
++			if (raw === null) throw new Error(`Session entry missing from SQLite store: ${record.metadata.id}`);
++			const bytes = Buffer.from(raw, "utf8");
++			return this.decode(record, bytes, bytes.length, cacheMiss);
++		}
+ 		if (!this.path || record.offset === undefined || record.length === undefined) {
+ 			throw new Error(`Session entry has no body: ${record.metadata.id}`);
+ 		}
+@@ -896,6 +1032,64 @@ export class SessionEntryStore {
+ 		);
+ 		this.rewriteEpoch++;
+ 		this.closeReadFd();
++		if (isSqliteSessionPath(path)) {
++			const existed = existsSync(path);
++			if (flag === "wx" && existed) {
++				const err = new Error(`EEXIST: file already exists, open '${path}'`) as NodeJS.ErrnoException;
++				err.code = "EEXIST";
++				throw err;
++			}
++			const bridge = resolveSessionStoreBridge();
++			if (!bridge) throw new Error(`Native SQLite session bridge unavailable for ${path}`);
++			const headerFile = files.find((f) => f.kind === "header");
++			const headerLine = headerFile ? JSON.stringify(headerFile.entry) : "";
++			const entryFiles = files.filter(
++				(f): f is { kind: "entry"; record: StoredSessionEntry; entry: SessionEntry } => f.kind === "entry",
++			);
++			const entryLines = entryFiles.map((f) => JSON.stringify(f.entry));
++			const prevSqlite = this.sqlite;
++			const prevOwner = this.sqliteOwner;
++			const samePath = this.path === path;
++			let handle: SqliteSessionHandle;
++			let reusedHandle = false;
++			if (samePath && prevSqlite && !prevSqlite.isClosed && !prevSqlite.readOnly && prevOwner) {
++				handle = prevSqlite;
++				reusedHandle = true;
++			} else {
++				if (samePath && prevSqlite && prevOwner && prevSqlite.readOnly) {
++					prevSqlite.close(false);
++					this.sqlite = undefined;
++				}
++				handle = new SqliteSessionHandle(bridge, path, { create: !existed, readOnly: false });
++			}
++			let seqs: number[];
++			try {
++				seqs = handle.rewrite(headerLine, entryLines);
++			} catch (err) {
++				if (!reusedHandle) {
++					handle.close(false);
++				}
++				throw err;
++			}
++			if (!reusedHandle && prevSqlite && prevOwner && !prevSqlite.isClosed) {
++				prevSqlite.close(false);
++			}
++			this.sqlite = handle;
++			this.sqliteOwner = true;
++			this.path = path;
++			this.cache.clear();
++			this.cachedBytes = 0;
++			for (let i = 0; i < entryFiles.length; i++) {
++				const { record, entry } = entryFiles[i]!;
++				const byteLen = Buffer.byteLength(entryLines[i]!, "utf8");
++				record.offset = undefined;
++				record.sqliteSeq = seqs[i];
++				record.length = byteLen;
++				record.body = undefined;
++				this.remember(record, entry, byteLen);
++			}
++			return;
++		}
+ 		const written: { record: StoredSessionEntry; entry: SessionEntry; offset: number; length: number }[] = [];
+ 		let offset = 0;
+ 		const fd = openSync(path, flag);
+@@ -930,6 +1124,26 @@ export class SessionEntryStore {
+ 	appendToFile(entry: SessionEntry): void {
+ 		const record = this.byId.get(entry.id);
+ 		if (!this.path || !record) throw new Error(`Session entry is not ready to persist: ${entry.id}`);
++		if (this.sqlite || isSqliteSessionPath(this.path)) {
++			if (!this.sqlite || this.sqlite.readOnly || this.sqlite.isClosed) {
++				const bridge = resolveSessionStoreBridge();
++				if (!bridge) throw new Error(`Native SQLite session bridge unavailable for ${this.path}`);
++				if (this.sqlite && this.sqliteOwner && !this.sqlite.isClosed) {
++					this.sqlite.close(false);
++				}
++				this.sqlite = new SqliteSessionHandle(bridge, this.path, { create: !existsSync(this.path), readOnly: false });
++				this.sqliteOwner = true;
++			}
++			const rawLine = JSON.stringify(entry);
++			const seq = this.sqlite.append(rawLine, entry.type === "compaction");
++			const byteLen = Buffer.byteLength(rawLine, "utf8");
++			record.offset = undefined;
++			record.sqliteSeq = seq;
++			record.length = byteLen;
++			record.body = undefined;
++			this.remember(record, entry, byteLen);
++			return;
++		}
+ 		const bytes = Buffer.from(`${JSON.stringify(entry)}\n`, "utf8");
+ 		const offset = statSync(this.path).size;
+ 		appendFileSync(this.path, bytes);
+diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
+index cce576857..d012d0b8e 100644
+--- a/packages/coding-agent/src/core/session-manager.ts
++++ b/packages/coding-agent/src/core/session-manager.ts
+@@ -45,6 +45,16 @@ import {
+ } from "./session-binary-index.ts";
+ import type { SessionEntryMetadata } from "./session-entry-metadata.ts";
+ import { SessionEntryStore, SessionEntryStoreChangedError, trimIncompleteUtf8Tail } from "./session-entry-store.ts";
++import {
++	buildSqliteSessionInfo,
++	filterSessionFileNames,
++	isSqliteSessionPath,
++	loadSqliteEntriesFromFile,
++	preferredSessionFileExt,
++	readSqliteSessionHeader,
++	sessionFileActivityMtimeMs,
++	writeSqliteSessionFile,
++} from "./session-sqlite-store.ts";
+ import { parseSessionEntryLine, scanSessionFile } from "./session-file-reader.ts";
+ import type { SessionTreeMessagePreview } from "./session-tree-preview.ts";
+ import { getBranchSelection, isVirtualModel } from "./virtual-models.ts";
+@@ -591,6 +601,9 @@ class SessionHeaderScanLimitError extends Error {
+ 
+ /** Exported for testing */
+ export function loadEntriesFromFile(filePath: string): FileEntry[] {
++	if (isSqliteSessionPath(filePath)) {
++		return loadSqliteEntriesFromFile(filePath);
++	}
+ 	const entries: FileEntry[] = [];
+ 	scanSessionFile(filePath, (entry) => entries.push(entry));
+ 	return entries;
+@@ -610,6 +623,9 @@ function parseSessionHeaderCandidate(line: string): SessionHeader | null | undef
+ }
+ 
+ function readSessionHeader(filePath: string): SessionHeader | null {
++	if (isSqliteSessionPath(filePath)) {
++		return readSqliteSessionHeader(filePath);
++	}
+ 	const fd = openSync(filePath, "r");
+ 	try {
+ 		const decoder = new StringDecoder("utf8");
+@@ -677,10 +693,9 @@ export function findMostRecentSession(sessionDir: string, cwd?: string): string
+ 	const resolvedSessionDir = normalizePath(sessionDir);
+ 	const resolvedCwd = cwd ? resolvePath(cwd) : undefined;
+ 	try {
+-		const files = readdirSync(resolvedSessionDir)
+-			.filter((file) => file.endsWith(".jsonl"))
++		const files = filterSessionFileNames(readdirSync(resolvedSessionDir))
+ 			.map((file) => join(resolvedSessionDir, file))
+-			.map((path) => ({ path, mtime: statSync(path).mtimeMs }))
++			.map((path) => ({ path, mtime: sessionFileActivityMtimeMs(path) }))
+ 			.sort((a, b) => b.mtime - a.mtime);
+ 
+ 		for (const { path } of files) {
+@@ -736,6 +751,10 @@ async function buildSessionInfo(
+ ): Promise<SessionInfo | null> {
+ 	try {
+ 		const stats = fileStats ?? (await stat(filePath));
++		if (isSqliteSessionPath(filePath)) {
++			signal?.throwIfAborted();
++			return buildSqliteSessionInfo(filePath, stats, includeMessageText);
++		}
+ 		let header: SessionHeader | null = null;
+ 		let messageCount = 0;
+ 		let firstMessage = "";
+@@ -892,8 +911,7 @@ async function listSessionsFromDir(
+ 
+ 	try {
+ 		const dirEntries = await readdir(dir);
+-		const files = dirEntries
+-			.filter((file) => file.endsWith(".jsonl"))
++		const files = filterSessionFileNames(dirEntries)
+ 			.sort((a, b) => b.localeCompare(a))
+ 			.map((file) => ({ path: join(dir, file) }));
+ 		const total = files.length;
+@@ -1057,7 +1075,7 @@ export class SessionManager {
+ 
+ 		if (this.persist) {
+ 			const fileTimestamp = timestamp.replace(/[:.]/g, "-");
+-			this.sessionFile = join(this.getSessionDir(), `${fileTimestamp}_${this.sessionId}.jsonl`);
++			this.sessionFile = join(this.getSessionDir(), `${fileTimestamp}_${this.sessionId}${preferredSessionFileExt()}`);
+ 		}
+ 		return this.sessionFile;
+ 	}
+@@ -1202,6 +1220,18 @@ export class SessionManager {
+ 		return this.sessionFile;
+ 	}
+ 
++	close(): void {
++		this.store.close();
++	}
++
++	checkpointSqlite(mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE" = "PASSIVE"): void {
++		this.store.checkpointSqlite(mode);
++	}
++
++	sealSqliteCold(maxBlocks = 10, ignoreCompaction = false): void {
++		this.store.sealSqliteCold(maxBlocks, ignoreCompaction);
++	}
++
+ 	/**
+ 	 * A new session file is created only once the session contains a user or assistant message.
+ 	 * Setup entries alone (model, thinking level, system prompt) stay in memory so opening and
+@@ -2428,7 +2458,7 @@ export class SessionManager {
+ 		const newSessionId = createSessionId();
+ 		const timestamp = new Date().toISOString();
+ 		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
+-		const newSessionFile = join(this.getSessionDir(), `${fileTimestamp}_${newSessionId}.jsonl`);
++		const newSessionFile = join(this.getSessionDir(), `${fileTimestamp}_${newSessionId}${preferredSessionFileExt()}`);
+ 
+ 		const header: SessionHeader = {
+ 			type: "session",
+@@ -2598,7 +2628,7 @@ export class SessionManager {
+ 		const newSessionId = options?.id ?? createSessionId();
+ 		const timestamp = new Date().toISOString();
+ 		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
+-		const newSessionFile = join(dir, `${fileTimestamp}_${newSessionId}.jsonl`);
++		const newSessionFile = join(dir, `${fileTimestamp}_${newSessionId}${preferredSessionFileExt()}`);
+ 
+ 		// Write new header pointing to source as parent, with updated cwd
+ 		const newHeader: SessionHeader = {
+@@ -2609,18 +2639,23 @@ export class SessionManager {
+ 			cwd: resolvedTargetCwd,
+ 			parentSession: resolvedSourcePath,
+ 		};
+-		// Write the header and all non-header entries through one fd. Reopening the file per entry
+-		// is slow where open/close is expensive (e.g. filesystem security monitors).
+-		const fd = openSync(newSessionFile, "wx");
+-		try {
+-			writeFileSync(fd, `${JSON.stringify(newHeader)}\n`);
+-			for (const entry of sourceEntries) {
+-				if (entry.type !== "session") {
+-					writeFileSync(fd, `${JSON.stringify(entry)}\n`);
++		if (isSqliteSessionPath(newSessionFile)) {
++			const nonHeaders = sourceEntries.filter((entry): entry is SessionEntry => entry.type !== "session");
++			writeSqliteSessionFile(newSessionFile, newHeader, nonHeaders, "wx");
++		} else {
++			// Write the header and all non-header entries through one fd. Reopening the file per entry
++			// is slow where open/close is expensive (e.g. filesystem security monitors).
++			const fd = openSync(newSessionFile, "wx");
++			try {
++				writeFileSync(fd, `${JSON.stringify(newHeader)}\n`);
++				for (const entry of sourceEntries) {
++					if (entry.type !== "session") {
++						writeFileSync(fd, `${JSON.stringify(entry)}\n`);
++					}
+ 				}
++			} finally {
++				closeSync(fd);
+ 			}
+-		} finally {
+-			closeSync(fd);
+ 		}
+ 
+ 		return new SessionManager(resolvedTargetCwd, sessionDir, newSessionFile, true);
+@@ -2638,8 +2673,7 @@ export class SessionManager {
+ 		const resolvedCwd = resolvePath(cwd);
+ 
+ 		try {
+-			for (const file of readdirSync(dir)) {
+-				if (!file.endsWith(".jsonl")) continue;
++			for (const file of filterSessionFileNames(readdirSync(dir))) {
+ 				const path = join(dir, file);
+ 				const header = readSessionHeaderForDiscovery(path);
+ 				if (header?.id !== id) continue;
+@@ -2730,7 +2764,7 @@ export class SessionManager {
+ 				MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
+ 				async (dir) => {
+ 					try {
+-						return (await readdir(dir)).filter((file) => file.endsWith(".jsonl")).map((file) => join(dir, file));
++						return filterSessionFileNames(await readdir(dir)).map((file) => join(dir, file));
+ 					} catch {
+ 						return [];
+ 					}
+diff --git a/packages/coding-agent/src/core/session-sqlite-store.ts b/packages/coding-agent/src/core/session-sqlite-store.ts
+new file mode 100644
+index 000000000..a4338892a
+--- /dev/null
++++ b/packages/coding-agent/src/core/session-sqlite-store.ts
+@@ -0,0 +1,858 @@
++import { existsSync, readFileSync, type Stats, statSync } from "node:fs";
++import { createRequire } from "node:module";
++import { homedir } from "node:os";
++import { dirname, join, resolve } from "node:path";
++import { fileURLToPath } from "node:url";
++import { getAgentDir } from "../config.ts";
++import { type SessionEntryMetadata, toSessionEntryMetadata } from "./session-entry-metadata.ts";
++import type { FileEntry, SessionEntry, SessionHeader, SessionInfo, SessionMessageEntry } from "./session-types.ts";
++
++export interface NativeSessionStoreEntryRowMeta {
++	seq: number;
++	id: string;
++	parentSeq: number;
++	typeCode: number;
++	roleCode: number;
++	flags: number;
++	tsMs: number;
++	rawLen: number;
++	storageKind: number;
++}
++
++export interface NativeSessionStoreSummary {
++	headerLine: string | null;
++	entryCount: number;
++	messageCount?: number;
++	visibleCount: number;
++	maxSeq: number;
++	lastTsMs: number;
++	firstTsMs: number;
++	firstUserSeq: number | null;
++	lastSessionInfoSeq: number | null;
++	hasCompaction: boolean;
++}
++
++export interface NativeSessionStoreBridge {
++	open(options: {
++		path: string;
++		create?: boolean;
++		readOnly?: boolean;
++		syncMode?: "normal" | "full";
++		skipQuickCheck?: boolean;
++	}): number;
++	close(handle: number, truncateCheckpoint?: boolean): void;
++	setHeader(handle: number, headerLine: string): void;
++	getHeader(handle: number): string | null;
++	append(handle: number, rawLine: string): number;
++	appendBatch(handle: number, rawLines: string[]): number[];
++	rewrite(handle: number, headerLine: string, rawLines: string[]): number[];
++	readMetaAll(handle: number): NativeSessionStoreEntryRowMeta[];
++	readEntryBySeq(handle: number, seq: number, restoreAttachments?: boolean): string | null;
++	readEntryById(handle: number, id: string, restoreAttachments?: boolean): string | null;
++	readEntriesBySeqs(handle: number, seqs: number[], restoreAttachments?: boolean): (string | null)[];
++	readTailVisible(handle: number, limit: number, restoreAttachments?: boolean): string[];
++	readActiveContext(handle: number, leafId?: string, restoreAttachments?: boolean): string[];
++	sealCold(handle: number, maxBlocks?: number, ignoreCompaction?: boolean): { blocksCreated: number };
++	checkpoint(handle: number, mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE"): unknown;
++	walBytes(handle: number): number;
++	exportJsonl(handle: number, outPath: string): number;
++	quickCheckStatus(handle: number): string;
++	summary(dbPath: string): NativeSessionStoreSummary | null;
++}
++
++interface RawNativeAddon {
++	sessionStoreOpen?: (reqJson: string) => number;
++	sessionStoreClose?: (handle: number, truncateCheckpoint: number) => number;
++	sessionStoreSetHeader?: (handle: number, headerLine: string) => number;
++	sessionStoreGetHeader?: (handle: number) => string | null;
++	sessionStoreAppend?: (handle: number, rawLine: string) => number;
++	sessionStoreAppendBatch?: (handle: number, rawLinesJson: string) => string;
++	sessionStoreRewrite?: (handle: number, headerLine: string, rawLinesJson: string) => string;
++	sessionStoreReadMetaAll?: (handle: number) => string;
++	sessionStoreReadEntryBySeq?: (handle: number, seq: number, restoreAttachments: number) => string | null;
++	sessionStoreReadEntryById?: (handle: number, id: string, restoreAttachments: number) => string | null;
++	sessionStoreReadEntriesBySeqs?: (handle: number, seqsJson: string, restoreAttachments: number) => string;
++	sessionStoreReadTailVisible?: (handle: number, limit: number, restoreAttachments: number) => string;
++	sessionStoreReadActiveContext?: (handle: number, leafId: string, restoreAttachments: number) => string;
++	sessionStoreSealCold?: (handle: number, maxBlocks: number, ignoreCompaction: number) => string;
++	sessionStoreCheckpoint?: (handle: number, mode: string) => string;
++	sessionStoreWalBytes?: (handle: number) => number;
++	sessionStoreExportJsonl?: (handle: number, outPath: string) => number;
++	sessionStoreQuickCheckStatus?: (handle: number) => string;
++	sessionStoreSummary?: (dbPath: string) => string | null;
++}
++
++const GLOBAL_BRIDGE_KEY = "__metisSessionStoreBridgeV1";
++const IDLE_CHECKPOINT_DEBOUNCE_MS = 500;
++const IDLE_WAL_THRESHOLD_BYTES = 4 * 1024 * 1024;
++const HARD_WAL_CAP_BYTES = 32 * 1024 * 1024;
++const SEAL_DELAY_MS = 50;
++const SEAL_BATCH_BLOCKS = 10;
++
++export function isSqliteSessionPath(filePath: string): boolean {
++	return filePath.toLowerCase().endsWith(".db");
++}
++
++export function isSessionFileName(fileName: string): boolean {
++	return fileName.endsWith(".jsonl") || fileName.endsWith(".db");
++}
++
++export function sessionFileActivityMtimeMs(filePath: string): number {
++	let mtime = statSync(filePath).mtimeMs;
++	if (isSqliteSessionPath(filePath)) {
++		try {
++			const walStat = statSync(`${filePath}-wal`);
++			if (walStat.size > 0 && walStat.mtimeMs > mtime) {
++				mtime = walStat.mtimeMs;
++			}
++		} catch {
++			// Sibling -wal file absent or unreadable; fall back to main DB mtime.
++		}
++	}
++	return mtime;
++}
++
++export interface SessionStorageRuntimeConfig {
++	format: "jsonl" | "sqlite";
++	synchronous: "normal" | "full";
++}
++
++function parseStorageValue(raw: string | undefined): "jsonl" | "sqlite" | undefined {
++	if (!raw) return undefined;
++	const v = raw.trim().toLowerCase();
++	return v === "jsonl" || v === "sqlite" ? v : undefined;
++}
++
++function parseSyncValue(raw: string | undefined): "normal" | "full" | undefined {
++	if (!raw) return undefined;
++	const v = raw.trim().toLowerCase();
++	return v === "normal" || v === "full" ? v : undefined;
++}
++
++function stripTomlComment(raw: string): string {
++	let inDouble = false;
++	let inSingle = false;
++	let escaped = false;
++	for (let i = 0; i < raw.length; i++) {
++		const ch = raw[i]!;
++		if (escaped) {
++			escaped = false;
++			continue;
++		}
++		if (inDouble) {
++			if (ch === "\\") escaped = true;
++			else if (ch === '"') inDouble = false;
++		} else if (inSingle) {
++			if (ch === "'") inSingle = false;
++		} else if (ch === '"') {
++			inDouble = true;
++		} else if (ch === "'") {
++			inSingle = true;
++		} else if (ch === "#") {
++			return raw.slice(0, i).trim();
++		}
++	}
++	return raw.trim();
++}
++
++function unquoteTomlScalar(raw: string): string {
++	const clean = stripTomlComment(raw);
++	if (clean.length >= 2 && clean.startsWith('"') && clean.endsWith('"')) {
++		try {
++			return JSON.parse(clean) as string;
++		} catch {
++			return clean.slice(1, -1);
++		}
++	}
++	if (clean.length >= 2 && clean.startsWith("'") && clean.endsWith("'")) {
++		return clean.slice(1, -1);
++	}
++	return clean;
++}
++
++function splitTopLevelCommas(raw: string): string[] {
++	const parts: string[] = [];
++	let start = 0;
++	let inDouble = false;
++	let inSingle = false;
++	let escaped = false;
++	let depth = 0;
++	for (let i = 0; i < raw.length; i++) {
++		const ch = raw[i]!;
++		if (escaped) {
++			escaped = false;
++			continue;
++		}
++		if (inDouble) {
++			if (ch === "\\") escaped = true;
++			else if (ch === '"') inDouble = false;
++		} else if (inSingle) {
++			if (ch === "'") inSingle = false;
++		} else if (ch === '"') {
++			inDouble = true;
++		} else if (ch === "'") {
++			inSingle = true;
++		} else if (ch === "{" || ch === "[") {
++			depth++;
++		} else if (ch === "}" || ch === "]") {
++			depth = Math.max(0, depth - 1);
++		} else if (ch === "," && depth === 0) {
++			parts.push(raw.slice(start, i));
++			start = i + 1;
++		}
++	}
++	parts.push(raw.slice(start));
++	return parts;
++}
++
++function tryParseTomlWithSmol(source: string): Record<string, unknown> | undefined {
++	const bases = [import.meta.url, join(process.cwd(), "package.json")];
++	for (const base of bases) {
++		try {
++			const req = createRequire(base);
++			const mod = req("smol-toml") as { parse?: (s: string) => unknown };
++			if (typeof mod?.parse === "function") {
++				const parsed = mod.parse(source);
++				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
++					return parsed as Record<string, unknown>;
++				}
++			}
++		} catch {
++			// Fall back to next resolver or built-in quote-aware TOML parser.
++		}
++	}
++	return undefined;
++}
++
++function extractSessionStorageFromToml(source: string): {
++	format?: "jsonl" | "sqlite";
++	synchronous?: "normal" | "full";
++} {
++	const parsed = tryParseTomlWithSmol(source);
++	if (parsed) {
++		const section = parsed["sessionStorage"];
++		const table =
++			section && typeof section === "object" && !Array.isArray(section)
++				? (section as Record<string, unknown>)
++				: undefined;
++		const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
++		const format =
++			parseStorageValue(str(table?.["format"])) ??
++			parseStorageValue(str(table?.["session_storage"])) ??
++			parseStorageValue(str(parsed["session_storage"]));
++		const synchronous =
++			parseSyncValue(str(table?.["synchronous"])) ??
++			parseSyncValue(str(table?.["session_sqlite_sync"])) ??
++			parseSyncValue(str(parsed["session_sqlite_sync"]));
++		return { format, synchronous };
++	}
++
++	let format: "jsonl" | "sqlite" | undefined;
++	let synchronous: "normal" | "full" | undefined;
++	const applyEntry = (scope: string, rawKey: string, rawVal: string): void => {
++		const key = unquoteTomlScalar(rawKey);
++		const val = unquoteTomlScalar(rawVal);
++		if (scope === "sessionStorage") {
++			if (key === "format" || key === "session_storage") format = parseStorageValue(val) ?? format;
++			if (key === "synchronous" || key === "session_sqlite_sync") {
++				synchronous = parseSyncValue(val) ?? synchronous;
++			}
++		} else if (scope === "") {
++			if (key === "session_storage") format = parseStorageValue(val) ?? format;
++			if (key === "session_sqlite_sync") synchronous = parseSyncValue(val) ?? synchronous;
++		}
++	};
++
++	const lines = source.split(/\r?\n/);
++	let section = "";
++	for (const line of lines) {
++		const clean = stripTomlComment(line);
++		if (!clean) continue;
++		const header = clean.match(/^\[([^\]]+)\]$/);
++		if (header) {
++			section = unquoteTomlScalar(header[1]!);
++			continue;
++		}
++		const eq = clean.indexOf("=");
++		if (eq <= 0) continue;
++		const lhs = clean.slice(0, eq).trim();
++		const rhs = clean.slice(eq + 1).trim();
++		if (section === "" && unquoteTomlScalar(lhs) === "sessionStorage" && rhs.startsWith("{") && rhs.endsWith("}")) {
++			for (const entry of splitTopLevelCommas(rhs.slice(1, -1))) {
++				const innerEq = entry.indexOf("=");
++				if (innerEq > 0) {
++					applyEntry("sessionStorage", entry.slice(0, innerEq).trim(), entry.slice(innerEq + 1).trim());
++				}
++			}
++			continue;
++		}
++		const dot = lhs.indexOf(".");
++		if (section === "" && dot > 0) {
++			const prefix = unquoteTomlScalar(lhs.slice(0, dot).trim());
++			const rest = lhs.slice(dot + 1).trim();
++			if (prefix === "sessionStorage") {
++				applyEntry("sessionStorage", rest, rhs);
++				continue;
++			}
++		}
++		applyEntry(section, lhs, rhs);
++	}
++	return { format, synchronous };
++}
++
++export function resolveSessionStorageConfig(agentDir = getAgentDir()): SessionStorageRuntimeConfig {
++	let format: "jsonl" | "sqlite" = "jsonl";
++	let synchronous: "normal" | "full" = "normal";
++	const tomlPath = join(agentDir, "metis-pi.toml");
++	try {
++		if (existsSync(tomlPath)) {
++			const extracted = extractSessionStorageFromToml(readFileSync(tomlPath, "utf8"));
++			if (extracted.format) format = extracted.format;
++			if (extracted.synchronous) synchronous = extracted.synchronous;
++		}
++	} catch {
++		// Fall back to defaults on unreadable TOML.
++	}
++	return {
++		format: parseStorageValue(process.env["METIS_SESSION_STORAGE"]) ?? format,
++		synchronous: parseSyncValue(process.env["METIS_SESSION_SQLITE_SYNC"]) ?? synchronous,
++	};
++}
++
++function wrapRawAddon(addon: RawNativeAddon): NativeSessionStoreBridge | undefined {
++	if (
++		typeof addon.sessionStoreOpen !== "function" ||
++		typeof addon.sessionStoreAppend !== "function" ||
++		typeof addon.sessionStoreReadEntryBySeq !== "function"
++	) {
++		return undefined;
++	}
++	const a = addon as Required<RawNativeAddon>;
++	return {
++		open: (opts) => a.sessionStoreOpen(JSON.stringify(opts)),
++		close: (h, tr = false) => {
++			a.sessionStoreClose(h, tr ? 1 : 0);
++		},
++		setHeader: (h, hdr) => {
++			a.sessionStoreSetHeader(h, hdr);
++		},
++		getHeader: (h) => a.sessionStoreGetHeader(h),
++		append: (h, line) => a.sessionStoreAppend(h, line),
++		appendBatch: (h, lines) => JSON.parse(a.sessionStoreAppendBatch(h, JSON.stringify(lines))) as number[],
++		rewrite: (h, hdr, lines) => JSON.parse(a.sessionStoreRewrite(h, hdr, JSON.stringify(lines))) as number[],
++		readMetaAll: (h) => JSON.parse(a.sessionStoreReadMetaAll(h)) as NativeSessionStoreEntryRowMeta[],
++		readEntryBySeq: (h, seq, restore = true) => a.sessionStoreReadEntryBySeq(h, seq, restore ? 1 : 0),
++		readEntryById: (h, id, restore = true) => a.sessionStoreReadEntryById(h, id, restore ? 1 : 0),
++		readEntriesBySeqs: (h, seqs, restore = true) =>
++			JSON.parse(a.sessionStoreReadEntriesBySeqs(h, JSON.stringify(seqs), restore ? 1 : 0)) as (string | null)[],
++		readTailVisible: (h, limit, restore = true) =>
++			JSON.parse(a.sessionStoreReadTailVisible(h, limit, restore ? 1 : 0)) as string[],
++		readActiveContext: (h, leaf = "", restore = true) =>
++			JSON.parse(a.sessionStoreReadActiveContext(h, leaf, restore ? 1 : 0)) as string[],
++		sealCold: (h, maxBlocks = SEAL_BATCH_BLOCKS, ignoreCompaction = false) =>
++			JSON.parse(a.sessionStoreSealCold(h, maxBlocks, ignoreCompaction ? 1 : 0)) as { blocksCreated: number },
++		checkpoint: (h, mode) => JSON.parse(a.sessionStoreCheckpoint(h, mode)),
++		walBytes: (h) => a.sessionStoreWalBytes(h),
++		exportJsonl: (h, out) => a.sessionStoreExportJsonl(h, out),
++		quickCheckStatus: (h) => a.sessionStoreQuickCheckStatus(h),
++		summary: (dbPath) => {
++			const raw = a.sessionStoreSummary(dbPath);
++			return raw ? (JSON.parse(raw) as NativeSessionStoreSummary) : null;
++		},
++	};
++}
++
++let cachedResolvedBridge: NativeSessionStoreBridge | null | undefined;
++let cachedEnvOverride: string | undefined;
++
++function addonCandidatePaths(req: NodeRequire): string[] {
++	const pkgDirName = `metis-native-${process.platform}-${process.arch}`;
++	const pkgName = `@rycen7822/${pkgDirName}`;
++	const binRel = join("bin", "metis_native.node");
++	const workspaceRel = join("packages", pkgDirName, binRel);
++	const nodeModulesRel = join("node_modules", "@rycen7822", pkgDirName, binRel);
++	const out: string[] = [];
++	const seen = new Set<string>();
++	const push = (candidate: string | undefined): void => {
++		if (!candidate) return;
++		const resolved = resolve(candidate);
++		if (seen.has(resolved)) return;
++		seen.add(resolved);
++		out.push(resolved);
++	};
++
++	const explicit = process.env["METIS_NATIVE_ADDON_PATH"]?.trim();
++	if (explicit) push(explicit);
++	const binDir = process.env["METIS_NATIVE_BIN_DIR"]?.trim();
++	if (binDir) push(join(binDir, "metis_native.node"));
++
++	const tryResolvePackage = (resolver: NodeRequire): void => {
++		try {
++			const pkgJson = resolver.resolve(`${pkgName}/package.json`);
++			push(join(dirname(pkgJson), binRel));
++		} catch {
++			// Package not resolvable from this base.
++		}
++	};
++	tryResolvePackage(req);
++	try {
++		tryResolvePackage(createRequire(join(process.cwd(), "package.json")));
++	} catch {
++		// Ignore cwd resolution errors.
++	}
++
++	const pushFromRoot = (root: string): void => {
++		push(join(root, workspaceRel));
++		push(join(root, nodeModulesRel));
++	};
++
++	try {
++		let dir = dirname(fileURLToPath(import.meta.url));
++		for (let i = 0; i < 10; i++) {
++			pushFromRoot(dir);
++			const marker = join(dir, "node_modules", ".bin", "metis-package-root.txt");
++			if (existsSync(marker)) {
++				const pkgRoot = readFileSync(marker, "utf8").trim();
++				if (pkgRoot) pushFromRoot(pkgRoot);
++			}
++			const parent = dirname(dir);
++			if (parent === dir) break;
++			dir = parent;
++		}
++	} catch {
++		// Ignore import.meta.url failures in bundled contexts.
++	}
++	pushFromRoot(process.cwd());
++	const agentDir = process.env["PI_CODING_AGENT_DIR"] || join(homedir(), ".pi", "agent");
++	const npmDir = join(agentDir, "npm");
++	push(join(npmDir, nodeModulesRel));
++	push(join(npmDir, "node_modules", "@rycen7822", "metis-pi", nodeModulesRel));
++	return out;
++}
++
++export function resolveSessionStoreBridge(): NativeSessionStoreBridge | undefined {
++	const injected = (globalThis as Record<string, unknown>)[GLOBAL_BRIDGE_KEY] as NativeSessionStoreBridge | undefined;
++	if (injected && typeof injected.open === "function") return injected;
++	if (process.env["METIS_DISABLE_NATIVE_ADDON"] === "1") return undefined;
++	const envKey = `${process.env["METIS_NATIVE_ADDON_PATH"] ?? ""}\0${process.env["METIS_NATIVE_BIN_DIR"] ?? ""}`;
++	if (cachedResolvedBridge !== undefined && cachedEnvOverride === envKey) {
++		return cachedResolvedBridge ?? undefined;
++	}
++	cachedEnvOverride = envKey;
++	const req = createRequire(import.meta.url);
++	for (const candidate of addonCandidatePaths(req)) {
++		try {
++			if (!existsSync(candidate)) continue;
++			const loaded = req(candidate) as RawNativeAddon;
++			const wrapped = wrapRawAddon(loaded);
++			if (wrapped) {
++				cachedResolvedBridge = wrapped;
++				return wrapped;
++			}
++		} catch {
++			// Try next candidate path.
++		}
++	}
++	cachedResolvedBridge = null;
++	return undefined;
++}
++
++export function preferredSessionFileExt(agentDir = getAgentDir()): ".jsonl" | ".db" {
++	const cfg = resolveSessionStorageConfig(agentDir);
++	if (cfg.format === "sqlite" && resolveSessionStoreBridge() !== undefined) {
++		return ".db";
++	}
++	return ".jsonl";
++}
++
++export class SqliteSessionHandle {
++	readonly bridge: NativeSessionStoreBridge;
++	readonly path: string;
++	readonly readOnly: boolean;
++	private handle: number;
++	private closed = false;
++	private idleTimer?: ReturnType<typeof setTimeout>;
++	private sealTimer?: ReturnType<typeof setTimeout>;
++	private appendsSinceWalCheck = 0;
++	private beforeExitListener?: () => void;
++
++	constructor(
++		bridge: NativeSessionStoreBridge,
++		path: string,
++		options: { create?: boolean; readOnly?: boolean; syncMode?: "normal" | "full"; skipQuickCheck?: boolean } = {},
++	) {
++		this.bridge = bridge;
++		this.path = path;
++		this.readOnly = options.readOnly ?? false;
++		const syncMode = options.syncMode ?? resolveSessionStorageConfig().synchronous;
++		this.handle = bridge.open({
++			path,
++			create: options.create ?? false,
++			readOnly: this.readOnly,
++			syncMode,
++			skipQuickCheck: options.skipQuickCheck ?? false,
++		});
++		if (!this.readOnly) {
++			this.beforeExitListener = () => {
++				try {
++					this.close(true);
++				} catch {
++					// Best-effort exit checkpoint.
++				}
++			};
++			process.once("beforeExit", this.beforeExitListener);
++		}
++	}
++
++	get isClosed(): boolean {
++		return this.closed;
++	}
++
++	getHeader(): SessionHeader | null {
++		if (this.closed) return null;
++		const raw = this.bridge.getHeader(this.handle);
++		if (!raw) return null;
++		try {
++			const parsed = JSON.parse(raw) as SessionHeader;
++			return parsed?.type === "session" ? parsed : null;
++		} catch {
++			return null;
++		}
++	}
++
++	readMetaAll(): NativeSessionStoreEntryRowMeta[] {
++		if (this.closed) return [];
++		return this.bridge.readMetaAll(this.handle);
++	}
++
++	readEntryBySeq(seq: number, restoreAttachments = true): string | null {
++		if (this.closed) return null;
++		return this.bridge.readEntryBySeq(this.handle, seq, restoreAttachments);
++	}
++
++	readEntriesBySeqs(seqs: number[], restoreAttachments = true): (string | null)[] {
++		if (this.closed) return seqs.map(() => null);
++		return this.bridge.readEntriesBySeqs(this.handle, seqs, restoreAttachments);
++	}
++
++	rewrite(headerLine: string, entryLines: string[]): number[] {
++		if (this.closed) throw new Error("SQLite session store is closed");
++		return this.bridge.rewrite(this.handle, headerLine, entryLines);
++	}
++
++	append(rawLine: string, isCompaction = false): number {
++		if (this.closed) throw new Error("SQLite session store is closed");
++		const seq = this.bridge.append(this.handle, rawLine);
++		this.appendsSinceWalCheck++;
++		if (this.appendsSinceWalCheck >= 64 || rawLine.length >= 64 * 1024) {
++			this.appendsSinceWalCheck = 0;
++			try {
++				if (this.bridge.walBytes(this.handle) >= HARD_WAL_CAP_BYTES) {
++					this.bridge.checkpoint(this.handle, "PASSIVE");
++				}
++			} catch {
++				// Non-fatal background WAL maintenance.
++			}
++		}
++		this.scheduleIdleCheckpoint();
++		if (isCompaction) {
++			this.scheduleColdSeal();
++		}
++		return seq;
++	}
++
++	checkpoint(mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE"): void {
++		if (this.closed || this.readOnly) return;
++		this.bridge.checkpoint(this.handle, mode);
++	}
++
++	sealCold(maxBlocks = SEAL_BATCH_BLOCKS, ignoreCompaction = false): void {
++		if (this.closed || this.readOnly) return;
++		try {
++			this.bridge.sealCold(this.handle, maxBlocks, ignoreCompaction);
++		} catch {
++			// Best-effort cold sealing; hot payloads remain intact.
++		}
++	}
++
++	private scheduleIdleCheckpoint(): void {
++		if (this.idleTimer) clearTimeout(this.idleTimer);
++		this.idleTimer = setTimeout(() => {
++			this.idleTimer = undefined;
++			if (this.closed || this.readOnly) return;
++			try {
++				if (this.bridge.walBytes(this.handle) >= IDLE_WAL_THRESHOLD_BYTES) {
++					this.bridge.checkpoint(this.handle, "PASSIVE");
++				}
++			} catch {
++				// Best-effort idle PASSIVE checkpoint.
++			}
++		}, IDLE_CHECKPOINT_DEBOUNCE_MS);
++		this.idleTimer.unref();
++	}
++
++	private scheduleColdSeal(): void {
++		if (this.sealTimer) clearTimeout(this.sealTimer);
++		this.sealTimer = setTimeout(() => {
++			this.sealTimer = undefined;
++			this.sealCold(SEAL_BATCH_BLOCKS, false);
++		}, SEAL_DELAY_MS);
++		this.sealTimer.unref();
++	}
++
++	close(truncateCheckpoint = true): void {
++		if (this.closed) return;
++		this.closed = true;
++		if (this.idleTimer) {
++			clearTimeout(this.idleTimer);
++			this.idleTimer = undefined;
++		}
++		if (this.sealTimer) {
++			clearTimeout(this.sealTimer);
++			this.sealTimer = undefined;
++		}
++		if (this.beforeExitListener) {
++			process.removeListener("beforeExit", this.beforeExitListener);
++			this.beforeExitListener = undefined;
++		}
++		if (!this.readOnly && truncateCheckpoint) {
++			try {
++				this.bridge.sealCold(this.handle, SEAL_BATCH_BLOCKS, false);
++			} catch {
++				// Best-effort cold seal before close.
++			}
++		}
++		try {
++			this.bridge.close(this.handle, truncateCheckpoint && !this.readOnly);
++		} catch {
++			// Ignore close errors during shutdown.
++		}
++	}
++}
++
++const ETYPE_TO_STR: Record<number, string> = {
++	1: "message",
++	2: "thinking_level_change",
++	3: "model_change",
++	4: "usage",
++	5: "compaction",
++	6: "branch_summary",
++	7: "custom",
++	8: "custom_message",
++	9: "context_edit",
++	10: "label",
++	11: "session_info",
++};
++
++const ROLE_TO_STR: Record<number, string> = {
++	1: "user",
++	2: "assistant",
++	3: "toolResult",
++	4: "system",
++	5: "bashExecution",
++	6: "custom",
++};
++
++export function thinRowToMetadata(
++	row: NativeSessionStoreEntryRowMeta,
++	seqToId: Map<number, string>,
++): SessionEntryMetadata {
++	const parentId = row.parentSeq > 0 ? (seqToId.get(row.parentSeq) ?? null) : null;
++	const timestamp = row.tsMs > 0 ? new Date(row.tsMs).toISOString() : new Date(0).toISOString();
++	const base = { id: row.id, parentId, timestamp };
++	const typeName = ETYPE_TO_STR[row.typeCode];
++	if (typeName === "message") {
++		const role = (ROLE_TO_STR[row.roleCode] ?? "user") as "user" | "assistant" | "toolResult" | "system";
++		return {
++			...base,
++			type: "message",
++			message: { role, timestamp: row.tsMs, toolCallCount: 0 } as never,
++		};
++	}
++	if (typeName === "custom") {
++		return { ...base, type: "custom", customType: "" };
++	}
++	return { ...base, type: "unknown", sourceType: typeName ?? "unknown" };
++}
++
++export function readSqliteSessionHeader(filePath: string): SessionHeader | null {
++	const bridge = resolveSessionStoreBridge();
++	if (!bridge) return null;
++	try {
++		const summary = bridge.summary(filePath);
++		if (!summary?.headerLine) return null;
++		const parsed = JSON.parse(summary.headerLine) as SessionHeader;
++		return parsed?.type === "session" && typeof parsed.id === "string" ? parsed : null;
++	} catch {
++		return null;
++	}
++}
++
++export function loadSqliteEntriesFromFile(filePath: string): FileEntry[] {
++	const bridge = resolveSessionStoreBridge();
++	if (!bridge) {
++		throw new Error(`Native SQLite session bridge unavailable for ${filePath}`);
++	}
++	const handle = new SqliteSessionHandle(bridge, filePath, { readOnly: true, skipQuickCheck: true });
++	try {
++		const entries: FileEntry[] = [];
++		const header = handle.getHeader();
++		if (header) entries.push(header);
++		const rows = handle.readMetaAll();
++		const chunkSize = 512;
++		for (let i = 0; i < rows.length; i += chunkSize) {
++			const seqs = rows.slice(i, i + chunkSize).map((r) => r.seq);
++			const rawLines = handle.readEntriesBySeqs(seqs, true);
++			for (const line of rawLines) {
++				if (!line) continue;
++				try {
++					entries.push(JSON.parse(line) as FileEntry);
++				} catch {
++					// Skip unparseable lines to match JSONL loader tolerance.
++				}
++			}
++		}
++		return entries;
++	} finally {
++		handle.close(false);
++	}
++}
++
++function extractMessageText(message: SessionMessageEntry["message"]): string {
++	const content = (message as { content?: unknown }).content;
++	if (typeof content === "string") return content;
++	if (!Array.isArray(content)) return "";
++	const parts: string[] = [];
++	for (const block of content) {
++		if (block && typeof block === "object" && (block as { type?: unknown }).type === "text") {
++			const text = (block as { text?: unknown }).text;
++			if (typeof text === "string") parts.push(text);
++		}
++	}
++	return parts.join(" ");
++}
++
++export function buildSqliteSessionInfo(
++	filePath: string,
++	stats: Stats,
++	includeMessageText: boolean,
++): SessionInfo | null {
++	const bridge = resolveSessionStoreBridge();
++	if (!bridge) return null;
++	const handle = new SqliteSessionHandle(bridge, filePath, { readOnly: true, skipQuickCheck: true });
++	try {
++		const summary = bridge.summary(filePath);
++		if (!summary?.headerLine) return null;
++		const header = JSON.parse(summary.headerLine) as SessionHeader;
++		if (header?.type !== "session" || typeof header.id !== "string") return null;
++
++		let name: string | undefined;
++		if (summary.lastSessionInfoSeq) {
++			const rawInfo = handle.readEntryBySeq(summary.lastSessionInfoSeq, false);
++			if (rawInfo) {
++				const parsed = JSON.parse(rawInfo) as { name?: string };
++				if (typeof parsed.name === "string" && parsed.name.trim()) name = parsed.name.trim();
++			}
++		}
++
++		let firstMessage = "";
++		if (summary.firstUserSeq) {
++			const rawFirst = handle.readEntryBySeq(summary.firstUserSeq, false);
++			if (rawFirst) {
++				const parsed = JSON.parse(rawFirst) as SessionMessageEntry;
++				if (parsed.type === "message") firstMessage = extractMessageText(parsed.message).trim();
++			}
++		}
++
++		const allMessages: string[] = [];
++		if (includeMessageText) {
++			const rows = handle.readMetaAll();
++			const msgSeqs = rows
++				.filter((r) => r.typeCode === 1 && (r.roleCode === 1 || r.roleCode === 2))
++				.map((r) => r.seq);
++			const chunkSize = 256;
++			for (let i = 0; i < msgSeqs.length; i += chunkSize) {
++				const lines = handle.readEntriesBySeqs(msgSeqs.slice(i, i + chunkSize), false);
++				for (const line of lines) {
++					if (!line) continue;
++					try {
++						const parsed = JSON.parse(line) as SessionMessageEntry;
++						if (parsed.type === "message") {
++							const text = extractMessageText(parsed.message).trim();
++							if (text) allMessages.push(text);
++						}
++					} catch {
++						// Ignore malformed message line.
++					}
++				}
++			}
++		}
++
++		const modified = summary.lastTsMs > 0 ? new Date(summary.lastTsMs) : stats.mtime;
++		return {
++			path: filePath,
++			id: header.id,
++			cwd: typeof header.cwd === "string" ? header.cwd : "",
++			name,
++			parentSessionPath: typeof header.parentSession === "string" ? header.parentSession : undefined,
++			created: new Date(header.timestamp),
++			modified,
++			messageCount: summary.messageCount ?? summary.visibleCount,
++			firstMessage: firstMessage || "(no messages)",
++			allMessagesText: allMessages.join(" "),
++		};
++	} catch {
++		return null;
++	} finally {
++		handle.close(false);
++	}
++}
++
++export function writeSqliteSessionFile(
++	filePath: string,
++	header: SessionHeader,
++	entries: readonly SessionEntry[],
++	flag: "w" | "wx",
++): void {
++	const existed = existsSync(filePath);
++	if (flag === "wx" && existed) {
++		const err = new Error(`EEXIST: file already exists, open '${filePath}'`) as NodeJS.ErrnoException;
++		err.code = "EEXIST";
++		throw err;
++	}
++	const bridge = resolveSessionStoreBridge();
++	if (!bridge) {
++		throw new Error(`Native SQLite session bridge unavailable for ${filePath}`);
++	}
++	const handle = new SqliteSessionHandle(bridge, filePath, { create: !existed, readOnly: false });
++	try {
++		const headerLine = JSON.stringify(header);
++		const entryLines = entries.map((e) => JSON.stringify(e));
++		handle.rewrite(headerLine, entryLines);
++		handle.checkpoint("TRUNCATE");
++	} finally {
++		handle.close(false);
++	}
++}
++
++export function filterSessionFileNames(entries: readonly string[]): string[] {
++	const dbStems = new Set<string>();
++	for (const name of entries) {
++		if (name.endsWith(".db")) {
++			dbStems.add(name.slice(0, -3));
++		}
++	}
++	return entries.filter((name) => {
++		if (name.endsWith(".db")) return true;
++		if (name.endsWith(".jsonl")) return !dbStems.has(name.slice(0, -6));
++		return false;
++	});
++}
++
++export function isMetadataHydrationRequired(typeCode: number): boolean {
++	// Only ordinary messages (typeCode === 1) use thin metadata directly;
++	// custom (7) and all other control/metadata entries hydrate to preserve customType/details.
++	return typeCode !== 1;
++}
++
++export { toSessionEntryMetadata };

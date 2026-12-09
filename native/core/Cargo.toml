@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/metis-sys",
+    "crates/metis-ipc",
+]
+resolver = "2"

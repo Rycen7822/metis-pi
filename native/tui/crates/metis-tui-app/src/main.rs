@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use metis_tui_app::app::run_tui;
 use metis_tui_app::cli::{
     CliRoute, classify_cli_args, exec_passthrough, resolve_paired_host_entry,
-    resolve_paired_pi_cli, run_version, stdio_tty_state,
+    resolve_paired_pi_cli, run_session_cli, run_version, stdio_tty_state,
 };
 use metis_tui_tty::writer::{ProcessEnv, take_program_resume_token_from_process_env};
 
@@ -35,6 +35,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        CliRoute::Session(cmd) => match run_session_cli(cmd) {
+            Ok(code) => ExitCode::from((code & 0xff) as u8),
+            Err(err) => {
+                eprintln!("metis session: {err}");
+                ExitCode::from(1)
+            }
+        },
         CliRoute::NonInteractive { args, .. } => {
             let paired = match resolve_paired_pi_cli(exe_path.as_deref(), &env) {
                 Ok(cmd) => cmd,
