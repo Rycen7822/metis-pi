@@ -387,10 +387,25 @@ fn discover_jsonl_with_meta(dir: &Path) -> Vec<DiscoveredFile> {
                 return None;
             }
             let meta = entry.metadata().ok()?;
-            meta.is_file().then(|| DiscoveredFile {
+            if !meta.is_file() {
+                return None;
+            }
+            let mut file_size = meta.len();
+            let mut mtime_ns = metadata_mtime_ns(&meta);
+            if ext == Some("db") {
+                let mut wal = path.as_os_str().to_os_string();
+                wal.push("-wal");
+                if let Ok(wal_meta) = fs::metadata(Path::new(&wal))
+                    && wal_meta.is_file()
+                {
+                    file_size = file_size.saturating_add(wal_meta.len());
+                    mtime_ns = mtime_ns.max(metadata_mtime_ns(&wal_meta));
+                }
+            }
+            Some(DiscoveredFile {
                 path,
-                file_size: meta.len(),
-                mtime_ns: metadata_mtime_ns(&meta),
+                file_size,
+                mtime_ns,
             })
         })
         .collect()
@@ -671,7 +686,7 @@ fn scan_sqlite_file(path: &Path, file_size: u64, mtime_ns: u64) -> Option<Sessio
         created_ms,
         last_activity_ms,
         modified_ms,
-        message_count: summary.visible_count.clamp(0, u32::MAX as i64) as u32,
+        message_count: summary.message_count.clamp(0, u32::MAX as i64) as u32,
         first_message,
         has_first_message,
         file_size,

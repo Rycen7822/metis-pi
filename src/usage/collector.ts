@@ -619,6 +619,8 @@ type CachedToolTuple = [number, number, CachedUsageTuple | null, number, CachedC
 interface CacheFileEntry {
   size: number;
   mtimeMs: number;
+  walSize?: number;
+  walMtimeMs?: number;
   sessionId: string;
   cwd: string;
   tailThinkingLevel: string;
@@ -699,6 +701,9 @@ export async function loadUsageCache(cachePath: string): Promise<Map<string, Cac
     result.set(filePath, {
       size: entry.size,
       mtimeMs: entry.mtimeMs,
+      ...(typeof entry.walSize === "number" && typeof entry.walMtimeMs === "number"
+        ? { walSize: entry.walSize, walMtimeMs: entry.walMtimeMs }
+        : {}),
       parsed: {
         sessionId: entry.sessionId,
         cwd: entry.cwd,
@@ -725,6 +730,9 @@ export async function saveUsageCache(cachePath: string, states: Map<string, Cach
     files[filePath] = {
       size: state.size,
       mtimeMs: state.mtimeMs,
+      ...(state.walSize !== undefined && state.walMtimeMs !== undefined
+        ? { walSize: state.walSize, walMtimeMs: state.walMtimeMs }
+        : {}),
       sessionId: state.parsed.sessionId,
       cwd: state.parsed.cwd,
       tailThinkingLevel: state.parsed.tailThinkingLevel,
@@ -932,11 +940,21 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
   const filePaths = await getAllSessionFiles(sessionsDir, signal);
   if (signal?.aborted) return null;
 
-  const fileStats = new Map<string, { size: number; mtimeMs: number }>();
+  const fileStats = new Map<string, { size: number; mtimeMs: number; walSize?: number; walMtimeMs?: number }>();
   await runPool(filePaths, STAT_CONCURRENCY, signal, async (fp) => {
     try {
       const st = await stat(fp);
-      fileStats.set(fp, { size: st.size, mtimeMs: st.mtimeMs });
+      if (isSqliteSessionPath(fp)) {
+        const walSt = await stat(`${fp}-wal`).catch(() => null);
+        fileStats.set(fp, {
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          walSize: walSt?.size ?? 0,
+          walMtimeMs: walSt?.mtimeMs ?? 0,
+        });
+      } else {
+        fileStats.set(fp, { size: st.size, mtimeMs: st.mtimeMs });
+      }
     } catch {}
   });
   if (signal?.aborted) return null;
@@ -950,7 +968,9 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
     const st = fileStats.get(fp);
     if (!st) continue;
     const cached = previous.get(fp);
-    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) current.set(fp, cached);
+    const walMatches = st.walSize === undefined
+      || (cached?.walSize === st.walSize && cached?.walMtimeMs === st.walMtimeMs);
+    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs && walMatches) current.set(fp, cached);
     else toParse.push(fp);
   }
   let dirty = toParse.length > 0;
@@ -971,7 +991,16 @@ export async function collectUsageData(options: CollectUsageOptions = {}): Promi
     const st = fileStats.get(fp)!;
     const parsed = await parseFileIncremental(fp, st.size, previous.get(fp), signal);
     if (signal?.aborted) return;
-    if (parsed) current.set(fp, { size: st.size, mtimeMs: st.mtimeMs, parsed });
+    if (parsed) {
+      current.set(fp, {
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        ...(st.walSize !== undefined && st.walMtimeMs !== undefined
+          ? { walSize: st.walSize, walMtimeMs: st.walMtimeMs }
+          : {}),
+        parsed,
+      });
+    }
     filesParsed++;
     if (filesParsed % PROGRESS_REPORT_EVERY === 0 || filesParsed === toParse.length) report();
   });

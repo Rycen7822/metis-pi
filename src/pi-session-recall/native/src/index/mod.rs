@@ -242,5 +242,17 @@ mod sqlite_tests {
             .unwrap();
         assert_eq!(cold_still_ok.hits.len(), 1);
         assert_eq!(cold_still_ok.stale_candidates, 0);
+
+        let wal_only_line = concat!(
+            r#"{"type":"message","id":"m81","parentId":"m80","timestamp":"2026-12-09T00:03:00.000Z","#,
+            r#""message":{"role":"user","content":"Uncheckpointed wal_only_pulsar_marker"}}"#
+        );
+        store.append_raw_line(wal_only_line.as_bytes()).unwrap();
+        idx.refresh(&mut || Ok(())).unwrap();
+        let wal_hits = idx
+            .search("wal_only_pulsar_marker", Scope::All, 10, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(wal_hits.hits.len(), 1);
+        assert_eq!(wal_hits.stale_candidates, 0);
     }
 }

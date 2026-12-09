@@ -28,7 +28,7 @@ runNativeAssetTarget({
     directory,
     args: [
       "build", "--manifest-path", `${directory}/Cargo.toml`, "--release", "--locked", "--target", target,
-      "--offline", ...bins.flatMap(bin => ["--bin", bin]),
+      ...bins.flatMap(bin => ["--bin", bin]),
     ],
   })),
   outputs: crates.flatMap(({ bins }) => bins.map(builtName => ({ builtName }))),

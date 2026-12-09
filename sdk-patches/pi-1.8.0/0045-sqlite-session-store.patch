@@ -455,10 +455,9 @@ index cce5768..783f9ce 100644
  					}
 diff --git a/packages/coding-agent/src/core/session-sqlite-store.ts b/packages/coding-agent/src/core/session-sqlite-store.ts
 new file mode 100644
-index 0000000..323fbad
 --- /dev/null
 +++ b/packages/coding-agent/src/core/session-sqlite-store.ts
-@@ -0,0 +1,642 @@
+@@ -0,0 +1,824 @@
 +import { existsSync, readFileSync, type Stats } from "node:fs";
 +import { createRequire } from "node:module";
 +import { homedir } from "node:os";
@@ -483,6 +482,7 @@ index 0000000..323fbad
 +export interface NativeSessionStoreSummary {
 +	headerLine: string | null;
 +	entryCount: number;
++	messageCount?: number;
 +	visibleCount: number;
 +	maxSeq: number;
 +	lastTsMs: number;
@@ -574,12 +574,175 @@ index 0000000..323fbad
 +	return v === "normal" || v === "full" ? v : undefined;
 +}
 +
-+function stripTomlQuotes(raw: string): string {
-+	const clean = raw.replace(/#.*$/, "").trim();
-+	if ((clean.startsWith('"') && clean.endsWith('"')) || (clean.startsWith("'") && clean.endsWith("'"))) {
++function stripTomlComment(raw: string): string {
++	let inDouble = false;
++	let inSingle = false;
++	let escaped = false;
++	for (let i = 0; i < raw.length; i++) {
++		const ch = raw[i]!;
++		if (escaped) {
++			escaped = false;
++			continue;
++		}
++		if (inDouble) {
++			if (ch === "\\") escaped = true;
++			else if (ch === '"') inDouble = false;
++		} else if (inSingle) {
++			if (ch === "'") inSingle = false;
++		} else if (ch === '"') {
++			inDouble = true;
++		} else if (ch === "'") {
++			inSingle = true;
++		} else if (ch === "#") {
++			return raw.slice(0, i).trim();
++		}
++	}
++	return raw.trim();
++}
++
++function unquoteTomlScalar(raw: string): string {
++	const clean = stripTomlComment(raw);
++	if (clean.length >= 2 && clean.startsWith('"') && clean.endsWith('"')) {
++		try {
++			return JSON.parse(clean) as string;
++		} catch {
++			return clean.slice(1, -1);
++		}
++	}
++	if (clean.length >= 2 && clean.startsWith("'") && clean.endsWith("'")) {
 +		return clean.slice(1, -1);
 +	}
 +	return clean;
++}
++
++function splitTopLevelCommas(raw: string): string[] {
++	const parts: string[] = [];
++	let start = 0;
++	let inDouble = false;
++	let inSingle = false;
++	let escaped = false;
++	let depth = 0;
++	for (let i = 0; i < raw.length; i++) {
++		const ch = raw[i]!;
++		if (escaped) {
++			escaped = false;
++			continue;
++		}
++		if (inDouble) {
++			if (ch === "\\") escaped = true;
++			else if (ch === '"') inDouble = false;
++		} else if (inSingle) {
++			if (ch === "'") inSingle = false;
++		} else if (ch === '"') {
++			inDouble = true;
++		} else if (ch === "'") {
++			inSingle = true;
++		} else if (ch === "{" || ch === "[") {
++			depth++;
++		} else if (ch === "}" || ch === "]") {
++			depth = Math.max(0, depth - 1);
++		} else if (ch === "," && depth === 0) {
++			parts.push(raw.slice(start, i));
++			start = i + 1;
++		}
++	}
++	parts.push(raw.slice(start));
++	return parts;
++}
++
++function tryParseTomlWithSmol(source: string): Record<string, unknown> | undefined {
++	const bases = [import.meta.url, join(process.cwd(), "package.json")];
++	for (const base of bases) {
++		try {
++			const req = createRequire(base);
++			const mod = req("smol-toml") as { parse?: (s: string) => unknown };
++			if (typeof mod?.parse === "function") {
++				const parsed = mod.parse(source);
++				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
++					return parsed as Record<string, unknown>;
++				}
++			}
++		} catch {
++			// Fall back to next resolver or built-in quote-aware TOML parser.
++		}
++	}
++	return undefined;
++}
++
++function extractSessionStorageFromToml(source: string): {
++	format?: "jsonl" | "sqlite";
++	synchronous?: "normal" | "full";
++} {
++	const parsed = tryParseTomlWithSmol(source);
++	if (parsed) {
++		const section = parsed["sessionStorage"];
++		const table =
++			section && typeof section === "object" && !Array.isArray(section)
++				? (section as Record<string, unknown>)
++				: undefined;
++		const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
++		const format =
++			parseStorageValue(str(table?.["format"])) ??
++			parseStorageValue(str(table?.["session_storage"])) ??
++			parseStorageValue(str(parsed["session_storage"]));
++		const synchronous =
++			parseSyncValue(str(table?.["synchronous"])) ??
++			parseSyncValue(str(table?.["session_sqlite_sync"])) ??
++			parseSyncValue(str(parsed["session_sqlite_sync"]));
++		return { format, synchronous };
++	}
++
++	let format: "jsonl" | "sqlite" | undefined;
++	let synchronous: "normal" | "full" | undefined;
++	const applyEntry = (scope: string, rawKey: string, rawVal: string): void => {
++		const key = unquoteTomlScalar(rawKey);
++		const val = unquoteTomlScalar(rawVal);
++		if (scope === "sessionStorage") {
++			if (key === "format" || key === "session_storage") format = parseStorageValue(val) ?? format;
++			if (key === "synchronous" || key === "session_sqlite_sync") {
++				synchronous = parseSyncValue(val) ?? synchronous;
++			}
++		} else if (scope === "") {
++			if (key === "session_storage") format = parseStorageValue(val) ?? format;
++			if (key === "session_sqlite_sync") synchronous = parseSyncValue(val) ?? synchronous;
++		}
++	};
++
++	const lines = source.split(/\r?\n/);
++	let section = "";
++	for (const line of lines) {
++		const clean = stripTomlComment(line);
++		if (!clean) continue;
++		const header = clean.match(/^\[([^\]]+)\]$/);
++		if (header) {
++			section = unquoteTomlScalar(header[1]!);
++			continue;
++		}
++		const eq = clean.indexOf("=");
++		if (eq <= 0) continue;
++		const lhs = clean.slice(0, eq).trim();
++		const rhs = clean.slice(eq + 1).trim();
++		if (section === "" && unquoteTomlScalar(lhs) === "sessionStorage" && rhs.startsWith("{") && rhs.endsWith("}")) {
++			for (const entry of splitTopLevelCommas(rhs.slice(1, -1))) {
++				const innerEq = entry.indexOf("=");
++				if (innerEq > 0) {
++					applyEntry("sessionStorage", entry.slice(0, innerEq).trim(), entry.slice(innerEq + 1).trim());
++				}
++			}
++			continue;
++		}
++		const dot = lhs.indexOf(".");
++		if (section === "" && dot > 0) {
++			const prefix = unquoteTomlScalar(lhs.slice(0, dot).trim());
++			const rest = lhs.slice(dot + 1).trim();
++			if (prefix === "sessionStorage") {
++				applyEntry("sessionStorage", rest, rhs);
++				continue;
++			}
++		}
++		applyEntry(section, lhs, rhs);
++	}
++	return { format, synchronous };
 +}
 +
 +export function resolveSessionStorageConfig(agentDir = getAgentDir()): SessionStorageRuntimeConfig {
@@ -588,30 +751,9 @@ index 0000000..323fbad
 +	const tomlPath = join(agentDir, "metis-pi.toml");
 +	try {
 +		if (existsSync(tomlPath)) {
-+			const lines = readFileSync(tomlPath, "utf8").split(/\r?\n/);
-+			let section = "";
-+			for (const line of lines) {
-+				const trimmed = line.trim();
-+				if (!trimmed || trimmed.startsWith("#")) continue;
-+				const header = trimmed.match(/^\[([^\]]+)\]$/);
-+				if (header) {
-+					section = header[1]!.trim();
-+					continue;
-+				}
-+				const kv = trimmed.match(/^([A-Za-z0-9_]+)\s*=\s*(.+)$/);
-+				if (!kv) continue;
-+				const key = kv[1]!;
-+				const val = stripTomlQuotes(kv[2]!);
-+				if (section === "sessionStorage") {
-+					if (key === "format" || key === "session_storage") format = parseStorageValue(val) ?? format;
-+					if (key === "synchronous" || key === "session_sqlite_sync") {
-+						synchronous = parseSyncValue(val) ?? synchronous;
-+					}
-+				} else if (section === "") {
-+					if (key === "session_storage") format = parseStorageValue(val) ?? format;
-+					if (key === "session_sqlite_sync") synchronous = parseSyncValue(val) ?? synchronous;
-+				}
-+			}
++			const extracted = extractSessionStorageFromToml(readFileSync(tomlPath, "utf8"));
++			if (extracted.format) format = extracted.format;
++			if (extracted.synchronous) synchronous = extracted.synchronous;
 +		}
 +	} catch {
 +		// Fall back to defaults on unreadable TOML.
@@ -668,19 +810,55 @@ index 0000000..323fbad
 +let cachedResolvedBridge: NativeSessionStoreBridge | null | undefined;
 +let cachedEnvOverride: string | undefined;
 +
-+function addonCandidatePaths(): string[] {
-+	const rel = join("assets", "native-tools", "addon", `${process.platform}-${process.arch}`, "metis_native.node");
++function addonCandidatePaths(req: NodeRequire): string[] {
++	const pkgDirName = `metis-native-${process.platform}-${process.arch}`;
++	const pkgName = `@rycen7822/${pkgDirName}`;
++	const binRel = join("bin", "metis_native.node");
++	const workspaceRel = join("packages", pkgDirName, binRel);
++	const nodeModulesRel = join("node_modules", "@rycen7822", pkgDirName, binRel);
 +	const out: string[] = [];
++	const seen = new Set<string>();
++	const push = (candidate: string | undefined): void => {
++		if (!candidate) return;
++		const resolved = resolve(candidate);
++		if (seen.has(resolved)) return;
++		seen.add(resolved);
++		out.push(resolved);
++	};
++
 +	const explicit = process.env["METIS_NATIVE_ADDON_PATH"]?.trim();
-+	if (explicit) out.push(explicit);
++	if (explicit) push(explicit);
++	const binDir = process.env["METIS_NATIVE_BIN_DIR"]?.trim();
++	if (binDir) push(join(binDir, "metis_native.node"));
++
++	const tryResolvePackage = (resolver: NodeRequire): void => {
++		try {
++			const pkgJson = resolver.resolve(`${pkgName}/package.json`);
++			push(join(dirname(pkgJson), binRel));
++		} catch {
++			// Package not resolvable from this base.
++		}
++	};
++	tryResolvePackage(req);
++	try {
++		tryResolvePackage(createRequire(join(process.cwd(), "package.json")));
++	} catch {
++		// Ignore cwd resolution errors.
++	}
++
++	const pushFromRoot = (root: string): void => {
++		push(join(root, workspaceRel));
++		push(join(root, nodeModulesRel));
++	};
++
 +	try {
 +		let dir = dirname(fileURLToPath(import.meta.url));
-+		for (let i = 0; i < 8; i++) {
-+			out.push(join(dir, rel));
++		for (let i = 0; i < 10; i++) {
++			pushFromRoot(dir);
 +			const marker = join(dir, "node_modules", ".bin", "metis-package-root.txt");
 +			if (existsSync(marker)) {
 +				const pkgRoot = readFileSync(marker, "utf8").trim();
-+				if (pkgRoot) out.push(join(pkgRoot, rel));
++				if (pkgRoot) pushFromRoot(pkgRoot);
 +			}
 +			const parent = dirname(dir);
 +			if (parent === dir) break;
@@ -689,8 +867,11 @@ index 0000000..323fbad
 +	} catch {
 +		// Ignore import.meta.url failures in bundled contexts.
 +	}
++	pushFromRoot(process.cwd());
 +	const agentDir = process.env["PI_CODING_AGENT_DIR"] || join(homedir(), ".pi", "agent");
-+	out.push(join(agentDir, "npm", "node_modules", "@rycen7822", "metis-pi", rel));
++	const npmDir = join(agentDir, "npm");
++	push(join(npmDir, nodeModulesRel));
++	push(join(npmDir, "node_modules", "@rycen7822", "metis-pi", nodeModulesRel));
 +	return out;
 +}
 +
@@ -698,16 +879,16 @@ index 0000000..323fbad
 +	const injected = (globalThis as Record<string, unknown>)[GLOBAL_BRIDGE_KEY] as NativeSessionStoreBridge | undefined;
 +	if (injected && typeof injected.open === "function") return injected;
 +	if (process.env["METIS_DISABLE_NATIVE_ADDON"] === "1") return undefined;
-+	const envKey = process.env["METIS_NATIVE_ADDON_PATH"] ?? "";
++	const envKey = `${process.env["METIS_NATIVE_ADDON_PATH"] ?? ""}\0${process.env["METIS_NATIVE_BIN_DIR"] ?? ""}`;
 +	if (cachedResolvedBridge !== undefined && cachedEnvOverride === envKey) {
 +		return cachedResolvedBridge ?? undefined;
 +	}
 +	cachedEnvOverride = envKey;
 +	const req = createRequire(import.meta.url);
-+	for (const candidate of addonCandidatePaths()) {
++	for (const candidate of addonCandidatePaths(req)) {
 +		try {
 +			if (!existsSync(candidate)) continue;
-+			const loaded = req(resolve(candidate)) as RawNativeAddon;
++			const loaded = req(candidate) as RawNativeAddon;
 +			const wrapped = wrapRawAddon(loaded);
 +			if (wrapped) {
 +				cachedResolvedBridge = wrapped;
@@ -1057,7 +1238,7 @@ index 0000000..323fbad
 +			parentSessionPath: typeof header.parentSession === "string" ? header.parentSession : undefined,
 +			created: new Date(header.timestamp),
 +			modified,
-+			messageCount: summary.visibleCount,
++			messageCount: summary.messageCount ?? summary.visibleCount,
 +			firstMessage: firstMessage || "(no messages)",
 +			allMessagesText: allMessages.join(" "),
 +		};
@@ -1095,9 +1276,9 @@ index 0000000..323fbad
 +}
 +
 +export function isMetadataHydrationRequired(typeCode: number): boolean {
-+	// Hydrate all non-ordinary types: thinking_level_change(2), model_change(3), usage(4),
-+	// compaction(5), branch_summary(6), custom_message(8), context_edit(9), label(10), session_info(11).
-+	return typeCode !== 1 && typeCode !== 7;
++	// Only ordinary messages (typeCode === 1) use thin metadata directly;
++	// custom (7) and all other control/metadata entries hydrate to preserve customType/details.
++	return typeCode !== 1;
 +}
 +
 +export { toSessionEntryMetadata };

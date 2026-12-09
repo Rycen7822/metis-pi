@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
@@ -53,10 +53,10 @@ impl QuickCheckOutcome {
     }
 }
 
-static CHECKED_INODES: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
+static CHECKED_INODES: OnceLock<Mutex<HashMap<(u64, u64), QuickCheckOutcome>>> = OnceLock::new();
 
-fn checked_inodes() -> &'static Mutex<HashSet<(u64, u64)>> {
-    CHECKED_INODES.get_or_init(|| Mutex::new(HashSet::new()))
+fn checked_inodes() -> &'static Mutex<HashMap<(u64, u64), QuickCheckOutcome>> {
+    CHECKED_INODES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn is_sqlite_session_path(path: &Path) -> bool {
@@ -144,13 +144,13 @@ pub fn quick_check_budgeted(
     budget: Duration,
     force: bool,
 ) -> rusqlite::Result<QuickCheckOutcome> {
-    if !force
-        && let Ok(key) = file_inode(db_path)
-        && key != (0, 0)
-    {
-        let mut guard = checked_inodes().lock().unwrap();
-        if !guard.insert(key) {
-            return Ok(QuickCheckOutcome::Skipped);
+    let inode_key = file_inode(db_path).ok().filter(|&k| k != (0, 0));
+    if !force && let Some(key) = inode_key {
+        let guard = checked_inodes().lock().unwrap();
+        match guard.get(&key).copied() {
+            Some(QuickCheckOutcome::Ok) => return Ok(QuickCheckOutcome::Skipped),
+            Some(QuickCheckOutcome::Corrupted) => return Ok(QuickCheckOutcome::Corrupted),
+            _ => {}
         }
     }
 
@@ -173,20 +173,35 @@ pub fn quick_check_budgeted(
         conn.query_row("PRAGMA quick_check(entries)", [], |row| row.get(0));
     conn.progress_handler(0, None::<fn() -> bool>);
 
-    match res {
-        Ok(s) if s == "ok" => Ok(QuickCheckOutcome::Ok),
-        Ok(_) => Ok(QuickCheckOutcome::Corrupted),
+    let outcome = match res {
+        Ok(s) if s == "ok" => QuickCheckOutcome::Ok,
+        Ok(_) => QuickCheckOutcome::Corrupted,
         Err(rusqlite::Error::SqliteFailure(err, _))
             if err.code == ErrorCode::OperationInterrupted
                 || interrupted.load(std::sync::atomic::Ordering::Relaxed) =>
         {
-            Ok(QuickCheckOutcome::Incomplete)
+            QuickCheckOutcome::Incomplete
         }
         Err(rusqlite::Error::SqliteFailure(err, _))
             if err.code == ErrorCode::DatabaseCorrupt || err.code == ErrorCode::NotADatabase =>
         {
-            Ok(QuickCheckOutcome::Corrupted)
+            QuickCheckOutcome::Corrupted
         }
-        Err(e) => Err(e),
+        Err(e) => return Err(e),
+    };
+
+    if let Some(key) = inode_key {
+        let mut guard = checked_inodes().lock().unwrap();
+        match outcome {
+            QuickCheckOutcome::Ok | QuickCheckOutcome::Corrupted => {
+                guard.insert(key, outcome);
+            }
+            QuickCheckOutcome::Incomplete => {
+                guard.remove(&key);
+            }
+            _ => {}
+        }
     }
+
+    Ok(outcome)
 }

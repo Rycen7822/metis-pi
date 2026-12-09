@@ -23,6 +23,7 @@ export interface SessionStoreEntryRowMeta {
 export interface SessionStoreSummary {
   headerLine: string | null;
   entryCount: number;
+  messageCount?: number;
   visibleCount: number;
   maxSeq: number;
   lastTsMs: number;

@@ -13,8 +13,8 @@ use metis_session_idx::{
     session_cwd_matches, trim_incomplete_utf8_tail,
 };
 use metis_session_store::{
-    SessionStore, StoreOptions, entry_type_str as ss_entry_type_str, is_sqlite_session_path,
-    role_str as ss_role_str,
+    ETYPE_CUSTOM as SS_ETYPE_CUSTOM, EntryRowMeta, FLAG_CHAT_VISIBLE, SessionStore, StoreOptions,
+    entry_type_str as ss_entry_type_str, is_sqlite_session_path, role_str as ss_role_str,
 };
 use metis_tui_protocol::{
     BodyPartRequestPayload, BodyPartResultPayload, BodyRef, DEFAULT_MAX_PAGE_BYTES,
@@ -917,6 +917,7 @@ pub struct LocalSessionReader {
     idx_path: Option<PathBuf>,
     index: Option<SessionIndex>,
     cached_sequence: Option<Vec<(u32, Record64)>>,
+    cached_sqlite_sequence: Option<Vec<EntryRowMeta>>,
     session_id: String,
     leaf_id: Option<String>,
     oversized_ranges: HashMap<String, (u64, u64)>,
@@ -971,6 +972,7 @@ impl LocalSessionReader {
             idx_path: idx_path.clone(),
             index: None,
             cached_sequence: None,
+            cached_sqlite_sequence: None,
             session_id: header_session_id.unwrap_or_else(|| "local-session".to_string()),
             leaf_id: None,
             oversized_ranges: HashMap::new(),
@@ -1037,6 +1039,7 @@ impl LocalSessionReader {
             idx_path: None,
             index: None,
             cached_sequence: None,
+            cached_sqlite_sequence: None,
             session_id: header_session_id.unwrap_or_else(|| "local-session".to_string()),
             leaf_id: leaf_id.clone(),
             oversized_ranges: HashMap::new(),
@@ -1072,7 +1075,7 @@ impl LocalSessionReader {
 
     fn read_sqlite_page(
         &mut self,
-        before_seq: Option<i64>,
+        start_pos_override: Option<usize>,
         max_items: usize,
         max_bytes: usize,
         viewport_generation: u64,
@@ -1085,23 +1088,53 @@ impl LocalSessionReader {
         };
         let mut store =
             SessionStore::open_or_create(&self.path, opts, false).map_err(io::Error::other)?;
+        if self.cached_sqlite_sequence.is_none() {
+            let branch = store
+                .read_compaction_aware_branch_meta(self.leaf_id.as_deref())
+                .map_err(io::Error::other)?;
+            self.cached_sqlite_sequence = Some(branch);
+        }
+        let seq_rows = self.cached_sqlite_sequence.as_deref().unwrap_or(&[]);
+        if seq_rows.is_empty() {
+            return Ok(self.empty_page(viewport_generation));
+        }
+
+        let start_pos = start_pos_override
+            .map(|p| p.min(seq_rows.len() - 1))
+            .unwrap_or(seq_rows.len() - 1);
         let db_path_str = self.path.to_string_lossy().to_string();
-        let pairs = store
-            .read_tail_visible_with_seqs(max_items.saturating_add(1), before_seq, false)
-            .map_err(io::Error::other)?;
-        let has_more_older_hint = pairs.len() > max_items;
+        let mut cursor = start_pos as isize;
         let mut items_rev: Vec<HistoryItem> = Vec::with_capacity(max_items);
         let mut used_bytes = 0usize;
+        let mut skipped_hidden = 0u32;
         let mut budget_exhausted = false;
-        let mut earliest_seq: Option<i64> = None;
 
-        for (seq, raw) in pairs.into_iter().rev() {
-            if items_rev.len() >= max_items {
-                break;
+        while cursor >= 0 && items_rev.len() < max_items {
+            let pos = cursor as usize;
+            let row = &seq_rows[pos];
+            let maybe_visible_custom =
+                row.type_code == SS_ETYPE_CUSTOM && row.raw_len <= 4096;
+            if (row.flags & FLAG_CHAT_VISIBLE) == 0 && !maybe_visible_custom {
+                skipped_hidden = skipped_hidden.saturating_add(1);
+                cursor -= 1;
+                continue;
             }
-            let Some(mut entry) = parse_entry_line(&raw, seq as u64, raw.len()) else {
+            let Some(raw) = store
+                .read_entry_by_seq(row.seq, false)
+                .map_err(io::Error::other)?
+            else {
+                cursor -= 1;
                 continue;
             };
+            let Some(mut entry) = parse_entry_line(&raw, row.seq as u64, raw.len()) else {
+                cursor -= 1;
+                continue;
+            };
+            if !entry.is_chat_visible {
+                skipped_hidden = skipped_hidden.saturating_add(1);
+                cursor -= 1;
+                continue;
+            }
             if let Some(ref mut body) = entry.body {
                 tag_metis_bin_markers(body, &db_path_str);
             }
@@ -1115,17 +1148,14 @@ impl LocalSessionReader {
             }
             if let Some(item) = entry.into_history_item(&mut self.oversized_ranges) {
                 used_bytes += est_bytes;
-                earliest_seq = Some(seq);
                 items_rev.push(item);
             }
+            cursor -= 1;
         }
 
         items_rev.reverse();
-        let has_more_older = (has_more_older_hint || budget_exhausted)
-            && earliest_seq.is_some_and(|s| s > 1);
-        let older_cursor = has_more_older
-            .then(|| earliest_seq.map(|s| format!("sqlite:{s}")))
-            .flatten();
+        let has_more_older = cursor >= 0;
+        let older_cursor = has_more_older.then(|| format!("sqlite:{}", cursor as usize));
 
         Ok(HistoryPagePayload {
             snapshot: self.snapshot_key(),
@@ -1136,7 +1166,7 @@ impl LocalSessionReader {
             has_more_newer: false,
             high_water_seq: 0,
             active_run_ids: Vec::new(),
-            skipped_hidden: 0,
+            skipped_hidden,
             budget_exhausted,
             stale: false,
             viewport_generation,
@@ -1169,6 +1199,7 @@ impl LocalSessionReader {
             idx_path: idx_path.clone(),
             index: Some(idx),
             cached_sequence: Some(sequence),
+            cached_sqlite_sequence: None,
             session_id: header_session_id.unwrap_or_else(|| "local-session".to_string()),
             leaf_id: leaf_id.clone(),
             oversized_ranges: HashMap::new(),
@@ -1220,6 +1251,7 @@ impl LocalSessionReader {
             idx_path,
             index,
             cached_sequence: None,
+            cached_sqlite_sequence: None,
             session_id,
             leaf_id,
             oversized_ranges: HashMap::new(),
@@ -1240,9 +1272,11 @@ impl LocalSessionReader {
         let max_items = (req.max_items as usize).clamp(1, DEFAULT_MAX_PAGE_ITEMS as usize);
         let max_bytes = (req.max_bytes as usize).clamp(4096, DEFAULT_MAX_PAGE_BYTES as usize);
         if is_sqlite_session_path(&self.path) {
-            let before_seq = decode_sqlite_cursor(&req.cursor);
+            let Some(seq_pos) = decode_sqlite_cursor(&req.cursor) else {
+                return Ok(self.empty_page(req.viewport_generation));
+            };
             return self.read_sqlite_page(
-                before_seq,
+                Some(seq_pos),
                 max_items,
                 max_bytes,
                 req.viewport_generation,
@@ -1726,8 +1760,8 @@ fn decode_idx_cursor(token: &str) -> Option<usize> {
     token.strip_prefix("idx:")?.parse::<usize>().ok()
 }
 
-fn decode_sqlite_cursor(token: &str) -> Option<i64> {
-    token.strip_prefix("sqlite:")?.parse::<i64>().ok()
+fn decode_sqlite_cursor(token: &str) -> Option<usize> {
+    token.strip_prefix("sqlite:")?.parse::<usize>().ok()
 }
 
 fn tag_metis_bin_markers(val: &mut Value, db_path: &str) {

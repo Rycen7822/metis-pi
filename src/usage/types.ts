@@ -174,6 +174,8 @@ export interface ParsedSessionFile {
 export interface CachedFileState {
   size: number;
   mtimeMs: number;
+  walSize?: number;
+  walMtimeMs?: number;
   parsed: ParsedSessionFile;
 }
 

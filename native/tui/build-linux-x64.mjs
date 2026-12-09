@@ -33,7 +33,6 @@ runNativeAssetTarget({
 				"native/tui/Cargo.toml",
 				"--release",
 				"--locked",
-				"--offline",
 				"--target",
 				target,
 				"--bin",

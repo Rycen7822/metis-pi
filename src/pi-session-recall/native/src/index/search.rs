@@ -1,4 +1,4 @@
-use super::{Index, IndexState, sync::stamp, terms};
+use super::{Index, IndexState, sync::source_stamp, terms};
 use crate::{
     Result,
     transcript::{FileId, FragmentAnchor, Line, RecordAnchor, Role, SessionReader, branch},
@@ -93,7 +93,7 @@ impl Index {
 
     pub(super) fn read_candidate(&self, hit: &Candidate, branch: bool) -> Result<String> {
         let file = self.root.file(&hit.hit.path)?;
-        if branch && stamp(&file.metadata()?) != hit.stamp {
+        if branch && source_stamp(&self.root, &hit.hit.path, &file.metadata()?) != hit.stamp {
             return Err("Recall branch changed since indexing".into());
         }
         let full_path = self.root.path.join(&hit.hit.path);

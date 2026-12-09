@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +20,7 @@ use crate::codec::{CODEC_ZSTD, DEFAULT_PI_DICT_ID, ZstdCodecs, default_pi_dict};
 use crate::metadata::{
     ETYPE_BRANCH_SUMMARY, ETYPE_COMPACTION, ETYPE_CONTEXT_EDIT, ETYPE_MESSAGE,
     ETYPE_THINKING_LEVEL_CHANGE, ETYPE_USAGE, FLAG_CHAT_VISIBLE, FLAG_HAS_ATTACHMENT,
-    FLAG_IS_COMPACTION, ROLE_ASSISTANT, ROLE_TOOL_RESULT, parse_entry_meta,
+    FLAG_IS_COMPACTION, ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_TOOL_RESULT, parse_entry_meta,
 };
 use crate::safety::{
     JournalPolicy, QuickCheckOutcome, SyncMode, is_nfs_dir, quick_check_budgeted,
@@ -109,6 +109,7 @@ pub struct EntryRowMeta {
 pub struct SessionSummary {
     pub header_line: Option<String>,
     pub entry_count: i64,
+    pub message_count: i64,
     pub visible_count: i64,
     pub max_seq: i64,
     pub last_ts_ms: i64,
@@ -406,21 +407,31 @@ impl SessionStore {
             conn.execute_batch("PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY;")
                 .map_err(|e| format!("pragma open: {e}"))?;
             if !opts.read_only {
-                let cur_journal: String = conn
-                    .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-                    .map_err(|e| format!("read journal_mode: {e}"))?;
-                if cur_journal.eq_ignore_ascii_case("wal") {
-                    let sync_str = match opts.sync_mode {
-                        SyncMode::Normal => "NORMAL",
-                        SyncMode::Full => "FULL",
-                    };
-                    conn.execute_batch(&format!(
-                        "PRAGMA synchronous = {sync_str}; PRAGMA wal_autocheckpoint = 0;"
-                    ))
-                    .map_err(|e| format!("pragma wal sync: {e}"))?;
-                } else if cur_journal.eq_ignore_ascii_case("delete") {
-                    conn.execute_batch("PRAGMA synchronous = EXTRA;")
-                        .map_err(|e| format!("pragma delete extra: {e}"))?;
+                match journal_policy {
+                    JournalPolicy::DeleteNfs => {
+                        conn.execute_batch(
+                            "PRAGMA journal_mode = DELETE; PRAGMA synchronous = EXTRA;",
+                        )
+                        .map_err(|e| format!("pragma nfs delete open: {e}"))?;
+                    }
+                    JournalPolicy::Wal => {
+                        let cur_journal: String = conn
+                            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                            .map_err(|e| format!("read journal_mode: {e}"))?;
+                        if cur_journal.eq_ignore_ascii_case("wal") {
+                            let sync_str = match opts.sync_mode {
+                                SyncMode::Normal => "NORMAL",
+                                SyncMode::Full => "FULL",
+                            };
+                            conn.execute_batch(&format!(
+                                "PRAGMA synchronous = {sync_str}; PRAGMA wal_autocheckpoint = 0;"
+                            ))
+                            .map_err(|e| format!("pragma wal sync: {e}"))?;
+                        } else if cur_journal.eq_ignore_ascii_case("delete") {
+                            conn.execute_batch("PRAGMA synchronous = EXTRA;")
+                                .map_err(|e| format!("pragma delete extra: {e}"))?;
+                        }
+                    }
                 }
                 let _ = restrict_db_permissions(db_path, false);
             }
@@ -647,6 +658,14 @@ impl SessionStore {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .map_err(|e| format!("summary counts: {e}"))?;
+        let message_count: i64 = self
+            .conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM entries WHERE type_code = {ETYPE_MESSAGE}"),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("summary messages: {e}"))?;
         let visible_count: i64 = self
             .conn
             .query_row(
@@ -688,6 +707,7 @@ impl SessionStore {
         Ok(SessionSummary {
             header_line,
             entry_count,
+            message_count,
             visible_count,
             max_seq,
             last_ts_ms,
@@ -1179,12 +1199,17 @@ impl SessionStore {
         {
             fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
         }
-        let tmp_path = out_path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
-        let count = {
-            let file = File::create(&tmp_path)
-                .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        let (tmp_path, file) = create_private_temp_file(out_path, "jsonl")?;
+        let write_res = {
             let mut writer = BufWriter::with_capacity(256 * 1024, file);
-            self.dump_jsonl_to_writer(&mut writer)?
+            self.dump_jsonl_to_writer(&mut writer)
+        };
+        let count = match write_res {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
         };
         fs::rename(&tmp_path, out_path).map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
@@ -1882,6 +1907,92 @@ impl SessionStore {
         Ok(pairs.into_iter().map(|(_, b)| b).collect())
     }
 
+    pub fn read_compaction_aware_branch_meta(
+        &mut self,
+        leaf_id: Option<&str>,
+    ) -> Result<Vec<EntryRowMeta>, String> {
+        let leaf_seq: i64 = if let Some(lid) = leaf_id {
+            match self.lookup_seq_by_id(lid)? {
+                Some(s) => s,
+                None => return Ok(Vec::new()),
+            }
+        } else {
+            self.conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                .map_err(|e| format!("branch leaf_seq: {e}"))?
+        };
+        if leaf_seq == 0 {
+            return Ok(Vec::new());
+        }
+        let max_steps = self.max_seq.max(1) as usize + 1;
+        let mut after_comp = Vec::with_capacity(256);
+        let mut cur = leaf_seq;
+        let mut comp: Option<EntryRowMeta> = None;
+        let mut steps = 0usize;
+        while cur > 0 && steps < max_steps {
+            let Some(meta) = self.read_entry_meta_by_seq(cur)? else {
+                break;
+            };
+            if (meta.flags & FLAG_IS_COMPACTION) != 0 || meta.type_code == ETYPE_COMPACTION {
+                comp = Some(meta);
+                break;
+            }
+            let parent = meta.parent_seq;
+            after_comp.push(meta);
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+            steps += 1;
+        }
+        after_comp.reverse();
+        let Some(comp_meta) = comp else {
+            return Ok(after_comp);
+        };
+
+        let first_kept_id = self
+            .read_entry_by_seq(comp_meta.seq, false)?
+            .and_then(|raw| parse_entry_meta(&raw, comp_meta.seq as usize))
+            .and_then(|m| m.first_kept_entry_id);
+        let mut kept = Vec::with_capacity(256);
+        if let Some(fk_id) = first_kept_id
+            && let Some(first_kept_seq) = self.lookup_seq_by_id(&fk_id)?
+            && first_kept_seq != comp_meta.seq
+        {
+            let mut walk = comp_meta.parent_seq;
+            let mut found = false;
+            while walk > 0 && steps < max_steps {
+                let Some(meta) = self.read_entry_meta_by_seq(walk)? else {
+                    break;
+                };
+                let parent = meta.parent_seq;
+                let is_system = meta.type_code == ETYPE_MESSAGE && meta.role_code == ROLE_SYSTEM;
+                if !is_system {
+                    kept.push(meta);
+                }
+                if walk == first_kept_seq {
+                    found = true;
+                    break;
+                }
+                if parent == walk {
+                    break;
+                }
+                walk = parent;
+                steps += 1;
+            }
+            if found {
+                kept.reverse();
+            } else {
+                kept.clear();
+            }
+        }
+        let mut out = Vec::with_capacity(1 + kept.len() + after_comp.len());
+        out.push(comp_meta);
+        out.extend(kept);
+        out.extend(after_comp);
+        Ok(out)
+    }
+
     pub fn read_active_context(
         &mut self,
         leaf_id: Option<&str>,
@@ -2133,6 +2244,38 @@ impl SessionStore {
             depths,
         })
     }
+}
+
+static EXPORT_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn create_private_temp_file(out_path: &Path, ext_prefix: &str) -> Result<(PathBuf, File), String> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for _ in 0..16 {
+        let seq = EXPORT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = out_path.as_os_str().to_os_string();
+        tmp_name.push(format!(".{ext_prefix}.tmp-{pid}-{nanos:x}-{seq}"));
+        let tmp_path = PathBuf::from(tmp_name);
+        let mut open_opts = OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        match open_opts.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create {}: {e}", tmp_path.display())),
+        }
+    }
+    Err(format!(
+        "failed to allocate unique temp file for {}",
+        out_path.display()
+    ))
 }
 
 impl Drop for SessionStore {
@@ -2452,7 +2595,150 @@ mod tests {
         let n = reader.export_to_jsonl(&exported).unwrap();
         assert_eq!(n, 81);
         assert_eq!(fs::read_to_string(&exported).unwrap(), orig_text);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&exported).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         drop(reader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_wal_db_converts_to_delete_when_opened_on_nfs() {
+        let dir = tmp_dir("wal-to-nfs");
+        let db = dir.join("existing.db");
+        {
+            let mut store = SessionStore::create_new(&db, SyncMode::Normal).unwrap();
+            store
+                .append_raw_line(
+                    concat!(
+                        r#"{"type":"message","id":"m1","parentId":null,"#,
+                        r#""timestamp":"2026-12-01T00:00:00.000Z","message":{"role":"user","content":"hi"}}"#
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        }
+        unsafe {
+            std::env::set_var("METIS_SIMULATE_NFS", "1");
+        }
+        let reopened = SessionStore::open_or_create(&db, StoreOptions::default(), false).unwrap();
+        unsafe {
+            std::env::remove_var("METIS_SIMULATE_NFS");
+        }
+        assert_eq!(reopened.journal_policy, JournalPolicy::DeleteNfs);
+        let jm: String = reopened
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let sync: i64 = reopened
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jm.to_ascii_lowercase(), "delete");
+        assert_eq!(sync, 3);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summary_message_count_and_compaction_aware_branch_meta() {
+        let dir = tmp_dir("summary-branch");
+        let db = dir.join("branch.db");
+        let mut store = SessionStore::create_new(&db, SyncMode::Normal).unwrap();
+        let entries: &[&[u8]] = &[
+            concat!(
+                r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-01T00:00:01.000Z","#,
+                r#""message":{"role":"user","content":"root"}}"#
+            )
+            .as_bytes(),
+            concat!(
+                r#"{"type":"message","id":"sys1","parentId":"u1","timestamp":"2026-12-01T00:00:02.000Z","#,
+                r#""message":{"role":"system","content":"sys"}}"#
+            )
+            .as_bytes(),
+            concat!(
+                r#"{"type":"message","id":"abandoned","parentId":"u1","timestamp":"2026-12-01T00:00:03.000Z","#,
+                r#""message":{"role":"assistant","content":"dead branch"}}"#
+            )
+            .as_bytes(),
+            concat!(
+                r#"{"type":"message","id":"a1","parentId":"sys1","timestamp":"2026-12-01T00:00:04.000Z","#,
+                r#""message":{"role":"assistant","content":"kept"}}"#
+            )
+            .as_bytes(),
+            concat!(
+                r#"{"type":"compaction","id":"c1","parentId":"a1","timestamp":"2026-12-01T00:00:05.000Z","#,
+                r#""firstKeptEntryId":"a1","summary":"compacted"}"#
+            )
+            .as_bytes(),
+            concat!(
+                r#"{"type":"branch_summary","id":"bs1","parentId":"c1","timestamp":"2026-12-01T00:00:06.000Z","#,
+                r#""summary":"branch note"}"#
+            )
+            .as_bytes(),
+            concat!(
+                r#"{"type":"custom_message","id":"cm1","parentId":"bs1","timestamp":"2026-12-01T00:00:07.000Z","#,
+                r#""customType":"note","display":true,"content":"hi"}"#
+            )
+            .as_bytes(),
+            concat!(
+                r#"{"type":"custom","id":"cust1","parentId":"cm1","timestamp":"2026-12-01T00:00:08.000Z","#,
+                r#""customType":"condense","data":{}}"#
+            )
+            .as_bytes(),
+            concat!(
+                r#"{"type":"message","id":"u2","parentId":"cust1","timestamp":"2026-12-01T00:00:09.000Z","#,
+                r#""message":{"role":"user","content":"leaf"}}"#
+            )
+            .as_bytes(),
+        ];
+        store.append_raw_lines_batch(entries).unwrap();
+        let summary = store.read_summary().unwrap();
+        assert_eq!(summary.message_count, 5);
+        assert_eq!(summary.visible_count, 7);
+
+        let branch = store.read_compaction_aware_branch_meta(Some("u2")).unwrap();
+        let ids: Vec<&str> = branch.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["c1", "a1", "bs1", "cm1", "cust1", "u2"]);
+        assert!(!ids.contains(&"abandoned"));
+        assert!(!ids.contains(&"u1"));
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_quick_check_stays_blocked_across_reopens() {
+        let dir = tmp_dir("corrupt-reopen");
+        let db = dir.join("corrupt.db");
+        {
+            let mut store = SessionStore::create_new(&db, SyncMode::Normal).unwrap();
+            for i in 0..20 {
+                let line = format!(
+                    concat!(
+                        r#"{{"type":"message","id":"c{i}","parentId":null,"#,
+                        r#""timestamp":"2026-12-01T00:00:01.000Z","message":{{"role":"user","content":"payload {i}"}}}}"#
+                    ),
+                    i = i,
+                );
+                store.append_raw_line(line.as_bytes()).unwrap();
+            }
+            store.checkpoint("TRUNCATE").unwrap();
+        }
+        let mut bytes = fs::read(&db).unwrap();
+        for b in bytes.iter_mut().skip(100).take(4096) {
+            *b ^= 0xAA;
+        }
+        fs::write(&db, &bytes).unwrap();
+        let opts_sync = StoreOptions {
+            read_only: false,
+            async_quick_check: false,
+            ..Default::default()
+        };
+        assert!(SessionStore::open_or_create(&db, opts_sync.clone(), false).is_err());
+        assert!(SessionStore::open_or_create(&db, opts_sync, false).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
