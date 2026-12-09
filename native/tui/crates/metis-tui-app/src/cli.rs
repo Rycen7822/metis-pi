@@ -33,6 +33,11 @@ pub enum SessionCliCommand {
     Dump {
         db_path: PathBuf,
     },
+    Page {
+        db_path: PathBuf,
+        after_seq: Option<i64>,
+        max_bytes: usize,
+    },
     Export {
         db_path: PathBuf,
         out_path: PathBuf,
@@ -269,6 +274,49 @@ fn parse_session_cli_args(args: &[OsString]) -> Option<SessionCliCommand> {
                 db_path: PathBuf::from(db),
             })
         }
+        "page" => {
+            let db = args.get(2)?;
+            let mut after_seq: Option<i64> = None;
+            let mut max_bytes: usize = 512 * 1024;
+            let mut i = 3usize;
+            while i < args.len() {
+                let tok = args[i].to_str().unwrap_or("");
+                match tok {
+                    "--after-seq" => {
+                        if let Some(val) = args.get(i + 1).and_then(|s| s.to_str()) {
+                            after_seq = val.parse::<i64>().ok().filter(|&v| v >= 0);
+                            i += 1;
+                        }
+                    }
+                    "--max-bytes" => {
+                        if let Some(val) = args.get(i + 1).and_then(|s| s.to_str()) {
+                            if let Ok(parsed) = val.parse::<usize>() {
+                                max_bytes = parsed.clamp(1024, 8 * 1024 * 1024);
+                            }
+                            i += 1;
+                        }
+                    }
+                    t if t.starts_with("--after-seq=") => {
+                        after_seq = t["--after-seq=".len()..]
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|&v| v >= 0);
+                    }
+                    t if t.starts_with("--max-bytes=") => {
+                        if let Ok(parsed) = t["--max-bytes=".len()..].parse::<usize>() {
+                            max_bytes = parsed.clamp(1024, 8 * 1024 * 1024);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            Some(SessionCliCommand::Page {
+                db_path: PathBuf::from(db),
+                after_seq,
+                max_bytes,
+            })
+        }
         "export" => {
             let db = args.get(2)?;
             let out = args.get(3)?;
@@ -345,6 +393,131 @@ pub fn run_session_cli(cmd: SessionCliCommand) -> Result<i32, String> {
             let stdout = io::stdout();
             let mut handle = io::BufWriter::with_capacity(256 * 1024, stdout.lock());
             store.dump_jsonl_to_writer(&mut handle)?;
+            Ok(0)
+        }
+        SessionCliCommand::Page {
+            db_path,
+            after_seq,
+            max_bytes,
+        } => {
+            let opts = StoreOptions {
+                read_only: true,
+                skip_quick_check: true,
+                ..Default::default()
+            };
+            let mut store = SessionStore::open_or_create(&db_path, opts, false)?;
+            let max_seq = store.max_seq;
+            if let Some(after) = after_seq {
+                if after > max_seq {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "lines": [],
+                            "nextCursor": 0,
+                            "hasMore": false,
+                            "historyPruned": false,
+                            "reset": true,
+                        })
+                    );
+                    return Ok(0);
+                }
+                let mut selected = Vec::new();
+                let mut used = 0usize;
+                let mut last_seq = after;
+                let mut pruned = false;
+                {
+                    let mut stmt = store
+                        .conn
+                        .prepare("SELECT seq, raw_len FROM entries WHERE seq > ?1 ORDER BY seq ASC")
+                        .map_err(|e| format!("prepare page fwd: {e}"))?;
+                    let rows = stmt
+                        .query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                        .map_err(|e| format!("query page fwd: {e}"))?;
+                    for row in rows {
+                        let (seq, raw_len) = row.map_err(|e| format!("row page fwd: {e}"))?;
+                        let len = raw_len.max(0) as usize + 1;
+                        if len > max_bytes {
+                            if selected.is_empty() {
+                                pruned = true;
+                                last_seq = seq;
+                            }
+                            break;
+                        }
+                        if !selected.is_empty() && used.saturating_add(len) > max_bytes {
+                            break;
+                        }
+                        used = used.saturating_add(len);
+                        selected.push(seq);
+                        last_seq = seq;
+                    }
+                }
+                let mut lines = Vec::with_capacity(selected.len());
+                for seq in selected {
+                    if let Some(raw) = store.read_entry_by_seq(seq, false)?
+                        && let Ok(text) = String::from_utf8(raw)
+                    {
+                        lines.push(text);
+                    }
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "lines": lines,
+                        "nextCursor": last_seq,
+                        "hasMore": last_seq < max_seq,
+                        "historyPruned": pruned,
+                        "reset": false,
+                    })
+                );
+                return Ok(0);
+            }
+
+            let mut selected_rev = Vec::new();
+            let mut used = 0usize;
+            let mut pruned = false;
+            let mut earliest_seq = max_seq.saturating_add(1);
+            {
+                let mut stmt = store
+                    .conn
+                    .prepare("SELECT seq, raw_len FROM entries ORDER BY seq DESC")
+                    .map_err(|e| format!("prepare page tail: {e}"))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                    .map_err(|e| format!("query page tail: {e}"))?;
+                for row in rows {
+                    let (seq, raw_len) = row.map_err(|e| format!("row page tail: {e}"))?;
+                    let len = raw_len.max(0) as usize + 1;
+                    if len > max_bytes || (!selected_rev.is_empty() && used.saturating_add(len) > max_bytes) {
+                        pruned = true;
+                        break;
+                    }
+                    used = used.saturating_add(len);
+                    selected_rev.push(seq);
+                    earliest_seq = seq;
+                }
+            }
+            if earliest_seq > 1 && max_seq > 0 {
+                pruned = true;
+            }
+            selected_rev.reverse();
+            let mut lines = Vec::with_capacity(selected_rev.len());
+            for seq in selected_rev {
+                if let Some(raw) = store.read_entry_by_seq(seq, false)?
+                    && let Ok(text) = String::from_utf8(raw)
+                {
+                    lines.push(text);
+                }
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "lines": lines,
+                    "nextCursor": max_seq,
+                    "hasMore": false,
+                    "historyPruned": pruned,
+                    "reset": false,
+                })
+            );
             Ok(0)
         }
         SessionCliCommand::Export { db_path, out_path } => {

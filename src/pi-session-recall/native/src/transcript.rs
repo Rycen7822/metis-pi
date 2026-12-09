@@ -315,6 +315,26 @@ impl SessionReader {
                     let seq = state.next_seq;
                     state.next_seq += 1;
                     state.last_read_seq = seq;
+                    let meta = match state
+                        .store
+                        .borrow()
+                        .read_entry_meta_by_seq(seq)
+                        .map_err(io::Error::other)?
+                    {
+                        Some(m) => m,
+                        None => continue,
+                    };
+                    let stored_len = meta.raw_len.max(0) as usize;
+                    if stored_len > MAX_RECORD_BYTES {
+                        return Ok(Some(Event::Gap {
+                            line: Line {
+                                offset: seq as u64,
+                                len: stored_len,
+                                terminated: true,
+                            },
+                            reason: Gap::OversizedRecord,
+                        }));
+                    }
                     let raw = match state
                         .store
                         .borrow_mut()
@@ -466,6 +486,17 @@ impl SessionReader {
             }
             ReaderBackend::Sqlite(state) => {
                 let seq = line.offset as i64;
+                let Some(meta) = state
+                    .store
+                    .borrow()
+                    .read_entry_meta_by_seq(seq)
+                    .map_err(io::Error::other)?
+                else {
+                    return Err("Recall SQLite entry missing".into());
+                };
+                if meta.raw_len.max(0) as usize > MAX_RECORD_BYTES {
+                    return Err("Recall SQLite entry exceeds size budget".into());
+                }
                 let Some(raw) = state
                     .store
                     .borrow_mut()

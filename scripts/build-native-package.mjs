@@ -29,15 +29,23 @@ function hasZig() {
   return spawnSync(cmd, ["zig"], { stdio: "ignore" }).status === 0;
 }
 
-function buildStandaloneCrate({ crateDir, binStem, rustFlags = STATIC_RUST_FLAGS, extraStageDirs = [] }) {
+function buildStandaloneCrate({
+  crateDir,
+  binStem,
+  targetOverride,
+  rustFlags = STATIC_RUST_FLAGS,
+  extraStageDirs = [],
+}) {
+  const effectiveTarget = targetOverride ?? target;
   const exe = platform === "win32" ? `${binStem}.exe` : binStem;
   const dest = join(binDir, exe);
   const cargoArgs = [
-    "build", "--manifest-path", `${crateDir}/Cargo.toml`, "--release", "--locked", "--target", target, "--bin", binStem,
+    "build", "--manifest-path", `${crateDir}/Cargo.toml`, "--release", "--locked", "--target", effectiveTarget,
+    "--bin", binStem,
   ];
   if (platform === "win32" && process.platform === "linux") {
     const staged = wslCargoOverride({ prefix: `metis-${binStem}-win`, dirs: [crateDir, ...extraStageDirs] })({
-      target,
+      target: effectiveTarget,
       rustFlags,
       cargoInvocations: [{ directory: crateDir, args: cargoArgs }],
     });
@@ -53,13 +61,13 @@ function buildStandaloneCrate({ crateDir, binStem, rustFlags = STATIC_RUST_FLAGS
 
   const targetDir = resolve(ROOT, process.env.CARGO_TARGET_DIR ?? ".work/cargo-target");
   const env = { ...process.env, CARGO_TARGET_DIR: targetDir, CARGO_ENCODED_RUSTFLAGS: rustFlags.join("\x1f") };
-  if (platform === "linux") {
+  if (effectiveTarget === "x86_64-unknown-linux-musl") {
     const muslGcc = process.env.MUSL_GCC ?? "musl-gcc";
     env.CC_x86_64_unknown_linux_musl = muslGcc;
     env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = muslGcc;
   }
   execFileSync("cargo", cargoArgs, { cwd: ROOT, stdio: "inherit", env });
-  const built = join(targetDir, target, "release", exe);
+  const built = join(targetDir, effectiveTarget, "release", exe);
   if (platform === "win32") windowsPeAbi(built);
   copyFileSync(built, dest);
   if (platform === "linux") chmodSync(dest, 0o755);
@@ -87,6 +95,8 @@ if (!skipSearch && (withSearch || hasZig())) {
   buildStandaloneCrate({
     crateDir: "native/services/crates/metis-search-daemon",
     binStem: "metis_search_daemon",
+    targetOverride: platform === "linux" ? "x86_64-unknown-linux-gnu" : undefined,
+    rustFlags: platform === "linux" ? ["-Ctarget-cpu=x86-64"] : STATIC_RUST_FLAGS,
     extraStageDirs: ["native/core", "src/neural-search/engine"],
   });
 } else if (!skipSearch) {

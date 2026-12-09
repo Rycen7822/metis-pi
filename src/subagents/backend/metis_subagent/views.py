@@ -53,44 +53,63 @@ def brief_run(r):
     return result
 
 
-def _read_session_window(session_path: Path, after: int | None, limit: int) -> tuple[int, int, bool, bytes] | None:
-    """Return (total_size, start, continued, raw_bytes) for either .jsonl or .db sessions, or None if missing."""
-    latest = after is None
-    if session_path.suffix.lower() == ".db":
-        if not session_path.is_file():
-            return None
-        metis_bin = resolve_native_binary("metis")
-        if metis_bin is None:
-            return (0, 0, False, b"")
-        proc = subprocess.run(
-            [str(metis_bin), "session", "dump", str(session_path)],
-            capture_output=True,
-            timeout=15,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return (0, 0, False, b"")
-        dumped = proc.stdout
-        size = len(dumped)
-        start = max(0, size - limit) if latest else after
-        if start > size:
-            return (size, start, False, b"")
-        continued = start > 0 and dumped[start - 1 : start] != b"\n"
-        raw = dumped[start:] if latest else dumped[start : start + limit]
-        return (size, start, continued, raw)
-
+def _append_message_entry(result: dict, line: bytes | str) -> None:
     try:
-        with session_path.open("rb") as stream:
-            size = stream.seek(0, 2)
-            start = max(0, size - limit) if latest else after
-            if start > size:
-                return (size, start, False, b"")
-            stream.seek(max(0, start - 1))
-            continued = start > 0 and stream.read(1) != b"\n"
-            raw = stream.read(size - start if latest else limit)
-            return (size, start, continued, raw)
-    except FileNotFoundError:
-        return None
+        entry = json.loads(line)
+    except (ValueError, UnicodeDecodeError):
+        result["history_pruned"] = True
+        return
+    if not isinstance(entry, dict) or entry.get("type") != "message":
+        return
+    message = entry.get("message", {})
+    if not isinstance(message, dict):
+        return
+    content = message.get("content", [])
+    if isinstance(content, list):
+        content = [
+            {k: block[k] for k in ("type", "text", "thinking", "id", "name", "arguments") if k in block}
+            for block in content
+            if isinstance(block, dict)
+        ]
+    display = {
+        k: message[k]
+        for k in ("role", "toolCallId", "toolName", "isError", "details", "errorMessage", "nestedCalls", "durationMs")
+        if k in message
+    }
+    display["content"] = content
+    result["messages"].append({"id": entry.get("id"), "message": display})
+
+
+def _read_sqlite_conversation(session_path: Path, after: int | None, limit: int, result: dict) -> dict:
+    if not session_path.is_file():
+        return result
+    metis_bin = resolve_native_binary("metis")
+    if metis_bin is None:
+        return result
+    cmd = [str(metis_bin), "session", "page", str(session_path), "--max-bytes", str(limit)]
+    if after is not None:
+        cmd.extend(["--after-seq", str(after)])
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    if proc.returncode != 0:
+        return result
+    try:
+        page = json.loads(proc.stdout)
+    except ValueError:
+        return result
+    if not isinstance(page, dict):
+        return result
+    if page.get("reset"):
+        result.update(reset=True, next_cursor=0)
+        return result
+    result["history_pruned"] = bool(page.get("historyPruned", False))
+    for line in page.get("lines", []):
+        if isinstance(line, str):
+            _append_message_entry(result, line)
+    result.update(
+        next_cursor=int(page.get("nextCursor", result["next_cursor"])),
+        has_more=bool(page.get("hasMore", False)),
+    )
+    return result
 
 
 def conversation(store, worker_for, p):
@@ -112,12 +131,20 @@ def conversation(store, worker_for, p):
     if run:
         result["run"] = brief_run({**run, "name": a["name"]})
     limit = VIEW_TAIL_BYTES if latest else VIEW_PAGE_BYTES
-    window = _read_session_window(Path(a["session_file"]), after, limit)
-    if window is None:
-        return result
-    size, start, continued, raw = window
-    if start > size:
-        result.update(reset=True, next_cursor=0)
+    session_path = Path(a["session_file"])
+    if session_path.suffix.lower() == ".db":
+        return _read_sqlite_conversation(session_path, after, limit, result)
+    try:
+        with session_path.open("rb") as stream:
+            size = stream.seek(0, 2)
+            start = max(0, size - limit) if after is None else after
+            if start > size:
+                result.update(reset=True, next_cursor=0)
+                return result
+            stream.seek(max(0, start - 1))
+            continued = start > 0 and stream.read(1) != b"\n"
+            raw = stream.read(size - start if latest else limit)
+    except FileNotFoundError:
         return result
     result["history_pruned"] = latest and start > 0
     end = raw.rfind(b"\n") + 1
@@ -128,30 +155,7 @@ def conversation(store, worker_for, p):
     first = raw.index(b"\n") + 1 if continued else 0
     result["history_pruned"] |= continued
     for line in raw[first:end].split(b"\n")[:-1]:
-        try:
-            entry = json.loads(line)
-        except (ValueError, UnicodeDecodeError):
-            result["history_pruned"] = True
-            continue
-        if not isinstance(entry, dict) or entry.get("type") != "message":
-            continue
-        message = entry.get("message", {})
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content", [])
-        if isinstance(content, list):
-            content = [
-                {k: block[k] for k in ("type", "text", "thinking", "id", "name", "arguments") if k in block}
-                for block in content
-                if isinstance(block, dict)
-            ]
-        display = {
-            k: message[k]
-            for k in ("role", "toolCallId", "toolName", "isError", "details", "errorMessage", "nestedCalls", "durationMs")
-            if k in message
-        }
-        display["content"] = content
-        result["messages"].append({"id": entry.get("id"), "message": display})
+        _append_message_entry(result, line)
     result.update(next_cursor=start + end, has_more=not latest and len(raw) == limit and start + end < size)
     return result
 

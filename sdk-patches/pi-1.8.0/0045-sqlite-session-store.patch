@@ -287,10 +287,10 @@ index a4cdc66..6eba641 100644
  		const offset = statSync(this.path).size;
  		appendFileSync(this.path, bytes);
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index cce5768..783f9ce 100644
+index cce5768..dfe91b2 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
-@@ -45,6 +45,15 @@ import {
+@@ -45,6 +45,16 @@ import {
  } from "./session-binary-index.ts";
  import type { SessionEntryMetadata } from "./session-entry-metadata.ts";
  import { SessionEntryStore, SessionEntryStoreChangedError, trimIncompleteUtf8Tail } from "./session-entry-store.ts";
@@ -301,12 +301,13 @@ index cce5768..783f9ce 100644
 +	loadSqliteEntriesFromFile,
 +	preferredSessionFileExt,
 +	readSqliteSessionHeader,
++	sessionFileActivityMtimeMs,
 +	writeSqliteSessionFile,
 +} from "./session-sqlite-store.ts";
  import { parseSessionEntryLine, scanSessionFile } from "./session-file-reader.ts";
  import type { SessionTreeMessagePreview } from "./session-tree-preview.ts";
  import { getBranchSelection, isVirtualModel } from "./virtual-models.ts";
-@@ -591,6 +600,9 @@ class SessionHeaderScanLimitError extends Error {
+@@ -591,6 +601,9 @@ class SessionHeaderScanLimitError extends Error {
  
  /** Exported for testing */
  export function loadEntriesFromFile(filePath: string): FileEntry[] {
@@ -316,7 +317,7 @@ index cce5768..783f9ce 100644
  	const entries: FileEntry[] = [];
  	scanSessionFile(filePath, (entry) => entries.push(entry));
  	return entries;
-@@ -610,6 +622,9 @@ function parseSessionHeaderCandidate(line: string): SessionHeader | null | undef
+@@ -610,6 +623,9 @@ function parseSessionHeaderCandidate(line: string): SessionHeader | null | undef
  }
  
  function readSessionHeader(filePath: string): SessionHeader | null {
@@ -326,16 +327,19 @@ index cce5768..783f9ce 100644
  	const fd = openSync(filePath, "r");
  	try {
  		const decoder = new StringDecoder("utf8");
-@@ -678,7 +693,7 @@ export function findMostRecentSession(sessionDir: string, cwd?: string): string
+@@ -678,9 +694,9 @@ export function findMostRecentSession(sessionDir: string, cwd?: string): string
  	const resolvedCwd = cwd ? resolvePath(cwd) : undefined;
  	try {
  		const files = readdirSync(resolvedSessionDir)
 -			.filter((file) => file.endsWith(".jsonl"))
 +			.filter((file) => isSessionFileName(file))
  			.map((file) => join(resolvedSessionDir, file))
- 			.map((path) => ({ path, mtime: statSync(path).mtimeMs }))
+-			.map((path) => ({ path, mtime: statSync(path).mtimeMs }))
++			.map((path) => ({ path, mtime: sessionFileActivityMtimeMs(path) }))
  			.sort((a, b) => b.mtime - a.mtime);
-@@ -736,6 +751,10 @@ async function buildSessionInfo(
+ 
+ 		for (const { path } of files) {
+@@ -736,6 +752,10 @@ async function buildSessionInfo(
  ): Promise<SessionInfo | null> {
  	try {
  		const stats = fileStats ?? (await stat(filePath));
@@ -346,7 +350,7 @@ index cce5768..783f9ce 100644
  		let header: SessionHeader | null = null;
  		let messageCount = 0;
  		let firstMessage = "";
-@@ -893,7 +912,7 @@ async function listSessionsFromDir(
+@@ -893,7 +913,7 @@ async function listSessionsFromDir(
  	try {
  		const dirEntries = await readdir(dir);
  		const files = dirEntries
@@ -355,7 +359,7 @@ index cce5768..783f9ce 100644
  			.sort((a, b) => b.localeCompare(a))
  			.map((file) => ({ path: join(dir, file) }));
  		const total = files.length;
-@@ -1057,7 +1076,7 @@ export class SessionManager {
+@@ -1057,7 +1077,7 @@ export class SessionManager {
  
  		if (this.persist) {
  			const fileTimestamp = timestamp.replace(/[:.]/g, "-");
@@ -364,7 +368,7 @@ index cce5768..783f9ce 100644
  		}
  		return this.sessionFile;
  	}
-@@ -1202,6 +1221,18 @@ export class SessionManager {
+@@ -1202,6 +1222,18 @@ export class SessionManager {
  		return this.sessionFile;
  	}
  
@@ -383,7 +387,7 @@ index cce5768..783f9ce 100644
  	/**
  	 * A new session file is created only once the session contains a user or assistant message.
  	 * Setup entries alone (model, thinking level, system prompt) stay in memory so opening and
-@@ -2428,7 +2459,7 @@ export class SessionManager {
+@@ -2428,7 +2460,7 @@ export class SessionManager {
  		const newSessionId = createSessionId();
  		const timestamp = new Date().toISOString();
  		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
@@ -392,7 +396,7 @@ index cce5768..783f9ce 100644
  
  		const header: SessionHeader = {
  			type: "session",
-@@ -2598,7 +2629,7 @@ export class SessionManager {
+@@ -2598,7 +2630,7 @@ export class SessionManager {
  		const newSessionId = options?.id ?? createSessionId();
  		const timestamp = new Date().toISOString();
  		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
@@ -401,7 +405,7 @@ index cce5768..783f9ce 100644
  
  		// Write new header pointing to source as parent, with updated cwd
  		const newHeader: SessionHeader = {
-@@ -2609,18 +2640,23 @@ export class SessionManager {
+@@ -2609,18 +2641,23 @@ export class SessionManager {
  			cwd: resolvedTargetCwd,
  			parentSession: resolvedSourcePath,
  		};
@@ -435,7 +439,7 @@ index cce5768..783f9ce 100644
  		}
  
  		return new SessionManager(resolvedTargetCwd, sessionDir, newSessionFile, true);
-@@ -2639,7 +2675,7 @@ export class SessionManager {
+@@ -2639,7 +2676,7 @@ export class SessionManager {
  
  		try {
  			for (const file of readdirSync(dir)) {
@@ -444,7 +448,7 @@ index cce5768..783f9ce 100644
  				const path = join(dir, file);
  				const header = readSessionHeaderForDiscovery(path);
  				if (header?.id !== id) continue;
-@@ -2730,7 +2766,7 @@ export class SessionManager {
+@@ -2730,7 +2767,7 @@ export class SessionManager {
  				MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
  				async (dir) => {
  					try {
@@ -455,10 +459,11 @@ index cce5768..783f9ce 100644
  					}
 diff --git a/packages/coding-agent/src/core/session-sqlite-store.ts b/packages/coding-agent/src/core/session-sqlite-store.ts
 new file mode 100644
+index 0000000..08deae3
 --- /dev/null
 +++ b/packages/coding-agent/src/core/session-sqlite-store.ts
-@@ -0,0 +1,824 @@
-+import { existsSync, readFileSync, type Stats } from "node:fs";
+@@ -0,0 +1,839 @@
++import { existsSync, readFileSync, type Stats, statSync } from "node:fs";
 +import { createRequire } from "node:module";
 +import { homedir } from "node:os";
 +import { dirname, join, resolve } from "node:path";
@@ -555,6 +560,21 @@ new file mode 100644
 +
 +export function isSessionFileName(fileName: string): boolean {
 +	return fileName.endsWith(".jsonl") || fileName.endsWith(".db");
++}
++
++export function sessionFileActivityMtimeMs(filePath: string): number {
++	let mtime = statSync(filePath).mtimeMs;
++	if (isSqliteSessionPath(filePath)) {
++		try {
++			const walStat = statSync(`${filePath}-wal`);
++			if (walStat.size > 0 && walStat.mtimeMs > mtime) {
++				mtime = walStat.mtimeMs;
++			}
++		} catch {
++			// Sibling -wal file absent or unreadable; fall back to main DB mtime.
++		}
++	}
++	return mtime;
 +}
 +
 +export interface SessionStorageRuntimeConfig {
