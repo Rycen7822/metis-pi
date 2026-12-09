@@ -1,4 +1,4 @@
-import { checkoutCommand, inspectStaticElfAbi, runNativeAssetTarget } from "../../scripts/lib/native-build.mjs";
+import { inspectStaticElfAbi, runNativeAssetTarget } from "../../scripts/lib/native-build.mjs";
 
 if (process.platform !== "linux" || process.arch !== "x64") {
   throw new Error("This builder verifies Linux x64 assets on Linux x64");
@@ -35,7 +35,7 @@ runNativeAssetTarget({
   inspectAbi: path => inspectStaticElfAbi(path),
   configure(environment) {
     environment.CC_x86_64_unknown_linux_musl = "musl-gcc";
-    environment.CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "musl-gcc";
-    return { linker: "musl-gcc", linkerVersion: checkoutCommand("musl-gcc", ["--version"]).split("\n")[0] };
+    environment.AR_x86_64_unknown_linux_musl = "ar";
+    return { linker: "rust-lld (musl self-contained)" };
   },
 });

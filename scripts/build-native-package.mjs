@@ -64,7 +64,7 @@ function buildStandaloneCrate({
   if (effectiveTarget === "x86_64-unknown-linux-musl") {
     const muslGcc = process.env.MUSL_GCC ?? "musl-gcc";
     env.CC_x86_64_unknown_linux_musl = muslGcc;
-    env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = muslGcc;
+    env.AR_x86_64_unknown_linux_musl = "ar";
   }
   execFileSync("cargo", cargoArgs, { cwd: ROOT, stdio: "inherit", env });
   const built = join(targetDir, effectiveTarget, "release", exe);

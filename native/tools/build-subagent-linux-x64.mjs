@@ -31,8 +31,8 @@ runNativeAssetTarget({
     const muslGcc = process.env.MUSL_GCC ?? "/usr/bin/musl-gcc";
     if (!existsSync(muslGcc)) throw new Error(`Missing musl linker (${muslGcc})`);
     environment.CC_x86_64_unknown_linux_musl = muslGcc;
-    environment.CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = muslGcc;
-    return { linker: muslGcc };
+    environment.AR_x86_64_unknown_linux_musl = "ar";
+    return { linker: "rust-lld (musl self-contained)" };
   },
   inspectAbi(path) {
     inspectStaticElfAbi(path);
