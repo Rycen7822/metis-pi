@@ -358,17 +358,11 @@ def guard_environment(child_env):
     return {**{k: os.environ[k] for k in BASE_ENV_KEYS if k in os.environ}, **child_env}
 
 
-def resolve_subagent_bridge_bin() -> Path | None:
+def resolve_native_binary(stem: str) -> Path | None:
     if sys.platform not in ('linux', 'win32') or platform.machine().lower() not in ('x86_64', 'amd64'):
         return None
-    if 'METIS_SUBAGENT_BRIDGE_BIN' in os.environ:
-        override = os.environ['METIS_SUBAGENT_BRIDGE_BIN'].strip()
-        if not override:
-            return None
-        candidate = Path(override)
-        return candidate if candidate.is_file() and (IS_WINDOWS or os.access(candidate, os.X_OK)) else None
     plat_dir = 'win32-x64' if IS_WINDOWS else 'linux-x64'
-    exe = 'metis_subagent_bridge.exe' if IS_WINDOWS else 'metis_subagent_bridge'
+    exe = f'{stem}.exe' if IS_WINDOWS else stem
     candidates: list[Path] = []
     env_dir = os.environ.get('METIS_NATIVE_BIN_DIR', '').strip()
     if env_dir:
@@ -381,6 +375,18 @@ def resolve_subagent_bridge_bin() -> Path | None:
         if candidate.is_file() and (IS_WINDOWS or os.access(candidate, os.X_OK)):
             return candidate
     return None
+
+
+def resolve_subagent_bridge_bin() -> Path | None:
+    if sys.platform not in ('linux', 'win32') or platform.machine().lower() not in ('x86_64', 'amd64'):
+        return None
+    if 'METIS_SUBAGENT_BRIDGE_BIN' in os.environ:
+        override = os.environ['METIS_SUBAGENT_BRIDGE_BIN'].strip()
+        if not override:
+            return None
+        candidate = Path(override)
+        return candidate if candidate.is_file() and (IS_WINDOWS or os.access(candidate, os.X_OK)) else None
+    return resolve_native_binary('metis_subagent_bridge')
 
 
 async def start_guard(directory, spec, guard_env, before_spawn):

@@ -7,6 +7,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { readSessionStorageSettings } from "../../src/configuration/session-storage.ts";
 import { readSessionLines } from "../../src/pi-session-recall/session-file.ts";
 import { GLOBAL_SESSION_STORE_BRIDGE_KEY, registerGlobalSessionStoreBridge } from "../../src/session-store/index.ts";
+import { renameSessionFileOnDisk } from "../../src/tui-host/boot-prompter.ts";
 import { collectUsageData } from "../../src/usage/collector.ts";
 
 test("SQLite session storage round-trips through SessionManager, export, recall reader, and usage collector", async () => {
@@ -127,9 +128,14 @@ test("SQLite session storage round-trips through SessionManager, export, recall 
 		assert.equal(customMeta?.customType, "condense-meta");
 		reopened.close();
 
+		await renameSessionFileOnDisk(dbFile, "Renamed SQLite Trial");
+		const afterRename = SessionManager.open(dbFile, sessionsDir);
+		assert.equal(afterRename.getSessionName(), "Renamed SQLite Trial");
+		afterRename.close();
+
 		const streamedLines = [];
 		for await (const line of readSessionLines(dbFile)) streamedLines.push(line);
-		assert.equal(streamedLines.length, 7);
+		assert.equal(streamedLines.length, 8);
 	} finally {
 		if (prevGlobalBridge === undefined) delete globalThis[GLOBAL_SESSION_STORE_BRIDGE_KEY];
 		else globalThis[GLOBAL_SESSION_STORE_BRIDGE_KEY] = prevGlobalBridge;

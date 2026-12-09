@@ -158,17 +158,18 @@ pub fn read_bounded_line<R: BufRead>(
 }
 
 pub fn is_local_named_pipe(endpoint: &str) -> bool {
-    let prefix = r"\\.\pipe\";
-    let slash_prefix = "//./pipe/";
-    if endpoint.len() <= prefix.len() {
+    const PREFIX: &[u8] = br"\\.\pipe\";
+    const SLASH_PREFIX: &[u8] = b"//./pipe/";
+    let bytes = endpoint.as_bytes();
+    if bytes.len() <= PREFIX.len() {
         return false;
     }
-    let head = &endpoint[..prefix.len()];
-    if !head.eq_ignore_ascii_case(prefix) && !head.eq_ignore_ascii_case(slash_prefix) {
+    let head = &bytes[..PREFIX.len()];
+    if !head.eq_ignore_ascii_case(PREFIX) && !head.eq_ignore_ascii_case(SLASH_PREFIX) {
         return false;
     }
-    let rest = &endpoint[prefix.len()..];
-    !rest.is_empty() && !rest.contains('\\') && !rest.contains('/')
+    let rest = &bytes[PREFIX.len()..];
+    !rest.is_empty() && !rest.contains(&b'\\') && !rest.contains(&b'/')
 }
 
 pub fn write_all_and_flush<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
@@ -260,5 +261,13 @@ mod tests {
         handle.join().unwrap();
         assert!(!sock.exists(), "socket should be unlinked on listener drop");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_local_named_pipe_handles_non_ascii_safely() {
+        assert!(!is_local_named_pipe(r"\\.\pip中"));
+        assert!(is_local_named_pipe(r"\\.\pipe\中"));
+        assert!(is_local_named_pipe("//./PIPE/test_pipe"));
+        assert!(!is_local_named_pipe(r"\\server\pipe\test"));
     }
 }

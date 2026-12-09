@@ -179,6 +179,9 @@ function registerGlobalSessionStoreBridge() {
   }
   return bridge;
 }
+function isSqliteSessionPath(filePath) {
+  return filePath.toLowerCase().endsWith(".db");
+}
 
 // src/tui-host/auth-ops.ts
 import { randomUUID } from "node:crypto";
@@ -462,13 +465,49 @@ function toEpochMs(value) {
 async function deleteSessionFileOnDisk(sessionPath) {
   const trashArgs = sessionPath.startsWith("-") ? ["--", sessionPath] : [sessionPath];
   const trashRes = spawnSync("trash", trashArgs, { encoding: "utf-8" });
-  if (trashRes.status === 0 || !existsSync2(sessionPath)) return;
-  await unlink(sessionPath);
+  if (trashRes.status !== 0 && existsSync2(sessionPath)) {
+    await unlink(sessionPath);
+  }
+  if (isSqliteSessionPath(sessionPath)) {
+    for (const suffix of ["-wal", "-shm"]) {
+      const sidecar = `${sessionPath}${suffix}`;
+      if (existsSync2(sidecar)) {
+        await unlink(sidecar).catch(() => {
+        });
+      }
+    }
+  }
 }
 async function renameSessionFileOnDisk(sessionPath, name) {
+  const trimmed = name.trim();
+  if (isSqliteSessionPath(sessionPath)) {
+    const bridge = getSessionStoreBridge();
+    if (!bridge) {
+      throw new Error(`Native SQLite session bridge unavailable for ${sessionPath}`);
+    }
+    const handle = bridge.open({ path: sessionPath, create: false, readOnly: false, skipQuickCheck: true });
+    try {
+      const rows = bridge.readMetaAll(handle);
+      const lastRow = rows.length > 0 ? rows[rows.length - 1] : void 0;
+      const entry2 = {
+        type: "session_info",
+        id: randomUUID2().slice(0, 8),
+        parentId: lastRow?.id || null,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        name: trimmed
+      };
+      bridge.append(handle, JSON.stringify(entry2));
+      bridge.checkpoint(handle, "TRUNCATE");
+    } finally {
+      bridge.close(handle, false);
+    }
+    return;
+  }
   let parentId = null;
+  let needsLeadingNewline = false;
   try {
     const raw = await readFile(sessionPath, "utf8");
+    needsLeadingNewline = raw.length > 0 && !raw.endsWith("\n");
     const lines = raw.trimEnd().split("\n");
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i]?.trim();
@@ -486,9 +525,10 @@ async function renameSessionFileOnDisk(sessionPath, name) {
     id: randomUUID2().slice(0, 8),
     parentId,
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-    name: name.trim()
+    name: trimmed
   };
-  await appendFile(sessionPath, `${JSON.stringify(entry)}
+  const prefix = needsLeadingNewline ? "\n" : "";
+  await appendFile(sessionPath, `${prefix}${JSON.stringify(entry)}
 `, "utf8");
 }
 function encodeBootResumeMeta(s, resolvedCwd) {
@@ -1687,9 +1727,20 @@ function parseColorSpec(spec) {
     const b = Number.parseInt(full.slice(4, 6), 16);
     return `2;${r};${g};${b}`;
   }
-  const okhsl = /^okhsl\(\s*([0-9.]+)(?:deg)?\s+([0-9.]+)%\s+([0-9.]+)%\s*\)$/i.exec(trimmed);
+  const okhsl = /^okhsl\(\s*([0-9.]+)(?:deg)?\s+([0-9.]+)(%)?\s+([0-9.]+)(%)?\s*\)$/i.exec(trimmed);
   if (okhsl) {
-    const [r, g, b] = okhslToRgb(Number(okhsl[1]), Number(okhsl[2]), Number(okhsl[3]));
+    const h = Number(okhsl[1]);
+    const sPct = okhsl[3] ? Number(okhsl[2]) : Number(okhsl[2]) * 100;
+    const lPct = okhsl[5] ? Number(okhsl[4]) : Number(okhsl[4]) * 100;
+    const [r, g, b] = okhslToRgb(h, sPct, lPct);
+    return `2;${r};${g};${b}`;
+  }
+  const oklch = /^oklch\(\s*([0-9.]+)(%)?\s+([0-9.]+)\s+([0-9.]+)(?:deg)?\s*\)$/i.exec(trimmed);
+  if (oklch) {
+    const L = oklch[2] ? clamp01(Number(oklch[1]) / 100) : clamp01(Number(oklch[1]));
+    const C = Number(oklch[3]);
+    const rad = (Number(oklch[4]) % 360 + 360) % 360 * (Math.PI / 180);
+    const [r, g, b] = oklabToRgb(L, C * Math.cos(rad), C * Math.sin(rad));
     return `2;${r};${g};${b}`;
   }
   return "";

@@ -252,9 +252,20 @@ function parseColorSpec(spec: unknown): string {
 		const b = Number.parseInt(full.slice(4, 6), 16);
 		return `2;${r};${g};${b}`;
 	}
-	const okhsl = /^okhsl\(\s*([0-9.]+)(?:deg)?\s+([0-9.]+)%\s+([0-9.]+)%\s*\)$/i.exec(trimmed);
+	const okhsl = /^okhsl\(\s*([0-9.]+)(?:deg)?\s+([0-9.]+)(%)?\s+([0-9.]+)(%)?\s*\)$/i.exec(trimmed);
 	if (okhsl) {
-		const [r, g, b] = okhslToRgb(Number(okhsl[1]), Number(okhsl[2]), Number(okhsl[3]));
+		const h = Number(okhsl[1]);
+		const sPct = okhsl[3] ? Number(okhsl[2]) : Number(okhsl[2]) * 100;
+		const lPct = okhsl[5] ? Number(okhsl[4]) : Number(okhsl[4]) * 100;
+		const [r, g, b] = okhslToRgb(h, sPct, lPct);
+		return `2;${r};${g};${b}`;
+	}
+	const oklch = /^oklch\(\s*([0-9.]+)(%)?\s+([0-9.]+)\s+([0-9.]+)(?:deg)?\s*\)$/i.exec(trimmed);
+	if (oklch) {
+		const L = oklch[2] ? clamp01(Number(oklch[1]) / 100) : clamp01(Number(oklch[1]));
+		const C = Number(oklch[3]);
+		const rad = (((Number(oklch[4]) % 360) + 360) % 360) * (Math.PI / 180);
+		const [r, g, b] = oklabToRgb(L, C * Math.cos(rad), C * Math.sin(rad));
 		return `2;${r};${g};${b}`;
 	}
 	return "";

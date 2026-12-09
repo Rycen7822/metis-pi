@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { appendFile, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
+import { getSessionStoreBridge, isSqliteSessionPath } from "../session-store/index.ts";
 import type { HostBootstrapContext } from "./host-server.ts";
 import type { PiSessionInfoLike, PiSessionLister } from "./pi-runtime-types.ts";
 
@@ -29,14 +30,50 @@ export function toEpochMs(value: Date | string | number | undefined): number {
 export async function deleteSessionFileOnDisk(sessionPath: string): Promise<void> {
 	const trashArgs = sessionPath.startsWith("-") ? ["--", sessionPath] : [sessionPath];
 	const trashRes = spawnSync("trash", trashArgs, { encoding: "utf-8" });
-	if (trashRes.status === 0 || !existsSync(sessionPath)) return;
-	await unlink(sessionPath);
+	if (trashRes.status !== 0 && existsSync(sessionPath)) {
+		await unlink(sessionPath);
+	}
+	if (isSqliteSessionPath(sessionPath)) {
+		for (const suffix of ["-wal", "-shm"]) {
+			const sidecar = `${sessionPath}${suffix}`;
+			if (existsSync(sidecar)) {
+				await unlink(sidecar).catch(() => {});
+			}
+		}
+	}
 }
 
 export async function renameSessionFileOnDisk(sessionPath: string, name: string): Promise<void> {
+	const trimmed = name.trim();
+	if (isSqliteSessionPath(sessionPath)) {
+		const bridge = getSessionStoreBridge();
+		if (!bridge) {
+			throw new Error(`Native SQLite session bridge unavailable for ${sessionPath}`);
+		}
+		const handle = bridge.open({ path: sessionPath, create: false, readOnly: false, skipQuickCheck: true });
+		try {
+			const rows = bridge.readMetaAll(handle);
+			const lastRow = rows.length > 0 ? rows[rows.length - 1] : undefined;
+			const entry = {
+				type: "session_info",
+				id: randomUUID().slice(0, 8),
+				parentId: lastRow?.id || null,
+				timestamp: new Date().toISOString(),
+				name: trimmed,
+			};
+			bridge.append(handle, JSON.stringify(entry));
+			bridge.checkpoint(handle, "TRUNCATE");
+		} finally {
+			bridge.close(handle, false);
+		}
+		return;
+	}
+
 	let parentId: string | null = null;
+	let needsLeadingNewline = false;
 	try {
 		const raw = await readFile(sessionPath, "utf8");
+		needsLeadingNewline = raw.length > 0 && !raw.endsWith("\n");
 		const lines = raw.trimEnd().split("\n");
 		for (let i = lines.length - 1; i >= 0; i--) {
 			const line = lines[i]?.trim();
@@ -53,9 +90,10 @@ export async function renameSessionFileOnDisk(sessionPath: string, name: string)
 		id: randomUUID().slice(0, 8),
 		parentId,
 		timestamp: new Date().toISOString(),
-		name: name.trim(),
+		name: trimmed,
 	};
-	await appendFile(sessionPath, `${JSON.stringify(entry)}\n`, "utf8");
+	const prefix = needsLeadingNewline ? "\n" : "";
+	await appendFile(sessionPath, `${prefix}${JSON.stringify(entry)}\n`, "utf8");
 }
 
 function encodeBootResumeMeta(s: PiSessionInfoLike, resolvedCwd: string): string {

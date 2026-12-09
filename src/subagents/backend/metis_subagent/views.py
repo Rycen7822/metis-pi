@@ -5,9 +5,11 @@ import asyncio
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import subprocess
 import time
 
 from .common import TERMINAL, TERMINAL_SQL, DEFAULT_WAIT_SECONDS, AgentError, crop, dumps, identifier, integer, label
+from .worker import resolve_native_binary
 
 
 VIEW_PAGE_BYTES = 256 * 1024
@@ -51,6 +53,46 @@ def brief_run(r):
     return result
 
 
+def _read_session_window(session_path: Path, after: int | None, limit: int) -> tuple[int, int, bool, bytes] | None:
+    """Return (total_size, start, continued, raw_bytes) for either .jsonl or .db sessions, or None if missing."""
+    latest = after is None
+    if session_path.suffix.lower() == ".db":
+        if not session_path.is_file():
+            return None
+        metis_bin = resolve_native_binary("metis")
+        if metis_bin is None:
+            return (0, 0, False, b"")
+        proc = subprocess.run(
+            [str(metis_bin), "session", "dump", str(session_path)],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return (0, 0, False, b"")
+        dumped = proc.stdout
+        size = len(dumped)
+        start = max(0, size - limit) if latest else after
+        if start > size:
+            return (size, start, False, b"")
+        continued = start > 0 and dumped[start - 1 : start] != b"\n"
+        raw = dumped[start:] if latest else dumped[start : start + limit]
+        return (size, start, continued, raw)
+
+    try:
+        with session_path.open("rb") as stream:
+            size = stream.seek(0, 2)
+            start = max(0, size - limit) if latest else after
+            if start > size:
+                return (size, start, False, b"")
+            stream.seek(max(0, start - 1))
+            continued = start > 0 and stream.read(1) != b"\n"
+            raw = stream.read(size - start if latest else limit)
+            return (size, start, continued, raw)
+    except FileNotFoundError:
+        return None
+
+
 def conversation(store, worker_for, p):
     """Private Pi transcript: no cursor opens the tail; an explicit cursor reads forward."""
     a = store.resolve_agent(p["scope"], label(p.get("agent_id"), "agent_id"))
@@ -70,17 +112,12 @@ def conversation(store, worker_for, p):
     if run:
         result["run"] = brief_run({**run, "name": a["name"]})
     limit = VIEW_TAIL_BYTES if latest else VIEW_PAGE_BYTES
-    try:
-        with Path(a["session_file"]).open("rb") as stream:
-            size = stream.seek(0, 2)
-            start = max(0, size - limit) if after is None else after
-            if start > size:
-                result.update(reset=True, next_cursor=0)
-                return result
-            stream.seek(max(0, start - 1))
-            continued = start > 0 and stream.read(1) != b"\n"
-            raw = stream.read(size - start if latest else limit)
-    except FileNotFoundError:
+    window = _read_session_window(Path(a["session_file"]), after, limit)
+    if window is None:
+        return result
+    size, start, continued, raw = window
+    if start > size:
+        result.update(reset=True, next_cursor=0)
         return result
     result["history_pruned"] = latest and start > 0
     end = raw.rfind(b"\n") + 1
