@@ -231,6 +231,19 @@ export function createEventProxy(
   };
 }
 
+/** Register thin event forwarders that delegate to a lazy proxy only after initialization. */
+export function forwardEvents(
+  pi: ExtensionAPI,
+  events: readonly string[],
+  isReady: () => boolean,
+  run: (eventName: string, event: unknown, ctx: unknown) => unknown,
+): void {
+  const onAny = pi.on as (event: string, handler: (event: unknown, ctx: unknown) => unknown) => unknown;
+  for (const eventName of events) {
+    onAny(eventName, (event, ctx) => (isReady() ? run(eventName, event, ctx) : undefined));
+  }
+}
+
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as PromiseLike<unknown>).then === "function";
 }

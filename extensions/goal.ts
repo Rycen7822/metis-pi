@@ -13,7 +13,7 @@ import {
   isGoalProjectRequest,
   isGoalSnapshotRequest,
 } from "../src/collaboration.ts";
-import { createEventProxy, lazyModule, type CapturedCommand } from "../src/lazy-extension.ts";
+import { createEventProxy, forwardEvents, lazyModule, type CapturedCommand } from "../src/lazy-extension.ts";
 import { hasMetisHostSDK } from "../src/pi-sdk/host.ts";
 
 const loadGoalModule = lazyModule(() => import("../src/goal/runtime.ts"));
@@ -266,22 +266,18 @@ export default function goal(pi: ExtensionAPI): void {
     return pending;
   };
 
-  pi.registerMessageRenderer("goal-continuation", (_message, { outputPad }, theme) => {
-    const { Text } = loadPiTuiSync();
-    return new Text(theme.fg("muted", "Goal continuation"), outputPad, 0);
-  });
-  pi.registerMessageRenderer("goal-agent-edit", (_message, { outputPad }, theme) => {
-    const { Text } = loadPiTuiSync();
-    return new Text(theme.fg("muted", "Goal edit authorized"), outputPad, 0);
-  });
-  pi.registerMessageRenderer("goal-agent-resume", (_message, { outputPad }, theme) => {
-    const { Text } = loadPiTuiSync();
-    return new Text(theme.fg("muted", "Goal resume authorized"), outputPad, 0);
-  });
-  pi.registerMessageRenderer("goal-openai-safety-recovery", (_message, { outputPad }, theme) => {
-    const { Text } = loadPiTuiSync();
-    return new Text(theme.fg("warning", "Goal OpenAI safety recovery"), outputPad, 0);
-  });
+  const simpleRenderers = [
+    ["goal-continuation", "muted", "Goal continuation"],
+    ["goal-agent-edit", "muted", "Goal edit authorized"],
+    ["goal-agent-resume", "muted", "Goal resume authorized"],
+    ["goal-openai-safety-recovery", "warning", "Goal OpenAI safety recovery"],
+  ] as const;
+  for (const [customType, color, label] of simpleRenderers) {
+    pi.registerMessageRenderer(customType, (_message, { outputPad }, theme) => {
+      const { Text } = loadPiTuiSync();
+      return new Text(theme.fg(color, label), outputPad, 0);
+    });
+  }
   pi.registerMessageRenderer("goal-judge-summary", (message, { outputPad }, theme) => {
     const details = (message.details ?? {}) as { turnId?: string; verdict?: string; summaryLine?: string };
     const line = details.summaryLine ?? (typeof message.content === "string" ? message.content : "Goal Judge");
@@ -361,25 +357,17 @@ export default function goal(pi: ExtensionAPI): void {
     },
   });
 
-  pi.on("session_start", async (event, ctx) => {
+  const onSession = async (type: "session_start" | "session_tree", event: unknown, ctx: ExtensionContext): Promise<void> => {
     if (initPromise) await initPromise.catch(() => {});
     if (initialized) {
-      await proxy.run("session_start", event, ctx);
+      await proxy.run(type, event, ctx);
       return;
     }
-    pendingSession = { type: "session_start", event, ctx };
+    pendingSession = { type, event, ctx };
     if (branchHasGoalHistory(ctx)) await ensureInitialized();
-  });
-
-  pi.on("session_tree", async (event, ctx) => {
-    if (initPromise) await initPromise.catch(() => {});
-    if (initialized) {
-      await proxy.run("session_tree", event, ctx);
-      return;
-    }
-    pendingSession = { type: "session_tree", event, ctx };
-    if (branchHasGoalHistory(ctx)) await ensureInitialized();
-  });
+  };
+  pi.on("session_start", (event, ctx) => onSession("session_start", event, ctx));
+  pi.on("session_tree", (event, ctx) => onSession("session_tree", event, ctx));
 
   pi.on("session_shutdown", async (event, ctx) => {
     generation++;
@@ -415,23 +403,13 @@ export default function goal(pi: ExtensionAPI): void {
     if (initialized) await proxy.run("agent_end", event, ctx);
   });
 
-  pi.on("input", (event, ctx) => (initialized ? proxy.run("input", event, ctx) as never : undefined));
-  pi.on("session_before_tree", (event, ctx) =>
-    (initialized ? proxy.run("session_before_tree", event, ctx) as never : undefined));
-  pi.on("session_compact", (event, ctx) =>
-    (initialized ? proxy.run("session_compact", event, ctx) as never : undefined));
-  pi.on("session_compact_failed", (event, ctx) =>
-    (initialized ? proxy.run("session_compact_failed", event, ctx) as never : undefined));
-  pi.on("message_start", (event, ctx) =>
-    (initialized ? proxy.run("message_start", event, ctx) as never : undefined));
-  pi.on("message_end", (event, ctx) =>
-    (initialized ? proxy.run("message_end", event, ctx) as never : undefined));
-  pi.on("tool_execution_start", (event, ctx) =>
-    (initialized ? proxy.run("tool_execution_start", event, ctx) as never : undefined));
-  pi.on("tool_call", (event, ctx) =>
-    (initialized ? proxy.run("tool_call", event, ctx) as never : undefined));
-  pi.on("tool_result", (event, ctx) =>
-    (initialized ? proxy.run("tool_result", event, ctx) as never : undefined));
-  pi.on("agent_settled", (event, ctx) =>
-    (initialized ? proxy.run("agent_settled", event, ctx) as never : undefined));
+  forwardEvents(
+    pi,
+    [
+      "input", "session_before_tree", "session_compact", "session_compact_failed",
+      "message_start", "message_end", "tool_execution_start", "tool_call", "tool_result", "agent_settled",
+    ],
+    () => initialized,
+    proxy.run,
+  );
 }

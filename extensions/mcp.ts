@@ -46,37 +46,58 @@ export default function mcp(pi: ExtensionAPI) {
     return override !== undefined ? override : entry.config.enabled !== false;
   }
 
+  function toPanelItem(
+    entry: McpConfiguration["servers"][number],
+    active: McpServerSession | undefined,
+    enabled: boolean,
+  ): McpServerPanelItem {
+    return {
+      name: entry.name,
+      transport: "url" in entry.config ? "http" : "stdio",
+      status: !enabled ? "disabled" : active ? toPanelStatus(active) : "disconnected",
+      enabled,
+      toolsCount: active ? active.catalog.tools.length : 0,
+      resourceCount: active ? active.catalog.resources.length : 0,
+      tools: active ? active.catalog.tools.map((t) => t.name) : [],
+      cached: active?.cached ?? false,
+      ...(active?.error ? { error: active.error } : {}),
+      supportsAuth: "url" in entry.config,
+    };
+  }
+
   function listPanelServers(): McpServerPanelItem[] {
     if (config?.servers.length) {
-      return config.servers.map((entry) => {
-        const active = servers.get(entry.name);
-        const enabled = isServerEnabled(entry);
-        return {
-          name: entry.name,
-          transport: "url" in entry.config ? "http" : "stdio",
-          status: !enabled ? "disabled" : active ? toPanelStatus(active) : "disconnected",
-          enabled,
-          toolsCount: active ? active.catalog.tools.length : 0,
-          resourceCount: active ? active.catalog.resources.length : 0,
-          tools: active ? active.catalog.tools.map((t) => t.name) : [],
-          cached: active?.cached ?? false,
-          ...(active?.error ? { error: active.error } : {}),
-          supportsAuth: "url" in entry.config,
-        };
-      });
+      return config.servers.map((entry) => toPanelItem(entry, servers.get(entry.name), isServerEnabled(entry)));
     }
-    return [...servers.values()].map((server) => ({
-      name: server.entry.name,
-      transport: "url" in server.entry.config ? "http" : "stdio",
-      status: toPanelStatus(server),
-      enabled: server.entry.config.enabled !== false,
-      toolsCount: server.catalog.tools.length,
-      resourceCount: server.catalog.resources.length,
-      tools: server.catalog.tools.map((t) => t.name),
-      cached: server.cached,
-      ...(server.error ? { error: server.error } : {}),
-      supportsAuth: "url" in server.entry.config,
-    }));
+    return [...servers.values()].map((server) => toPanelItem(server.entry, server, server.entry.config.enabled !== false));
+  }
+
+  function createServerSession(
+    entry: McpConfiguration["servers"][number],
+    cwd: string,
+    epoch: number,
+    cache: InstanceType<NonNullable<typeof runtime>["CatalogCache"]>,
+  ): McpServerSession {
+    const server = new runtime!.McpServerSession(
+      entry,
+      cwd,
+      agentDir,
+      config!.policy,
+      cache,
+      () => current,
+      () => {
+        if (generation === epoch && servers.get(entry.name) === server) sync();
+      },
+    );
+    servers.set(entry.name, server);
+    return server;
+  }
+
+  function syncAndRefreshPanel(ctx: ExtensionContext): void {
+    sync();
+    if (isNativeUiMode(ctx)) {
+      void ensureNativeMcpBridge(ctx)?.refresh();
+    }
   }
 
   async function toggleServer(serverName: string, enabled: boolean): Promise<void> {
@@ -102,18 +123,7 @@ export default function mcp(pi: ExtensionAPI) {
     }
     const cache = new runtime.CatalogCache(agentDir);
     const activeEntry = { ...entry, config: { ...entry.config, enabled: true } };
-    const server = new runtime.McpServerSession(
-      activeEntry,
-      current.cwd,
-      agentDir,
-      config.policy,
-      cache,
-      () => current,
-      () => {
-        if (generation === epoch && servers.get(entry.name) === server) sync();
-      },
-    );
-    servers.set(entry.name, server);
+    const server = createServerSession(activeEntry, current.cwd, epoch, cache);
     const { promise, resolve: done } = Promise.withResolvers<void>();
     ready.set(entry.name, promise);
     sync();
@@ -211,10 +221,7 @@ export default function mcp(pi: ExtensionAPI) {
     config = readMcpConfiguration(agentDir, ctx.cwd, trusted, pi.getMcpServers());
     if (config.errors.length) ctx.ui.notify(config.errors.join("\n"), "warning");
     if (!config.policy.enabled) {
-      sync();
-      if (isNativeUiMode(ctx)) {
-        void ensureNativeMcpBridge(ctx)?.refresh();
-      }
+      syncAndRefreshPanel(ctx);
       return;
     }
     const activeEntries = config.servers.filter(
@@ -226,33 +233,16 @@ export default function mcp(pi: ExtensionAPI) {
         ),
     );
     if (activeEntries.length === 0) {
-      sync();
-      if (isNativeUiMode(ctx)) {
-        void ensureNativeMcpBridge(ctx)?.refresh();
-      }
+      syncAndRefreshPanel(ctx);
       return;
     }
     runtime ??= await load();
     if (epoch !== generation) return;
     const cache = new runtime.CatalogCache(agentDir);
     for (const entry of activeEntries) {
-      const server = new runtime.McpServerSession(
-        entry,
-        ctx.cwd,
-        agentDir,
-        config.policy,
-        cache,
-        () => current,
-        () => {
-          if (generation === epoch && servers.get(entry.name) === server) sync();
-        },
-      );
-      servers.set(entry.name, server);
+      createServerSession(entry, ctx.cwd, epoch, cache);
     }
-    sync();
-    if (isNativeUiMode(ctx)) {
-      void ensureNativeMcpBridge(ctx)?.refresh();
-    }
+    syncAndRefreshPanel(ctx);
     const pending = [...servers.values()].map(server => {
       const { promise, resolve: done } = Promise.withResolvers<void>();
       ready.set(server.entry.name, promise);
