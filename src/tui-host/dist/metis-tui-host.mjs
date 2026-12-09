@@ -35,7 +35,7 @@ function isUsableFile(filePath, executable, platform) {
     return false;
   }
 }
-function ancestorDirs(startDir, maxLevels = 6) {
+function ancestorDirs(startDir, maxLevels = 7) {
   const dirs = [];
   let cur = resolve(startDir);
   for (let i = 0; i < maxLevels; i++) {
@@ -45,6 +45,30 @@ function ancestorDirs(startDir, maxLevels = 6) {
     cur = parent;
   }
   return dirs;
+}
+function findInNativePackage({ platform, arch, fromUrl, subParts, checkFile, executable = false }) {
+  const key = nativePlatformKey(platform, arch);
+  if (!key) return void 0;
+  const pkgName = `@rycen7822/metis-native-${key}`;
+  const check = (dir) => {
+    const target = subParts.length ? join(dir, ...subParts) : dir;
+    const probe = checkFile ? join(dir, checkFile) : target;
+    return isUsableFile(probe, executable, platform) ? target : void 0;
+  };
+  try {
+    const req = createRequire(fromUrl);
+    const found = check(dirname(req.resolve(`${pkgName}/package.json`)));
+    if (found) return found;
+  } catch {
+  }
+  const startDir = dirname(fileURLToPath(fromUrl));
+  const relNodeModules = join("node_modules", "@rycen7822", `metis-native-${key}`);
+  const relLocal = join("packages", `metis-native-${key}`);
+  for (const base of ancestorDirs(startDir, 7)) {
+    const found = check(join(base, relNodeModules)) ?? check(join(base, relLocal));
+    if (found) return found;
+  }
+  return void 0;
 }
 function resolveNativeBinary(stemOrFile, {
   platform = process.platform,
@@ -58,26 +82,7 @@ function resolveNativeBinary(stemOrFile, {
     const candidate = join(resolve(envDir), fileName);
     if (isUsableFile(candidate, executable, platform)) return candidate;
   }
-  const key = nativePlatformKey(platform, arch);
-  if (!key) return void 0;
-  const pkgName = `@rycen7822/metis-native-${key}`;
-  try {
-    const req = createRequire(fromUrl);
-    const pkgDir = dirname(req.resolve(`${pkgName}/package.json`));
-    const candidate = join(pkgDir, "bin", fileName);
-    if (isUsableFile(candidate, executable, platform)) return candidate;
-  } catch {
-  }
-  const startDir = dirname(fileURLToPath(fromUrl));
-  const localSub = join("packages", `metis-native-${key}`, "bin", fileName);
-  const nmSub = join("node_modules", "@rycen7822", `metis-native-${key}`, "bin", fileName);
-  for (const base of ancestorDirs(startDir, 7)) {
-    const nmCandidate = join(base, nmSub);
-    if (isUsableFile(nmCandidate, executable, platform)) return nmCandidate;
-    const localCandidate = join(base, localSub);
-    if (isUsableFile(localCandidate, executable, platform)) return localCandidate;
-  }
-  return void 0;
+  return findInNativePackage({ platform, arch, fromUrl, subParts: ["bin", fileName], executable });
 }
 
 // src/native-helper/addon.ts
