@@ -237,6 +237,51 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     return run;
   }
 
+  async function finalizeCompletedResult(
+    session: ExecSession,
+    result: UnifiedExecResult,
+    totalChars: number,
+    maxOutputTokens: number | undefined,
+    allowLocalArchive: boolean,
+  ): Promise<UnifiedExecResult> {
+    const usesNativeArchive = session.process.usesNativeArchive;
+    const replaySnapshot = {
+      ...result,
+      ...truncateOutput(result.output, MAX_COMPLETED_SESSION_OUTPUT_TOKENS, totalChars),
+    };
+    const delivery = truncateOutput(result.output, maxOutputTokens, totalChars);
+    if (delivery.output.length < result.output.length) {
+      delivery.output = Buffer.from(delivery.output, "utf16le").toString("utf16le");
+    }
+    Object.assign(result, delivery);
+    // Keep the bounded replay independent of a possibly much larger delivery string.
+    replaySnapshot.output = Buffer.from(replaySnapshot.output, "utf16le").toString("utf16le");
+    const truncated = result.output.length < totalChars || replaySnapshot.output.length < totalChars;
+    const localArchive = allowLocalArchive && !usesNativeArchive ? session.buffer.archive : undefined;
+    if (truncated) localArchive?.preserve();
+    if (allowLocalArchive && session.emittedOffset !== session.buffer.endOffset) {
+      if (usesNativeArchive && truncated) applyArchiveInfo(result, await preserveNativeArchive(session), session.outputError);
+      return result;
+    }
+
+    const archiveAction = truncated || session.nativeArchivePreserved ? "preserve" : "close";
+    const receipt = usesNativeArchive
+      ? await session.process.finalizeArchive(archiveAction, session.outputError).catch(() => uncertainNativeArchive(session))
+      : undefined;
+    // Close the local archive before reading its receipt; publish replay only after cleanup.
+    deleteSession(session);
+    const archive = usesNativeArchive ? archiveInfoFromNative(receipt) : localArchive?.info();
+    applyArchiveInfo(result, archive, session.outputError);
+    applyArchiveInfo(replaySnapshot, archive, session.outputError);
+    if (!shuttingDown) rememberCompletedResult(session.id, replaySnapshot);
+    return result;
+  }
+
+  async function settleProcessAfterWait(session: ExecSession, signal?: AbortSignal): Promise<void> {
+    await session.process.waitForStartup(signal);
+    if (session.process.started && !session.finalized) await session.process.poll(0);
+  }
+
   async function finishResultSerialized(
     session: ExecSession,
     waitMs: number,
@@ -263,67 +308,16 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         return result;
       }
       // Process exited while preserveNativeArchive awaited: finalize and clean up instead of leaking an unexposed session.
-      const exitCode = session.exitCode;
-      result.exit_code = exitCode;
+      result.exit_code = session.exitCode;
       delete result.session_id;
       const tailChars = session.buffer.endOffset - session.emittedOffset;
       if (tailChars > 0) {
         const tail = makeExecResult(session, waitMs, Math.max(maxOutputTokens ?? 0, MAX_COMPLETED_SESSION_OUTPUT_TOKENS));
         result.output += tail.output;
       }
-      const totalChars = originalChars + Math.max(0, tailChars);
-      const replaySnapshot = {
-        ...result,
-        ...truncateOutput(result.output, MAX_COMPLETED_SESSION_OUTPUT_TOKENS, totalChars),
-      };
-      const delivery = truncateOutput(result.output, maxOutputTokens, totalChars);
-      if (delivery.output.length < result.output.length) {
-        delivery.output = Buffer.from(delivery.output, "utf16le").toString("utf16le");
-      }
-      Object.assign(result, delivery);
-      replaySnapshot.output = Buffer.from(replaySnapshot.output, "utf16le").toString("utf16le");
-      const truncated = result.output.length < totalChars || replaySnapshot.output.length < totalChars;
-      const archiveAction = truncated || session.nativeArchivePreserved ? "preserve" : "close";
-      const receipt = usesNativeArchive
-        ? await session.process.finalizeArchive(archiveAction, session.outputError).catch(() => uncertainNativeArchive(session))
-        : undefined;
-      deleteSession(session);
-      const archive = usesNativeArchive ? archiveInfoFromNative(receipt) : undefined;
-      applyArchiveInfo(result, archive, session.outputError);
-      applyArchiveInfo(replaySnapshot, archive, session.outputError);
-      if (!shuttingDown) rememberCompletedResult(session.id, replaySnapshot);
-      return result;
+      return finalizeCompletedResult(session, result, originalChars + Math.max(0, tailChars), maxOutputTokens, false);
     }
-    const replaySnapshot = {
-      ...result,
-      ...truncateOutput(result.output, MAX_COMPLETED_SESSION_OUTPUT_TOKENS, originalChars),
-    };
-    const delivery = truncateOutput(result.output, maxOutputTokens, originalChars);
-    if (delivery.output.length < result.output.length) {
-      delivery.output = Buffer.from(delivery.output, "utf16le").toString("utf16le");
-    }
-    Object.assign(result, delivery);
-    // Keep the bounded replay independent of a possibly much larger delivery string.
-    replaySnapshot.output = Buffer.from(replaySnapshot.output, "utf16le").toString("utf16le");
-    const truncated = result.output.length < originalChars || replaySnapshot.output.length < originalChars;
-    const localArchive = usesNativeArchive ? undefined : session.buffer.archive;
-    if (truncated) localArchive?.preserve();
-    if (session.emittedOffset !== session.buffer.endOffset) {
-      if (usesNativeArchive && truncated) applyArchiveInfo(result, await preserveNativeArchive(session), session.outputError);
-      return result;
-    }
-
-    const archiveAction = truncated || session.nativeArchivePreserved ? "preserve" : "close";
-    const receipt = usesNativeArchive
-      ? await session.process.finalizeArchive(archiveAction, session.outputError).catch(() => uncertainNativeArchive(session))
-      : undefined;
-    // Close the local archive before reading its receipt; publish replay only after cleanup.
-    deleteSession(session);
-    const archive = usesNativeArchive ? archiveInfoFromNative(receipt) : localArchive?.info();
-    applyArchiveInfo(result, archive, session.outputError);
-    applyArchiveInfo(replaySnapshot, archive, session.outputError);
-    if (!shuttingDown) rememberCompletedResult(session.id, replaySnapshot);
-    return result;
+    return finalizeCompletedResult(session, result, originalChars, maxOutputTokens, true);
   }
 
   function deleteSession(session: ExecSession): void {
@@ -470,8 +464,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         if (signal?.aborted) {
           throw signal.reason instanceof Error ? signal.reason : new Error("exec aborted");
         }
-        await session.process.waitForStartup(signal);
-        if (session.process.started && !session.finalized) await session.process.poll(0);
+        await settleProcessAfterWait(session, signal);
         if (session.exitCode === undefined)
           session.nextEmptyPollYieldMs = growEmptyPollYield(Math.max(execYieldMs, waitedMs), maxEmptyWriteYieldTimeMs);
         return await finishResult(session, waitedMs, input.max_output_tokens);
@@ -536,8 +529,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
             )
           : 0;
       if (signal?.aborted) throw new Error("write_stdin aborted");
-      await session.process.waitForStartup(signal);
-      if (session.process.started && !session.finalized) await session.process.poll(0);
+      await settleProcessAfterWait(session, signal);
       if (isEmptyPoll && session.exitCode === undefined)
         session.nextEmptyPollYieldMs = growEmptyPollYield(effectiveYieldMs, maxEmptyWriteYieldTimeMs);
       return await finishResult(session, waitedMs, input.max_output_tokens);
