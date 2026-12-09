@@ -9,6 +9,7 @@ import { makeRenderers, type RendererSession } from "../presentation/renderers.t
 import type { TextFactory, Highlight, DiffFactory, DiffLayoutOps, Component, ShellFactories, WritePreviewInput } from "../presentation/contracts.ts";
 import { detectColorLevel, type ColorLevel } from "../presentation/palette.ts";
 import { UiMetrics } from "./activity/ui-metrics.ts";
+import { applyAssistantStreamPhase, type AssistantStreamEventLike } from "./activity/stream-phase.ts";
 import { formatDuration } from "../presentation/segments.ts";
 import { OutputSpeedTracker } from "./activity/output-speed.ts";
 import { TurnSummary, formatSummaryLine } from "./activity/turn-summary.ts";
@@ -494,51 +495,12 @@ export function activate(pi: AppearanceAPI, bindings: Bindings): { whenReady(): 
     // Phase feed for the Working line: the CURRENT streaming event decides
     // the phase — never the accumulated content. An old thinking block must
     // NOT keep "Thinking" lit while the model streams a write tool call.
-    const streamEvent = (
-      event as {
-        assistantMessageEvent?: {
-          type?: string;
-          contentIndex?: number;
-          delta?: string;
-          partial?: { content?: Array<Record<string, unknown>> };
-        };
-      }
-    ).assistantMessageEvent;
+    const streamEvent = (event as { assistantMessageEvent?: AssistantStreamEventLike }).assistantMessageEvent;
     const eventType = typeof streamEvent?.type === "string" ? streamEvent.type : undefined;
     if (stateMessage && stateMessage.role === "assistant" && eventType) {
       if ((eventType === "text_delta" || eventType === "toolcall_delta") && streamEvent?.delta)
         outputSpeed.outputDelta(streamEvent.partial);
-      const content = streamEvent?.partial?.content ?? [];
-      const at = (idx: number | undefined) => (typeof idx === "number" ? content[idx] : undefined);
-      switch (eventType) {
-        case "thinking_start":
-        case "thinking_delta":
-          metrics.thinkingStart();
-          break;
-        case "thinking_end":
-          metrics.thinkingEnd();
-          break;
-        case "text_start":
-        case "text_delta":
-        case "text_end":
-          metrics.thinkingEnd();
-          metrics.setPhase("working");
-          break;
-        case "toolcall_start":
-        case "toolcall_delta":
-        case "toolcall_end": {
-          metrics.thinkingEnd();
-          const toolCall = eventType === "toolcall_end" ? (streamEvent as { toolCall?: { name?: unknown } }).toolCall : undefined;
-          const block = at(streamEvent?.contentIndex);
-          const toolName = typeof toolCall?.name === "string" ? toolCall.name
-            : typeof block?.name === "string" ? block.name : undefined;
-          if (toolName === "write") metrics.writeStreaming();
-          else metrics.setPhase("working");
-          break;
-        }
-        default:
-          break; // start/done/error: no phase change (done handled at message_end)
-      }
+      applyAssistantStreamPhase(metrics, eventType, streamEvent);
     }
     // Streaming usage is a CUMULATIVE snapshot — replace the preview for the
     // current attempt (per-delta summing is forbidden).

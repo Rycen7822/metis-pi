@@ -102,7 +102,6 @@ export class UsageLedger {
   #baseLastRecord: UsageRecord | undefined;
   #totals: UsageRecord = { ...ZERO };
   #totalsDirty = false;
-  #costCount = 0;
 
   /** Confirm final usage for a request/entry. Same key replaces (correction),
    * never double-counts. Returns false when the usage carried no valid data. */
@@ -115,7 +114,6 @@ export class UsageLedger {
       this.#confirmed.set(key, rec);
       if (!this.#totalsDirty) {
         addInto(this.#totals, rec);
-        if (rec.costTotal !== undefined) this.#costCount += 1;
       }
       return true;
     }
@@ -130,7 +128,6 @@ export class UsageLedger {
         this.#totals.cacheWrite += rec.cacheWrite - prev.cacheWrite;
         if (rec.costTotal !== undefined) {
           this.#totals.costTotal = (this.#totals.costTotal ?? 0) + rec.costTotal;
-          this.#costCount += 1;
         }
       }
     }
@@ -141,13 +138,10 @@ export class UsageLedger {
   totals(): UsageRecord {
     if (this.#totalsDirty) {
       const next: UsageRecord = { ...this.#baseTotals };
-      let costCount = next.costTotal !== undefined ? 1 : 0;
       for (const rec of this.#confirmed.values()) {
         addInto(next, rec);
-        if (rec.costTotal !== undefined) costCount += 1;
       }
       this.#totals = next;
-      this.#costCount = costCount;
       this.#totalsDirty = false;
     }
     return { ...this.#totals };
@@ -171,7 +165,6 @@ export class UsageLedger {
     };
     this.#baseTotals = base;
     this.#totals = { ...base };
-    this.#costCount = base.costTotal !== undefined ? 1 : 0;
     if (Array.isArray(hotTailEntries)) {
       for (let i = hotTailEntries.length - 1; i >= 0; i--) {
         const entry = hotTailEntries[i];
@@ -225,7 +218,6 @@ export class UsageLedger {
     this.#baseLastRecord = undefined;
     this.#totals = { ...ZERO };
     this.#totalsDirty = false;
-    this.#costCount = 0;
   }
 
   get confirmedCount(): number {

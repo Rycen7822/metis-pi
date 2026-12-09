@@ -1,28 +1,19 @@
 import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEvent } from "@earendil-works/pi-ai";
+import {
+  CalibratedSpeedPool,
+  CHARS_PER_ESTIMATED_TOKEN,
+  computeSpeed,
+  inspectAssistantBlocks,
+  isSafeCount,
+  MIN_SPEED_WINDOW_MS,
+  type GenerationCounts,
+  type OutputSpeedSample,
+  type ResponseThroughput,
+} from "./speed-math.ts";
 
-interface GenerationCounts {
-  estimatedTokens: number;
-  durationMs: number;
-}
-/** A client-visible delivery estimate, not a server-side decoding benchmark. */
-export interface OutputSpeedSample extends GenerationCounts {
-  tokensPerSecond: number;
-  sampleCount: number;
-  kind: "live" | "estimated" | "calibrated";
-}
-interface ResponseThroughput {
-  outputTokens: number;
-  durationMs: number;
-  tokensPerSecond: number;
-}
+export { computeSpeed, type OutputSpeedSample };
 export const SPEED_LABEL = "gen≈(last)";
 export const SPEED_UNIT = "tok/s";
-export function computeSpeed(tokens: number, durationMs: number): number | undefined {
-  if (!Number.isFinite(tokens) || tokens <= 0 || tokens > Number.MAX_SAFE_INTEGER) return undefined;
-  if (!Number.isFinite(durationMs) || durationMs <= 0) return undefined;
-  const tps = tokens / (durationMs / 1000);
-  return Number.isFinite(tps) && tps > 0 ? tps : undefined;
-}
 export function formatSpeedValue(tps: number | undefined): string {
   if (tps === undefined || !Number.isFinite(tps) || tps <= 0) return "";
   if (tps < 0.1) return Number(tps.toPrecision(2)).toString();
@@ -39,11 +30,6 @@ export function formatSpeed(sample: OutputSpeedSample | undefined): string {
 }
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-// Short bodies pool at most three measured body windows, never full-response waits.
-const SHORT_OUTPUT_TOKENS = 64;
-// Streaming UI heuristic requested by the product: four UTF-16 units approximate one token, not a tokenizer.
-const CHARS_PER_ESTIMATED_TOKEN = 4;
 function estimateSpeed(timing: OutputTiming, kind: "live" | "estimated"): OutputSpeedSample | undefined {
   const estimatedTokens = timing.timedChars / CHARS_PER_ESTIMATED_TOKEN;
   const tokensPerSecond = computeSpeed(estimatedTokens, timing.durationMs);
@@ -57,8 +43,7 @@ export class OutputSpeedTracker {
   #sample: OutputSpeedSample | undefined;
   #live: OutputWindow | undefined;
   #throughput: ResponseThroughput | undefined;
-  #recent: GenerationCounts[] = [];
-  #source: string | undefined;
+  #calibratedPool = new CalibratedSpeedPool();
   #timing: ReturnType<typeof observeOutput>;
 
   requestStart(): void {
@@ -84,23 +69,17 @@ export class OutputSpeedTracker {
     this.#live = undefined;
     if (message.stopReason !== "stop" && message.stopReason !== "length" && message.stopReason !== "toolUse") return;
     const usage = record(message.usage);
-    const output = isCount(usage.output) ? usage.output : undefined;
+    const output = isSafeCount(usage.output) ? usage.output : undefined;
     const durationMs = message.durationMs;
     const totalRate = typeof durationMs === "number" && output !== undefined ? computeSpeed(output, durationMs) : undefined;
     if (typeof durationMs === "number" && output !== undefined && totalRate !== undefined)
       this.#throughput = { outputTokens: output, durationMs, tokensPerSecond: totalRate };
-    let hasThinking = false;
-    let hasTools = false;
-    for (const content of Array.isArray(message.content) ? message.content : []) {
-      const block = record(content);
-      if (block.type === "thinking") hasThinking = true;
-      if (block.type === "toolCall") hasTools = true;
-      if (block.type === "text" && typeof block.text === "string" && block.text.length) this.#sample = undefined;
-    }
+    const { hasThinking, hasTools, hasNonEmptyText } = inspectAssistantBlocks(message.content);
+    if (hasNonEmptyText) this.#sample = undefined;
     const timing = this.#timing?.read(message);
     if (timing) this.#sample = estimateSpeed(timing, "estimated");
     // Undefined reasoning is unreported, not zero. Retain the explicit characters/4 estimate instead.
-    if (output === undefined || !timing || !isCount(usage.reasoning) || usage.reasoning > output) return;
+    if (output === undefined || !timing || !isSafeCount(usage.reasoning) || usage.reasoning > output) return;
     // Some SDK adapters default an omitted breakdown to zero. A thinking block makes that zero ambiguous.
     if (usage.reasoning === 0 && hasThinking) return;
     const visibleTokens = output - usage.reasoning;
@@ -109,41 +88,20 @@ export class OutputSpeedTracker {
       estimatedTokens: visibleTokens * timing.timedChars / timing.chars,
       durationMs: timing.durationMs,
     };
-    const tps = computeSpeed(current.estimatedTokens, current.durationMs);
-    if (tps === undefined) return;
-    this.#sample = { ...current, tokensPerSecond: tps, sampleCount: 1, kind: "calibrated" };
-    if (hasTools) {
-      // Tool-argument batches report their own rate, never smooth with differently structured prose.
-      this.#recent = []; this.#source = undefined;
-      return;
-    }
-    const identity = [message.provider, message.api, message.model];
-    const source = identity.every(value => typeof value === "string" && value.length > 0)
-      ? JSON.stringify([...identity, ...[message.responseModel, message.thinkingLevel, message.providerThinkingLevel]
-        .map(value => typeof value === "string" ? value : null)]) : undefined;
-    if (source === undefined || source !== this.#source) this.#recent = [];
-    this.#source = source;
-    this.#recent.push(current);
-    if (this.#recent.length > 3) this.#recent.shift();
-    if (visibleTokens > SHORT_OUTPUT_TOKENS || this.#recent.length === 1) return;
-    const total = this.#recent.reduce((sum, sample) => ({
-      estimatedTokens: sum.estimatedTokens + sample.estimatedTokens, durationMs: sum.durationMs + sample.durationMs,
-    }), { estimatedTokens: 0, durationMs: 0 });
-    const pooled = computeSpeed(total.estimatedTokens, total.durationMs);
-    if (pooled === undefined) this.#recent = [current];
-    else this.#sample = { ...total, tokensPerSecond: pooled, sampleCount: this.#recent.length, kind: "calibrated" };
+    const calibrated = this.#calibratedPool.record(current, visibleTokens, hasTools, message);
+    if (calibrated) this.#sample = calibrated;
   }
   snapshot(): OutputSpeedSample | undefined {
     const window = this.#live;
     if (!window) return this.#sample;
-    if (window.lastAt === undefined || !window.timedBatch || window.durationMs < MIN_WINDOW_MS
+    if (window.lastAt === undefined || !window.timedBatch || window.durationMs < MIN_SPEED_WINDOW_MS
       || window.timedChars * 2 < window.chars) return undefined;
     return estimateSpeed(window, "live");
   }
   throughput(): ResponseThroughput | undefined { return this.#throughput; }
   clearSample(): void {
     this.#sample = undefined; this.#live = undefined;
-    this.#throughput = undefined; this.#recent = []; this.#source = undefined;
+    this.#throughput = undefined; this.#calibratedPool.reset();
   }
   reset(): void {
     this.#timing?.dispose();
@@ -173,8 +131,6 @@ interface Installation {
   release(): void;
 }
 const OWNER = Symbol.for("Rycen7822.metis-pi.output-timing.v1");
-// Sub-100ms samples mostly measure delivery/CPU jitter, not sustained generation.
-const MIN_WINDOW_MS = 100;
 
 /** Observe the SDK producer, not queued UI callbacks. Keep counts, never copies of text or encrypted thinking. */
 function observeOutput() {
@@ -207,7 +163,7 @@ function observeOutput() {
       if (!message || completed.has(message)) return;
       // Seal even an unmeasurable completion: a forwarding stream cannot retime it later.
       completed.set(message, undefined);
-      if (!window || window.durationMs < MIN_WINDOW_MS) return;
+      if (!window || window.durationMs < MIN_SPEED_WINDOW_MS) return;
       let blocks = 0;
       let chars = 0;
       for (const [index, block] of message.content.entries()) {
