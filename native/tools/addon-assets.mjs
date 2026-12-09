@@ -6,6 +6,7 @@ import { fileHash, hash, sourceInputs } from "../../scripts/lib/native-assets.mj
 
 export const root = fileURLToPath(new URL("../../", import.meta.url));
 const crateDir = "native/services/crates/metis-helper";
+const storageCrateDir = "native/storage/crates/metis-session-store";
 const buildInputs = [
   "scripts/lib/native-assets.mjs",
   "native/tools/addon-assets.mjs",
@@ -19,7 +20,10 @@ export function checkoutCommand(command, args) {
 
 export function collectAddonInputs() {
   const include = name => name.endsWith(".rs") || name === "Cargo.toml" || name === "Cargo.lock";
-  return sourceInputs(root, join(root, crateDir), include, buildInputs);
+  return [
+    ...sourceInputs(root, join(root, crateDir), include, buildInputs),
+    ...sourceInputs(root, join(root, storageCrateDir), include),
+  ];
 }
 
 function publish(path, write) {
@@ -101,7 +105,7 @@ export function runAddonAssets({ platform, target, rustFlags, targetDirectory, a
         root: "native",
         baseRevision: checkoutCommand("git", ["rev-parse", "HEAD"]),
         baseRef: checkoutCommand("git", ["describe", "--tags", "--always", "HEAD"]),
-        modified: Boolean(checkoutCommand("git", ["status", "--porcelain", "--", crateDir])),
+        modified: Boolean(checkoutCommand("git", ["status", "--porcelain", "--", crateDir, storageCrateDir])),
         verification: "Requires a source checkout; installed packages contain addon bytes only.",
         sha256: sourceDigest,
         inputs,

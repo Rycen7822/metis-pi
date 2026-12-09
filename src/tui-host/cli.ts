@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { matchSkillContext } from "../skills/input.ts";
+import { registerGlobalSessionStoreBridge } from "../session-store/index.ts";
 import { NativeAuthController, type PiAuthRuntimeLike } from "./auth-ops.ts";
 import { ExtensionRenderHost, type ExtensionRunnerLike } from "./ext-render.ts";
 import { loadEffectivePiKeybindings, normalizeKeyId } from "./keybindings-config.ts";
@@ -2710,6 +2711,7 @@ export function createPiNativeHostBootstrap(
 	options?: { preloadedHeadless?: Promise<PiHeadlessModule> },
 ) {
 	return async (ctx: HostBootstrapContext): Promise<HeadlessSessionAdapter> => {
+		registerGlobalSessionStoreBridge();
 		const mod = await (options?.preloadedHeadless ?? loadPiHeadlessModule());
 		const listLocalSessions: PiSessionLister | undefined = mod.SessionManager
 			? (cwd, sessionDir, signal) =>

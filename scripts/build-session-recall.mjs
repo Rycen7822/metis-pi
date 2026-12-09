@@ -23,6 +23,7 @@ const encoderCrates = [
   "src/local-embedding/common",
   "src/local-embedding/bekko",
   "src/local-embedding/blink",
+  "native/storage/crates/metis-session-store",
 ];
 const sourceDigest = () => hash(JSON.stringify([
   ...sourceInputs(root, join(root, native, "src"), include,

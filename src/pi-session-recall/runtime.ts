@@ -88,8 +88,9 @@ export function backgroundRecallEnabled(agentDir: string): boolean {
 
 function scopedPath(root: string, requested: string): string {
   const file = relative(root, resolve(root, requested));
-  if (!file || file === ".." || file.startsWith(`..${sep}`) || isAbsolute(file) || !file.endsWith(".jsonl")) {
-    throw new Error("Recall scope must refer to a JSONL session inside the current session store.");
+  if (!file || file === ".." || file.startsWith(`..${sep}`) || isAbsolute(file)
+    || (!file.endsWith(".jsonl") && !file.endsWith(".db"))) {
+    throw new Error("Recall scope must refer to a session file inside the current session store.");
   }
   return file;
 }

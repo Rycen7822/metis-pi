@@ -5,11 +5,13 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::HashSet,
     fs::File,
     io::{self, BufRead, BufReader, Seek, SeekFrom},
     ops::Range,
     os::unix::fs::{FileExt, MetadataExt},
+    path::Path,
 };
 
 // Bound retained input even when a tool result occupies a huge single line.
@@ -18,6 +20,7 @@ const MAX_FRAGMENT_CHARS: usize = 512;
 const PREFIX_FULL_HASH_LIMIT: u64 = 16 * 1024;
 const PREFIX_SAMPLE_BYTES: usize = 4096;
 const PREFIX_DIGEST_DOMAIN: &[u8] = b"metis-recall-prefix-v2\0";
+const SQLITE_PREFIX_DIGEST_DOMAIN: &[u8] = b"metis-recall-sqlite-v1\0";
 
 #[derive(Debug, Deserialize)]
 pub struct Header {
@@ -95,14 +98,30 @@ pub(crate) struct Prefix {
     pub digest: [u8; 32],
 }
 
-pub struct SessionReader {
-    pub header: Header,
-    pub(crate) file: FileId,
+struct JsonlReaderState {
     snapshot_len: u64,
     input: BufReader<File>,
     offset: u64,
     bytes: Vec<u8>,
     stable_end: u64,
+}
+
+struct SqliteReaderState {
+    store: RefCell<metis_session_store::SessionStore>,
+    max_seq: i64,
+    next_seq: i64,
+    last_read_seq: i64,
+}
+
+enum ReaderBackend {
+    Jsonl(JsonlReaderState),
+    Sqlite(SqliteReaderState),
+}
+
+pub struct SessionReader {
+    pub header: Header,
+    pub(crate) file: FileId,
+    backend: ReaderBackend,
 }
 
 fn compute_prefix_digest(file: &File, end: u64) -> io::Result<[u8; 32]> {
@@ -130,33 +149,66 @@ fn compute_prefix_digest(file: &File, end: u64) -> io::Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
+fn compute_sqlite_prefix_digest(
+    store: &metis_session_store::SessionStore,
+    header_id: &str,
+    seq: i64,
+) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(SQLITE_PREFIX_DIGEST_DOMAIN);
+    hash.update(header_id.as_bytes());
+    hash.update(b"\0");
+    hash.update(seq.to_le_bytes());
+    if seq > 0 {
+        let Some(meta) = store
+            .read_entry_meta_by_seq(seq)
+            .map_err(io::Error::other)?
+        else {
+            return Err("SQLite session prefix seq missing".into());
+        };
+        hash.update(meta.id.as_bytes());
+    }
+    Ok(hash.finalize().into())
+}
+
 impl SessionReader {
-    /// The file must already have been authorized under the caller's session root.
-    pub fn open(file: File, mut check: impl FnMut() -> Result<()>) -> Result<Self> {
+    pub fn open_authorized(
+        path: &Path,
+        file: File,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        if metis_session_store::is_sqlite_session_path(path) {
+            return Self::open_sqlite(path, file);
+        }
+        Self::open(file, check)
+    }
+
+    fn open_sqlite(path: &Path, file: File) -> Result<Self> {
         let stat = file.metadata()?;
         if !stat.is_file() {
-            return Err("Recall requires a regular JSONL file".into());
+            return Err("Recall requires a regular session file".into());
         }
-        let mut reader = Self {
-            header: Header {
-                id: String::new(),
-                cwd: String::new(),
-            },
-            file: FileId {
-                device: stat.dev(),
-                inode: stat.ino(),
-            },
-            snapshot_len: stat.len(),
-            input: BufReader::with_capacity(256 * 1024, file),
-            offset: 0,
-            bytes: Vec::new(),
-            stable_end: 0,
+        let expected_id = FileId {
+            device: stat.dev(),
+            inode: stat.ino(),
         };
-        let Some((_, false)) = reader.read_line(&mut check)? else {
-            return Err("Missing or oversized Pi session header".into());
+        let path_stat = std::fs::metadata(path)?;
+        if path_stat.dev() != expected_id.device || path_stat.ino() != expected_id.inode {
+            return Err("Recall SQLite source changed during authorization".into());
+        }
+        let opts = metis_session_store::StoreOptions {
+            read_only: true,
+            skip_quick_check: true,
+            ..Default::default()
         };
+        let store = metis_session_store::SessionStore::open_or_create(path, opts, false)
+            .map_err(io::Error::other)?;
+        let raw_header = store
+            .get_header()
+            .map_err(io::Error::other)?
+            .ok_or("Missing Pi session header")?;
         let header: WireHeader =
-            serde_json::from_slice(&reader.bytes).map_err(|_| "Invalid Pi session header")?;
+            serde_json::from_slice(&raw_header).map_err(|_| "Invalid Pi session header")?;
         if header.kind != "session" || header.header.id.is_empty() || header.header.cwd.is_empty() {
             return Err("Invalid Pi session header".into());
         }
@@ -167,53 +219,169 @@ impl SessionReader {
             )
             .into());
         }
-        reader.header = header.header;
-        Ok(reader)
+        let max_seq = store.max_seq;
+        Ok(Self {
+            header: header.header,
+            file: expected_id,
+            backend: ReaderBackend::Sqlite(SqliteReaderState {
+                store: RefCell::new(store),
+                max_seq,
+                next_seq: 1,
+                last_read_seq: 0,
+            }),
+        })
+    }
+
+    /// The file must already have been authorized under the caller's session root.
+    pub fn open(file: File, mut check: impl FnMut() -> Result<()>) -> Result<Self> {
+        let stat = file.metadata()?;
+        if !stat.is_file() {
+            return Err("Recall requires a regular JSONL file".into());
+        }
+        let mut state = JsonlReaderState {
+            snapshot_len: stat.len(),
+            input: BufReader::with_capacity(256 * 1024, file),
+            offset: 0,
+            bytes: Vec::new(),
+            stable_end: 0,
+        };
+        let Some((_, false)) = read_jsonl_line(&mut state, &mut check)? else {
+            return Err("Missing or oversized Pi session header".into());
+        };
+        let header: WireHeader =
+            serde_json::from_slice(&state.bytes).map_err(|_| "Invalid Pi session header")?;
+        if header.kind != "session" || header.header.id.is_empty() || header.header.cwd.is_empty() {
+            return Err("Invalid Pi session header".into());
+        }
+        if header.version != Some(3) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Recall requires a v3 Pi session",
+            )
+            .into());
+        }
+        Ok(Self {
+            header: header.header,
+            file: FileId {
+                device: stat.dev(),
+                inode: stat.ino(),
+            },
+            backend: ReaderBackend::Jsonl(state),
+        })
     }
 
     pub fn next_record(&mut self, mut check: impl FnMut() -> Result<()>) -> Result<Option<Event>> {
-        while let Some((line, oversized)) = self.read_line(&mut check)? {
-            if oversized {
-                return Ok(Some(Event::Gap {
-                    line,
-                    reason: Gap::OversizedRecord,
-                }));
-            }
-            if self.bytes.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            let event = match decode_entry(&self.bytes) {
-                Ok((entry, visible)) => {
-                    let digest = if visible.is_some() {
-                        Sha256::digest(&self.bytes).into()
-                    } else {
-                        [0u8; 32]
-                    };
-                    Event::Record(Record {
-                        entry,
-                        anchor: RecordAnchor {
-                            file: self.file,
+        match &mut self.backend {
+            ReaderBackend::Jsonl(state) => {
+                while let Some((line, oversized)) = read_jsonl_line(state, &mut check)? {
+                    if oversized {
+                        return Ok(Some(Event::Gap {
                             line,
-                            digest,
+                            reason: Gap::OversizedRecord,
+                        }));
+                    }
+                    if state.bytes.iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    let event = match decode_entry(&state.bytes) {
+                        Ok((entry, visible)) => {
+                            let digest = if visible.is_some() {
+                                Sha256::digest(&state.bytes).into()
+                            } else {
+                                [0u8; 32]
+                            };
+                            Event::Record(Record {
+                                entry,
+                                anchor: RecordAnchor {
+                                    file: self.file,
+                                    line,
+                                    digest,
+                                },
+                                visible,
+                            })
+                        }
+                        Err(_) => Event::Gap {
+                            line,
+                            reason: Gap::InvalidRecord,
                         },
-                        visible,
-                    })
+                    };
+                    return Ok(Some(event));
                 }
-                Err(_) => Event::Gap {
-                    line,
-                    reason: Gap::InvalidRecord,
-                },
-            };
-            return Ok(Some(event));
+                Ok(None)
+            }
+            ReaderBackend::Sqlite(state) => {
+                while state.next_seq <= state.max_seq {
+                    check()?;
+                    let seq = state.next_seq;
+                    state.next_seq += 1;
+                    state.last_read_seq = seq;
+                    let raw = match state
+                        .store
+                        .borrow_mut()
+                        .read_entry_by_seq(seq, false)
+                        .map_err(io::Error::other)?
+                    {
+                        Some(b) => b,
+                        None => continue,
+                    };
+                    let line = Line {
+                        offset: seq as u64,
+                        len: raw.len(),
+                        terminated: true,
+                    };
+                    if raw.len() > MAX_RECORD_BYTES {
+                        return Ok(Some(Event::Gap {
+                            line,
+                            reason: Gap::OversizedRecord,
+                        }));
+                    }
+                    if raw.iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    let event = match decode_entry(&raw) {
+                        Ok((entry, visible)) => {
+                            let digest = if visible.is_some() {
+                                Sha256::digest(&raw).into()
+                            } else {
+                                [0u8; 32]
+                            };
+                            Event::Record(Record {
+                                entry,
+                                anchor: RecordAnchor {
+                                    file: self.file,
+                                    line,
+                                    digest,
+                                },
+                                visible,
+                            })
+                        }
+                        Err(_) => Event::Gap {
+                            line,
+                            reason: Gap::InvalidRecord,
+                        },
+                    };
+                    return Ok(Some(event));
+                }
+                Ok(None)
+            }
         }
-        Ok(None)
     }
 
     pub(crate) fn prefix(&self) -> Result<Prefix> {
-        Ok(Prefix {
-            end: self.stable_end,
-            digest: compute_prefix_digest(self.input.get_ref(), self.stable_end)?,
-        })
+        match &self.backend {
+            ReaderBackend::Jsonl(state) => Ok(Prefix {
+                end: state.stable_end,
+                digest: compute_prefix_digest(state.input.get_ref(), state.stable_end)?,
+            }),
+            ReaderBackend::Sqlite(state) => {
+                let store = state.store.borrow();
+                let seq = state.last_read_seq;
+                Ok(Prefix {
+                    end: seq as u64,
+                    digest: compute_sqlite_prefix_digest(&store, &self.header.id, seq)?,
+                })
+            }
+        }
     }
 
     /// Verify the complete previously committed prefix before treating the change as an append.
@@ -222,53 +390,96 @@ impl SessionReader {
         prefix: &Prefix,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<bool> {
-        if prefix.end < self.offset || prefix.end > self.snapshot_len {
-            return Ok(false);
+        match &mut self.backend {
+            ReaderBackend::Jsonl(state) => {
+                if prefix.end < state.offset || prefix.end > state.snapshot_len {
+                    return Ok(false);
+                }
+                check()?;
+                let digest = compute_prefix_digest(state.input.get_ref(), prefix.end)?;
+                if digest != prefix.digest {
+                    return Ok(false);
+                }
+                state.input.seek(SeekFrom::Start(prefix.end))?;
+                state.offset = prefix.end;
+                state.stable_end = prefix.end;
+                Ok(true)
+            }
+            ReaderBackend::Sqlite(state) => {
+                let target_seq = prefix.end as i64;
+                if target_seq < 0 || target_seq > state.max_seq {
+                    return Ok(false);
+                }
+                check()?;
+                let store = state.store.borrow();
+                let Ok(digest) =
+                    compute_sqlite_prefix_digest(&store, &self.header.id, target_seq)
+                else {
+                    return Ok(false);
+                };
+                if digest != prefix.digest {
+                    return Ok(false);
+                }
+                state.last_read_seq = target_seq;
+                state.next_seq = target_seq + 1;
+                Ok(true)
+            }
         }
-        check()?;
-        let digest = compute_prefix_digest(self.input.get_ref(), prefix.end)?;
-        if digest != prefix.digest {
-            return Ok(false);
-        }
-        self.input.seek(SeekFrom::Start(prefix.end))?;
-        self.offset = prefix.end;
-        self.stable_end = prefix.end;
-        Ok(true)
     }
 
     /// Reads just the anchored line via positional I/O, without changing the scan cursor.
     /// An append can leave an old anchor valid, but a replacement or changed line cannot.
     pub fn read_fragment(&self, anchor: &FragmentAnchor) -> Result<String> {
         let RecordAnchor { file, line, digest } = anchor.record;
-        if self.file != file
-            || line.len > MAX_RECORD_BYTES
-            || line
-                .offset
-                .checked_add(line.len as u64)
-                .is_none_or(|end| end > self.snapshot_len)
-        {
+        if self.file != file || line.len > MAX_RECORD_BYTES {
             return Err("Recall fragment is outside this source snapshot".into());
         }
-        let mut raw = vec![0; line.len];
-        let source = self.input.get_ref();
-        source.read_exact_at(&mut raw, line.offset)?;
-        if <[u8; 32]>::from(Sha256::digest(&raw)) != digest {
-            return Err("Recall source line changed".into());
-        }
-        // A valid unterminated record may later acquire a newline, but not a suffix on the same line.
-        if !line.terminated && source.metadata()?.len() > line.offset + line.len as u64 {
-            let mut next = [0];
-            source.read_exact_at(&mut next, line.offset + line.len as u64)?;
-            if next != [b'\n'] && next != [b'\r'] {
-                return Err("Recall source line was extended".into());
-            }
-            if next == [b'\r'] {
-                source.read_exact_at(&mut next, line.offset + line.len as u64 + 1)?;
-                if next != [b'\n'] {
-                    return Err("Recall source line was extended".into());
+        let raw = match &self.backend {
+            ReaderBackend::Jsonl(state) => {
+                if line
+                    .offset
+                    .checked_add(line.len as u64)
+                    .is_none_or(|end| end > state.snapshot_len)
+                {
+                    return Err("Recall fragment is outside this source snapshot".into());
                 }
+                let mut raw = vec![0; line.len];
+                let source = state.input.get_ref();
+                source.read_exact_at(&mut raw, line.offset)?;
+                if <[u8; 32]>::from(Sha256::digest(&raw)) != digest {
+                    return Err("Recall source line changed".into());
+                }
+                if !line.terminated && source.metadata()?.len() > line.offset + line.len as u64 {
+                    let mut next = [0];
+                    source.read_exact_at(&mut next, line.offset + line.len as u64)?;
+                    if next != [b'\n'] && next != [b'\r'] {
+                        return Err("Recall source line was extended".into());
+                    }
+                    if next == [b'\r'] {
+                        source.read_exact_at(&mut next, line.offset + line.len as u64 + 1)?;
+                        if next != [b'\n'] {
+                            return Err("Recall source line was extended".into());
+                        }
+                    }
+                }
+                raw
             }
-        }
+            ReaderBackend::Sqlite(state) => {
+                let seq = line.offset as i64;
+                let Some(raw) = state
+                    .store
+                    .borrow_mut()
+                    .read_entry_by_seq(seq, false)
+                    .map_err(io::Error::other)?
+                else {
+                    return Err("Recall SQLite entry missing".into());
+                };
+                if raw.len() != line.len || <[u8; 32]>::from(Sha256::digest(&raw)) != digest {
+                    return Err("Recall SQLite entry changed".into());
+                }
+                raw
+            }
+        };
         let (_, visible) = decode_entry(&raw).map_err(|_| "Invalid anchored Pi entry")?;
         visible
             .and_then(|content| {
@@ -280,59 +491,59 @@ impl SessionReader {
             })
             .ok_or_else(|| "Recall text span does not match the anchored line".into())
     }
+}
 
-    fn read_line(
-        &mut self,
-        check: &mut impl FnMut() -> Result<()>,
-    ) -> Result<Option<(Line, bool)>> {
-        self.bytes.clear();
-        let start = self.offset;
-        let mut oversized = false;
-        let terminated = loop {
-            check()?;
-            let remaining = self.snapshot_len - self.offset;
-            if remaining == 0 {
-                break false;
-            }
-            let buffer = self.input.fill_buf()?;
-            if buffer.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Pi session was truncated",
-                )
-                .into());
-            }
-            let available = &buffer[..remaining.min(buffer.len() as u64) as usize];
-            let newline = memchr(b'\n', available);
-            let n = newline.map_or(available.len(), |i| i + 1);
-            if !oversized && self.bytes.len() + n <= MAX_RECORD_BYTES {
-                self.bytes.extend_from_slice(&available[..n]);
-            } else {
-                oversized = true;
-                if start == 0 {
-                    return Err("Oversized Pi session header".into());
-                }
-                self.bytes.clear();
-            }
-            self.input.consume(n);
-            self.offset += n as u64;
-            if newline.is_some() {
-                self.stable_end = self.offset;
-                break true;
-            }
-        };
-        if self.offset == start {
-            return Ok(None);
+fn read_jsonl_line(
+    state: &mut JsonlReaderState,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<Option<(Line, bool)>> {
+    state.bytes.clear();
+    let start = state.offset;
+    let mut oversized = false;
+    let terminated = loop {
+        check()?;
+        let remaining = state.snapshot_len - state.offset;
+        if remaining == 0 {
+            break false;
         }
-        Ok(Some((
-            Line {
-                offset: start,
-                len: (self.offset - start).try_into()?,
-                terminated,
-            },
-            oversized,
-        )))
+        let buffer = state.input.fill_buf()?;
+        if buffer.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Pi session was truncated",
+            )
+            .into());
+        }
+        let available = &buffer[..remaining.min(buffer.len() as u64) as usize];
+        let newline = memchr(b'\n', available);
+        let n = newline.map_or(available.len(), |i| i + 1);
+        if !oversized && state.bytes.len() + n <= MAX_RECORD_BYTES {
+            state.bytes.extend_from_slice(&available[..n]);
+        } else {
+            oversized = true;
+            if start == 0 {
+                return Err("Oversized Pi session header".into());
+            }
+            state.bytes.clear();
+        }
+        state.input.consume(n);
+        state.offset += n as u64;
+        if newline.is_some() {
+            state.stable_end = state.offset;
+            break true;
+        }
+    };
+    if state.offset == start {
+        return Ok(None);
     }
+    Ok(Some((
+        Line {
+            offset: start,
+            len: (state.offset - start).try_into()?,
+            terminated,
+        },
+        oversized,
+    )))
 }
 
 impl Record {

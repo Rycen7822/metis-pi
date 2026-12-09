@@ -1,0 +1,2458 @@
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use lru::LruCache;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::Serialize;
+
+use crate::attachments::{
+    CODEC_ATTACH_RAW, CODEC_ATTACH_ZSTD, hex_decode_32, restore_base64_attachments,
+    strip_base64_attachments,
+};
+use crate::codec::{CODEC_ZSTD, DEFAULT_PI_DICT_ID, ZstdCodecs, default_pi_dict};
+use crate::metadata::{
+    ETYPE_BRANCH_SUMMARY, ETYPE_COMPACTION, ETYPE_CONTEXT_EDIT, ETYPE_MESSAGE,
+    ETYPE_THINKING_LEVEL_CHANGE, ETYPE_USAGE, FLAG_CHAT_VISIBLE, FLAG_HAS_ATTACHMENT,
+    FLAG_IS_COMPACTION, ROLE_ASSISTANT, ROLE_TOOL_RESULT, parse_entry_meta,
+};
+use crate::safety::{
+    JournalPolicy, QuickCheckOutcome, SyncMode, is_nfs_dir, quick_check_budgeted,
+    restrict_db_permissions,
+};
+
+pub const STORAGE_HOT_SINGLE: i64 = 0;
+pub const STORAGE_COLD_BLOCK: i64 = 1;
+
+pub const DEFAULT_HOT_TAIL_KEEP: i64 = 256;
+pub const DEFAULT_DICT_MAX_BYTES: usize = 8192;
+pub const DEFAULT_COLD_LEVEL: i32 = 3;
+pub const DEFAULT_COLD_MAX_ROWS: usize = 32;
+pub const DEFAULT_COLD_MAX_RAW_BYTES: usize = 128 * 1024;
+pub const DEFAULT_COLD_SKIP_RAW_BYTES: usize = 64 * 1024;
+pub const DEFAULT_COLD_BLOCK_LRU_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_QUICK_CHECK_BUDGET_MS: u64 = 100;
+pub const DEFAULT_WAL_IDLE_BYTES: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_WAL_CAP_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct StoreOptions {
+    pub sync_mode: SyncMode,
+    pub zstd_level: i32,
+    pub small_inline_cutoff: usize,
+    pub dict_max_bytes: usize,
+    pub dict_bytes: Option<Vec<u8>>,
+    pub dict_id: String,
+    pub use_default_dict: bool,
+    pub strip_base64: bool,
+    pub cold_level: i32,
+    pub cold_max_rows: usize,
+    pub cold_max_raw_bytes: usize,
+    pub cold_skip_raw_bytes: usize,
+    pub hot_tail_keep: i64,
+    pub cold_lru_bytes: usize,
+    pub read_only: bool,
+    pub busy_timeout_ms: u64,
+    pub quick_check_budget: Duration,
+    pub skip_quick_check: bool,
+    pub async_quick_check: bool,
+}
+
+impl Default for StoreOptions {
+    fn default() -> Self {
+        Self {
+            sync_mode: SyncMode::Normal,
+            zstd_level: 1,
+            small_inline_cutoff: 512,
+            dict_max_bytes: DEFAULT_DICT_MAX_BYTES,
+            dict_bytes: None,
+            dict_id: String::new(),
+            use_default_dict: true,
+            strip_base64: true,
+            cold_level: DEFAULT_COLD_LEVEL,
+            cold_max_rows: DEFAULT_COLD_MAX_ROWS,
+            cold_max_raw_bytes: DEFAULT_COLD_MAX_RAW_BYTES,
+            cold_skip_raw_bytes: DEFAULT_COLD_SKIP_RAW_BYTES,
+            hot_tail_keep: DEFAULT_HOT_TAIL_KEEP,
+            cold_lru_bytes: DEFAULT_COLD_BLOCK_LRU_BYTES,
+            read_only: false,
+            busy_timeout_ms: 5000,
+            quick_check_budget: Duration::from_millis(DEFAULT_QUICK_CHECK_BUDGET_MS),
+            skip_quick_check: false,
+            async_quick_check: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryRowMeta {
+    pub seq: i64,
+    pub id: String,
+    pub parent_seq: i64,
+    pub type_code: i64,
+    pub role_code: i64,
+    pub flags: i64,
+    pub ts_ms: i64,
+    pub raw_len: i64,
+    pub storage_kind: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub header_line: Option<String>,
+    pub entry_count: i64,
+    pub visible_count: i64,
+    pub max_seq: i64,
+    pub last_ts_ms: i64,
+    pub first_ts_ms: i64,
+    pub first_user_seq: Option<i64>,
+    pub last_session_info_seq: Option<i64>,
+    pub has_compaction: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageScanBatch {
+    pub max_seq: i64,
+    pub header_line: Option<String>,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportStats {
+    pub count: i64,
+    pub attachments_stored: usize,
+    pub attachments_dedup_hits: usize,
+    pub base64_raw_bytes_saved: usize,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrateStats {
+    pub import: ImportStats,
+    pub seal: SealStats,
+    pub source_bytes: u64,
+    pub target_bytes: u64,
+    pub backup_preserved: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealStats {
+    pub blocks_created: usize,
+    pub entries_sealed: usize,
+    pub raw_bytes_sealed: usize,
+    pub compressed_bytes_sealed: usize,
+    pub skipped_oversized: usize,
+    pub sealed_through_seq: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbStatRow {
+    pub name: String,
+    pub pagetype: String,
+    pub pages: i64,
+    pub payload_bytes: i64,
+    pub unused_bytes: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbDepthRow {
+    pub name: String,
+    pub max_depth: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbStatReport {
+    pub page_size: i64,
+    pub page_count: i64,
+    pub freelist_count: i64,
+    pub entries_overflow: i64,
+    pub hot_payloads_overflow: i64,
+    pub cold_blocks_overflow: i64,
+    pub attachments_overflow: i64,
+    pub hot_payload_rows: i64,
+    pub cold_block_rows: i64,
+    pub attachment_rows: i64,
+    pub summary: Vec<DbStatRow>,
+    pub depths: Vec<DbDepthRow>,
+}
+
+struct ColdBlockCache {
+    lru: LruCache<i64, Arc<Vec<u8>>>,
+    bytes: usize,
+    max_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl ColdBlockCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            lru: LruCache::new(NonZeroUsize::new(512).unwrap()),
+            bytes: 0,
+            max_bytes,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn get(&mut self, block_id: i64) -> Option<Arc<Vec<u8>>> {
+        if let Some(v) = self.lru.get(&block_id) {
+            self.hits += 1;
+            Some(Arc::clone(v))
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    fn put(&mut self, block_id: i64, data: Arc<Vec<u8>>) {
+        let len = data.len();
+        if len > self.max_bytes {
+            return;
+        }
+        while self.bytes + len > self.max_bytes {
+            if let Some((_k, old)) = self.lru.pop_lru() {
+                self.bytes = self.bytes.saturating_sub(old.len());
+            } else {
+                break;
+            }
+        }
+        if let Some(prev) = self.lru.put(block_id, data) {
+            self.bytes = self.bytes.saturating_sub(prev.len());
+        }
+        self.bytes += len;
+    }
+}
+
+pub struct SessionStore {
+    pub db_path: PathBuf,
+    pub opts: StoreOptions,
+    pub journal_policy: JournalPolicy,
+    quick_check_state: Arc<AtomicU8>,
+    quick_check_thread: Option<JoinHandle<()>>,
+    pub conn: Connection,
+    pub codecs: ZstdCodecs,
+    pub max_seq: i64,
+    id_to_seq: HashMap<String, i64>,
+    cold_cache: ColdBlockCache,
+}
+
+fn backup_corrupt_db(db_path: &Path) {
+    let Some(parent) = db_path.parent() else {
+        return;
+    };
+    let Some(name) = db_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let backup_dir = parent.join("db-backups");
+    if fs::create_dir_all(&backup_dir).is_err() {
+        return;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dest = backup_dir.join(format!("{name}.corrupt-{stamp}"));
+    if !dest.exists() {
+        let _ = fs::copy(db_path, &dest);
+    }
+}
+
+fn spawn_async_quick_check(
+    db_path: PathBuf,
+    budget: Duration,
+    state: Arc<AtomicU8>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let outcome = match Connection::open_with_flags(&db_path, flags) {
+            Ok(conn) => {
+                let _ = conn.execute_batch("PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY;");
+                match quick_check_budgeted(&conn, &db_path, budget, false) {
+                    Ok(o) => o,
+                    Err(_) => QuickCheckOutcome::Corrupted,
+                }
+            }
+            Err(_) => QuickCheckOutcome::Corrupted,
+        };
+        if outcome == QuickCheckOutcome::Corrupted {
+            backup_corrupt_db(&db_path);
+        }
+        state.store(outcome as u8, Ordering::Release);
+    })
+}
+
+impl SessionStore {
+    pub fn open_read_only(db_path: &Path) -> Result<Self, String> {
+        let opts = StoreOptions {
+            read_only: true,
+            ..Default::default()
+        };
+        Self::open_or_create(db_path, opts, false)
+    }
+
+    pub fn create_new(db_path: &Path, sync_mode: SyncMode) -> Result<Self, String> {
+        let opts = StoreOptions {
+            sync_mode,
+            ..Default::default()
+        };
+        Self::open_or_create(db_path, opts, true)
+    }
+
+    pub fn open_or_create(
+        db_path: &Path,
+        mut opts: StoreOptions,
+        create: bool,
+    ) -> Result<Self, String> {
+        if create {
+            let _ = fs::remove_file(db_path);
+            for suffix in ["-wal", "-shm"] {
+                let mut s = db_path.as_os_str().to_os_string();
+                s.push(suffix);
+                let _ = fs::remove_file(Path::new(&s));
+            }
+            if let Some(parent) = db_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
+            }
+            restrict_db_permissions(db_path, true).map_err(|e| format!("chmod create: {e}"))?;
+            if opts.dict_bytes.is_none()
+                && opts.use_default_dict
+                && let Some(default_dict) = default_pi_dict()
+            {
+                opts.dict_bytes = Some(default_dict.to_vec());
+                opts.dict_id = DEFAULT_PI_DICT_ID.to_string();
+            }
+        }
+
+        let dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let nfs = is_nfs_dir(dir);
+        let journal_policy = if nfs {
+            JournalPolicy::DeleteNfs
+        } else {
+            JournalPolicy::Wal
+        };
+
+        let flags = if opts.read_only {
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        };
+        let conn = Connection::open_with_flags(db_path, flags)
+            .map_err(|e| format!("sqlite open {}: {e}", db_path.display()))?;
+
+        let timeout_ms = if journal_policy == JournalPolicy::DeleteNfs {
+            opts.busy_timeout_ms.max(60_000)
+        } else {
+            opts.busy_timeout_ms
+        };
+        conn.busy_timeout(Duration::from_millis(timeout_ms))
+            .map_err(|e| format!("busy_timeout: {e}"))?;
+
+        let quick_check_state = Arc::new(AtomicU8::new(QuickCheckOutcome::Skipped as u8));
+        let mut quick_check_thread = None;
+
+        if create {
+            conn.execute_batch("PRAGMA page_size = 16384; PRAGMA auto_vacuum = INCREMENTAL;")
+                .map_err(|e| format!("pragma page_size/auto_vacuum: {e}"))?;
+            match journal_policy {
+                JournalPolicy::Wal => {
+                    let sync_str = match opts.sync_mode {
+                        SyncMode::Normal => "NORMAL",
+                        SyncMode::Full => "FULL",
+                    };
+                    conn.execute_batch(&format!(
+                        "PRAGMA journal_mode = WAL;
+                         PRAGMA synchronous = {sync_str};
+                         PRAGMA wal_autocheckpoint = 0;
+                         PRAGMA mmap_size = 0;
+                         PRAGMA temp_store = MEMORY;"
+                    ))
+                    .map_err(|e| format!("pragma wal init: {e}"))?;
+                }
+                JournalPolicy::DeleteNfs => {
+                    conn.execute_batch(
+                        "PRAGMA journal_mode = DELETE;
+                         PRAGMA synchronous = EXTRA;
+                         PRAGMA mmap_size = 0;
+                         PRAGMA temp_store = MEMORY;",
+                    )
+                    .map_err(|e| format!("pragma nfs delete init: {e}"))?;
+                }
+            }
+            Self::create_schema(&conn, &opts)?;
+            let _ = restrict_db_permissions(db_path, false);
+        } else {
+            conn.execute_batch("PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY;")
+                .map_err(|e| format!("pragma open: {e}"))?;
+            if !opts.read_only {
+                let cur_journal: String = conn
+                    .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                    .map_err(|e| format!("read journal_mode: {e}"))?;
+                if cur_journal.eq_ignore_ascii_case("wal") {
+                    let sync_str = match opts.sync_mode {
+                        SyncMode::Normal => "NORMAL",
+                        SyncMode::Full => "FULL",
+                    };
+                    conn.execute_batch(&format!(
+                        "PRAGMA synchronous = {sync_str}; PRAGMA wal_autocheckpoint = 0;"
+                    ))
+                    .map_err(|e| format!("pragma wal sync: {e}"))?;
+                } else if cur_journal.eq_ignore_ascii_case("delete") {
+                    conn.execute_batch("PRAGMA synchronous = EXTRA;")
+                        .map_err(|e| format!("pragma delete extra: {e}"))?;
+                }
+                let _ = restrict_db_permissions(db_path, false);
+            }
+
+            if !opts.skip_quick_check {
+                if opts.async_quick_check {
+                    quick_check_state.store(QuickCheckOutcome::Pending as u8, Ordering::Release);
+                    quick_check_thread = Some(spawn_async_quick_check(
+                        db_path.to_path_buf(),
+                        opts.quick_check_budget,
+                        Arc::clone(&quick_check_state),
+                    ));
+                } else {
+                    let outcome =
+                        quick_check_budgeted(&conn, db_path, opts.quick_check_budget, false)
+                            .map_err(|e| format!("quick_check: {e}"))?;
+                    quick_check_state.store(outcome as u8, Ordering::Release);
+                    if outcome == QuickCheckOutcome::Corrupted {
+                        backup_corrupt_db(db_path);
+                        return Err(format!(
+                            "SQLite quick_check detected corruption in {}",
+                            db_path.display()
+                        ));
+                    }
+                }
+            }
+
+            if let Ok(Some(dict_blob)) = conn
+                .query_row("SELECT v FROM meta WHERE k = 'zstd_dict'", [], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })
+                .optional()
+            {
+                opts.dict_bytes = Some(dict_blob);
+            }
+            if let Ok(Some(lvl)) = conn
+                .query_row("SELECT v FROM meta WHERE k = 'zstd_level'", [], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })
+                .optional()
+                && let Ok(s) = std::str::from_utf8(&lvl)
+                && let Ok(n) = s.parse::<i32>()
+            {
+                opts.zstd_level = n;
+            }
+            if let Ok(Some(dm)) = conn
+                .query_row("SELECT v FROM meta WHERE k = 'dict_max_bytes'", [], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })
+                .optional()
+                && let Ok(s) = std::str::from_utf8(&dm)
+                && let Ok(n) = s.parse::<usize>()
+            {
+                opts.dict_max_bytes = n;
+            }
+        }
+
+        let max_seq: i64 = conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+            .map_err(|e| format!("max_seq: {e}"))?;
+
+        let codecs = ZstdCodecs::new(
+            opts.zstd_level,
+            opts.small_inline_cutoff,
+            opts.dict_max_bytes,
+            opts.dict_bytes.as_deref(),
+        )
+        .map_err(|e| format!("init zstd codecs: {e}"))?;
+
+        let cold_cache = ColdBlockCache::new(opts.cold_lru_bytes);
+        Ok(Self {
+            db_path: db_path.to_path_buf(),
+            opts,
+            journal_policy,
+            quick_check_state,
+            quick_check_thread,
+            conn,
+            codecs,
+            max_seq,
+            id_to_seq: HashMap::new(),
+            cold_cache,
+        })
+    }
+
+    pub fn quick_check_status(&self) -> QuickCheckOutcome {
+        QuickCheckOutcome::from_u8(self.quick_check_state.load(Ordering::Acquire))
+    }
+
+    pub fn wait_quick_check(&mut self) -> QuickCheckOutcome {
+        if let Some(handle) = self.quick_check_thread.take() {
+            let _ = handle.join();
+        }
+        self.quick_check_status()
+    }
+
+    pub fn quick_check_sync(&self, budget: Duration, force: bool) -> Result<QuickCheckOutcome, String> {
+        let outcome = quick_check_budgeted(&self.conn, &self.db_path, budget, force)
+            .map_err(|e| format!("quick_check: {e}"))?;
+        self.quick_check_state.store(outcome as u8, Ordering::Release);
+        if outcome == QuickCheckOutcome::Corrupted {
+            backup_corrupt_db(&self.db_path);
+        }
+        Ok(outcome)
+    }
+
+    fn ensure_writable(&self) -> Result<(), String> {
+        if self.opts.read_only {
+            return Err("session store opened read-only".into());
+        }
+        if self.quick_check_status() == QuickCheckOutcome::Corrupted {
+            return Err(format!(
+                "session store {} marked corrupted by quick_check; writes blocked",
+                self.db_path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn create_schema(conn: &Connection, opts: &StoreOptions) -> Result<(), String> {
+        conn.execute_batch(
+            "CREATE TABLE meta (
+               k TEXT PRIMARY KEY,
+               v BLOB NOT NULL
+             ) STRICT;
+
+             CREATE TABLE entries (
+               seq          INTEGER PRIMARY KEY,
+               id           TEXT    NOT NULL,
+               parent_seq   INTEGER NOT NULL,
+               type_code    INTEGER NOT NULL,
+               role_code    INTEGER NOT NULL,
+               flags        INTEGER NOT NULL,
+               ts_ms        INTEGER NOT NULL,
+               raw_len      INTEGER NOT NULL,
+               storage_kind INTEGER NOT NULL,
+               block_id     INTEGER NOT NULL DEFAULT 0,
+               block_offset INTEGER NOT NULL DEFAULT 0,
+               block_len    INTEGER NOT NULL DEFAULT 0
+             ) STRICT;
+             CREATE UNIQUE INDEX idx_entries_id         ON entries(id);
+             CREATE INDEX        idx_entries_parent_seq ON entries(parent_seq);
+             CREATE INDEX        idx_entries_compaction ON entries(seq) WHERE (flags & 2) != 0;
+
+             CREATE TABLE hot_payloads (
+               seq     INTEGER PRIMARY KEY,
+               codec   INTEGER NOT NULL,
+               raw_len INTEGER NOT NULL,
+               body    BLOB    NOT NULL
+             ) STRICT;
+
+             CREATE TABLE cold_blocks (
+               block_id    INTEGER PRIMARY KEY,
+               start_seq   INTEGER NOT NULL,
+               end_seq     INTEGER NOT NULL,
+               entry_count INTEGER NOT NULL,
+               raw_bytes   INTEGER NOT NULL,
+               codec       INTEGER NOT NULL,
+               body        BLOB    NOT NULL
+             ) STRICT;
+
+             CREATE TABLE attachments (
+               sha256    BLOB    PRIMARY KEY,
+               mime      TEXT    NOT NULL,
+               raw_bytes INTEGER NOT NULL,
+               codec     INTEGER NOT NULL,
+               body      BLOB    NOT NULL
+             ) STRICT;",
+        )
+        .map_err(|e| format!("create_schema: {e}"))?;
+
+        conn.execute(
+            "INSERT INTO meta(k, v) VALUES ('format_version', ?1), ('zstd_level', ?2),
+             ('dict_max_bytes', ?3), ('sealed_through_seq', ?4)",
+            params![
+                b"1".as_slice(),
+                opts.zstd_level.to_string().as_bytes(),
+                opts.dict_max_bytes.to_string().as_bytes(),
+                b"0".as_slice()
+            ],
+        )
+        .map_err(|e| format!("seed meta: {e}"))?;
+
+        if let Some(dict) = &opts.dict_bytes {
+            conn.execute(
+                "INSERT INTO meta(k, v) VALUES ('zstd_dict', ?1), ('zstd_dict_id', ?2)",
+                params![dict.as_slice(), opts.dict_id.as_bytes()],
+            )
+            .map_err(|e| format!("seed dict meta: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_header(&mut self, raw_header_line: &[u8]) -> Result<(), String> {
+        self.ensure_writable()?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO meta(k, v) VALUES ('session_header', ?1)",
+                params![raw_header_line],
+            )
+            .map_err(|e| format!("set_header: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_header(&self) -> Result<Option<Vec<u8>>, String> {
+        self.conn
+            .query_row("SELECT v FROM meta WHERE k = 'session_header'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| format!("get_header: {e}"))
+    }
+
+    pub fn read_summary(&self) -> Result<SessionSummary, String> {
+        let header_line = self
+            .get_header()?
+            .and_then(|b| String::from_utf8(b).ok());
+        let (entry_count, max_seq, first_ts_ms, last_ts_ms): (i64, i64, i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(seq), 0), COALESCE(MIN(ts_ms), 0),
+                        COALESCE(MAX(ts_ms), 0)
+                 FROM entries",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|e| format!("summary counts: {e}"))?;
+        let visible_count: i64 = self
+            .conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM entries WHERE (flags & {FLAG_CHAT_VISIBLE}) != 0"),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("summary visible: {e}"))?;
+        let first_user_seq: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT seq FROM entries WHERE type_code = 1 AND role_code = 1 ORDER BY seq ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("summary first user: {e}"))?;
+        let last_session_info_seq: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT seq FROM entries WHERE type_code = 11 ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("summary session_info: {e}"))?;
+        let has_compaction: bool = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM entries WHERE (flags & {FLAG_IS_COMPACTION}) != 0 LIMIT 1"
+                ),
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|e| format!("summary compaction: {e}"))?
+            .unwrap_or(false);
+        Ok(SessionSummary {
+            header_line,
+            entry_count,
+            visible_count,
+            max_seq,
+            last_ts_ms,
+            first_ts_ms,
+            first_user_seq,
+            last_session_info_seq,
+            has_compaction,
+        })
+    }
+
+    fn resolve_parent_seq(&mut self, parent_id: Option<&str>) -> Result<i64, String> {
+        let Some(pid) = parent_id else {
+            return Ok(0);
+        };
+        if let Some(&s) = self.id_to_seq.get(pid) {
+            return Ok(s);
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT seq FROM entries WHERE id = ?1")
+            .map_err(|e| format!("prepare lookup id: {e}"))?;
+        let found: Option<i64> = stmt
+            .query_row(params![pid], |r| r.get(0))
+            .optional()
+            .map_err(|e| format!("lookup parent_id: {e}"))?;
+        if let Some(s) = found {
+            self.id_to_seq.insert(pid.to_string(), s);
+            Ok(s)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn prepare_entry_write(
+        &mut self,
+        raw_line: &[u8],
+    ) -> Result<
+        Option<(
+            crate::metadata::EntryMeta,
+            Vec<crate::attachments::ExtractedAttachment>,
+            i64,
+            usize,
+            Vec<u8>,
+        )>,
+        String,
+    > {
+        let Some(mut meta) = parse_entry_meta(raw_line, self.max_seq as usize) else {
+            return Ok(None);
+        };
+        if meta.is_header {
+            return Ok(Some((meta, Vec::new(), 0, raw_line.len(), raw_line.to_vec())));
+        }
+
+        let (payload_to_store, attachments) = if self.opts.strip_base64 {
+            if let Some((rewritten, atts)) =
+                strip_base64_attachments(raw_line, self.opts.zstd_level)
+            {
+                meta.flags |= FLAG_HAS_ATTACHMENT;
+                (std::borrow::Cow::Owned(rewritten), atts)
+            } else {
+                (std::borrow::Cow::Borrowed(raw_line), Vec::new())
+            }
+        } else {
+            (std::borrow::Cow::Borrowed(raw_line), Vec::new())
+        };
+
+        let stored_raw_len = payload_to_store.len();
+        let (codec, compressed) = self
+            .codecs
+            .compress_hot(&payload_to_store)
+            .map_err(|e| format!("compress_hot: {e}"))?;
+        Ok(Some((meta, attachments, codec, stored_raw_len, compressed)))
+    }
+
+    pub fn append_raw_line(&mut self, raw_line: &[u8]) -> Result<Option<i64>, String> {
+        self.ensure_writable()?;
+        let Some((meta, attachments, codec, stored_raw_len, compressed)) =
+            self.prepare_entry_write(raw_line)?
+        else {
+            return Ok(None);
+        };
+        if meta.is_header {
+            self.set_header(raw_line)?;
+            return Ok(None);
+        }
+
+        let parent_seq = self.resolve_parent_seq(meta.parent_id.as_deref())?;
+        let seq = self.max_seq + 1;
+
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("begin immediate: {e}"))?;
+        let write_res: Result<(), String> = (|| {
+            if !attachments.is_empty() {
+                let mut astmt = self
+                    .conn
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO attachments(sha256, mime, raw_bytes, codec, body)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )
+                    .map_err(|e| format!("prepare insert attachment: {e}"))?;
+                for att in &attachments {
+                    astmt
+                        .execute(params![
+                            att.sha256.as_slice(),
+                            &att.mime,
+                            att.raw_bytes as i64,
+                            att.codec,
+                            att.body.as_slice()
+                        ])
+                        .map_err(|e| format!("insert attachment: {e}"))?;
+                }
+            }
+            let mut estmt = self
+                .conn
+                .prepare_cached(
+                    "INSERT INTO entries(seq, id, parent_seq, type_code, role_code, flags, ts_ms,
+                                         raw_len, storage_kind, block_id, block_offset, block_len)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, 0)",
+                )
+                .map_err(|e| format!("prepare insert entry: {e}"))?;
+            estmt
+                .execute(params![
+                    seq,
+                    &meta.id,
+                    parent_seq,
+                    meta.type_code,
+                    meta.role_code,
+                    meta.flags,
+                    meta.ts_ms,
+                    raw_line.len() as i64
+                ])
+                .map_err(|e| format!("insert entry: {e}"))?;
+
+            let mut pstmt = self
+                .conn
+                .prepare_cached(
+                    "INSERT INTO hot_payloads(seq, codec, raw_len, body) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(|e| format!("prepare insert hot_payload: {e}"))?;
+            pstmt
+                .execute(params![
+                    seq,
+                    codec,
+                    stored_raw_len as i64,
+                    compressed.as_slice()
+                ])
+                .map_err(|e| format!("insert hot_payload: {e}"))?;
+            Ok(())
+        })();
+
+        match write_res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| format!("commit: {e}"))?;
+                self.max_seq = seq;
+                if !meta.id.is_empty() {
+                    self.id_to_seq.insert(meta.id, seq);
+                }
+                Ok(Some(seq))
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn append_raw_lines_batch(&mut self, raw_lines: &[&[u8]]) -> Result<Vec<i64>, String> {
+        self.ensure_writable()?;
+        if raw_lines.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut prepared = Vec::with_capacity(raw_lines.len());
+        for &line in raw_lines {
+            let Some(item) = self.prepare_entry_write(line)? else {
+                continue;
+            };
+            prepared.push((line, item));
+        }
+
+        let mut seqs = Vec::with_capacity(prepared.len());
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("begin batch: {e}"))?;
+        let res: Result<(), String> = (|| {
+            for (raw_line, (meta, attachments, codec, stored_raw_len, compressed)) in prepared {
+                if meta.is_header {
+                    self.conn
+                        .execute(
+                            "INSERT OR REPLACE INTO meta(k, v) VALUES ('session_header', ?1)",
+                            params![raw_line],
+                        )
+                        .map_err(|e| format!("batch set_header: {e}"))?;
+                    continue;
+                }
+                let parent_seq = self.resolve_parent_seq(meta.parent_id.as_deref())?;
+                let seq = self.max_seq + 1;
+                if !attachments.is_empty() {
+                    let mut astmt = self
+                        .conn
+                        .prepare_cached(
+                            "INSERT OR IGNORE INTO attachments(sha256, mime, raw_bytes, codec, body)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                        )
+                        .map_err(|e| format!("prepare insert attachment: {e}"))?;
+                    for att in &attachments {
+                        astmt
+                            .execute(params![
+                                att.sha256.as_slice(),
+                                &att.mime,
+                                att.raw_bytes as i64,
+                                att.codec,
+                                att.body.as_slice()
+                            ])
+                            .map_err(|e| format!("insert attachment: {e}"))?;
+                    }
+                }
+                {
+                    let mut estmt = self
+                        .conn
+                        .prepare_cached(
+                            "INSERT INTO entries(seq, id, parent_seq, type_code, role_code, flags,
+                                                 ts_ms, raw_len, storage_kind, block_id,
+                                                 block_offset, block_len)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, 0)",
+                        )
+                        .map_err(|e| format!("prepare insert entry: {e}"))?;
+                    estmt
+                        .execute(params![
+                            seq,
+                            &meta.id,
+                            parent_seq,
+                            meta.type_code,
+                            meta.role_code,
+                            meta.flags,
+                            meta.ts_ms,
+                            raw_line.len() as i64
+                        ])
+                        .map_err(|e| format!("insert entry: {e}"))?;
+
+                    let mut pstmt = self
+                        .conn
+                        .prepare_cached(
+                            "INSERT INTO hot_payloads(seq, codec, raw_len, body)
+                             VALUES (?1, ?2, ?3, ?4)",
+                        )
+                        .map_err(|e| format!("prepare insert hot_payload: {e}"))?;
+                    pstmt
+                        .execute(params![
+                            seq,
+                            codec,
+                            stored_raw_len as i64,
+                            compressed.as_slice()
+                        ])
+                        .map_err(|e| format!("insert hot_payload: {e}"))?;
+                }
+                self.max_seq = seq;
+                if !meta.id.is_empty() {
+                    self.id_to_seq.insert(meta.id, seq);
+                }
+                seqs.push(seq);
+            }
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| format!("commit batch: {e}"))?;
+                Ok(seqs)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                self.max_seq = self
+                    .conn
+                    .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                    .unwrap_or(0);
+                self.id_to_seq.clear();
+                Err(e)
+            }
+        }
+    }
+
+    pub fn rewrite_all(&mut self, header_line: &[u8], raw_lines: &[&[u8]]) -> Result<Vec<i64>, String> {
+        self.ensure_writable()?;
+        self.conn
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 DELETE FROM entries;
+                 DELETE FROM hot_payloads;
+                 DELETE FROM cold_blocks;
+                 DELETE FROM attachments;
+                 INSERT OR REPLACE INTO meta(k, v) VALUES ('sealed_through_seq', X'30');
+                 COMMIT;",
+            )
+            .map_err(|e| format!("rewrite reset: {e}"))?;
+        self.max_seq = 0;
+        self.id_to_seq.clear();
+        self.cold_cache = ColdBlockCache::new(self.opts.cold_lru_bytes);
+        self.set_header(header_line)?;
+        let seqs = self.append_raw_lines_batch(raw_lines)?;
+        let _ = self.incremental_vacuum(0);
+        Ok(seqs)
+    }
+
+    pub fn import_from_jsonl(
+        &mut self,
+        jsonl_path: &Path,
+        batch_size: usize,
+    ) -> Result<ImportStats, String> {
+        self.ensure_writable()?;
+        let file = File::open(jsonl_path)
+            .map_err(|e| format!("open {}: {e}", jsonl_path.display()))?;
+        let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
+        let mut line_buf = Vec::with_capacity(8192);
+        let mut stats = ImportStats::default();
+        let mut header_saved = false;
+        let mut in_tx = false;
+
+        loop {
+            line_buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut line_buf)
+                .map_err(|e| format!("read_until: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
+                line_buf.pop();
+            }
+            if line_buf.is_empty() || line_buf.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+
+            let Some((meta, attachments, codec, stored_raw_len, compressed)) =
+                self.prepare_entry_write(&line_buf)?
+            else {
+                continue;
+            };
+
+            if !in_tx {
+                self.conn
+                    .execute_batch("BEGIN IMMEDIATE")
+                    .map_err(|e| format!("begin batch: {e}"))?;
+                in_tx = true;
+            }
+
+            if meta.is_header && !header_saved {
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO meta(k, v) VALUES ('session_header', ?1)",
+                        params![line_buf.as_slice()],
+                    )
+                    .map_err(|e| format!("import header: {e}"))?;
+                header_saved = true;
+                continue;
+            }
+
+            let parent_seq = self.resolve_parent_seq(meta.parent_id.as_deref())?;
+            let seq = self.max_seq + 1;
+
+            if !attachments.is_empty() {
+                let mut astmt = self
+                    .conn
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO attachments(sha256, mime, raw_bytes, codec, body)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )
+                    .map_err(|e| format!("prepare insert attachment: {e}"))?;
+                for att in &attachments {
+                    let changed = astmt
+                        .execute(params![
+                            att.sha256.as_slice(),
+                            &att.mime,
+                            att.raw_bytes as i64,
+                            att.codec,
+                            att.body.as_slice()
+                        ])
+                        .map_err(|e| format!("insert attachment: {e}"))?;
+                    if changed > 0 {
+                        stats.attachments_stored += 1;
+                    } else {
+                        stats.attachments_dedup_hits += 1;
+                    }
+                    let b64_approx = att.raw_bytes.div_ceil(3) * 4;
+                    stats.base64_raw_bytes_saved += b64_approx.saturating_sub(att.body.len());
+                }
+            }
+
+            {
+                let mut estmt = self
+                    .conn
+                    .prepare_cached(
+                        "INSERT INTO entries(seq, id, parent_seq, type_code, role_code, flags,
+                                             ts_ms, raw_len, storage_kind, block_id, block_offset,
+                                             block_len)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, 0)",
+                    )
+                    .map_err(|e| format!("prepare insert entry: {e}"))?;
+                estmt
+                    .execute(params![
+                        seq,
+                        &meta.id,
+                        parent_seq,
+                        meta.type_code,
+                        meta.role_code,
+                        meta.flags,
+                        meta.ts_ms,
+                        line_buf.len() as i64
+                    ])
+                    .map_err(|e| format!("insert entry: {e}"))?;
+
+                let mut pstmt = self
+                    .conn
+                    .prepare_cached(
+                        "INSERT INTO hot_payloads(seq, codec, raw_len, body)
+                         VALUES (?1, ?2, ?3, ?4)",
+                    )
+                    .map_err(|e| format!("prepare insert hot_payload: {e}"))?;
+                pstmt
+                    .execute(params![
+                        seq,
+                        codec,
+                        stored_raw_len as i64,
+                        compressed.as_slice()
+                    ])
+                    .map_err(|e| format!("insert hot_payload: {e}"))?;
+            }
+
+            self.max_seq = seq;
+            if !meta.id.is_empty() {
+                self.id_to_seq.insert(meta.id, seq);
+            }
+            stats.count += 1;
+
+            if (stats.count as usize).is_multiple_of(batch_size.max(1)) {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| format!("commit batch: {e}"))?;
+                in_tx = false;
+            }
+        }
+
+        if in_tx {
+            self.conn
+                .execute_batch("COMMIT")
+                .map_err(|e| format!("commit final batch: {e}"))?;
+        }
+        self.checkpoint("TRUNCATE")?;
+        Ok(stats)
+    }
+
+    pub fn dump_jsonl_to_writer<W: Write>(&mut self, writer: &mut W) -> Result<usize, String> {
+        let mut lines_written = 0usize;
+        if let Some(header) = self.get_header()? {
+            writer
+                .write_all(&header)
+                .map_err(|e| format!("write header: {e}"))?;
+            writer
+                .write_all(b"\n")
+                .map_err(|e| format!("write header nl: {e}"))?;
+            lines_written += 1;
+        }
+        let max_seq: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+            .map_err(|e| format!("dump max_seq: {e}"))?;
+        for seq in 1..=max_seq {
+            if let Some(line) = self.read_entry_by_seq(seq, true)? {
+                writer
+                    .write_all(&line)
+                    .map_err(|e| format!("write seq={seq}: {e}"))?;
+                writer
+                    .write_all(b"\n")
+                    .map_err(|e| format!("write nl seq={seq}: {e}"))?;
+                lines_written += 1;
+            }
+        }
+        writer.flush().map_err(|e| format!("flush dump: {e}"))?;
+        Ok(lines_written)
+    }
+
+    pub fn export_to_jsonl(&mut self, out_path: &Path) -> Result<usize, String> {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
+        }
+        let tmp_path = out_path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        let count = {
+            let file = File::create(&tmp_path)
+                .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+            self.dump_jsonl_to_writer(&mut writer)?
+        };
+        fs::rename(&tmp_path, out_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("rename export: {e}")
+        })?;
+        Ok(count)
+    }
+
+    pub fn migrate_jsonl_to_sqlite(
+        jsonl_path: &Path,
+        db_path: &Path,
+        sync_mode: SyncMode,
+        keep_backup: bool,
+    ) -> Result<MigrateStats, String> {
+        let source_bytes = fs::metadata(jsonl_path)
+            .map_err(|e| format!("stat {}: {e}", jsonl_path.display()))?
+            .len();
+        let tmp_db = db_path.with_extension(format!("db.tmp-{}", std::process::id()));
+        let opts = StoreOptions {
+            sync_mode,
+            ..Default::default()
+        };
+        let mut store = Self::open_or_create(&tmp_db, opts, true)?;
+        let import = store.import_from_jsonl(jsonl_path, 2000)?;
+        let mut total_seal = SealStats::default();
+        loop {
+            let step = store.seal_cold_blocks(64, false)?;
+            total_seal.blocks_created += step.blocks_created;
+            total_seal.entries_sealed += step.entries_sealed;
+            total_seal.raw_bytes_sealed += step.raw_bytes_sealed;
+            total_seal.compressed_bytes_sealed += step.compressed_bytes_sealed;
+            total_seal.skipped_oversized += step.skipped_oversized;
+            total_seal.sealed_through_seq = step.sealed_through_seq;
+            if step.blocks_created == 0 {
+                break;
+            }
+        }
+        store.incremental_vacuum(0)?;
+        store.checkpoint("TRUNCATE")?;
+        drop(store);
+        for suffix in ["-wal", "-shm"] {
+            let mut s = tmp_db.as_os_str().to_os_string();
+            s.push(suffix);
+            let _ = fs::remove_file(Path::new(&s));
+        }
+        fs::rename(&tmp_db, db_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_db);
+            format!("rename migrated db: {e}")
+        })?;
+        let _ = restrict_db_permissions(db_path, false);
+        let target_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+        if !keep_backup {
+            let _ = fs::remove_file(jsonl_path);
+        }
+        Ok(MigrateStats {
+            import,
+            seal: total_seal,
+            source_bytes,
+            target_bytes,
+            backup_preserved: keep_backup,
+        })
+    }
+
+    pub fn seal_cold_blocks(
+        &mut self,
+        max_blocks: usize,
+        ignore_compaction_bound: bool,
+    ) -> Result<SealStats, String> {
+        self.ensure_writable()?;
+        let max_seq: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+            .map_err(|e| format!("seal max_seq: {e}"))?;
+        let tail_bound = max_seq.saturating_sub(self.opts.hot_tail_keep);
+        if tail_bound <= 0 {
+            return Ok(SealStats::default());
+        }
+        let watermark = if ignore_compaction_bound {
+            tail_bound
+        } else {
+            let last_comp: Option<i64> = self
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT seq FROM entries WHERE (flags & {FLAG_IS_COMPACTION}) != 0
+                         ORDER BY seq DESC LIMIT 1"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("seal last_comp: {e}"))?;
+            match last_comp {
+                Some(c) => c.min(tail_bound),
+                None => tail_bound,
+            }
+        };
+
+        let sealed_through: i64 = self
+            .conn
+            .query_row("SELECT v FROM meta WHERE k = 'sealed_through_seq'", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .optional()
+            .map_err(|e| format!("read sealed_through_seq: {e}"))?
+            .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.parse().ok()))
+            .unwrap_or(0);
+
+        if watermark <= sealed_through {
+            return Ok(SealStats {
+                sealed_through_seq: sealed_through,
+                ..Default::default()
+            });
+        }
+
+        let fetch_limit = (max_blocks * self.opts.cold_max_rows * 2).max(256) as i64;
+        let candidates: Vec<(i64, i64, usize, Vec<u8>)> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT e.seq, p.codec, p.raw_len, p.body
+                     FROM entries e JOIN hot_payloads p ON p.seq = e.seq
+                     WHERE e.seq > ?1 AND e.seq <= ?2 AND e.storage_kind = 0
+                     ORDER BY e.seq ASC
+                     LIMIT ?3",
+                )
+                .map_err(|e| format!("prepare seal scan: {e}"))?;
+            let rows = stmt
+                .query_map(params![sealed_through, watermark, fetch_limit], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)? as usize,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .map_err(|e| format!("query seal scan: {e}"))?;
+            let mut v = Vec::new();
+            for row in rows {
+                v.push(row.map_err(|e| format!("seal row: {e}"))?);
+            }
+            v
+        };
+
+        if candidates.is_empty() {
+            return Ok(SealStats {
+                sealed_through_seq: watermark,
+                ..Default::default()
+            });
+        }
+
+        struct PreparedBlock {
+            start_seq: i64,
+            end_seq: i64,
+            entries: Vec<(i64, i64, i64)>,
+            raw_bytes: usize,
+            compressed: Vec<u8>,
+        }
+
+        let mut prepared_blocks: Vec<PreparedBlock> = Vec::new();
+        let mut cur_buf: Vec<u8> = Vec::with_capacity(self.opts.cold_max_raw_bytes + 4096);
+        let mut cur_entries: Vec<(i64, i64, i64)> = Vec::new();
+        let mut skipped_oversized = 0usize;
+        let mut new_sealed_through = sealed_through;
+
+        let flush_block = |buf: &mut Vec<u8>,
+                           ents: &mut Vec<(i64, i64, i64)>,
+                           out: &mut Vec<PreparedBlock>,
+                           cold_level: i32|
+         -> Result<(), String> {
+            if ents.is_empty() {
+                return Ok(());
+            }
+            let compressed = ZstdCodecs::compress_cold_block(buf, cold_level)
+                .map_err(|e| format!("compress_cold_block: {e}"))?;
+            let start_seq = ents.first().unwrap().0;
+            let end_seq = ents.last().unwrap().0;
+            out.push(PreparedBlock {
+                start_seq,
+                end_seq,
+                entries: std::mem::take(ents),
+                raw_bytes: buf.len(),
+                compressed,
+            });
+            buf.clear();
+            Ok(())
+        };
+
+        for (seq, codec, raw_len, body) in candidates {
+            if prepared_blocks.len() >= max_blocks {
+                break;
+            }
+            if raw_len >= self.opts.cold_skip_raw_bytes {
+                skipped_oversized += 1;
+                if cur_entries.is_empty() {
+                    new_sealed_through = seq;
+                }
+                continue;
+            }
+            let raw = self
+                .codecs
+                .decompress(codec, &body, raw_len)
+                .map_err(|e| format!("seal decompress seq={seq}: {e}"))?;
+
+            let needed = 4 + raw.len();
+            if !cur_entries.is_empty()
+                && (cur_entries.len() >= self.opts.cold_max_rows
+                    || cur_buf.len() + needed > self.opts.cold_max_raw_bytes)
+            {
+                flush_block(
+                    &mut cur_buf,
+                    &mut cur_entries,
+                    &mut prepared_blocks,
+                    self.opts.cold_level,
+                )?;
+                if prepared_blocks.len() >= max_blocks {
+                    break;
+                }
+            }
+            let frame_len = raw.len() as u32;
+            cur_buf.extend_from_slice(&frame_len.to_le_bytes());
+            let offset = cur_buf.len() as i64;
+            cur_buf.extend_from_slice(&raw);
+            cur_entries.push((seq, offset, raw.len() as i64));
+            new_sealed_through = seq;
+        }
+
+        if prepared_blocks.len() < max_blocks && !cur_entries.is_empty() {
+            flush_block(
+                &mut cur_buf,
+                &mut cur_entries,
+                &mut prepared_blocks,
+                self.opts.cold_level,
+            )?;
+        }
+
+        let mut stats = SealStats {
+            skipped_oversized,
+            sealed_through_seq: new_sealed_through,
+            ..Default::default()
+        };
+
+        if prepared_blocks.is_empty() {
+            if new_sealed_through > sealed_through {
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO meta(k, v) VALUES ('sealed_through_seq', ?1)",
+                        params![new_sealed_through.to_string().as_bytes()],
+                    )
+                    .map_err(|e| format!("advance sealed_through_seq: {e}"))?;
+            }
+            return Ok(stats);
+        }
+
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("seal begin: {e}"))?;
+        let swap_res: Result<(), String> = (|| {
+            let mut ins_block = self
+                .conn
+                .prepare_cached(
+                    "INSERT INTO cold_blocks(start_seq, end_seq, entry_count, raw_bytes, codec, body)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(|e| format!("prepare ins cold_block: {e}"))?;
+            let mut upd_entry = self
+                .conn
+                .prepare_cached(
+                    "UPDATE entries SET storage_kind = 1, block_id = ?1, block_offset = ?2,
+                                        block_len = ?3
+                     WHERE seq = ?4 AND storage_kind = 0",
+                )
+                .map_err(|e| format!("prepare upd entry: {e}"))?;
+            let mut del_hot = self
+                .conn
+                .prepare_cached("DELETE FROM hot_payloads WHERE seq = ?1")
+                .map_err(|e| format!("prepare del hot: {e}"))?;
+
+            for blk in &prepared_blocks {
+                ins_block
+                    .execute(params![
+                        blk.start_seq,
+                        blk.end_seq,
+                        blk.entries.len() as i64,
+                        blk.raw_bytes as i64,
+                        CODEC_ZSTD,
+                        blk.compressed.as_slice()
+                    ])
+                    .map_err(|e| format!("ins cold_block: {e}"))?;
+                let block_id = self.conn.last_insert_rowid();
+                for &(seq, offset, len) in &blk.entries {
+                    let changed = upd_entry
+                        .execute(params![block_id, offset, len, seq])
+                        .map_err(|e| format!("upd entry seq={seq}: {e}"))?;
+                    if changed > 0 {
+                        del_hot
+                            .execute(params![seq])
+                            .map_err(|e| format!("del hot seq={seq}: {e}"))?;
+                        stats.entries_sealed += 1;
+                    }
+                }
+                stats.blocks_created += 1;
+                stats.raw_bytes_sealed += blk.raw_bytes;
+                stats.compressed_bytes_sealed += blk.compressed.len();
+            }
+
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO meta(k, v) VALUES ('sealed_through_seq', ?1)",
+                    params![new_sealed_through.to_string().as_bytes()],
+                )
+                .map_err(|e| format!("update sealed_through_seq: {e}"))?;
+            Ok(())
+        })();
+
+        match swap_res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| format!("seal commit: {e}"))?;
+                let _ = self.incremental_vacuum(64);
+                Ok(stats)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn incremental_vacuum(&self, pages: u32) -> Result<(), String> {
+        if self.opts.read_only {
+            return Ok(());
+        }
+        let sql = if pages == 0 {
+            "PRAGMA incremental_vacuum;".to_string()
+        } else {
+            format!("PRAGMA incremental_vacuum({pages});")
+        };
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare incremental_vacuum: {e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("query incremental_vacuum: {e}"))?;
+        while rows
+            .next()
+            .map_err(|e| format!("step incremental_vacuum: {e}"))?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    pub fn wal_size_bytes(&self) -> u64 {
+        let mut s = self.db_path.as_os_str().to_os_string();
+        s.push("-wal");
+        fs::metadata(Path::new(&s)).map(|m| m.len()).unwrap_or(0)
+    }
+
+    pub fn maybe_passive_checkpoint(
+        &self,
+        min_wal_bytes: u64,
+    ) -> Result<Option<(i64, i64, i64)>, String> {
+        if self.opts.read_only || self.journal_policy != JournalPolicy::Wal {
+            return Ok(None);
+        }
+        if self.wal_size_bytes() < min_wal_bytes {
+            return Ok(None);
+        }
+        self.checkpoint("PASSIVE").map(Some)
+    }
+
+    pub fn checkpoint(&self, mode: &str) -> Result<(i64, i64, i64), String> {
+        if self.opts.read_only || self.journal_policy != JournalPolicy::Wal {
+            return Ok((0, 0, 0));
+        }
+        let normalized = match mode.to_ascii_uppercase().as_str() {
+            "PASSIVE" => "PASSIVE",
+            "FULL" => "FULL",
+            "RESTART" => "RESTART",
+            "TRUNCATE" => "TRUNCATE",
+            other => return Err(format!("invalid checkpoint mode: {other}")),
+        };
+        self.conn
+            .query_row(&format!("PRAGMA wal_checkpoint({normalized})"), [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| format!("wal_checkpoint({normalized}): {e}"))
+    }
+
+    pub fn read_attachment_raw(&mut self, sha256: &[u8; 32]) -> Result<Vec<u8>, String> {
+        let (raw_bytes, codec, body): (usize, i64, Vec<u8>) = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT raw_bytes, codec, body FROM attachments WHERE sha256 = ?1")
+                .map_err(|e| format!("prepare read_attachment: {e}"))?;
+            stmt.query_row(params![sha256.as_slice()], |r| {
+                Ok((r.get::<_, i64>(0)? as usize, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| format!("read_attachment: {e}"))?
+        };
+        match codec {
+            CODEC_ATTACH_RAW => Ok(body),
+            CODEC_ATTACH_ZSTD => self
+                .codecs
+                .decompress(CODEC_ZSTD, &body, raw_bytes)
+                .map_err(|e| format!("decompress attachment: {e}")),
+            other => Err(format!("unknown attachment codec: {other}")),
+        }
+    }
+
+    pub fn read_attachment_by_hex(&mut self, hex: &str) -> Result<Vec<u8>, String> {
+        let digest = hex_decode_32(hex)?;
+        self.read_attachment_raw(&digest)
+    }
+
+    fn load_cold_block(&mut self, block_id: i64) -> Result<Arc<Vec<u8>>, String> {
+        if let Some(hit) = self.cold_cache.get(block_id) {
+            return Ok(hit);
+        }
+        let (raw_bytes, body): (usize, Vec<u8>) = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT raw_bytes, body FROM cold_blocks WHERE block_id = ?1")
+                .map_err(|e| format!("prepare load_cold_block: {e}"))?;
+            stmt.query_row(params![block_id], |r| {
+                Ok((r.get::<_, i64>(0)? as usize, r.get(1)?))
+            })
+            .map_err(|e| format!("load_cold_block({block_id}): {e}"))?
+        };
+        let decompressed = self
+            .codecs
+            .decompress_cold_block(&body, raw_bytes)
+            .map_err(|e| format!("decompress_cold_block({block_id}): {e}"))?;
+        let arc = Arc::new(decompressed);
+        self.cold_cache.put(block_id, Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    pub fn read_all_entry_rows(&self) -> Result<Vec<EntryRowMeta>, String> {
+        self.read_entries_after(0)
+    }
+
+    pub fn read_entries_after(&self, after_seq: i64) -> Result<Vec<EntryRowMeta>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT seq, id, parent_seq, type_code, role_code, flags, ts_ms, raw_len, storage_kind
+                 FROM entries WHERE seq > ?1 ORDER BY seq ASC",
+            )
+            .map_err(|e| format!("prepare read_entries_after: {e}"))?;
+        let rows = stmt
+            .query_map(params![after_seq], |r| {
+                Ok(EntryRowMeta {
+                    seq: r.get(0)?,
+                    id: r.get(1)?,
+                    parent_seq: r.get(2)?,
+                    type_code: r.get(3)?,
+                    role_code: r.get(4)?,
+                    flags: r.get(5)?,
+                    ts_ms: r.get(6)?,
+                    raw_len: r.get(7)?,
+                    storage_kind: r.get(8)?,
+                })
+            })
+            .map_err(|e| format!("query read_entries_after: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("entry row: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn read_usage_lines_after(&mut self, after_seq: i64) -> Result<UsageScanBatch, String> {
+        let header_line = self
+            .get_header()?
+            .and_then(|b| String::from_utf8(b).ok());
+        let max_seq: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+            .map_err(|e| format!("usage max_seq: {e}"))?;
+        let seqs: Vec<i64> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached(&format!(
+                    "SELECT seq FROM entries
+                     WHERE seq > ?1 AND (
+                       (type_code = {ETYPE_MESSAGE} AND role_code IN ({ROLE_ASSISTANT}, {ROLE_TOOL_RESULT}))
+                       OR type_code IN ({ETYPE_USAGE}, {ETYPE_THINKING_LEVEL_CHANGE},
+                                        {ETYPE_COMPACTION}, {ETYPE_CONTEXT_EDIT},
+                                        {ETYPE_BRANCH_SUMMARY})
+                     )
+                     ORDER BY seq ASC"
+                ))
+                .map_err(|e| format!("prepare usage seqs: {e}"))?;
+            let rows = stmt
+                .query_map(params![after_seq], |r| r.get::<_, i64>(0))
+                .map_err(|e| format!("query usage seqs: {e}"))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r.map_err(|e| format!("usage seq row: {e}"))?);
+            }
+            v
+        };
+        let mut lines = Vec::with_capacity(seqs.len());
+        for seq in seqs {
+            if let Some(raw) = self.read_entry_by_seq(seq, false)?
+                && let Ok(s) = String::from_utf8(raw)
+            {
+                lines.push(s);
+            }
+        }
+        Ok(UsageScanBatch {
+            max_seq,
+            header_line,
+            lines,
+        })
+    }
+
+    pub fn read_entry_meta_by_seq(&self, seq: i64) -> Result<Option<EntryRowMeta>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT seq, id, parent_seq, type_code, role_code, flags, ts_ms, raw_len, storage_kind
+                 FROM entries WHERE seq = ?1",
+            )
+            .map_err(|e| format!("prepare entry meta: {e}"))?;
+        stmt.query_row(params![seq], |r| {
+            Ok(EntryRowMeta {
+                seq: r.get(0)?,
+                id: r.get(1)?,
+                parent_seq: r.get(2)?,
+                type_code: r.get(3)?,
+                role_code: r.get(4)?,
+                flags: r.get(5)?,
+                ts_ms: r.get(6)?,
+                raw_len: r.get(7)?,
+                storage_kind: r.get(8)?,
+            })
+        })
+        .optional()
+        .map_err(|e| format!("query entry meta: {e}"))
+    }
+
+    pub fn read_entry_by_seq(
+        &mut self,
+        seq: i64,
+        restore_attachments: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let loc: Option<(i64, i64, i64, i64, i64)> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT flags, storage_kind, block_id, block_offset, block_len
+                     FROM entries WHERE seq = ?1",
+                )
+                .map_err(|e| format!("prepare entry loc: {e}"))?;
+            stmt.query_row(params![seq], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()
+            .map_err(|e| format!("query entry loc: {e}"))?
+        };
+        let Some((flags, storage_kind, block_id, block_offset, block_len)) = loc else {
+            return Ok(None);
+        };
+        let stored_bytes = if storage_kind == STORAGE_HOT_SINGLE {
+            let (codec, raw_len, body): (i64, usize, Vec<u8>) = {
+                let mut stmt = self
+                    .conn
+                    .prepare_cached("SELECT codec, raw_len, body FROM hot_payloads WHERE seq = ?1")
+                    .map_err(|e| format!("prepare hot payload: {e}"))?;
+                stmt.query_row(params![seq], |r| {
+                    Ok((r.get(0)?, r.get::<_, i64>(1)? as usize, r.get(2)?))
+                })
+                .map_err(|e| format!("query hot payload seq={seq}: {e}"))?
+            };
+            self.codecs
+                .decompress(codec, &body, raw_len)
+                .map_err(|e| format!("decompress hot seq={seq}: {e}"))?
+        } else {
+            let block = self.load_cold_block(block_id)?;
+            let off = block_offset as usize;
+            let len = block_len as usize;
+            if off + len > block.len() {
+                return Err(format!(
+                    "cold block slice out of bounds: seq={seq} block={block_id} {off}..{} > {}",
+                    off + len,
+                    block.len()
+                ));
+            }
+            block[off..off + len].to_vec()
+        };
+
+        if restore_attachments && (flags & FLAG_HAS_ATTACHMENT) != 0 {
+            let restored =
+                restore_base64_attachments(&stored_bytes, |digest| self.read_attachment_raw(digest))?;
+            Ok(Some(restored))
+        } else {
+            Ok(Some(stored_bytes))
+        }
+    }
+
+    pub fn read_entries_by_seqs(
+        &mut self,
+        seqs: &[i64],
+        restore_attachments: bool,
+    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        let mut out = Vec::with_capacity(seqs.len());
+        for &seq in seqs {
+            out.push(self.read_entry_by_seq(seq, restore_attachments)?);
+        }
+        Ok(out)
+    }
+
+    pub fn lookup_seq_by_id(&self, id: &str) -> Result<Option<i64>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT seq FROM entries WHERE id = ?1")
+            .map_err(|e| format!("prepare lookup_seq_by_id: {e}"))?;
+        stmt.query_row(params![id], |r| r.get(0))
+            .optional()
+            .map_err(|e| format!("lookup_seq_by_id: {e}"))
+    }
+
+    pub fn read_entry_by_id(
+        &mut self,
+        id: &str,
+        restore_attachments: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(seq) = self.lookup_seq_by_id(id)? else {
+            return Ok(None);
+        };
+        self.read_entry_by_seq(seq, restore_attachments)
+    }
+
+    pub fn read_tail_visible_with_seqs(
+        &mut self,
+        k: usize,
+        before_seq: Option<i64>,
+        restore_attachments: bool,
+    ) -> Result<Vec<(i64, Vec<u8>)>, String> {
+        let seqs: Vec<i64> = {
+            let mut stmt = if before_seq.is_some() {
+                self.conn
+                    .prepare_cached(&format!(
+                        "SELECT seq FROM entries
+                         WHERE (flags & {FLAG_CHAT_VISIBLE}) != 0 AND seq < ?1
+                         ORDER BY seq DESC LIMIT ?2"
+                    ))
+                    .map_err(|e| format!("prepare tail visible before: {e}"))?
+            } else {
+                self.conn
+                    .prepare_cached(&format!(
+                        "SELECT seq FROM entries
+                         WHERE (flags & {FLAG_CHAT_VISIBLE}) != 0
+                         ORDER BY seq DESC LIMIT ?1"
+                    ))
+                    .map_err(|e| format!("prepare tail visible: {e}"))?
+            };
+            let mut v = Vec::with_capacity(k);
+            if let Some(before) = before_seq {
+                let rows = stmt
+                    .query_map(params![before, k as i64], |r| r.get::<_, i64>(0))
+                    .map_err(|e| format!("query tail visible before: {e}"))?;
+                for r in rows {
+                    v.push(r.map_err(|e| format!("tail row: {e}"))?);
+                }
+            } else {
+                let rows = stmt
+                    .query_map(params![k as i64], |r| r.get::<_, i64>(0))
+                    .map_err(|e| format!("query tail visible: {e}"))?;
+                for r in rows {
+                    v.push(r.map_err(|e| format!("tail row: {e}"))?);
+                }
+            }
+            v
+        };
+        let mut out = Vec::with_capacity(seqs.len());
+        for seq in seqs.into_iter().rev() {
+            if let Some(bytes) = self.read_entry_by_seq(seq, restore_attachments)? {
+                out.push((seq, bytes));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn read_tail_visible(
+        &mut self,
+        k: usize,
+        restore_attachments: bool,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let pairs = self.read_tail_visible_with_seqs(k, None, restore_attachments)?;
+        Ok(pairs.into_iter().map(|(_, b)| b).collect())
+    }
+
+    pub fn read_active_context(
+        &mut self,
+        leaf_id: Option<&str>,
+        restore_attachments: bool,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let leaf_seq: i64 = if let Some(lid) = leaf_id {
+            match self.lookup_seq_by_id(lid)? {
+                Some(s) => s,
+                None => return Ok(Vec::new()),
+            }
+        } else {
+            self.conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                .map_err(|e| format!("active leaf_seq: {e}"))?
+        };
+        if leaf_seq == 0 {
+            return Ok(Vec::new());
+        }
+        let mut seqs = Vec::new();
+        let mut cur = leaf_seq;
+        let mut first_kept_id: Option<String> = None;
+        let mut comp_parent = 0i64;
+
+        while cur > 0 {
+            let row: Option<(i64, i64)> = {
+                let mut stmt = self
+                    .conn
+                    .prepare_cached("SELECT parent_seq, flags FROM entries WHERE seq = ?1")
+                    .map_err(|e| format!("prepare walk: {e}"))?;
+                stmt.query_row(params![cur], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()
+                    .map_err(|e| format!("walk seq={cur}: {e}"))?
+            };
+            let Some((parent_seq, flags)) = row else {
+                break;
+            };
+            seqs.push(cur);
+            if (flags & FLAG_IS_COMPACTION) != 0 {
+                comp_parent = parent_seq;
+                if let Some(raw) = self.read_entry_by_seq(cur, false)?
+                    && let Some(m) = parse_entry_meta(&raw, cur as usize)
+                {
+                    first_kept_id = m.first_kept_entry_id;
+                }
+                break;
+            }
+            cur = parent_seq;
+        }
+
+        if let Some(fk_id) = first_kept_id
+            && let Some(kept_seq) = self.lookup_seq_by_id(&fk_id)?
+        {
+            let mut walk = comp_parent;
+            while walk >= kept_seq && walk > 0 {
+                let parent_seq: Option<i64> = {
+                    let mut stmt = self
+                        .conn
+                        .prepare_cached("SELECT parent_seq FROM entries WHERE seq = ?1")
+                        .map_err(|e| format!("prepare kept walk: {e}"))?;
+                    stmt.query_row(params![walk], |r| r.get(0))
+                        .optional()
+                        .map_err(|e| format!("kept walk: {e}"))?
+                };
+                let Some(p) = parent_seq else {
+                    break;
+                };
+                seqs.push(walk);
+                if walk == kept_seq {
+                    break;
+                }
+                walk = p;
+            }
+        }
+
+        seqs.reverse();
+        let mut out = Vec::with_capacity(seqs.len());
+        for seq in seqs {
+            if let Some(bytes) = self.read_entry_by_seq(seq, restore_attachments)? {
+                out.push(bytes);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn read_tree_window(&self, limit: usize) -> Result<Vec<EntryRowMeta>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT seq, id, parent_seq, type_code, role_code, flags, ts_ms, raw_len, storage_kind
+                 FROM entries ORDER BY seq DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("prepare tree window: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(EntryRowMeta {
+                    seq: r.get(0)?,
+                    id: r.get(1)?,
+                    parent_seq: r.get(2)?,
+                    type_code: r.get(3)?,
+                    role_code: r.get(4)?,
+                    flags: r.get(5)?,
+                    ts_ms: r.get(6)?,
+                    raw_len: r.get(7)?,
+                    storage_kind: r.get(8)?,
+                })
+            })
+            .map_err(|e| format!("query tree window: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("tree window row: {e}"))?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn read_children_page(
+        &self,
+        parent_seq: i64,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<EntryRowMeta>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT seq, id, parent_seq, type_code, role_code, flags, ts_ms, raw_len, storage_kind
+                 FROM entries WHERE parent_seq = ?1 ORDER BY seq ASC LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(|e| format!("prepare children page: {e}"))?;
+        let rows = stmt
+            .query_map(params![parent_seq, limit as i64, offset as i64], |r| {
+                Ok(EntryRowMeta {
+                    seq: r.get(0)?,
+                    id: r.get(1)?,
+                    parent_seq: r.get(2)?,
+                    type_code: r.get(3)?,
+                    role_code: r.get(4)?,
+                    flags: r.get(5)?,
+                    ts_ms: r.get(6)?,
+                    raw_len: r.get(7)?,
+                    storage_kind: r.get(8)?,
+                })
+            })
+            .map_err(|e| format!("query children page: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("children row: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn cold_cache_stats(&self) -> (u64, u64, usize) {
+        (self.cold_cache.hits, self.cold_cache.misses, self.cold_cache.bytes)
+    }
+
+    pub fn inspect_dbstat(&self) -> Result<DbStatReport, String> {
+        let page_size: i64 = self
+            .conn
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .map_err(|e| format!("page_size: {e}"))?;
+        let page_count: i64 = self
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .map_err(|e| format!("page_count: {e}"))?;
+        let freelist_count: i64 = self
+            .conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .map_err(|e| format!("freelist_count: {e}"))?;
+
+        let mut summary = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT name, pagetype, COUNT(*) AS pages, SUM(payload), SUM(unused)
+                     FROM dbstat GROUP BY name, pagetype ORDER BY name, pagetype",
+                )
+                .map_err(|e| format!("dbstat summary: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(DbStatRow {
+                        name: r.get(0)?,
+                        pagetype: r.get(1)?,
+                        pages: r.get(2)?,
+                        payload_bytes: r.get(3)?,
+                        unused_bytes: r.get(4)?,
+                    })
+                })
+                .map_err(|e| format!("dbstat map: {e}"))?;
+            for r in rows {
+                summary.push(r.map_err(|e| format!("dbstat row: {e}"))?);
+            }
+        }
+
+        let mut depths = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT name, MAX(LENGTH(path) - LENGTH(REPLACE(path, '/', ''))) AS max_depth
+                     FROM dbstat WHERE pagetype IN ('internal', 'leaf')
+                     GROUP BY name ORDER BY name",
+                )
+                .map_err(|e| format!("dbstat depth: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(DbDepthRow {
+                        name: r.get(0)?,
+                        max_depth: r.get(1)?,
+                    })
+                })
+                .map_err(|e| format!("dbstat depth map: {e}"))?;
+            for r in rows {
+                depths.push(r.map_err(|e| format!("dbstat depth row: {e}"))?);
+            }
+        }
+
+        let ov = |tbl: &str| -> i64 {
+            summary
+                .iter()
+                .find(|r| r.name == tbl && r.pagetype == "overflow")
+                .map(|r| r.pages)
+                .unwrap_or(0)
+        };
+        let hot_payload_rows: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM hot_payloads", [], |r| r.get(0))
+            .unwrap_or(0);
+        let cold_block_rows: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM cold_blocks", [], |r| r.get(0))
+            .unwrap_or(0);
+        let attachment_rows: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM attachments", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        Ok(DbStatReport {
+            page_size,
+            page_count,
+            freelist_count,
+            entries_overflow: ov("entries"),
+            hot_payloads_overflow: ov("hot_payloads"),
+            cold_blocks_overflow: ov("cold_blocks"),
+            attachments_overflow: ov("attachments"),
+            hot_payload_rows,
+            cold_block_rows,
+            attachment_rows,
+            summary,
+            depths,
+        })
+    }
+}
+
+impl Drop for SessionStore {
+    fn drop(&mut self) {
+        if let Some(handle) = self.quick_check_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::train_cover_dict;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "metis-session-store-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn roundtrip_dict_cold_blocks_attachments_surrogates_branches_and_shrink() {
+        let dir = tmp_dir("roundtrip");
+        let db = dir.join("session.db");
+        let mut samples = Vec::new();
+        for i in 0..120 {
+            let pid = if i == 0 {
+                "null".to_string()
+            } else {
+                format!(r#""m{}""#, i - 1)
+            };
+            let line = format!(
+                concat!(
+                    r#"{{"type":"message","id":"m{i}","parentId":{pid},"timestamp":"2026-12-01T00:00:00.000Z","#,
+                    r#""message":{{"role":"assistant","content":[{{"type":"text","#,
+                    r#""text":"Step {i}: editing src/tui-host/cli.ts and checking compaction."}}]}}}}"#
+                ),
+                i = i,
+                pid = pid,
+            );
+            samples.push(line.into_bytes());
+        }
+        let dict = train_cover_dict(&samples, 16384).expect("train dict");
+
+        let opts = StoreOptions {
+            dict_bytes: Some(dict),
+            dict_id: "test-v1".into(),
+            hot_tail_keep: 10,
+            cold_max_rows: 32,
+            ..Default::default()
+        };
+
+        let mut store = SessionStore::open_or_create(&db, opts, true).unwrap();
+        let header = concat!(
+            r#"{"type":"session","version":3,"id":"s-test","#,
+            r#""timestamp":"2026-12-01T00:00:00.000Z","cwd":"/tmp/ws"}"#
+        )
+        .as_bytes();
+        store.set_header(header).unwrap();
+
+        let mut raw_records: Vec<Vec<u8>> = Vec::new();
+        for i in 0..110 {
+            let pid = if i == 0 {
+                "null".to_string()
+            } else {
+                format!(r#""e{}""#, i - 1)
+            };
+            let rec = format!(
+                concat!(
+                    r#"{{"type":"message","id":"e{i}","parentId":{pid},"timestamp":"2026-12-01T00:00:01.000Z","#,
+                    r#""message":{{"role":"assistant","content":[{{"type":"text","#,
+                    r#""text":"Turn {i} payload with repeated structure for cold block compression."}}]}}}}"#
+                ),
+                i = i,
+                pid = pid,
+            )
+            .into_bytes();
+            store.append_raw_line(&rec).unwrap();
+            raw_records.push(rec);
+        }
+
+        let side_rec = concat!(
+            r#"{"type":"message","id":"side1","parentId":"e50","timestamp":"2026-12-01T00:00:01.500Z","#,
+            r#""message":{"role":"user","content":"side branch prompt"}}"#
+        )
+        .as_bytes()
+        .to_vec();
+        store.append_raw_line(&side_rec).unwrap();
+        raw_records.push(side_rec);
+
+        let comp_rec = concat!(
+            r#"{"type":"compaction","id":"cmp1","parentId":"e109","timestamp":"2026-12-01T00:00:01.800Z","#,
+            r#""summary":"compacted","firstKeptEntryId":"e108","tokensBefore":4096}"#
+        )
+        .as_bytes()
+        .to_vec();
+        store.append_raw_line(&comp_rec).unwrap();
+        raw_records.push(comp_rec);
+
+        let img_bytes: Vec<u8> = (0..16384).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        let img_b64 = STANDARD.encode(&img_bytes);
+        let img_rec = format!(
+            concat!(
+                r#"{{"type":"message","id":"e_img","parentId":"cmp1","timestamp":"2026-12-01T00:00:02.000Z","#,
+                r#""durationMs":12.300000000000001,"message":{{"role":"user","content":[{{"type":"image","#,
+                r#""data":"{img_b64}","mimeType":"image/png"}}]}}}}"#
+            ),
+            img_b64 = img_b64,
+        )
+        .into_bytes();
+        store.append_raw_line(&img_rec).unwrap();
+        raw_records.push(img_rec.clone());
+
+        let noncanon_b64 = format!("{}==\\n", &img_b64[..6000]);
+        let noncanon_rec = format!(
+            concat!(
+                r#"{{"type":"message","id":"e_nc","parentId":"e_img","timestamp":"2026-12-01T00:00:02.500Z","#,
+                r#""message":{{"role":"user","content":[{{"type":"image","#,
+                r#""data":"{noncanon_b64}","mimeType":"image/png"}}]}}}}"#
+            ),
+            noncanon_b64 = noncanon_b64,
+        )
+        .into_bytes();
+        store.append_raw_line(&noncanon_rec).unwrap();
+        raw_records.push(noncanon_rec);
+
+        let sur_rec = concat!(
+            r#"{"type":"message","id":"e_sur","parentId":"e_nc","timestamp":"2026-12-01T00:00:03.000Z","#,
+            r#""message":{"role":"assistant","content":[{"type":"text","text":"truncated \uD83D end"}]}}"#
+        )
+        .as_bytes()
+        .to_vec();
+        store.append_raw_line(&sur_rec).unwrap();
+        raw_records.push(sur_rec);
+
+        for i in 0..12 {
+            let pid = if i == 0 {
+                "e_sur".to_string()
+            } else {
+                format!("tail{}", i - 1)
+            };
+            let rec = format!(
+                concat!(
+                    r#"{{"type":"message","id":"tail{i}","parentId":"{pid}","timestamp":"2026-12-01T00:00:04.000Z","#,
+                    r#""message":{{"role":"user","content":[{{"type":"text","text":"tail {i}"}}]}}}}"#
+                ),
+                i = i,
+                pid = pid,
+            )
+            .into_bytes();
+            store.append_raw_line(&rec).unwrap();
+            raw_records.push(rec);
+        }
+
+        let size_before = {
+            store.checkpoint("TRUNCATE").unwrap();
+            fs::metadata(&db).unwrap().len()
+        };
+        let seal = store.seal_cold_blocks(20, true).unwrap();
+        assert!(seal.blocks_created >= 3);
+        assert!(seal.entries_sealed >= 96);
+        store.incremental_vacuum(0).unwrap();
+        store.checkpoint("TRUNCATE").unwrap();
+        let size_after = fs::metadata(&db).unwrap().len();
+        assert!(size_after <= size_before);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let stat = store.inspect_dbstat().unwrap();
+        assert_eq!(stat.entries_overflow, 0);
+        assert_eq!(stat.freelist_count, 0);
+        assert_eq!(stat.attachment_rows, 1);
+        drop(store);
+
+        let mut reader = SessionStore::open_read_only(&db).unwrap();
+        assert_eq!(reader.get_header().unwrap().as_deref(), Some(header));
+
+        for (i, expected) in raw_records.iter().enumerate() {
+            let seq = (i + 1) as i64;
+            let got = reader.read_entry_by_seq(seq, true).unwrap().unwrap();
+            assert_eq!(&got, expected, "exact byte mismatch at seq={seq}");
+        }
+
+        let active = reader.read_active_context(None, false).unwrap();
+        assert_eq!(active.len(), 18);
+
+        let overlap: i64 = reader
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries e JOIN hot_payloads h ON h.seq = e.seq
+                 WHERE e.storage_kind = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(overlap, 0);
+
+        let qc = reader.wait_quick_check();
+        assert!(matches!(qc, QuickCheckOutcome::Ok | QuickCheckOutcome::Skipped));
+        drop(reader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_check_detects_corruption_and_blocks_writes() {
+        let dir = tmp_dir("corrupt");
+        let db = dir.join("corrupt.db");
+        {
+            let mut store = SessionStore::create_new(&db, SyncMode::Normal).unwrap();
+            for i in 0..20 {
+                let rec = format!(
+                    concat!(
+                        r#"{{"type":"message","id":"c{i}","parentId":null,"#,
+                        r#""timestamp":"2026-12-01T00:00:00.000Z","message":{{"role":"user","content":"hi {i}"}}}}"#
+                    ),
+                    i = i,
+                );
+                store.append_raw_line(rec.as_bytes()).unwrap();
+            }
+            store.checkpoint("TRUNCATE").unwrap();
+        }
+        let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let outcome = quick_check_budgeted(&conn, &db, Duration::from_nanos(0), true).unwrap();
+        assert!(matches!(outcome, QuickCheckOutcome::Incomplete | QuickCheckOutcome::Ok));
+        drop(conn);
+
+        let mut bytes = fs::read(&db).unwrap();
+        for b in bytes.iter_mut().skip(100).take(4096) {
+            *b ^= 0xAA;
+        }
+        fs::write(&db, &bytes).unwrap();
+        let opts_sync = StoreOptions {
+            read_only: true,
+            async_quick_check: false,
+            ..Default::default()
+        };
+        let err = SessionStore::open_or_create(&db, opts_sync, false);
+        assert!(err.is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nfs_policy_uses_delete_and_extra_sync() {
+        let dir = tmp_dir("nfs");
+        let db = dir.join("nfs.db");
+        unsafe {
+            std::env::set_var("METIS_SIMULATE_NFS", "1");
+        }
+        let store = SessionStore::create_new(&db, SyncMode::Normal).unwrap();
+        unsafe {
+            std::env::remove_var("METIS_SIMULATE_NFS");
+        }
+        assert_eq!(store.journal_policy, JournalPolicy::DeleteNfs);
+        let jm: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let sync: i64 = store
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jm.to_ascii_lowercase(), "delete");
+        assert_eq!(sync, 3);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_and_export_preserve_backup_and_exact_bytes() {
+        let dir = tmp_dir("migrate");
+        let src = dir.join("orig.jsonl");
+        let db = dir.join("orig.db");
+        let exported = dir.join("exported.jsonl");
+        let mut lines = Vec::new();
+        lines.push(
+            r#"{"type":"session","version":3,"id":"mig-1","timestamp":"2026-12-01T00:00:00.000Z","cwd":"/tmp/ws"}"#
+                .to_string(),
+        );
+        for i in 0..80 {
+            let pid = if i == 0 {
+                "null".to_string()
+            } else {
+                format!(r#""m{}""#, i - 1)
+            };
+            lines.push(format!(
+                concat!(
+                    r#"{{"type":"message","id":"m{i}","parentId":{pid},"timestamp":"2026-12-01T00:00:01.000Z","#,
+                    r#""message":{{"role":"assistant","content":[{{"type":"text","text":"line {i} repeated content"}}]}}}}"#
+                ),
+                i = i,
+                pid = pid,
+            ));
+        }
+        let orig_text = format!("{}\n", lines.join("\n"));
+        fs::write(&src, &orig_text).unwrap();
+
+        let stats =
+            SessionStore::migrate_jsonl_to_sqlite(&src, &db, SyncMode::Normal, true).unwrap();
+        assert!(src.exists());
+        assert!(db.exists());
+        assert!(stats.backup_preserved);
+        assert_eq!(stats.import.count, 80);
+
+        let mut reader = SessionStore::open_read_only(&db).unwrap();
+        let n = reader.export_to_jsonl(&exported).unwrap();
+        assert_eq!(n, 81);
+        assert_eq!(fs::read_to_string(&exported).unwrap(), orig_text);
+        drop(reader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

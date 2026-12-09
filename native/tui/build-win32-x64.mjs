@@ -108,7 +108,8 @@ function buildFromWslOnDriveD(inputsBefore) {
 	const stageName = `metis-tui-win-${process.pid}-${Date.now()}`;
 	const stageWsl = join(tempRootWsl, stageName);
 	const stageWin = `${tempRootWin}\\${stageName}`;
-	const srcWsl = join(stageWsl, "src");
+	const srcWsl = join(stageWsl, "native/tui");
+	const storageWsl = join(stageWsl, "native/storage/crates/metis-session-store");
 	const targetWin = `${stageWin}\\target`;
 	const rustFlagsStr = rustFlags.join(" ");
 	const wslEnv = {
@@ -121,7 +122,7 @@ function buildFromWslOnDriveD(inputsBefore) {
 	const cargoArgs = [
 		"build",
 		"--manifest-path",
-		`${stageWin}\\src\\Cargo.toml`,
+		`${stageWin}\\native\\tui\\Cargo.toml`,
 		"--release",
 		"--locked",
 		"--target",
@@ -132,6 +133,11 @@ function buildFromWslOnDriveD(inputsBefore) {
 	try {
 		mkdirSync(srcWsl, { recursive: true });
 		cpSync(join(root, "native/tui"), srcWsl, {
+			recursive: true,
+			filter: (src) => !src.split("/").includes("target"),
+		});
+		mkdirSync(storageWsl, { recursive: true });
+		cpSync(join(root, "native/storage/crates/metis-session-store"), storageWsl, {
 			recursive: true,
 			filter: (src) => !src.split("/").includes("target"),
 		});

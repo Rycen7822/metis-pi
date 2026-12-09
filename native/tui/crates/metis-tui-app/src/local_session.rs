@@ -12,6 +12,10 @@ use metis_session_idx::{
     is_chat_visible_record, list_all_sessions, list_local_sessions, local_uncached_bytes,
     session_cwd_matches, trim_incomplete_utf8_tail,
 };
+use metis_session_store::{
+    SessionStore, StoreOptions, entry_type_str as ss_entry_type_str, is_sqlite_session_path,
+    role_str as ss_role_str,
+};
 use metis_tui_protocol::{
     BodyPartRequestPayload, BodyPartResultPayload, BodyRef, DEFAULT_MAX_PAGE_BYTES,
     DEFAULT_MAX_PAGE_ITEMS, HistoryItem, HistoryPagePayload, HistoryPageRequestPayload,
@@ -42,6 +46,53 @@ const MAX_STARTUP_BOOKKEEPING_STEPS: usize = 16;
 fn is_startup_bookkeeping_extension(path: &Path, wanted_leaf: &str, host_leaf: &str) -> bool {
     if wanted_leaf == host_leaf {
         return true;
+    }
+    if is_sqlite_session_path(path) {
+        let opts = StoreOptions {
+            read_only: true,
+            skip_quick_check: true,
+            ..Default::default()
+        };
+        let Ok(mut store) = SessionStore::open_or_create(path, opts, false) else {
+            return false;
+        };
+        let Ok(rows) = store.read_tree_window(MAX_STARTUP_BOOKKEEPING_STEPS * 4) else {
+            return false;
+        };
+        let mut bookkeeping_parents: HashMap<String, String> = HashMap::new();
+        for row in rows {
+            let et = ss_entry_type_str(row.type_code);
+            if !matches!(
+                et,
+                "thinking_level_change" | "model_change" | "session_info" | "custom"
+            ) {
+                continue;
+            }
+            if let Ok(Some(raw)) = store.read_entry_by_seq(row.seq, false)
+                && let Ok(val) = serde_json::from_slice::<Value>(&raw)
+                && let (Some(id), Some(parent_id)) = (
+                    val.get("id").and_then(Value::as_str),
+                    val.get("parentId").and_then(Value::as_str),
+                )
+            {
+                bookkeeping_parents.insert(id.to_string(), parent_id.to_string());
+            }
+        }
+        let mut cur = host_leaf;
+        let mut visited: HashSet<&str> = HashSet::new();
+        for _ in 0..MAX_STARTUP_BOOKKEEPING_STEPS {
+            if !visited.insert(cur) {
+                return false;
+            }
+            let Some(parent) = bookkeeping_parents.get(cur) else {
+                return false;
+            };
+            if parent == wanted_leaf {
+                return true;
+            }
+            cur = parent;
+        }
+        return false;
     }
     let Ok(mut file) = File::open(path) else {
         return false;
@@ -453,17 +504,38 @@ pub fn resolve_session_file_by_id(
     }
     let dir = resolve_session_dir_from_args(passthrough_args)
         .or_else(|| default_session_dir_for_cwd(cwd, passthrough_args, env))?;
-    let suffix = format!("_{session_id}.jsonl");
+    let suffix_jsonl = format!("_{session_id}.jsonl");
+    let suffix_db = format!("_{session_id}.db");
+    let exact_jsonl = format!("{session_id}.jsonl");
+    let exact_db = format!("{session_id}.db");
     let entries = fs::read_dir(&dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.ends_with(&suffix) && name != format!("{session_id}.jsonl") {
+        if !name.ends_with(&suffix_jsonl)
+            && !name.ends_with(&suffix_db)
+            && name != exact_jsonl
+            && name != exact_db
+        {
             continue;
         }
-        if let Ok(mut f) = File::open(&path) {
+        if is_sqlite_session_path(&path) {
+            let opts = StoreOptions {
+                read_only: true,
+                skip_quick_check: true,
+                ..Default::default()
+            };
+            if let Ok(store) = SessionStore::open_or_create(&path, opts, false)
+                && let Ok(Some(hdr_bytes)) = store.get_header()
+            {
+                let (hdr_id, _) = parse_session_header_bytes(&hdr_bytes);
+                if hdr_id.as_deref() == Some(session_id) {
+                    return Some(path);
+                }
+            }
+        } else if let Ok(mut f) = File::open(&path) {
             let (hdr_id, _) = read_session_header(&mut f);
             if hdr_id.as_deref() == Some(session_id) {
                 return Some(path);
@@ -478,7 +550,8 @@ fn find_latest_jsonl(dir: &Path) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        let ext = path.extension().and_then(|e| e.to_str());
+        if ext != Some("jsonl") && ext != Some("db") {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -877,6 +950,10 @@ impl LocalSessionReader {
         let idx_path = idx_cache_path_for(&path, passthrough_args, env);
         let defaults = read_local_chrome_defaults(passthrough_args, env);
 
+        if is_sqlite_session_path(&path) {
+            return Self::bootstrap_from_sqlite(path, &defaults);
+        }
+
         let mut has_usable_idx = false;
         if let Some(ref ip) = idx_path
             && let Ok(idx) = SessionIndex::open(&path, ip)
@@ -934,6 +1011,139 @@ impl LocalSessionReader {
             context_window: defaults.context_window,
             initial_page: page,
             reader,
+        })
+    }
+
+    fn bootstrap_from_sqlite(
+        path: PathBuf,
+        defaults: &LocalChromeDefaults,
+    ) -> io::Result<LocalSessionBootstrap> {
+        let store = SessionStore::open_read_only(&path).map_err(io::Error::other)?;
+        let summary = store.read_summary().map_err(io::Error::other)?;
+        let (header_session_id, header_cwd) = summary
+            .header_line
+            .as_deref()
+            .map(|s| parse_session_header_bytes(s.as_bytes()))
+            .unwrap_or((None, None));
+        let leaf_id = if summary.max_seq > 0 {
+            store
+                .read_entry_meta_by_seq(summary.max_seq)
+                .ok()
+                .flatten()
+                .map(|m| m.id)
+        } else {
+            None
+        };
+        drop(store);
+
+        let mut reader = Self {
+            path: path.clone(),
+            idx_path: None,
+            index: None,
+            cached_sequence: None,
+            session_id: header_session_id.unwrap_or_else(|| "local-session".to_string()),
+            leaf_id: leaf_id.clone(),
+            oversized_ranges: HashMap::new(),
+        };
+
+        let mut chrome = ChromeOverlay::default();
+        let initial_page = reader.read_sqlite_page(
+            None,
+            INITIAL_ZERO_NODE_MAX_ITEMS,
+            INITIAL_ZERO_NODE_MAX_BYTES,
+            1,
+            Some(&mut chrome),
+        )?;
+
+        Ok(LocalSessionBootstrap {
+            session_path: path,
+            idx_path: None,
+            needs_background_idx_build: false,
+            defer_auto_wake_for_idx: false,
+            session_id: reader.session_id.clone(),
+            leaf_id,
+            cwd: header_cwd,
+            provider: chrome.provider.or_else(|| defaults.provider.clone()),
+            model_id: chrome.model_id.or_else(|| defaults.model_id.clone()),
+            thinking_level: chrome.thinking_level.or_else(|| defaults.thinking_level.clone()),
+            session_name: chrome.session_name,
+            context_tokens: chrome.context_tokens,
+            context_window: defaults.context_window,
+            initial_page,
+            reader,
+        })
+    }
+
+    fn read_sqlite_page(
+        &mut self,
+        before_seq: Option<i64>,
+        max_items: usize,
+        max_bytes: usize,
+        viewport_generation: u64,
+        mut chrome: Option<&mut ChromeOverlay>,
+    ) -> io::Result<HistoryPagePayload> {
+        let opts = StoreOptions {
+            read_only: true,
+            skip_quick_check: true,
+            ..Default::default()
+        };
+        let mut store =
+            SessionStore::open_or_create(&self.path, opts, false).map_err(io::Error::other)?;
+        let db_path_str = self.path.to_string_lossy().to_string();
+        let pairs = store
+            .read_tail_visible_with_seqs(max_items.saturating_add(1), before_seq, false)
+            .map_err(io::Error::other)?;
+        let has_more_older_hint = pairs.len() > max_items;
+        let mut items_rev: Vec<HistoryItem> = Vec::with_capacity(max_items);
+        let mut used_bytes = 0usize;
+        let mut budget_exhausted = false;
+        let mut earliest_seq: Option<i64> = None;
+
+        for (seq, raw) in pairs.into_iter().rev() {
+            if items_rev.len() >= max_items {
+                break;
+            }
+            let Some(mut entry) = parse_entry_line(&raw, seq as u64, raw.len()) else {
+                continue;
+            };
+            if let Some(ref mut body) = entry.body {
+                tag_metis_bin_markers(body, &db_path_str);
+            }
+            if let Some(ch) = chrome.as_deref_mut() {
+                update_chrome_from_entry(ch, &entry);
+            }
+            let est_bytes = entry.estimated_wire_bytes;
+            if !items_rev.is_empty() && used_bytes + est_bytes > max_bytes {
+                budget_exhausted = true;
+                break;
+            }
+            if let Some(item) = entry.into_history_item(&mut self.oversized_ranges) {
+                used_bytes += est_bytes;
+                earliest_seq = Some(seq);
+                items_rev.push(item);
+            }
+        }
+
+        items_rev.reverse();
+        let has_more_older = (has_more_older_hint || budget_exhausted)
+            && earliest_seq.is_some_and(|s| s > 1);
+        let older_cursor = has_more_older
+            .then(|| earliest_seq.map(|s| format!("sqlite:{s}")))
+            .flatten();
+
+        Ok(HistoryPagePayload {
+            snapshot: self.snapshot_key(),
+            items: items_rev,
+            older_cursor,
+            newer_cursor: None,
+            has_more_older,
+            has_more_newer: false,
+            high_water_seq: 0,
+            active_run_ids: Vec::new(),
+            skipped_hidden: 0,
+            budget_exhausted,
+            stale: false,
+            viewport_generation,
         })
     }
 
@@ -1033,6 +1243,16 @@ impl LocalSessionReader {
     pub fn read_before(&mut self, req: &HistoryPageRequestPayload) -> io::Result<HistoryPagePayload> {
         let max_items = (req.max_items as usize).clamp(1, DEFAULT_MAX_PAGE_ITEMS as usize);
         let max_bytes = (req.max_bytes as usize).clamp(4096, DEFAULT_MAX_PAGE_BYTES as usize);
+        if is_sqlite_session_path(&self.path) {
+            let before_seq = decode_sqlite_cursor(&req.cursor);
+            return self.read_sqlite_page(
+                before_seq,
+                max_items,
+                max_bytes,
+                req.viewport_generation,
+                None,
+            );
+        }
         if let Some(seq_pos) = decode_idx_cursor(&req.cursor)
             && self.index.is_some()
         {
@@ -1054,6 +1274,33 @@ impl LocalSessionReader {
     }
 
     pub fn read_body_part(&self, req: &BodyPartRequestPayload) -> Option<BodyPartResultPayload> {
+        if is_sqlite_session_path(&self.path) {
+            let opts = StoreOptions {
+                read_only: true,
+                skip_quick_check: true,
+                ..Default::default()
+            };
+            let mut store = SessionStore::open_or_create(&self.path, opts, false).ok()?;
+            let raw = store.read_entry_by_id(&req.entry_id, true).ok().flatten()?;
+            let total_bytes = raw.len() as u64;
+            let start = req.byte_offset.min(total_bytes) as usize;
+            let to_read = (raw.len().saturating_sub(start))
+                .min(req.max_bytes.max(1024) as usize);
+            let slice = &raw[start..start + to_read];
+            let raw_eof = start + to_read >= raw.len();
+            let trimmed = trim_incomplete_utf8_tail(slice, raw_eof);
+            let next_offset = start + trimmed.len();
+            return Some(BodyPartResultPayload {
+                entry_id: req.entry_id.clone(),
+                block_id: req.block_id.clone(),
+                byte_offset: start as u64,
+                total_bytes,
+                text: Some(String::from_utf8_lossy(trimmed).into_owned()),
+                blob_id: None,
+                eof: next_offset >= raw.len(),
+                truncated: next_offset < raw.len(),
+            });
+        }
         if let Some(ref idx) = self.index
             && let Ok(Some(res)) = idx.read_raw_line_slice(
                 &req.entry_id,
@@ -1127,6 +1374,9 @@ impl LocalSessionReader {
         &mut self,
         req: &TreeChildrenRequestPayload,
     ) -> io::Result<TreeChildrenResultPayload> {
+        if is_sqlite_session_path(&self.path) {
+            return read_sqlite_tree_children(&self.path, req);
+        }
         let fallback_leaf = self.leaf_id.clone();
         let idx = self.ensure_index_ready()?;
         tree_children_from_index(idx, req, fallback_leaf.as_deref())
@@ -1478,6 +1728,107 @@ fn to_protocol_tree_item(item: TreeWindowItem) -> TreeChildItem {
 
 fn decode_idx_cursor(token: &str) -> Option<usize> {
     token.strip_prefix("idx:")?.parse::<usize>().ok()
+}
+
+fn decode_sqlite_cursor(token: &str) -> Option<i64> {
+    token.strip_prefix("sqlite:")?.parse::<i64>().ok()
+}
+
+fn tag_metis_bin_markers(val: &mut Value, db_path: &str) {
+    match val {
+        Value::Object(map) => {
+            if map.contains_key("$metis_bin") && !map.contains_key("$metis_db") {
+                map.insert("$metis_db".to_string(), Value::String(db_path.to_string()));
+                return;
+            }
+            for child in map.values_mut() {
+                tag_metis_bin_markers(child, db_path);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                tag_metis_bin_markers(item, db_path);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_sqlite_tree_children(
+    path: &Path,
+    req: &TreeChildrenRequestPayload,
+) -> io::Result<TreeChildrenResultPayload> {
+    let opts = StoreOptions {
+        read_only: true,
+        skip_quick_check: true,
+        ..Default::default()
+    };
+    let mut store = SessionStore::open_or_create(path, opts, false).map_err(io::Error::other)?;
+    let offset = req
+        .cursor
+        .as_deref()
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
+    let max_items = (req.max_items as usize).max(1);
+    let parent_seq = match req.parent_id.as_deref() {
+        Some(pid) => store
+            .lookup_seq_by_id(pid)
+            .map_err(io::Error::other)?
+            .unwrap_or(-1),
+        None => 0,
+    };
+    let rows = if parent_seq < 0 {
+        Vec::new()
+    } else {
+        store
+            .read_children_page(parent_seq, offset, max_items.saturating_add(1))
+            .map_err(io::Error::other)?
+    };
+    let has_more = rows.len() > max_items;
+    let mut items = Vec::with_capacity(max_items.min(rows.len()));
+    for row in rows.into_iter().take(max_items) {
+        let raw = store.read_entry_by_seq(row.seq, false).ok().flatten();
+        let preview = raw
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| extract_preview_and_tool_ids(&v).0);
+        let child_count = store
+            .read_children_page(row.seq, 0, 256)
+            .map(|c| c.len() as u32)
+            .unwrap_or(0);
+        items.push(TreeChildItem {
+            entry_id: row.id,
+            parent_id: req.parent_id.clone(),
+            entry_type: ss_entry_type_str(row.type_code).to_string(),
+            role: ss_role_str(row.role_code).map(String::from),
+            timestamp: metis_session_idx::format_iso8601_ms(row.ts_ms),
+            label: None,
+            preview,
+            child_count,
+        });
+    }
+    Ok(TreeChildrenResultPayload {
+        snapshot: req.snapshot.clone(),
+        items,
+        next_cursor: has_more.then(|| (offset + max_items).to_string()),
+        has_more,
+        window_complete: None,
+    })
+}
+
+pub fn checkpoint_sqlite_session_truncate(path: &Path) {
+    if !is_sqlite_session_path(path) || !path.exists() {
+        return;
+    }
+    let opts = StoreOptions {
+        read_only: false,
+        skip_quick_check: true,
+        ..Default::default()
+    };
+    if let Ok(mut store) = SessionStore::open_or_create(path, opts, false) {
+        let _ = store.seal_cold_blocks(10, false);
+        let _ = store.checkpoint("TRUNCATE");
+    }
 }
 
 fn encode_local_cursor(end_offset: u64, expected_id: Option<&str>) -> String {

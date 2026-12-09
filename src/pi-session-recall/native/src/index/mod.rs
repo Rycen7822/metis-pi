@@ -26,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-pub const CACHE_SCHEMA: i64 = 5;
+pub const CACHE_SCHEMA: i64 = 6;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum IndexState {
@@ -147,5 +147,100 @@ impl Index {
         self.db
             .pragma_update(None, "max_page_count", pages + extra_bytes / page_size)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sqlite_tests {
+    use super::*;
+    use metis_session_store::{SessionStore, StoreOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn sqlite_session_recall_zero_stale_after_cold_block_sealing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let proj = root.join("--tmp-ws--");
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let db_path = proj.join("2026-12-09T00-00-00-000Z_sql-recall-1.db");
+        let opts = StoreOptions {
+            hot_tail_keep: 10,
+            cold_max_rows: 16,
+            ..Default::default()
+        };
+        let mut store = SessionStore::open_or_create(&db_path, opts, true).unwrap();
+        store
+            .set_header(
+                br#"{"type":"session","version":3,"id":"sql-recall-1","timestamp":"2026-12-09T00:00:00.000Z","cwd":"/tmp/ws"}"#,
+            )
+            .unwrap();
+        for i in 0..80 {
+            let pid = if i == 0 {
+                "null".to_string()
+            } else {
+                format!(r#""m{}""#, i - 1)
+            };
+            let token = if i == 5 {
+                "quasar_cold_anchor_token"
+            } else {
+                "ordinary_turn_text"
+            };
+            let line = format!(
+                concat!(
+                    r#"{{"type":"message","id":"m{i}","parentId":{pid},"timestamp":"2026-12-09T00:00:01.000Z","#,
+                    r#""message":{{"role":"user","content":"Turn {i} mentioning {token} in detail"}}}}"#
+                ),
+                i = i,
+                pid = pid,
+                token = token,
+            );
+            store.append_raw_line(line.as_bytes()).unwrap();
+        }
+        store.checkpoint("TRUNCATE").unwrap();
+
+        let mut idx = Index::open(&root, &cache).unwrap();
+        idx.refresh(&mut || Ok(())).unwrap();
+
+        let before = idx
+            .search("quasar_cold_anchor_token", Scope::All, 10, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(before.hits.len(), 1);
+        assert_eq!(before.stale_candidates, 0);
+
+        let seal = store.seal_cold_blocks(20, true).unwrap();
+        assert!(seal.blocks_created >= 3);
+        assert!(seal.entries_sealed >= 64);
+        store.incremental_vacuum(0).unwrap();
+        store.checkpoint("TRUNCATE").unwrap();
+
+        let after_seal = idx
+            .search("quasar_cold_anchor_token", Scope::All, 10, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(after_seal.hits.len(), 1);
+        assert_eq!(after_seal.stale_candidates, 0);
+
+        let new_line = concat!(
+            r#"{"type":"message","id":"m80","parentId":"m79","timestamp":"2026-12-09T00:02:00.000Z","#,
+            r#""message":{"role":"assistant","content":[{"type":"text","text":"Followup nebula_tail_marker"}]}}"#
+        );
+        store.append_raw_line(new_line.as_bytes()).unwrap();
+        store.checkpoint("TRUNCATE").unwrap();
+
+        idx.refresh(&mut || Ok(())).unwrap();
+        let tail_hits = idx
+            .search("nebula_tail_marker", Scope::All, 10, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(tail_hits.hits.len(), 1);
+        assert_eq!(tail_hits.stale_candidates, 0);
+
+        let cold_still_ok = idx
+            .search("quasar_cold_anchor_token", Scope::All, 10, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(cold_still_ok.hits.len(), 1);
+        assert_eq!(cold_still_ok.stale_candidates, 0);
     }
 }

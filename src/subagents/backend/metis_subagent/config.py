@@ -38,6 +38,25 @@ def metis_config_path():
     # --home/PI_AGENTS_HOME select state, not another preferences source.
     agent_dir = Path(os.environ.get('PI_CODING_AGENT_DIR', str(Path.home()/'.pi/agent'))).expanduser().resolve()
     return agent_dir / 'metis-pi.toml'
+
+def session_storage_format() -> str:
+    env_fmt = os.environ.get('METIS_SESSION_STORAGE', '').strip().lower()
+    if env_fmt in ('jsonl', 'sqlite'):
+        return env_fmt
+    try:
+        doc = read_document(metis_config_path(), tomllib.loads)
+        if isinstance(doc, dict):
+            sec = doc.get('sessionStorage')
+            if isinstance(sec, dict):
+                fmt = str(sec.get('format', sec.get('session_storage', ''))).strip().lower()
+                if fmt in ('jsonl', 'sqlite'):
+                    return fmt
+            top = str(doc.get('session_storage', '')).strip().lower()
+            if top in ('jsonl', 'sqlite'):
+                return top
+    except Exception:
+        pass
+    return 'jsonl'
 # Pi's built-in tools (dist/core/tools/index.js `allToolNames`). A profile's
 # `tools` is its ALLOWED built-in surface, applied by worker/managed-surface.ts
 # because both CLI filters are wrong for it: --tools is an allowlist over

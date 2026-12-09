@@ -10,6 +10,27 @@ export interface NativeAddon {
 	compareTokensJson(reqJson: string): string;
 	writeDiffRowsJson(before: string, after: string): string;
 	writeDiffFileJson(reqJson: string): string;
+	sessionStoreOpen?: (reqJson: string) => number;
+	sessionStoreClose?: (handle: number, truncateCheckpoint: number) => number;
+	sessionStoreSetHeader?: (handle: number, headerLine: string) => number;
+	sessionStoreGetHeader?: (handle: number) => string | null;
+	sessionStoreAppend?: (handle: number, rawLine: string) => number;
+	sessionStoreAppendBatch?: (handle: number, rawLinesJson: string) => string;
+	sessionStoreRewrite?: (handle: number, headerLine: string, rawLinesJson: string) => string;
+	sessionStoreReadMetaAll?: (handle: number) => string;
+	sessionStoreReadEntryBySeq?: (handle: number, seq: number, restoreAttachments: number) => string | null;
+	sessionStoreReadEntryById?: (handle: number, id: string, restoreAttachments: number) => string | null;
+	sessionStoreReadEntriesBySeqs?: (handle: number, seqsJson: string, restoreAttachments: number) => string;
+	sessionStoreReadTailVisible?: (handle: number, limit: number, restoreAttachments: number) => string;
+	sessionStoreReadActiveContext?: (handle: number, leafId: string, restoreAttachments: number) => string;
+	sessionStoreSealCold?: (handle: number, maxBlocks: number, ignoreCompaction: number) => string;
+	sessionStoreCheckpoint?: (handle: number, mode: string) => string;
+	sessionStoreWalBytes?: (handle: number) => number;
+	sessionStoreExportJsonl?: (handle: number, outPath: string) => number;
+	sessionStoreQuickCheckStatus?: (handle: number) => string;
+	sessionStoreSummary?: (dbPath: string) => string | null;
+	sessionStoreReadUsageLines?: (dbPath: string, afterSeq: number) => string;
+	sessionStoreMigrateJsonl?: (jsonlPath: string, dbPath: string, syncMode: string, keepBackup: number) => string;
 }
 
 const require = createRequire(import.meta.url);

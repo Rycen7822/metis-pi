@@ -3,6 +3,7 @@ import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isMetisConfigTable, readMetisConfigSection } from "../configuration/store.ts";
+import { getSessionStoreBridge, isSqliteSessionPath } from "../session-store/index.ts";
 import {
   computeInsights,
   INSIGHT_CTX_HIGH_THRESHOLD,
@@ -181,7 +182,9 @@ async function getAllSessionFiles(sessionsDir: string, signal?: AbortSignal): Pr
             for (const entry of entries) {
               const entryPath = join(dir, entry.name);
               if (entry.isDirectory()) queue.push(entryPath);
-              else if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(entryPath);
+              else if (entry.isFile() && (entry.name.endsWith(".jsonl") || entry.name.endsWith(".db"))) {
+                files.push(entryPath);
+              }
             }
           })
           .catch(() => {})
@@ -539,12 +542,35 @@ export async function parseSessionBuffer(
   return { sessionId, cwd, messages, toolUsages, tailThinkingLevel: thinkingLevel, tailContextChangePending: contextChangePending };
 }
 
+async function parseSqliteSessionFile(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<ParsedSessionFile | null> {
+  const bridge = getSessionStoreBridge();
+  if (!bridge) return null;
+  try {
+    const batch = bridge.readUsageLines(filePath, 0);
+    if (signal?.aborted) return null;
+    const parts: string[] = [];
+    if (batch.headerLine) parts.push(batch.headerLine);
+    for (const line of batch.lines) parts.push(line);
+    if (parts.length === 0) return null;
+    const parsed = await parseSessionBuffer(Buffer.from(`${parts.join("\n")}\n`, "utf8"), signal);
+    return signal?.aborted ? null : parsed;
+  } catch {
+    return null;
+  }
+}
+
 async function parseFileIncremental(
   filePath: string,
   size: number,
   cached: CachedFileState | undefined,
   signal?: AbortSignal,
 ): Promise<ParsedSessionFile | null> {
+  if (isSqliteSessionPath(filePath)) {
+    return parseSqliteSessionFile(filePath, signal);
+  }
   if (cached && cached.size > 0 && size > cached.size && cached.parsed.sessionId) {
     let fh;
     try {
@@ -744,8 +770,10 @@ function childSessionScanned(parentPath: string, tool: ToolUsageRecord, child: C
     if (index.paths.has(explicit)) return true;
   }
   if (tool.runId) {
-    const runDir = resolve(dirname(parentPath), basename(parentPath, ".jsonl"), tool.runId, `run-${child.resultIndex}`);
-    if (index.paths.has(join(runDir, "session.jsonl")) || index.fileCountByDir.get(runDir) === 1) return true;
+    const stem = parentPath.endsWith(".db") ? basename(parentPath, ".db") : basename(parentPath, ".jsonl");
+    const runDir = resolve(dirname(parentPath), stem, tool.runId, `run-${child.resultIndex}`);
+    if (index.paths.has(join(runDir, "session.jsonl")) || index.paths.has(join(runDir, "session.db"))
+      || index.fileCountByDir.get(runDir) === 1) return true;
   }
   return false;
 }

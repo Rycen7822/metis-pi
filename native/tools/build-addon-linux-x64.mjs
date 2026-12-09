@@ -24,7 +24,11 @@ function elfAddonAbi(path) {
   }, [0, 0]);
   const mod = { exports: {} };
   process.dlopen(mod, path);
-  if (typeof mod.exports.parseBashPlainCommands !== "function" || typeof mod.exports.jsonEscapedLength !== "function") {
+  if (
+    typeof mod.exports.parseBashPlainCommands !== "function"
+    || typeof mod.exports.jsonEscapedLength !== "function"
+    || typeof mod.exports.sessionStoreOpen !== "function"
+  ) {
     throw new Error(`${path}: missing expected N-API exports`);
   }
   return { format: "elf64-x86-64-cdylib", maxGlibc: `${maxSeen[0]}.${maxSeen[1]}`, napiVersion: 8 };

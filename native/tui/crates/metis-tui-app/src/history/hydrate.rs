@@ -310,8 +310,25 @@ fn hydrate_image_block(block: &Value, image_ids: &mut KittyIdAllocator) -> Optio
     let path = str_field(block, &["path"]);
     let raw = block
         .get("data")
-        .and_then(Value::as_str)
-        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok());
+        .and_then(|d| {
+            if let Some(b64) = d.as_str() {
+                base64::engine::general_purpose::STANDARD.decode(b64).ok()
+            } else if let Some(obj) = d.as_object() {
+                let hex = obj.get("$metis_bin").and_then(Value::as_str)?;
+                let db_path = obj.get("$metis_db").and_then(Value::as_str)?;
+                let opts = metis_session_store::StoreOptions {
+                    read_only: true,
+                    skip_quick_check: true,
+                    ..Default::default()
+                };
+                let mut store =
+                    metis_session_store::SessionStore::open_or_create(std::path::Path::new(db_path), opts, false)
+                        .ok()?;
+                store.read_attachment_by_hex(hex).ok()
+            } else {
+                None
+            }
+        });
     let id = image_ids.allocate();
     Some(EntryImage::from_raw(id, mime, path, raw.as_deref()))
 }

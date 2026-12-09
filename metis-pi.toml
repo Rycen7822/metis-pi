@@ -481,3 +481,13 @@ iconStyle = "Square"
 # 占用网格图默认列数与行数（4..64，渲染时随终端尺寸自动裁剪）。
 mapCols = 16
 mapRows = 16
+
+# =============================================================================
+# 12. 会话存储 / Session storage
+# =============================================================================
+[sessionStorage]
+# 新建会话存储格式："jsonl"（默认，与上游 Pi 一致）或 "sqlite"（单文件 .db）。
+# 已有 .jsonl 与 .db 会话始终透明可读；可用 metis session export / migrate 无损互转。
+format = "jsonl"
+# SQLite WAL 持久性模式："normal"（默认，空闲 PASSIVE checkpoint）或 "full"（每笔 fsync）。
+synchronous = "normal"

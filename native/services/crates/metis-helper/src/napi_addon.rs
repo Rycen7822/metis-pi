@@ -9,6 +9,7 @@ use crate::bash_parse::BashParser;
 use crate::bpe::{BpeService, TokenCompareRequest, TokenCountRequest};
 use crate::json_size::json_escaped_length_utf16;
 use crate::result_hash::hash_tool_result;
+use crate::session_store_napi as ss;
 use crate::write_diff::{handle_write_diff_file, handle_write_diff_rows};
 
 #[allow(non_camel_case_types)]
@@ -39,6 +40,7 @@ struct NapiApi {
         unsafe extern "C" fn(napi_env, napi_value, *mut u16, usize, *mut usize) -> napi_status,
     create_string_utf8:
         unsafe extern "C" fn(napi_env, *const c_char, usize, *mut napi_value) -> napi_status,
+    get_value_int64: unsafe extern "C" fn(napi_env, napi_value, *mut i64) -> napi_status,
     create_int64: unsafe extern "C" fn(napi_env, i64, *mut napi_value) -> napi_status,
     get_null: unsafe extern "C" fn(napi_env, *mut napi_value) -> napi_status,
     create_function: unsafe extern "C" fn(
@@ -84,6 +86,7 @@ unsafe extern "C" {
         length: usize,
         result: *mut napi_value,
     ) -> napi_status;
+    fn napi_get_value_int64(env: napi_env, value: napi_value, result: *mut i64) -> napi_status;
     fn napi_create_int64(env: napi_env, value: i64, result: *mut napi_value) -> napi_status;
     fn napi_get_null(env: napi_env, result: *mut napi_value) -> napi_status;
     fn napi_create_function(
@@ -129,6 +132,7 @@ fn init_api() -> Option<&'static NapiApi> {
         get_value_string_utf8: napi_get_value_string_utf8,
         get_value_string_utf16: napi_get_value_string_utf16,
         create_string_utf8: napi_create_string_utf8,
+        get_value_int64: napi_get_value_int64,
         create_int64: napi_create_int64,
         get_null: napi_get_null,
         create_function: napi_create_function,
@@ -161,6 +165,7 @@ fn init_api() -> Option<&'static NapiApi> {
             get_value_string_utf8: load_sym(module, c"napi_get_value_string_utf8")?,
             get_value_string_utf16: load_sym(module, c"napi_get_value_string_utf16")?,
             create_string_utf8: load_sym(module, c"napi_create_string_utf8")?,
+            get_value_int64: load_sym(module, c"napi_get_value_int64")?,
             create_int64: load_sym(module, c"napi_create_int64")?,
             get_null: load_sym(module, c"napi_get_null")?,
             create_function: load_sym(module, c"napi_create_function")?,
@@ -239,6 +244,28 @@ unsafe fn read_utf8(env: napi_env, val: napi_value) -> Result<String, &'static s
     }
     buf.truncate(copied);
     String::from_utf8(buf).map_err(|_| "invalid UTF-8 string")
+}
+
+unsafe fn read_i64(env: napi_env, val: napi_value) -> Result<i64, &'static str> {
+    let mut out = 0i64;
+    let st = unsafe { (api().get_value_int64)(env, val, &mut out) };
+    if st != NAPI_OK {
+        return Err("expected integer argument");
+    }
+    Ok(out)
+}
+
+unsafe fn js_i64(env: napi_env, value: i64) -> napi_value {
+    let mut out: napi_value = ptr::null_mut();
+    unsafe { (api().create_int64)(env, value, &mut out) };
+    out
+}
+
+unsafe fn js_opt_str(env: napi_env, value: Option<String>) -> napi_value {
+    match value {
+        Some(s) => unsafe { js_str(env, &s) },
+        None => unsafe { js_null(env) },
+    }
 }
 
 unsafe extern "C" fn fn_parse_bash(env: napi_env, info: napi_callback_info) -> napi_value {
@@ -394,6 +421,323 @@ unsafe extern "C" fn fn_write_diff_file_json(
     }
 }
 
+unsafe extern "C" fn fn_ss_open(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0]) = (unsafe { read_args::<1>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreOpen expects 1 JSON string argument") };
+    };
+    let Ok(req) = (unsafe { read_utf8(env, a0) }) else {
+        return unsafe { throw(env, "sessionStoreOpen expects a string") };
+    };
+    match ss::handle_open(&req) {
+        Ok(id) => unsafe { js_i64(env, id) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_close(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1]) = (unsafe { read_args::<2>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreClose expects 2 integer arguments") };
+    };
+    let (Ok(h), Ok(tr)) = (unsafe { read_i64(env, a0) }, unsafe { read_i64(env, a1) }) else {
+        return unsafe { throw(env, "sessionStoreClose expects integer arguments") };
+    };
+    match ss::handle_close(h, tr != 0) {
+        Ok(()) => unsafe { js_i64(env, 1) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_set_header(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1]) = (unsafe { read_args::<2>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreSetHeader expects 2 arguments") };
+    };
+    let (Ok(h), Ok(hdr)) = (unsafe { read_i64(env, a0) }, unsafe { read_utf8(env, a1) }) else {
+        return unsafe { throw(env, "sessionStoreSetHeader expects (int, string)") };
+    };
+    match ss::handle_set_header(h, &hdr) {
+        Ok(()) => unsafe { js_i64(env, 1) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_get_header(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0]) = (unsafe { read_args::<1>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreGetHeader expects 1 argument") };
+    };
+    let Ok(h) = (unsafe { read_i64(env, a0) }) else {
+        return unsafe { throw(env, "sessionStoreGetHeader expects int handle") };
+    };
+    match ss::handle_get_header(h) {
+        Ok(v) => unsafe { js_opt_str(env, v) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_append(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1]) = (unsafe { read_args::<2>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreAppend expects 2 arguments") };
+    };
+    let (Ok(h), Ok(line)) = (unsafe { read_i64(env, a0) }, unsafe { read_utf8(env, a1) }) else {
+        return unsafe { throw(env, "sessionStoreAppend expects (int, string)") };
+    };
+    match ss::handle_append(h, &line) {
+        Ok(seq) => unsafe { js_i64(env, seq) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_append_batch(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1]) = (unsafe { read_args::<2>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreAppendBatch expects 2 arguments") };
+    };
+    let (Ok(h), Ok(lines)) = (unsafe { read_i64(env, a0) }, unsafe { read_utf8(env, a1) }) else {
+        return unsafe { throw(env, "sessionStoreAppendBatch expects (int, string)") };
+    };
+    match ss::handle_append_batch(h, &lines) {
+        Ok(json) => unsafe { js_str(env, &json) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_rewrite(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1, a2]) = (unsafe { read_args::<3>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreRewrite expects 3 arguments") };
+    };
+    let (Ok(h), Ok(hdr), Ok(lines)) = (
+        unsafe { read_i64(env, a0) },
+        unsafe { read_utf8(env, a1) },
+        unsafe { read_utf8(env, a2) },
+    ) else {
+        return unsafe { throw(env, "sessionStoreRewrite expects (int, string, string)") };
+    };
+    match ss::handle_rewrite(h, &hdr, &lines) {
+        Ok(json) => unsafe { js_str(env, &json) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_read_meta_all(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0]) = (unsafe { read_args::<1>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreReadMetaAll expects 1 argument") };
+    };
+    let Ok(h) = (unsafe { read_i64(env, a0) }) else {
+        return unsafe { throw(env, "sessionStoreReadMetaAll expects int handle") };
+    };
+    match ss::handle_read_meta_all(h) {
+        Ok(json) => unsafe { js_str(env, &json) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_read_entry_by_seq(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1, a2]) = (unsafe { read_args::<3>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreReadEntryBySeq expects 3 arguments") };
+    };
+    let (Ok(h), Ok(seq), Ok(rest)) = (
+        unsafe { read_i64(env, a0) },
+        unsafe { read_i64(env, a1) },
+        unsafe { read_i64(env, a2) },
+    ) else {
+        return unsafe { throw(env, "sessionStoreReadEntryBySeq expects (int, int, int)") };
+    };
+    match ss::handle_read_entry_by_seq(h, seq, rest != 0) {
+        Ok(v) => unsafe { js_opt_str(env, v) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_read_entry_by_id(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1, a2]) = (unsafe { read_args::<3>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreReadEntryById expects 3 arguments") };
+    };
+    let (Ok(h), Ok(id), Ok(rest)) = (
+        unsafe { read_i64(env, a0) },
+        unsafe { read_utf8(env, a1) },
+        unsafe { read_i64(env, a2) },
+    ) else {
+        return unsafe { throw(env, "sessionStoreReadEntryById expects (int, string, int)") };
+    };
+    match ss::handle_read_entry_by_id(h, &id, rest != 0) {
+        Ok(v) => unsafe { js_opt_str(env, v) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_read_entries_by_seqs(
+    env: napi_env,
+    info: napi_callback_info,
+) -> napi_value {
+    let Ok([a0, a1, a2]) = (unsafe { read_args::<3>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreReadEntriesBySeqs expects 3 arguments") };
+    };
+    let (Ok(h), Ok(seqs), Ok(rest)) = (
+        unsafe { read_i64(env, a0) },
+        unsafe { read_utf8(env, a1) },
+        unsafe { read_i64(env, a2) },
+    ) else {
+        return unsafe { throw(env, "sessionStoreReadEntriesBySeqs expects (int, string, int)") };
+    };
+    match ss::handle_read_entries_by_seqs(h, &seqs, rest != 0) {
+        Ok(json) => unsafe { js_str(env, &json) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_read_tail_visible(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1, a2]) = (unsafe { read_args::<3>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreReadTailVisible expects 3 arguments") };
+    };
+    let (Ok(h), Ok(lim), Ok(rest)) = (
+        unsafe { read_i64(env, a0) },
+        unsafe { read_i64(env, a1) },
+        unsafe { read_i64(env, a2) },
+    ) else {
+        return unsafe { throw(env, "sessionStoreReadTailVisible expects (int, int, int)") };
+    };
+    match ss::handle_read_tail_visible(h, lim, rest != 0) {
+        Ok(json) => unsafe { js_str(env, &json) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_read_active_context(
+    env: napi_env,
+    info: napi_callback_info,
+) -> napi_value {
+    let Ok([a0, a1, a2]) = (unsafe { read_args::<3>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreReadActiveContext expects 3 arguments") };
+    };
+    let (Ok(h), Ok(leaf), Ok(rest)) = (
+        unsafe { read_i64(env, a0) },
+        unsafe { read_utf8(env, a1) },
+        unsafe { read_i64(env, a2) },
+    ) else {
+        return unsafe { throw(env, "sessionStoreReadActiveContext expects (int, string, int)") };
+    };
+    match ss::handle_read_active_context(h, &leaf, rest != 0) {
+        Ok(json) => unsafe { js_str(env, &json) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_seal_cold(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1, a2]) = (unsafe { read_args::<3>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreSealCold expects 3 arguments") };
+    };
+    let (Ok(h), Ok(max_b), Ok(ign)) = (
+        unsafe { read_i64(env, a0) },
+        unsafe { read_i64(env, a1) },
+        unsafe { read_i64(env, a2) },
+    ) else {
+        return unsafe { throw(env, "sessionStoreSealCold expects (int, int, int)") };
+    };
+    match ss::handle_seal_cold(h, max_b, ign != 0) {
+        Ok(json) => unsafe { js_str(env, &json) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_checkpoint(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1]) = (unsafe { read_args::<2>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreCheckpoint expects 2 arguments") };
+    };
+    let (Ok(h), Ok(mode)) = (unsafe { read_i64(env, a0) }, unsafe { read_utf8(env, a1) }) else {
+        return unsafe { throw(env, "sessionStoreCheckpoint expects (int, string)") };
+    };
+    match ss::handle_checkpoint(h, &mode) {
+        Ok(json) => unsafe { js_str(env, &json) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_wal_bytes(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0]) = (unsafe { read_args::<1>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreWalBytes expects 1 argument") };
+    };
+    let Ok(h) = (unsafe { read_i64(env, a0) }) else {
+        return unsafe { throw(env, "sessionStoreWalBytes expects int handle") };
+    };
+    match ss::handle_wal_bytes(h) {
+        Ok(n) => unsafe { js_i64(env, n) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_export_jsonl(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1]) = (unsafe { read_args::<2>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreExportJsonl expects 2 arguments") };
+    };
+    let (Ok(h), Ok(out)) = (unsafe { read_i64(env, a0) }, unsafe { read_utf8(env, a1) }) else {
+        return unsafe { throw(env, "sessionStoreExportJsonl expects (int, string)") };
+    };
+    match ss::handle_export_jsonl(h, &out) {
+        Ok(n) => unsafe { js_i64(env, n) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_quick_check_status(
+    env: napi_env,
+    info: napi_callback_info,
+) -> napi_value {
+    let Ok([a0]) = (unsafe { read_args::<1>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreQuickCheckStatus expects 1 argument") };
+    };
+    let Ok(h) = (unsafe { read_i64(env, a0) }) else {
+        return unsafe { throw(env, "sessionStoreQuickCheckStatus expects int handle") };
+    };
+    match ss::handle_quick_check_status(h) {
+        Ok(s) => unsafe { js_str(env, &s) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_summary(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0]) = (unsafe { read_args::<1>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreSummary expects 1 string argument") };
+    };
+    let Ok(path) = (unsafe { read_utf8(env, a0) }) else {
+        return unsafe { throw(env, "sessionStoreSummary expects a string") };
+    };
+    match ss::handle_summary(&path) {
+        Ok(v) => unsafe { js_opt_str(env, v) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_read_usage_lines(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1]) = (unsafe { read_args::<2>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreReadUsageLines expects 2 arguments") };
+    };
+    let (Ok(path), Ok(after)) = (unsafe { read_utf8(env, a0) }, unsafe { read_i64(env, a1) }) else {
+        return unsafe { throw(env, "sessionStoreReadUsageLines expects (string, int)") };
+    };
+    match ss::handle_read_usage_lines(&path, after) {
+        Ok(json) => unsafe { js_str(env, &json) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
+unsafe extern "C" fn fn_ss_migrate_jsonl(env: napi_env, info: napi_callback_info) -> napi_value {
+    let Ok([a0, a1, a2, a3]) = (unsafe { read_args::<4>(env, info) }) else {
+        return unsafe { throw(env, "sessionStoreMigrateJsonl expects 4 arguments") };
+    };
+    let (Ok(src), Ok(dst), Ok(sync), Ok(keep)) = (
+        unsafe { read_utf8(env, a0) },
+        unsafe { read_utf8(env, a1) },
+        unsafe { read_utf8(env, a2) },
+        unsafe { read_i64(env, a3) },
+    ) else {
+        return unsafe {
+            throw(env, "sessionStoreMigrateJsonl expects (string, string, string, int)")
+        };
+    };
+    match ss::handle_migrate_jsonl(&src, &dst, &sync, keep != 0) {
+        Ok(json) => unsafe { js_str(env, &json) },
+        Err(e) => unsafe { throw(env, &e) },
+    }
+}
+
 unsafe fn export_fn(
     env: napi_env,
     exports: napi_value,
@@ -427,6 +771,27 @@ pub unsafe extern "C" fn napi_register_module_v1(
         (c"compareTokensJson", fn_compare_tokens_json),
         (c"writeDiffRowsJson", fn_write_diff_rows_json),
         (c"writeDiffFileJson", fn_write_diff_file_json),
+        (c"sessionStoreOpen", fn_ss_open),
+        (c"sessionStoreClose", fn_ss_close),
+        (c"sessionStoreSetHeader", fn_ss_set_header),
+        (c"sessionStoreGetHeader", fn_ss_get_header),
+        (c"sessionStoreAppend", fn_ss_append),
+        (c"sessionStoreAppendBatch", fn_ss_append_batch),
+        (c"sessionStoreRewrite", fn_ss_rewrite),
+        (c"sessionStoreReadMetaAll", fn_ss_read_meta_all),
+        (c"sessionStoreReadEntryBySeq", fn_ss_read_entry_by_seq),
+        (c"sessionStoreReadEntryById", fn_ss_read_entry_by_id),
+        (c"sessionStoreReadEntriesBySeqs", fn_ss_read_entries_by_seqs),
+        (c"sessionStoreReadTailVisible", fn_ss_read_tail_visible),
+        (c"sessionStoreReadActiveContext", fn_ss_read_active_context),
+        (c"sessionStoreSealCold", fn_ss_seal_cold),
+        (c"sessionStoreCheckpoint", fn_ss_checkpoint),
+        (c"sessionStoreWalBytes", fn_ss_wal_bytes),
+        (c"sessionStoreExportJsonl", fn_ss_export_jsonl),
+        (c"sessionStoreQuickCheckStatus", fn_ss_quick_check_status),
+        (c"sessionStoreSummary", fn_ss_summary),
+        (c"sessionStoreReadUsageLines", fn_ss_read_usage_lines),
+        (c"sessionStoreMigrateJsonl", fn_ss_migrate_jsonl),
     ];
     for &(name, cb) in funcs {
         if !unsafe { export_fn(env, exports, name, cb) } {

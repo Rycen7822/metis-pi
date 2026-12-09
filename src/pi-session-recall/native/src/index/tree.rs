@@ -75,7 +75,9 @@ impl Tree {
             if kind == FileType::Directory && !bytes.ends_with(b"-blobs") {
                 let dir = open_directory(entries.fd()?, name)?;
                 dirs.push((child, Dir::read_from(dir)?));
-            } else if kind == FileType::RegularFile && bytes.ends_with(b".jsonl") {
+            } else if kind == FileType::RegularFile
+                && (bytes.ends_with(b".jsonl") || bytes.ends_with(b".db"))
+            {
                 files.push(child);
             }
         }

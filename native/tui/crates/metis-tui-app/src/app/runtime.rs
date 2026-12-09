@@ -41,7 +41,8 @@ use crate::ipc::{IpcClient, IpcEndpoint, IpcEvent};
 use crate::local_session::{
     IDX_BUILD_THRESHOLD_BYTES, LocalSessionBootstrap, LocalSessionPlan, LocalSessionReader,
     SYNC_RESUME_UNCACHED_THRESHOLD_BYTES, build_prewarm_resume_args,
-    build_session_list_response_json, build_wake_passthrough_args, default_index_threads, delete_session_file_local,
+    build_session_list_response_json, build_wake_passthrough_args, checkpoint_sqlite_session_truncate,
+    default_index_threads, delete_session_file_local,
     direct_session_list_enabled, direct_tree_enabled, has_no_session_flag,
     hibernate_idle_duration, idx_cache_path_for, list_resume_items, local_resume_uncached_bytes,
     read_local_chrome_defaults, resolve_agent_dir_with_args, resolve_effective_custom_session_dir,
@@ -663,6 +664,9 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
             let _ = sup.graceful_shutdown(ipc.as_ref(), "idle_hibernate").await;
         }
         drop(ipc);
+        if let Some(ref p) = self.known_session_path {
+            checkpoint_sqlite_session_truncate(p);
+        }
         self.pending_auto_wake_after_idx = false;
         self.awaiting_post_wake_history = false;
         self.awaiting_leaf_restore_req = None;
@@ -1863,6 +1867,9 @@ pub async fn run_tui(
     let ipc = rt.ipc.take();
     if let Some(mut sup) = rt.supervisor.take() {
         let _ = sup.graceful_shutdown(ipc.as_ref(), "user_quit").await;
+    }
+    if let Some(ref p) = rt.known_session_path {
+        checkpoint_sqlite_session_truncate(p);
     }
 
     if let Some(msg) = rt.state.boot_exit_message.take() {

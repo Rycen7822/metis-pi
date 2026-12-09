@@ -67,6 +67,12 @@ function buildFromWslOnDriveD({ root, crates, target, rustFlags, cargoOptions, b
     };
     const rustc = execFileSync(winRustc, ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
     const cargo = execFileSync(winCargo, ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const storageDestWsl = join(stageWsl, "native/storage/crates/metis-session-store");
+    mkdirSync(storageDestWsl, { recursive: true });
+    cpSync(join(root, "native/storage/crates/metis-session-store"), storageDestWsl, {
+      recursive: true,
+      filter: src => !src.split("/").includes("target"),
+    });
     for (const { directory, bins } of crates) {
       const destWsl = join(stageWsl, directory);
       mkdirSync(destWsl, { recursive: true });

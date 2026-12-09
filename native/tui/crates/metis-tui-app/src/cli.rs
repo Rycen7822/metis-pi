@@ -29,8 +29,27 @@ pub enum PassthroughReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCliCommand {
+    Dump {
+        db_path: PathBuf,
+    },
+    Export {
+        db_path: PathBuf,
+        out_path: PathBuf,
+    },
+    Migrate {
+        jsonl_path: PathBuf,
+        out_path: PathBuf,
+        sync_full: bool,
+        keep_backup: bool,
+    },
+    Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliRoute {
     Version,
+    Session(SessionCliCommand),
     Interactive {
         passthrough_args: Vec<OsString>,
     },
@@ -107,6 +126,9 @@ pub fn stdio_tty_state() -> (bool, bool) {
 /// Never mutates or consumes user arguments: all arguments are preserved verbatim for
 /// downstream Pi CLI / headless host parsing (including unknown extension flags).
 pub fn classify_cli_args(args: &[OsString], stdin_is_tty: bool, stdout_is_tty: bool) -> CliRoute {
+    if let Some(cmd) = parse_session_cli_args(args) {
+        return CliRoute::Session(cmd);
+    }
     let mut i = 0usize;
     let mut seen_positional = false;
 
@@ -231,6 +253,136 @@ fn is_passthrough_subcommand(token: &str) -> bool {
         token,
         "auth" | "install" | "remove" | "uninstall" | "update" | "list" | "mcp" | "config"
     )
+}
+
+fn parse_session_cli_args(args: &[OsString]) -> Option<SessionCliCommand> {
+    if args.first().and_then(|s| s.to_str()) != Some("session") {
+        return None;
+    }
+    let Some(sub) = args.get(1).and_then(|s| s.to_str()) else {
+        return Some(SessionCliCommand::Help);
+    };
+    match sub {
+        "dump" => {
+            let db = args.get(2)?;
+            Some(SessionCliCommand::Dump {
+                db_path: PathBuf::from(db),
+            })
+        }
+        "export" => {
+            let db = args.get(2)?;
+            let out = args.get(3)?;
+            Some(SessionCliCommand::Export {
+                db_path: PathBuf::from(db),
+                out_path: PathBuf::from(out),
+            })
+        }
+        "migrate" => {
+            let src = PathBuf::from(args.get(2)?);
+            let mut out_path = src.with_extension("db");
+            let mut sync_full = false;
+            let mut keep_backup = true;
+            let mut i = 3usize;
+            while i < args.len() {
+                let tok = args[i].to_str().unwrap_or("");
+                match tok {
+                    "--backup" => keep_backup = true,
+                    "--no-backup" => keep_backup = false,
+                    "--output" | "-o" => {
+                        if let Some(val) = args.get(i + 1) {
+                            out_path = PathBuf::from(val);
+                            i += 1;
+                        }
+                    }
+                    "--sync" => {
+                        if let Some(val) = args.get(i + 1).and_then(|s| s.to_str()) {
+                            sync_full = val.eq_ignore_ascii_case("full");
+                            i += 1;
+                        }
+                    }
+                    t if t.starts_with("--output=") => {
+                        out_path = PathBuf::from(&t["--output=".len()..]);
+                    }
+                    t if t.starts_with("--sync=") => {
+                        sync_full = t["--sync=".len()..].eq_ignore_ascii_case("full");
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            Some(SessionCliCommand::Migrate {
+                jsonl_path: src,
+                out_path,
+                sync_full,
+                keep_backup,
+            })
+        }
+        _ => Some(SessionCliCommand::Help),
+    }
+}
+
+pub fn run_session_cli(cmd: SessionCliCommand) -> Result<i32, String> {
+    use metis_session_store::{SessionStore, StoreOptions, SyncMode};
+
+    match cmd {
+        SessionCliCommand::Help => {
+            println!(concat!(
+                "Usage:\n",
+                "  metis session dump <session.db>\n",
+                "  metis session export <session.db> <out.jsonl>\n",
+                "  metis session migrate <session.jsonl> [--output <out.db>] ",
+                "[--sync normal|full] [--backup|--no-backup]"
+            ));
+            Ok(0)
+        }
+        SessionCliCommand::Dump { db_path } => {
+            let opts = StoreOptions {
+                read_only: true,
+                skip_quick_check: true,
+                ..Default::default()
+            };
+            let mut store = SessionStore::open_or_create(&db_path, opts, false)?;
+            let stdout = io::stdout();
+            let mut handle = io::BufWriter::with_capacity(256 * 1024, stdout.lock());
+            store.dump_jsonl_to_writer(&mut handle)?;
+            Ok(0)
+        }
+        SessionCliCommand::Export { db_path, out_path } => {
+            let opts = StoreOptions {
+                read_only: true,
+                skip_quick_check: true,
+                ..Default::default()
+            };
+            let mut store = SessionStore::open_or_create(&db_path, opts, false)?;
+            let count = store.export_to_jsonl(&out_path)?;
+            eprintln!("Exported {count} lines to {}", out_path.display());
+            Ok(0)
+        }
+        SessionCliCommand::Migrate {
+            jsonl_path,
+            out_path,
+            sync_full,
+            keep_backup,
+        } => {
+            let sync = if sync_full {
+                SyncMode::Full
+            } else {
+                SyncMode::Normal
+            };
+            let stats =
+                SessionStore::migrate_jsonl_to_sqlite(&jsonl_path, &out_path, sync, keep_backup)?;
+            eprintln!(
+                "Migrated {} entries: {} ({} bytes) -> {} ({} bytes), backup={}",
+                stats.import.count,
+                jsonl_path.display(),
+                stats.source_bytes,
+                out_path.display(),
+                stats.target_bytes,
+                stats.backup_preserved
+            );
+            Ok(0)
+        }
+    }
 }
 
 fn takes_separate_value(flag: &str) -> bool {
@@ -651,5 +803,55 @@ mod tests {
             assert_eq!(classify_cli_args(&os_vec(argv), in_tty, out_tty), CliRoute::Version);
         }
         assert_eq!(format_metis_version("0.25.0", "1.8.0"), "metis 0.25.0 (pi 1.8.0)");
+    }
+
+    #[test]
+    fn session_subcommands_route_and_roundtrip_jsonl_losslessly() {
+        let dir = unique_temp_dir("metis-session-cli-test");
+        let src = dir.join("sess.jsonl");
+        let db = dir.join("sess.db");
+        let exported = dir.join("exported.jsonl");
+        let sample = concat!(
+            r#"{"type":"session","version":3,"id":"cli-1","timestamp":"2026-12-01T00:00:00.000Z","cwd":"/tmp/ws"}"#,
+            "\n",
+            r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-01T00:00:01.000Z","message":{"role":"user","content":"hello"}}"#,
+            "\n",
+            r#"{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-01T00:00:02.000Z","#,
+            r#""message":{"role":"assistant","content":[{"type":"text","text":"world"}]}}"#,
+            "\n"
+        );
+        fs::write(&src, sample).unwrap();
+
+        let mig_route = classify_cli_args(
+            &os_vec(&["session", "migrate", src.to_str().unwrap(), "--output", db.to_str().unwrap()]),
+            false,
+            false,
+        );
+        match mig_route {
+            CliRoute::Session(cmd) => assert_eq!(run_session_cli(cmd).unwrap(), 0),
+            other => panic!("expected Session route, got {other:?}"),
+        }
+        assert!(src.exists());
+        assert!(db.exists());
+
+        let exp_route = classify_cli_args(
+            &os_vec(&["session", "export", db.to_str().unwrap(), exported.to_str().unwrap()]),
+            false,
+            false,
+        );
+        match exp_route {
+            CliRoute::Session(cmd) => assert_eq!(run_session_cli(cmd).unwrap(), 0),
+            other => panic!("expected Session export route, got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&exported).unwrap(), sample);
+
+        let dump_route = classify_cli_args(
+            &os_vec(&["session", "dump", db.to_str().unwrap()]),
+            false,
+            false,
+        );
+        assert!(matches!(dump_route, CliRoute::Session(SessionCliCommand::Dump { .. })));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -57,6 +57,8 @@ if (mode === "verify") {
 		...process.env,
 		CARGO_TARGET_DIR: targetDir,
 		CARGO_ENCODED_RUSTFLAGS: rustFlags.join("\x1f"),
+		CC_x86_64_unknown_linux_musl: "musl-gcc",
+		AR_x86_64_unknown_linux_musl: "ar",
 	};
 	try {
 		execFileSync("cargo", args, { cwd: root, stdio: "inherit", env });

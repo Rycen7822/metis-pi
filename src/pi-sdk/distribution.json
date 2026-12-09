@@ -150,13 +150,17 @@
     {
       "file": "0044-cold-model-catalog-and-lazy-deps.patch",
       "sha256": "d422d528bfde0484c49dd19b403e0b2283cee5facd016822068676f8846c47c7"
+    },
+    {
+      "file": "0045-sqlite-session-store.patch",
+      "sha256": "eb43f69fb6ea75d062b5f188be70df2eeb9f4ed4127f1c30868b0ea8747172c2"
     }
   ],
-  "patchSet": "bc7928dbe45adc7059c8ed4eec7933a9b6b13122fa0b8f53bc014f31363431a5",
+  "patchSet": "2c484e332cf496f125a00e19efc2becade74c899ec7c330af4be78be7593eaf6",
   "archive": {
     "file": "pi-1.8.0.tgz",
-    "sha256": "c40fce08250dc3319ff2ad9b9491a08f545763bf32278756b6561396223bca16",
-    "bytes": 7677602,
-    "unpackedBytes": 33392232
+    "sha256": "8dfc92dd974af954a97965b905446203ddfeac64968975ff35c3613f2539d583",
+    "bytes": 7709601,
+    "unpackedBytes": 33531994
   }
 }

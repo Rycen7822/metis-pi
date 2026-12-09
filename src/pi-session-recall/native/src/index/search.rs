@@ -96,7 +96,8 @@ impl Index {
         if branch && stamp(&file.metadata()?) != hit.stamp {
             return Err("Recall branch changed since indexing".into());
         }
-        let reader = SessionReader::open(file, || Ok(()))?;
+        let full_path = self.root.path.join(&hit.hit.path);
+        let reader = SessionReader::open_authorized(&full_path, file, || Ok(()))?;
         if reader.header.id != hit.hit.session_id || reader.header.cwd != hit.cwd {
             return Err("Recall source header changed".into());
         }

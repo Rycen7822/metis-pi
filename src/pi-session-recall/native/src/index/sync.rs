@@ -162,7 +162,8 @@ impl Index {
         }
         // Header parsing reads at most one bounded record; check cancellation separately
         // so a cancelled request is not classified as an invalid file.
-        let mut reader = match SessionReader::open(file, || Ok(())) {
+        let full_path = self.root.path.join(path);
+        let mut reader = match SessionReader::open_authorized(&full_path, file, || Ok(())) {
             Ok(reader) => reader,
             Err(_) => {
                 check()?;

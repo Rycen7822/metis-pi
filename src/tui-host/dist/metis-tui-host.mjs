@@ -4,11 +4,11 @@ import { createRequire as __metisCreateRequire } from "node:module"; const requi
 // src/tui-host/cli.ts
 import { spawnSync } from "node:child_process";
 import { randomUUID as randomUUID5 } from "node:crypto";
-import { existsSync as existsSync4, readdirSync as readdirSync2, realpathSync } from "node:fs";
+import { existsSync as existsSync5, readdirSync as readdirSync2, realpathSync } from "node:fs";
 import { appendFile, readFile, unlink } from "node:fs/promises";
 import os2 from "node:os";
 import path5 from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath as fileURLToPath2, pathToFileURL } from "node:url";
 
 // src/skills/tokens.ts
 var SKILL_TRIGGER = "(?:\\/skill:|\uFFE5)";
@@ -43,6 +43,106 @@ function matchSkillContext(beforeCursor) {
     return null;
   }
   return { partial: rest, trigger, needle: body.startsWith("skill:") ? body.slice(6) : body };
+}
+
+// src/native-helper/addon.ts
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+var require2 = createRequire(import.meta.url);
+var cachedPath;
+var cachedAddon = null;
+var cachedEnvKey;
+var cachedResolvedPath;
+var BUNDLED_ADDON_PATH = fileURLToPath(
+  new URL(`../../assets/native-tools/addon/${process.platform}-${process.arch}/metis_native.node`, import.meta.url)
+);
+function resolveAddonPath() {
+  if (process.env["METIS_DISABLE_NATIVE_ADDON"] === "1") return void 0;
+  const override = process.env["METIS_NATIVE_ADDON_PATH"];
+  const envKey = override === void 0 ? "__default__" : `override:${override}`;
+  if (cachedEnvKey === envKey) return cachedResolvedPath;
+  cachedEnvKey = envKey;
+  if (override !== void 0) {
+    const trimmed = override.trim();
+    cachedResolvedPath = trimmed && existsSync(trimmed) ? trimmed : void 0;
+    return cachedResolvedPath;
+  }
+  cachedResolvedPath = existsSync(BUNDLED_ADDON_PATH) ? BUNDLED_ADDON_PATH : void 0;
+  return cachedResolvedPath;
+}
+function loadNativeAddon(respectHelperOverride = true) {
+  if (respectHelperOverride && process.env["METIS_SERVE_IPC_BIN"] !== void 0) return void 0;
+  const path6 = resolveAddonPath();
+  if (!path6) return void 0;
+  if (cachedPath === path6) return cachedAddon ?? void 0;
+  cachedPath = path6;
+  try {
+    const loaded = require2(path6);
+    if (typeof loaded.parseBashPlainCommands === "function" && typeof loaded.jsonEscapedLength === "function") {
+      cachedAddon = loaded;
+      return cachedAddon;
+    }
+  } catch {
+  }
+  cachedAddon = null;
+  return void 0;
+}
+
+// src/session-store/index.ts
+var GLOBAL_SESSION_STORE_BRIDGE_KEY = "__metisSessionStoreBridgeV1";
+function hasSessionStoreFns(addon) {
+  return Boolean(
+    addon && typeof addon.sessionStoreOpen === "function" && typeof addon.sessionStoreAppend === "function" && typeof addon.sessionStoreReadEntryBySeq === "function"
+  );
+}
+var cachedBridge;
+function getSessionStoreBridge() {
+  if (cachedBridge !== void 0) return cachedBridge ?? void 0;
+  const addon = loadNativeAddon(false);
+  if (!hasSessionStoreFns(addon)) {
+    cachedBridge = null;
+    return void 0;
+  }
+  const bridge = {
+    open: (options) => addon.sessionStoreOpen(JSON.stringify(options)),
+    close: (handle, truncateCheckpoint = false) => {
+      addon.sessionStoreClose(handle, truncateCheckpoint ? 1 : 0);
+    },
+    setHeader: (handle, headerLine) => {
+      addon.sessionStoreSetHeader(handle, headerLine);
+    },
+    getHeader: (handle) => addon.sessionStoreGetHeader(handle),
+    append: (handle, rawLine) => addon.sessionStoreAppend(handle, rawLine),
+    appendBatch: (handle, rawLines) => JSON.parse(addon.sessionStoreAppendBatch(handle, JSON.stringify(rawLines))),
+    rewrite: (handle, headerLine, rawLines) => JSON.parse(addon.sessionStoreRewrite(handle, headerLine, JSON.stringify(rawLines))),
+    readMetaAll: (handle) => JSON.parse(addon.sessionStoreReadMetaAll(handle)),
+    readEntryBySeq: (handle, seq, restoreAttachments = true) => addon.sessionStoreReadEntryBySeq(handle, seq, restoreAttachments ? 1 : 0),
+    readEntryById: (handle, id, restoreAttachments = true) => addon.sessionStoreReadEntryById(handle, id, restoreAttachments ? 1 : 0),
+    readEntriesBySeqs: (handle, seqs, restoreAttachments = true) => JSON.parse(addon.sessionStoreReadEntriesBySeqs(handle, JSON.stringify(seqs), restoreAttachments ? 1 : 0)),
+    readTailVisible: (handle, limit, restoreAttachments = true) => JSON.parse(addon.sessionStoreReadTailVisible(handle, limit, restoreAttachments ? 1 : 0)),
+    readActiveContext: (handle, leafId = "", restoreAttachments = true) => JSON.parse(addon.sessionStoreReadActiveContext(handle, leafId, restoreAttachments ? 1 : 0)),
+    sealCold: (handle, maxBlocks = 10, ignoreCompaction = false) => JSON.parse(addon.sessionStoreSealCold(handle, maxBlocks, ignoreCompaction ? 1 : 0)),
+    checkpoint: (handle, mode) => JSON.parse(addon.sessionStoreCheckpoint(handle, mode)),
+    walBytes: (handle) => addon.sessionStoreWalBytes(handle),
+    exportJsonl: (handle, outPath) => addon.sessionStoreExportJsonl(handle, outPath),
+    quickCheckStatus: (handle) => addon.sessionStoreQuickCheckStatus(handle),
+    summary: (dbPath) => {
+      const raw = addon.sessionStoreSummary(dbPath);
+      return raw ? JSON.parse(raw) : null;
+    },
+    readUsageLines: (dbPath, afterSeq) => JSON.parse(addon.sessionStoreReadUsageLines(dbPath, afterSeq)),
+    migrateJsonl: (jsonlPath, dbPath, syncMode = "normal", keepBackup = true) => JSON.parse(addon.sessionStoreMigrateJsonl(jsonlPath, dbPath, syncMode, keepBackup ? 1 : 0))
+  };
+  cachedBridge = bridge;
+  return bridge;
+}
+function registerGlobalSessionStoreBridge() {
+  const bridge = getSessionStoreBridge();
+  if (bridge) {
+    globalThis[GLOBAL_SESSION_STORE_BRIDGE_KEY] = bridge;
+  }
+  return bridge;
 }
 
 // src/tui-host/auth-ops.ts
@@ -304,11 +404,11 @@ var NativeAuthController = class {
 
 // src/tui-host/ext-render.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync as existsSync2, readdirSync, readFileSync as readFileSync2 } from "node:fs";
+import { existsSync as existsSync3, readdirSync, readFileSync as readFileSync2 } from "node:fs";
 import path2 from "node:path";
 
 // src/tui-host/keybindings-config.ts
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync as existsSync2, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 var LEGACY_ACTION_MAP = {
@@ -518,7 +618,7 @@ function loadEffectivePiKeybindings(agentDir) {
   const base = defaultPiKeybindings();
   const resolvedDir = agentDir || (process.env.PI_CODING_AGENT_DIR?.trim() ? process.env.PI_CODING_AGENT_DIR.trim() : path.join(os.homedir(), ".pi", "agent"));
   const filePath = path.join(resolvedDir, "keybindings.json");
-  if (!existsSync(filePath)) return base;
+  if (!existsSync2(filePath)) return base;
   try {
     const raw = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
     const parsed = JSON.parse(raw);
@@ -939,7 +1039,7 @@ function loadHeadlessTheme(themeName, searchDirs) {
   const requested = (themeName || "dark").trim() || "dark";
   for (const dir of searchDirs) {
     const candidate = path2.join(dir, `${requested}.json`);
-    if (!existsSync2(candidate)) continue;
+    if (!existsSync3(candidate)) continue;
     try {
       const parsed = JSON.parse(readFileSync2(candidate, "utf8"));
       const appearance = parsed.appearance === "light" ? "light" : "dark";
@@ -967,7 +1067,7 @@ function listAvailableThemeFiles(searchDirs) {
     ["light", void 0]
   ]);
   for (const dir of searchDirs) {
-    if (!existsSync2(dir)) continue;
+    if (!existsSync3(dir)) continue;
     try {
       for (const entry of readdirSync(dir)) {
         if (!entry.endsWith(".json")) continue;
@@ -4490,7 +4590,7 @@ var NativeHostServer = class {
 };
 
 // src/tui-host/transport.ts
-import { chmodSync, existsSync as existsSync3, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync as existsSync4, mkdirSync, unlinkSync } from "node:fs";
 import net from "node:net";
 import path4 from "node:path";
 var MULTIPLEX_BINARY_PREFIX_BYTES = 1 + BINARY_HEADER_BYTES;
@@ -5138,7 +5238,7 @@ var NativeHostTransport = class {
         } catch {
         }
       }
-      if (existsSync3(endpoint)) unlinkSync(endpoint);
+      if (existsSync4(endpoint)) unlinkSync(endpoint);
       this.socketPath = endpoint;
     }
     const server = net.createServer((socket) => {
@@ -5352,7 +5452,7 @@ var NativeHostTransport = class {
         server.close(() => resolve());
       });
     }
-    if (this.socketPath && existsSync3(this.socketPath)) {
+    if (this.socketPath && existsSync4(this.socketPath)) {
       try {
         unlinkSync(this.socketPath);
       } catch {
@@ -5574,7 +5674,7 @@ function resolvePairedPiModuleUrl(relPath, baseUrl = import.meta.url) {
     new URL(`../../../node_modules/@earendil-works/pi-coding-agent/dist/${relPath}`, baseUrl)
   ];
   for (const url of candidates) {
-    if (existsSync4(fileURLToPath(url))) return url.href;
+    if (existsSync5(fileURLToPath2(url))) return url.href;
   }
   return void 0;
 }
@@ -5618,7 +5718,7 @@ function toEpochMs(value) {
 async function deleteSessionFileOnDisk(sessionPath) {
   const trashArgs = sessionPath.startsWith("-") ? ["--", sessionPath] : [sessionPath];
   const trashRes = spawnSync("trash", trashArgs, { encoding: "utf-8" });
-  if (trashRes.status === 0 || !existsSync4(sessionPath)) return;
+  if (trashRes.status === 0 || !existsSync5(sessionPath)) return;
   await unlink(sessionPath);
 }
 async function renameSessionFileOnDisk(sessionPath, name) {
@@ -6291,7 +6391,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
   const themeSearchDirs = [];
   if (options.agentDir) themeSearchDirs.push(path5.join(options.agentDir, "themes"));
   const piThemeUrl = resolvePairedPiModuleUrl("modes/interactive/theme/dark.json", import.meta.url);
-  if (piThemeUrl) themeSearchDirs.push(path5.dirname(fileURLToPath(piThemeUrl)));
+  if (piThemeUrl) themeSearchDirs.push(path5.dirname(fileURLToPath2(piThemeUrl)));
   const findToolArgsFromSession = (toolCallId) => {
     const sm = currentSession().sessionManager;
     const branch = sm.getBranchMetadata?.() ?? sm.getEntriesMetadata?.() ?? [];
@@ -6936,7 +7036,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             const nextName = typeof params.name === "string" ? params.name.trim() : "";
             if (isCurrent) {
               session.sessionManager.appendSessionInfo?.(nextName);
-            } else if (targetPath && existsSync4(targetPath)) {
+            } else if (targetPath && existsSync5(targetPath)) {
               await renameSessionFileOnDisk(targetPath, nextName);
             } else {
               throw new Error(`Session not found: ${targetId}`);
@@ -6945,7 +7045,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             return { ok: true, name: nextName };
           }
           if (isCurrent) throw new Error("Cannot delete the currently active session");
-          if (!targetPath || !existsSync4(targetPath)) throw new Error(`Session not found: ${targetId}`);
+          if (!targetPath || !existsSync5(targetPath)) throw new Error(`Session not found: ${targetId}`);
           await deleteSessionFileOnDisk(targetPath);
           invalidateSessionListCache();
           return { ok: true, deleted: targetPath };
@@ -7547,13 +7647,13 @@ function preloadExtensionsBundleBestEffort() {
   if (extensionsBundlePreloaded) return;
   extensionsBundlePreloaded = true;
   try {
-    const here = path5.dirname(fileURLToPath(import.meta.url));
+    const here = path5.dirname(fileURLToPath2(import.meta.url));
     const candidates = [
       path5.resolve(here, "../../extensions-bundle/dist/metis-extensions.mjs"),
       path5.resolve(here, "../extensions-bundle/dist/metis-extensions.mjs")
     ];
     for (const candidate of candidates) {
-      if (existsSync4(candidate)) {
+      if (existsSync5(candidate)) {
         void import(pathToFileURL(candidate).href).catch(() => {
         });
         return;
@@ -7564,6 +7664,7 @@ function preloadExtensionsBundleBestEffort() {
 }
 function createPiNativeHostBootstrap(cliArgs, options) {
   return async (ctx) => {
+    registerGlobalSessionStoreBridge();
     const mod = await (options?.preloadedHeadless ?? loadPiHeadlessModule());
     const listLocalSessions = mod.SessionManager ? (cwd, sessionDir, signal) => mod.SessionManager.list(cwd, sessionDir, void 0, signal, { includeMessageText: false }) : void 0;
     const listAllSessions = mod.SessionManager ? (cwd, sessionDir, signal) => mod.SessionManager.listAll ? mod.SessionManager.listAll(sessionDir, void 0, signal, { includeMessageText: false }) : mod.SessionManager.list(cwd, sessionDir, void 0, signal, { includeMessageText: false }) : void 0;
@@ -7650,7 +7751,7 @@ async function runNativeHostCli(argv = process.argv.slice(2)) {
 }
 function isMainModule(entryArg, moduleUrl) {
   if (!entryArg) return false;
-  const target = fileURLToPath(moduleUrl);
+  const target = fileURLToPath2(moduleUrl);
   try {
     return realpathSync(entryArg) === realpathSync(target);
   } catch {

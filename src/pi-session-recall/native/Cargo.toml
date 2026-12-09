@@ -15,6 +15,7 @@ jiff = { version = "0.2", default-features = false, features = ["std"] }
 memchr = "2"
 metis-bekko = { path = "../../local-embedding/bekko" }
 metis-blink = { path = "../../local-embedding/blink" }
+metis-session-store = { path = "../../../native/storage/crates/metis-session-store" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 use memchr::memchr;
+use metis_session_store::{SessionStore, StoreOptions, is_sqlite_session_path};
 use serde_json::Value;
 
 use crate::format::{BOUNDARY_SAMPLE_BYTES, canonical_key_for_platform, parse_iso8601_ms};
@@ -380,7 +381,8 @@ fn discover_jsonl_with_meta(dir: &Path) -> Vec<DiscoveredFile> {
     rd.flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            let ext = path.extension().and_then(|e| e.to_str());
+            if ext != Some("jsonl") && ext != Some("db") {
                 return None;
             }
             let meta = entry.metadata().ok()?;
@@ -536,6 +538,15 @@ fn scan_work_item(item: &ScanWorkItem, threads: usize) -> ScannedWorkOutcome {
     if item.file_size == 0 {
         return empty();
     }
+    if is_sqlite_session_path(&item.path) {
+        let entry = scan_sqlite_file(&item.path, item.file_size, item.mtime_ns);
+        return ScannedWorkOutcome {
+            key: item.key.clone(),
+            entry,
+            was_delta: false,
+            scanned_bytes: 0,
+        };
+    }
     let Ok(file) = File::open(&item.path) else {
         return empty();
     };
@@ -583,6 +594,89 @@ fn scan_work_item(item: &ScanWorkItem, threads: usize) -> ScannedWorkOutcome {
         was_delta: false,
         scanned_bytes: item.file_size,
     }
+}
+
+fn scan_sqlite_file(path: &Path, file_size: u64, mtime_ns: u64) -> Option<SessionCatalogEntry> {
+    let opts = StoreOptions {
+        read_only: true,
+        skip_quick_check: true,
+        ..Default::default()
+    };
+    let mut store = SessionStore::open_or_create(path, opts, false).ok()?;
+    let summary = store.read_summary().ok()?;
+    let header_raw = summary.header_line?;
+    let val: Value = serde_json::from_str(&header_raw).ok()?;
+    if val.get("type").and_then(Value::as_str) != Some("session") {
+        return None;
+    }
+    let id = val.get("id").and_then(Value::as_str)?.to_string();
+    let cwd = val.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
+    let parent_session_path = val
+        .get("parentSession")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let created_ms = val
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(|s| parse_iso8601_ms(s.as_bytes()))
+        .unwrap_or(0);
+    let name = summary.last_session_info_seq.and_then(|seq| {
+        let raw = store.read_entry_by_seq(seq, false).ok().flatten()?;
+        let v: Value = serde_json::from_slice(&raw).ok()?;
+        v.get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    });
+    let first_msg = summary.first_user_seq.and_then(|seq| {
+        let raw = store.read_entry_by_seq(seq, false).ok().flatten()?;
+        let v: Value = serde_json::from_slice(&raw).ok()?;
+        let content = v.get("message")?.get("content")?;
+        let text = if let Some(s) = content.as_str() {
+            s.trim().to_string()
+        } else if let Some(arr) = content.as_array() {
+            let mut parts = Vec::new();
+            for block in arr {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(t) = block.get("text").and_then(Value::as_str)
+                {
+                    parts.push(t);
+                }
+            }
+            parts.join(" ").trim().to_string()
+        } else {
+            String::new()
+        };
+        if text.is_empty() {
+            None
+        } else {
+            Some(text.chars().take(MAX_FIRST_MESSAGE_CHARS).collect())
+        }
+    });
+    let last_activity_ms = (summary.last_ts_ms > 0).then_some(summary.last_ts_ms);
+    let mtime_ms = (mtime_ns / 1_000_000) as i64;
+    let modified_ms = resolve_modified_ms(last_activity_ms, created_ms, mtime_ms);
+    let has_first_message = first_msg.is_some();
+    let first_message = first_msg.unwrap_or_else(|| "(no messages)".to_string());
+    Some(SessionCatalogEntry {
+        path: path.to_path_buf(),
+        id,
+        cwd,
+        name,
+        parent_session_path,
+        created_ms,
+        last_activity_ms,
+        modified_ms,
+        message_count: summary.visible_count.clamp(0, u32::MAX as i64) as u32,
+        first_message,
+        has_first_message,
+        file_size,
+        mtime_ns,
+        indexed_bytes: 0,
+        head_crc32: 0,
+        tail_crc32: 0,
+    })
 }
 
 fn scan_full_file(

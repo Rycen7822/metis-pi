@@ -26,7 +26,10 @@ export function checkoutCommand(command, args, options = {}) {
 
 export function collectTuiInputs() {
 	const include = (name) => name.endsWith(".rs") || name === "Cargo.toml" || name === "Cargo.lock";
-	return sourceInputs(root, join(root, "native/tui"), include, buildInputs);
+	return [
+		...sourceInputs(root, join(root, "native/tui"), include, buildInputs),
+		...sourceInputs(root, join(root, "native/storage/crates/metis-session-store"), include),
+	];
 }
 
 export function publishAtomic(targetPath, write) {
@@ -104,7 +107,9 @@ export function writeTuiManifestAndBinary({
 			root: "native/tui",
 			baseRevision: checkoutCommand("git", ["rev-parse", "HEAD"]),
 			baseRef: checkoutCommand("git", ["describe", "--tags", "--always", "HEAD"]),
-			modified: Boolean(checkoutCommand("git", ["status", "--porcelain", "--", "native/tui"])),
+			modified: Boolean(
+				checkoutCommand("git", ["status", "--porcelain", "--", "native/tui", "native/storage/crates/metis-session-store"]),
+			),
 			verification: "Requires a source checkout; installed packages contain binary bytes only.",
 			sha256: hash(JSON.stringify(inputsBefore)),
 			inputs: inputsBefore,

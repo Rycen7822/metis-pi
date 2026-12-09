@@ -14,7 +14,7 @@ from . import __version__, PROTOCOL_VERSION, RUNTIME_REVISION, views, worker, sc
 from .binding import ScopeBindings
 from .common import (AgentError, RESIDENT_AGENT_STATES, bounded, crop,
     dumps, identifier, integer, new_id, now, process_identity, text, label)
-from .config import load_config, launch_spec
+from .config import load_config, launch_spec, session_storage_format
 from . import pi_parent as parent
 from .store import Store
 from .worker import (RESULT_CAP, RunProjection, Worker, message_text, ownership,
@@ -1009,7 +1009,8 @@ class Runtime:
                     )
                     if access == "write":
                         await self.admit_writer(aid, cwd)
-                    session = self.home / "agents" / aid / "session.jsonl"
+                    ext = "db" if session_storage_format() == "sqlite" else "jsonl"
+                    session = self.home / "agents" / aid / f"session.{ext}"
                     try:
                         self.store.execute(
                             "INSERT INTO agents(id,scope,name,cwd,state,session_file,launch,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",

@@ -65,6 +65,12 @@ function buildFromWslOnDriveD({ root, crateDir, target, rustFlags, artifactName,
       recursive: true,
       filter: src => !src.split("/").includes("target"),
     });
+    const storageDestWsl = join(stageWsl, "native/storage/crates/metis-session-store");
+    mkdirSync(storageDestWsl, { recursive: true });
+    cpSync(join(root, "native/storage/crates/metis-session-store"), storageDestWsl, {
+      recursive: true,
+      filter: src => !src.split("/").includes("target"),
+    });
     const wslEnv = {
       ...process.env,
       RUSTFLAGS: rustFlags.join(" "),
