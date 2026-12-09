@@ -9,7 +9,7 @@ use metis_ipc::{AlreadyRunningPolicy, IdleTracker, IpcListener, IpcServerConfig}
 
 use crate::{
     ConcurrentDispatcher, MAX_REQUEST_LINE_BYTES, StdinEvent, WORKER_CONCURRENCY,
-    read_line_bounded, write_json_line,
+    read_line_bounded, write_too_long_error,
 };
 
 fn serve_connection<R: BufRead, W: Write + Send + 'static>(
@@ -34,18 +34,7 @@ fn serve_connection<R: BufRead, W: Write + Send + 'static>(
             Ok(StdinEvent::Eof) | Ok(StdinEvent::IoError) | Err(_) => break,
             Ok(StdinEvent::TooLong) => {
                 tracker.touch();
-                let resp = serde_json::json!({
-                    "id": null,
-                    "ok": false,
-                    "error": format!(
-                        "Request exceeds maximum line limit ({MAX_REQUEST_LINE_BYTES} bytes)"
-                    ),
-                });
-                let failed = match shared_writer.lock() {
-                    Ok(mut w) => write_json_line(&mut *w, &resp).is_err(),
-                    Err(_) => true,
-                };
-                if failed {
+                if !write_too_long_error(&shared_writer) {
                     break;
                 }
             }
