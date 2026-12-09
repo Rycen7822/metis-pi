@@ -238,9 +238,11 @@ export function forwardEvents(
   isReady: () => boolean,
   run: (eventName: string, event: unknown, ctx: unknown) => unknown,
 ): void {
-  const onAny = pi.on as (event: string, handler: (event: unknown, ctx: unknown) => unknown) => unknown;
+  const host = pi as unknown as {
+    on(event: string, handler: (event: unknown, ctx: unknown) => unknown): unknown;
+  };
   for (const eventName of events) {
-    onAny(eventName, (event, ctx) => (isReady() ? run(eventName, event, ctx) : undefined));
+    host.on(eventName, (event, ctx) => (isReady() ? run(eventName, event, ctx) : undefined));
   }
 }
 
