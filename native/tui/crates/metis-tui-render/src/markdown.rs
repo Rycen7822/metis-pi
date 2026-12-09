@@ -206,10 +206,15 @@ impl TableHoldbackScanner {
         let holdback = self.holdback_start();
         if self.source_offset > complete_end
             || self.source_offset <= completed
+            || !source.is_char_boundary(self.source_offset)
             || holdback.is_some_and(|s| s < completed)
         {
             self.reset();
-            self.source_offset = completed;
+            self.source_offset = if source.is_char_boundary(completed) {
+                completed
+            } else {
+                0
+            };
         }
         let chunk = &source[self.source_offset..complete_end];
         if chunk.is_empty() {
@@ -405,6 +410,15 @@ impl Default for MarkdownOptions {
     }
 }
 
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BlockCacheKey {
     source: String,
@@ -427,6 +441,8 @@ pub struct StreamingMarkdown {
     has_link_ref_defs: bool,
     has_mermaid_blocks: bool,
     last_is_final: bool,
+    last_tail_hash: u64,
+    last_tail_len: usize,
 }
 
 impl Default for StreamingMarkdown {
@@ -452,6 +468,8 @@ impl StreamingMarkdown {
             has_link_ref_defs: false,
             has_mermaid_blocks: false,
             last_is_final: false,
+            last_tail_hash: 0,
+            last_tail_len: 0,
         }
     }
 
@@ -470,6 +488,8 @@ impl StreamingMarkdown {
         self.committed_block_count = 0;
         self.has_link_ref_defs = false;
         self.has_mermaid_blocks = false;
+        self.last_tail_hash = 0;
+        self.last_tail_len = 0;
         self.scanner.reset();
     }
 
@@ -512,14 +532,27 @@ impl StreamingMarkdown {
 
         let mermaid_final_flip = is_final && !self.last_is_final && self.has_mermaid_blocks;
         let final_reverted = !is_final && self.last_is_final;
+        let tail_prefix_changed = self.committed_raw.is_empty()
+            && self.last_tail_len > 0
+            && (markdown.len() < self.last_tail_len
+                || !markdown.is_char_boundary(self.last_tail_len)
+                || fnv1a_bytes(&markdown.as_bytes()[..self.last_tail_len]) != self.last_tail_hash);
         if self.has_link_ref_defs
             || !markdown.starts_with(&self.committed_raw)
+            || tail_prefix_changed
             || mermaid_final_flip
             || final_reverted
         {
             self.reset_incremental();
         }
         self.last_is_final = is_final;
+        if self.committed_raw.is_empty() {
+            self.last_tail_len = markdown.len();
+            self.last_tail_hash = fnv1a_bytes(markdown.as_bytes());
+        } else {
+            self.last_tail_len = 0;
+            self.last_tail_hash = 0;
+        }
 
         let mut raw_tail = &markdown[self.committed_raw.len()..];
         let mut sanitized_tail = sanitize_untrusted(raw_tail, SanitizeMode::Multiline);

@@ -18,7 +18,7 @@ use crate::attachments::{
 };
 use crate::codec::{CODEC_ZSTD, DEFAULT_PI_DICT_ID, ZstdCodecs, default_pi_dict};
 use crate::metadata::{
-    ETYPE_BRANCH_SUMMARY, ETYPE_COMPACTION, ETYPE_CONTEXT_EDIT, ETYPE_MESSAGE,
+    ETYPE_BRANCH_SUMMARY, ETYPE_COMPACTION, ETYPE_CONTEXT_EDIT, ETYPE_LABEL, ETYPE_MESSAGE,
     ETYPE_THINKING_LEVEL_CHANGE, ETYPE_USAGE, FLAG_CHAT_VISIBLE, FLAG_HAS_ATTACHMENT,
     FLAG_IS_COMPACTION, ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_TOOL_RESULT, extract_meta_extra,
     parse_entry_meta,
@@ -894,6 +894,67 @@ impl SessionStore {
         Ok(counts)
     }
 
+    pub fn read_entry_labels(&mut self) -> Result<HashMap<String, String>, String> {
+        let mut labels = HashMap::new();
+        let label_rows: Vec<(i64, String)> = if self.has_meta_extra {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT seq, meta_extra FROM entries WHERE type_code = ?1 ORDER BY seq ASC",
+                )
+                .map_err(|e| format!("prepare read_entry_labels: {e}"))?;
+            let rows = stmt
+                .query_map(params![ETYPE_LABEL], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("query read_entry_labels: {e}"))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| format!("label row: {e}"))?);
+            }
+            out
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT seq FROM entries WHERE type_code = ?1 ORDER BY seq ASC")
+                .map_err(|e| format!("prepare read_entry_labels legacy: {e}"))?;
+            let rows = stmt
+                .query_map(params![ETYPE_LABEL], |r| r.get::<_, i64>(0))
+                .map_err(|e| format!("query read_entry_labels legacy: {e}"))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push((row.map_err(|e| format!("label seq: {e}"))?, String::new()));
+            }
+            out
+        };
+        for (seq, extra) in label_rows {
+            let parsed: Option<serde_json::Value> = if !extra.is_empty() {
+                serde_json::from_str(&extra).ok()
+            } else {
+                self.read_entry_by_seq(seq, false)?
+                    .and_then(|raw| serde_json::from_slice(&raw).ok())
+            };
+            let Some(val) = parsed else {
+                continue;
+            };
+            let Some(target_id) = val.get("targetId").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if target_id.is_empty() {
+                continue;
+            }
+            match val.get("label").and_then(|v| v.as_str()) {
+                Some(text) if !text.is_empty() => {
+                    labels.insert(target_id.to_string(), text.to_string());
+                }
+                _ => {
+                    labels.remove(target_id);
+                }
+            }
+        }
+        Ok(labels)
+    }
+
     pub fn read_tree_window_for_leaf(
         &self,
         leaf_id: Option<&str>,
@@ -917,7 +978,7 @@ impl SessionStore {
             return Ok((Vec::new(), HashMap::new()));
         }
         let max_steps = self.max_seq.max(leaf_seq).max(1) as usize + 1;
-        let mut branch = Vec::with_capacity(cap);
+        let mut branch = Vec::with_capacity(cap.min(max_steps));
         let mut cur = leaf_seq;
         let mut steps = 0usize;
         while cur > 0 && steps < max_steps && branch.len() < cap {
@@ -933,9 +994,41 @@ impl SessionStore {
             steps += 1;
         }
         branch.reverse();
-        let seqs: Vec<i64> = branch.iter().map(|r| r.seq).collect();
-        let counts = self.count_children_for_seqs(&seqs)?;
-        Ok((branch, counts))
+        let branch_seqs: Vec<i64> = branch.iter().map(|r| r.seq).collect();
+        let branch_set: std::collections::HashSet<i64> = branch_seqs.iter().copied().collect();
+        let mut counts = self.count_children_for_seqs(&branch_seqs)?;
+        let tail_budget = branch.len().min(cap.saturating_mul(7) / 10).max(1);
+        let keep_branch_start = branch.len().saturating_sub(tail_budget);
+        let mut out = Vec::with_capacity(cap);
+        let mut side_seqs = Vec::new();
+        for (idx, row) in branch.into_iter().enumerate() {
+            let seq = row.seq;
+            let is_branch_point = counts.get(&seq).copied().unwrap_or(0) > 1;
+            if idx < keep_branch_start && !is_branch_point {
+                continue;
+            }
+            if out.len() >= cap {
+                break;
+            }
+            out.push(row);
+            if is_branch_point && out.len() < cap {
+                let remaining = cap - out.len();
+                let children = self.read_children_page(seq, 0, remaining.saturating_add(1))?;
+                for child in children {
+                    if out.len() >= cap {
+                        break;
+                    }
+                    if !branch_set.contains(&child.seq) {
+                        side_seqs.push(child.seq);
+                        out.push(child);
+                    }
+                }
+            }
+        }
+        if !side_seqs.is_empty() {
+            counts.extend(self.count_children_for_seqs(&side_seqs)?);
+        }
+        Ok((out, counts))
     }
 
     pub fn read_summary(&self) -> Result<SessionSummary, String> {

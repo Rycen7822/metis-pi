@@ -158,6 +158,19 @@ impl AppState {
             }
         }
 
+        if (!self.store.pending_steering.is_empty() || !self.store.pending_follow_up.is_empty())
+            && self.matches_action("app.message.dequeue", seq, ctx)
+        {
+            let req_id = self.next_req_id("clearq");
+            self.pending_ops.insert(req_id.clone(), PendingControlOp::ClearQueue);
+            return vec![AppCommand::control(
+                Some(req_id),
+                Message::TurnClearQueue(SessionOpPayload {
+                    params: serde_json::json!({}),
+                }),
+            )];
+        }
+
         for (ext_key, _) in &self.extension_shortcuts {
             if matches_key(seq, ext_key, ctx) {
                 return vec![AppCommand::control(

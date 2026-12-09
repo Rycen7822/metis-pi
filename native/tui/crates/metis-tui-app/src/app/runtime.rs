@@ -814,7 +814,9 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                             continue;
                         }
                         if let Message::HistoryBefore(req) = &env_msg.message
-                            && (req.cursor.starts_with("idx:") || req.cursor.starts_with("local:"))
+                            && (req.cursor.starts_with("idx:")
+                                || req.cursor.starts_with("local:")
+                                || req.cursor.starts_with("sqlite:"))
                             && let Some(Ok(page)) = self.local_reader.as_mut().map(|r| r.read_before(req))
                         {
                             let resp = WireEnvelope::data(env_msg.id.clone(), None, Message::HistoryPage(page));
@@ -1122,6 +1124,8 @@ pub async fn run_tui(
 
     let mut tty = TtySession::new(native_tty, &env, SessionOptions::default()).with_global_panic_restore();
     tty.start(&env)?;
+    #[cfg(unix)]
+    let _ = metis_tui_tty::platform::unix::install_terminate_signal_handlers();
     let _ = tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
 
     let mut services = NativeServicesRuntime::from_env(&env);
@@ -1299,6 +1303,7 @@ pub async fn run_tui(
     let mut highlight_rx = Some(highlight_rx);
     let mut next_anim_at: Option<Instant> = None;
     let mut last_progress_busy = false;
+    let mut term_exit_code: i32 = 0;
     let _ = rt.tty.set_title(&rt.state.store.formatted_window_title());
 
     while !rt.state.should_quit {
@@ -1339,8 +1344,16 @@ pub async fn run_tui(
         let service_notify = Arc::clone(&rt.services.notify);
 
         tokio::select! {
-            Some(msg) = stdin_rx.recv() => match msg {
-                StdinMsg::Bytes(bytes) => {
+            msg_opt = stdin_rx.recv() => match msg_opt {
+                None => {
+                    rt.state.should_quit = true;
+                }
+                #[cfg(unix)]
+                Some(StdinMsg::Terminate(sig)) => {
+                    term_exit_code = 128 + sig;
+                    rt.state.should_quit = true;
+                }
+                Some(StdinMsg::Bytes(bytes)) => {
                     rt.note_activity();
                     let ts = Instant::now();
                     let events = rt.tty.feed_bytes(&bytes, ts)?;
@@ -1349,7 +1362,7 @@ pub async fn run_tui(
                     rt.execute_commands(cmds)?;
                     rt.tty.pacer_mut().request_immediate(Instant::now());
                 }
-                StdinMsg::Resize => {
+                Some(StdinMsg::Resize) => {
                     rt.note_activity();
                     if let Ok(new_size) = rt.tty.size()
                         && new_size != rt.size
@@ -1398,7 +1411,9 @@ pub async fn run_tui(
                         None => String::new(),
                     };
                     rt.ipc = None;
-                    rt.supervisor = None;
+                    if let Some(mut sup) = rt.supervisor.take() {
+                        sup.force_terminate().await;
+                    }
                     rt.pending_wake_envelopes.clear();
                     rt.awaiting_post_wake_history = false;
                     rt.awaiting_leaf_restore_req = None;
@@ -1613,7 +1628,14 @@ pub async fn run_tui(
     }
     let ipc = rt.ipc.take();
     if let Some(mut sup) = rt.supervisor.take() {
-        let _ = sup.graceful_shutdown(ipc.as_ref(), "user_quit").await;
+        if term_exit_code != 0 {
+            sup.force_terminate().await;
+        } else {
+            let _ = sup.graceful_shutdown(ipc.as_ref(), "user_quit").await;
+        }
+    }
+    if term_exit_code != 0 {
+        return Ok(term_exit_code);
     }
     if let Some(ref p) = rt.known_session_path {
         checkpoint_sqlite_session_truncate(p);

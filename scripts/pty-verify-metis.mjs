@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { sdkPatchCount, sdkVersion } from "../src/pi-sdk/artifact.mjs";
 import { ensureSDK } from "../src/pi-sdk/install.mjs";
-import { formatMetisVersion } from "../src/pi-sdk/metis-launcher.mjs";
+import { formatMetisVersion, metisVersion } from "../src/pi-sdk/metis-launcher.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const JOURNEYS = ["J1", "J2", "J3", "J4", "J5"];
@@ -392,7 +392,7 @@ function launchMetis(workspace, extraArgs = []) {
 async function waitForMetisReady(label) {
 	return waitUntil(
 		(f) =>
-			f.includes("metis-mock-model") && f.includes("Message Metis") &&
+			f.includes("metis-mock-model") && (f.includes("Message Metis") || f.includes("Ask anything")) &&
 			!f.includes("[bootstrapping") && !f.includes("[connecting") && !f.includes("Trust project folder")
 				? f : undefined,
 		30_000,
@@ -486,14 +486,14 @@ export default function trustProbe(pi) {
 		assert.doesNotMatch(ready, /\[untrusted\]/, "approved workspace must not show [untrusted]");
 		assert.ok(fs.existsSync(trustMarker), "approved project extension must load and execute");
 
-		assert.match(ready, /Pi 1\.8\.0 · metis-pi 0\.25\.0/, "Codex header shows Pi + metis-pi versions");
+		assert.ok(ready.includes(`Pi ${sdkVersion} · metis-pi ${metisVersion}`), "Codex header shows Pi + metis-pi versions");
 		assert.match(ready, /metis-mock-model · high/, "header/footer show model and thinking level");
-		assert.match(ready, /\(main\)/, "header shows git branch");
-		assert.match(ready, /› Message Metis…/, "composer prompt and placeholder rendered");
+		assert.ok(ready.includes("ws-J1"), "header shows workspace path");
+		assert.match(ready, /> Ask anything\.\.\./, "composer prompt and placeholder rendered");
 		assert.match(ready, /ctx 0\/1\.0M · 0%/, "footer shows live context usage");
 		assert.match(ready, /▶/, "footer shows location disclosure control");
 		assert.ok(
-			ready.indexOf("Message Metis…") < ready.lastIndexOf("metis-mock-model"),
+			ready.indexOf("Ask anything...") < ready.lastIndexOf("metis-mock-model"),
 			"footer must render below the composer",
 		);
 
@@ -537,14 +537,14 @@ export default function trustProbe(pi) {
 		assert.match(settled, /tok\/s/, "footer updates output speed");
 		assert.match(settled, /metis-mock-model/, "footer retains active model");
 
-		assert.match(settled, /… 3 earlier lines \(Ctrl\+O to expand\)/, "tool card starts collapsed");
-		assert.ok(!settled.includes("TOOL_LINE_01"), "collapsed tool card hides earlier lines");
+		assert.match(settled, /… \+4 lines \(Ctrl\+O to expand\)/, "tool card starts collapsed");
+		assert.ok(!settled.includes("TOOL_LINE_04"), "collapsed tool card hides middle lines");
 		sendKeys(["C-o"]);
-		const expanded = await waitFor(/Tool outputs expanded/, 8_000, "J2 Ctrl+O expand");
-		assert.ok(expanded.includes("TOOL_LINE_01"), "Ctrl+O expands hidden tool output lines");
+		const expanded = await waitFor(/Tool output: expanded/, 8_000, "J2 Ctrl+O expand");
+		assert.ok(expanded.includes("TOOL_LINE_04"), "Ctrl+O expands hidden tool output lines");
 		sendKeys(["C-o"]);
-		const recollapsed = await waitFor(/Tool outputs collapsed/, 8_000, "J2 Ctrl+O collapse");
-		assert.ok(!recollapsed.includes("TOOL_LINE_01"), "second Ctrl+O collapses tool output again");
+		const recollapsed = await waitFor(/Tool output: collapsed/, 8_000, "J2 Ctrl+O collapse");
+		assert.ok(!recollapsed.includes("TOOL_LINE_04"), "second Ctrl+O collapses tool output again");
 
 		await submit("start slow J2 stream");
 		await waitUntil(
@@ -585,20 +585,15 @@ export default function trustProbe(pi) {
 			25_000,
 			"J3 thinking reply",
 		);
-		assert.match(thinkSettled, /▸ Thinking.*Ctrl\+T to peek/, "collapsed thinking summary rendered");
+		assert.match(thinkSettled, /\bThought\b/, "collapsed thinking summary rendered");
 		assert.ok(!thinkSettled.includes("THINK_HEAD_ALPHA") && !thinkSettled.includes("THINK_TAIL_GAMMA"),
 			"thinking starts hidden");
 		sendKeys(["C-t"]);
-		const peek = await waitFor(/Thinking peek \(last lines\)/, 8_000, "J3 Ctrl+T peek");
-		assert.ok(peek.includes("THINK_HEAD_ALPHA") && peek.includes("THINK_MID_BETA"),
-			"peek mode shows 2-line thinking preview");
-		assert.ok(!peek.includes("THINK_TAIL_GAMMA"), "peek mode clips lines beyond peek window");
-		sendKeys(["C-t"]);
-		const fullThink = await waitFor(/Thinking expanded/, 8_000, "J3 Ctrl+T expanded");
+		const fullThink = await waitFor(/Thinking blocks: visible/, 8_000, "J3 Ctrl+T expanded");
 		assert.ok(fullThink.includes("THINK_HEAD_ALPHA") && fullThink.includes("THINK_TAIL_GAMMA"),
 			"expanded mode shows full thinking block");
 		sendKeys(["C-t"]);
-		const hiddenAgain = await waitFor(/Thinking hidden/, 8_000, "J3 Ctrl+T hidden");
+		const hiddenAgain = await waitFor(/Thinking blocks: hidden/, 8_000, "J3 Ctrl+T hidden");
 		assert.ok(!hiddenAgain.includes("THINK_HEAD_ALPHA") && !hiddenAgain.includes("THINK_TAIL_GAMMA"),
 			"hidden mode collapses thinking again");
 

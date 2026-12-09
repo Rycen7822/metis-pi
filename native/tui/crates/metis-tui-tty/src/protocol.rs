@@ -92,9 +92,10 @@ fn parse_osc_color_value(raw: &str) -> Option<RgbColor> {
         return None;
     }
 
-    let stripped = if val.len() >= 5 && val[..5].eq_ignore_ascii_case("rgba:") {
+    let bytes = val.as_bytes();
+    let stripped = if bytes.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"rgba:")) {
         &val[5..]
-    } else if val.len() >= 4 && val[..4].eq_ignore_ascii_case("rgb:") {
+    } else if bytes.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(b"rgb:")) {
         &val[4..]
     } else {
         val

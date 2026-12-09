@@ -482,34 +482,27 @@ impl CreditTracker {
         }
     }
 
-    fn flush_pending(&mut self, control_tx: &mpsc::Sender<WireEnvelope>) {
-        if self.control_bytes > 0 {
-            let grant = self.control_bytes.min(u32::MAX as usize) as u32;
-            if control_tx
-                .try_send(WireEnvelope::control(
-                    None,
-                    None,
-                    Message::Credit(CreditPayload { lane: Lane::Control, bytes: grant }),
-                ))
-                .is_ok()
-            {
-                self.control_bytes = self.control_bytes.saturating_sub(grant as usize);
-            }
+    async fn flush_lane(lane: Lane, pending: &mut usize, control_tx: &mpsc::Sender<WireEnvelope>) {
+        if *pending == 0 {
+            return;
         }
-        if self.data_bytes > 0 {
-            let grant = self.data_bytes.min(u32::MAX as usize) as u32;
-            if control_tx
-                .try_send(WireEnvelope::control(
-                    None,
-                    None,
-                    Message::Credit(CreditPayload { lane: Lane::Data, bytes: grant }),
-                ))
-                .is_ok()
-            {
-                self.data_bytes = self.data_bytes.saturating_sub(grant as usize);
-            }
+        let grant = (*pending).min(u32::MAX as usize) as u32;
+        let env = WireEnvelope::control(None, None, Message::Credit(CreditPayload { lane, bytes: grant }));
+        if control_tx.send(env).await.is_ok() {
+            *pending = pending.saturating_sub(grant as usize);
         }
     }
+
+    async fn flush_pending(&mut self, control_tx: &mpsc::Sender<WireEnvelope>) {
+        Self::flush_lane(Lane::Control, &mut self.control_bytes, control_tx).await;
+        Self::flush_lane(Lane::Data, &mut self.data_bytes, control_tx).await;
+    }
+}
+
+enum DispatchOutcome {
+    Continue,
+    ReceiverClosed,
+    ProtocolError(String),
 }
 
 async fn dispatch_decoded_frames(
@@ -518,7 +511,7 @@ async fn dispatch_decoded_frames(
     credits: &mut CreditTracker,
     control_tx: &mpsc::Sender<WireEnvelope>,
     event_tx: &mpsc::Sender<IpcEvent>,
-) -> bool {
+) -> DispatchOutcome {
     let now = Instant::now();
     let mut saw_binary_delta = false;
     for (frame, wire_bytes) in frames {
@@ -527,7 +520,7 @@ async fn dispatch_decoded_frames(
                 credits.record_frame(&env.lane, wire_bytes, control_tx);
                 for ready in coalescer.push(*env, now) {
                     if event_tx.send(IpcEvent::Envelope(Box::new(ready))).await.is_err() {
-                        return false;
+                        return DispatchOutcome::ReceiverClosed;
                     }
                 }
             }
@@ -539,13 +532,14 @@ async fn dispatch_decoded_frames(
                         let env = WireEnvelope::data(None, Some(seq), Message::BlockDelta(payload));
                         for ready in coalescer.push(env, now) {
                             if event_tx.send(IpcEvent::Envelope(Box::new(ready))).await.is_err() {
-                                return false;
+                                return DispatchOutcome::ReceiverClosed;
                             }
                         }
                     }
                     Err(err) => {
-                        let _ = event_tx.send(IpcEvent::ProtocolError(err.to_string())).await;
-                        return false;
+                        let msg = err.to_string();
+                        let _ = event_tx.send(IpcEvent::ProtocolError(msg.clone())).await;
+                        return DispatchOutcome::ProtocolError(msg);
                     }
                 }
             }
@@ -554,10 +548,10 @@ async fn dispatch_decoded_frames(
                 if let Some(pending) = coalescer.flush()
                     && event_tx.send(IpcEvent::Envelope(Box::new(pending))).await.is_err()
                 {
-                    return false;
+                    return DispatchOutcome::ReceiverClosed;
                 }
                 if event_tx.send(IpcEvent::Binary(bin)).await.is_err() {
-                    return false;
+                    return DispatchOutcome::ReceiverClosed;
                 }
             }
         }
@@ -566,10 +560,10 @@ async fn dispatch_decoded_frames(
         && let Some(pending) = coalescer.flush()
         && event_tx.send(IpcEvent::Envelope(Box::new(pending))).await.is_err()
     {
-        return false;
+        return DispatchOutcome::ReceiverClosed;
     }
-    credits.flush_pending(control_tx);
-    true
+    credits.flush_pending(control_tx).await;
+    DispatchOutcome::Continue
 }
 
 enum InboundSource {
@@ -636,6 +630,7 @@ async fn run_reader_loop(
         let read_res = if let Some(deadline) = coalescer.next_deadline() {
             let wait = deadline.saturating_duration_since(Instant::now());
             tokio::select! {
+                _ = event_tx.closed() => return,
                 res = source.next_chunk() => res,
                 _ = tokio::time::sleep(wait) => {
                     if let Some(env) = coalescer.flush_if_due(Instant::now())
@@ -647,7 +642,10 @@ async fn run_reader_loop(
                 }
             }
         } else {
-            source.next_chunk().await
+            tokio::select! {
+                _ = event_tx.closed() => return,
+                res = source.next_chunk() => res,
+            }
         };
 
         match read_res {
@@ -655,7 +653,7 @@ async fn run_reader_loop(
             Ok(bytes) => {
                 match decoder.push_with_sizes(bytes) {
                     Ok(frames) => {
-                        if !dispatch_decoded_frames(
+                        match dispatch_decoded_frames(
                             frames,
                             &mut coalescer,
                             &mut credits,
@@ -664,7 +662,11 @@ async fn run_reader_loop(
                         )
                         .await
                         {
-                            return;
+                            DispatchOutcome::Continue => {}
+                            DispatchOutcome::ReceiverClosed => return,
+                            DispatchOutcome::ProtocolError(msg) => {
+                                break format!("protocol_error: {msg}");
+                            }
                         }
                     }
                     Err(err) => {
@@ -1199,7 +1201,10 @@ mod tests {
 
         for chunk in wire.chunks(16 * 1024) {
             let frames = decoder.push_with_sizes(chunk).unwrap();
-            assert!(dispatch_decoded_frames(frames, &mut coalescer, &mut credits, &credit_tx, &event_tx).await);
+            assert!(matches!(
+                dispatch_decoded_frames(frames, &mut coalescer, &mut credits, &credit_tx, &event_tx).await,
+                DispatchOutcome::Continue
+            ));
         }
 
         let mut credited_data = 0usize;

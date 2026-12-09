@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { HeadlessTheme, listAvailableThemeFiles, loadHeadlessTheme } from "./headless-theme.ts";
 import {
 	canonicalKeybindingAction,
@@ -48,23 +50,68 @@ export type MessageRendererFnLike = (
 ) => ExtensionComponentLike | undefined;
 
 export interface ExtensionRunnerLike {
-	getToolDefinition?(toolName: string): (ToolRendererDefLike & { sourceInfo?: { source?: string } }) | undefined;
+	getToolDefinition?(toolName: string): (ToolRendererDefLike & { sourceInfo?: { source?: string; path?: string } }) | undefined;
 	resolveToolRenderers?(toolName: string, base: () => unknown): ToolRendererDefLike | undefined;
 	getMessageRenderer?(customType: string): MessageRendererFnLike | undefined;
 }
 
+const HERE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const METIS_EXTENSIONS_DIRS = [
+	path.resolve(HERE_DIR, "../../extensions"),
+	path.resolve(HERE_DIR, "../../../extensions"),
+].map((dir) => `${path.normalize(dir)}${path.sep}`);
+
 const NATIVE_FAST_PATH_TOOLS = new Set([
 	"read",
 	"edit",
+	"apply_patch",
 	"write",
 	"bash",
+	"powershell",
 	"exec_command",
+	"exec-command",
 	"write_stdin",
 	"find",
+	"fffind",
 	"grep",
+	"ffgrep",
 	"ls",
 	"codemode",
+	"tool_search",
+	"tool-search",
+	"neural_search",
+	"neural-search",
+	"session_recall",
+	"session-recall",
+	"session_search",
+	"session_query",
+	"web_access",
+	"web-access",
+	"web_search",
+	"fetch_content",
+	"get_search_content",
+	"source_check",
+	"condense",
+	"context_prune",
+	"subagents",
+	"subagent",
 ]);
+
+function isNativeFastPathTool(toolName: string): boolean {
+	const lower = toolName.toLowerCase();
+	return NATIVE_FAST_PATH_TOOLS.has(lower) || lower.startsWith("subagents_") || lower.startsWith("pi_");
+}
+
+function isNativeOwnedToolSource(sourceInfo?: { source?: string; path?: string }): boolean {
+	const src = sourceInfo?.source;
+	if (!src || src === "builtin") return true;
+	const p = sourceInfo?.path;
+	if (typeof p === "string") {
+		const norm = path.normalize(p);
+		if (METIS_EXTENSIONS_DIRS.some((dir) => norm.startsWith(dir))) return true;
+	}
+	return false;
+}
 
 const DEFAULT_KEYBINDING_TEXT: Record<string, string> = {
 	"app.tools.expand": "ctrl+o",
@@ -324,9 +371,8 @@ export class ExtensionRenderHost {
 		const runner = this.opts.getRunner();
 		if (!runner) return undefined;
 		const baseDef = runner.getToolDefinition?.(toolName);
-		if (NATIVE_FAST_PATH_TOOLS.has(toolName.toLowerCase())) {
-			const src = baseDef?.sourceInfo?.source;
-			if (!src || src === "builtin") return undefined;
+		if (isNativeFastPathTool(toolName) && isNativeOwnedToolSource(baseDef?.sourceInfo)) {
+			return undefined;
 		}
 		const resolved = runner.resolveToolRenderers
 			? runner.resolveToolRenderers(toolName, () => baseDef)

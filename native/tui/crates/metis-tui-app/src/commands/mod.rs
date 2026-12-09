@@ -70,14 +70,20 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
 
     if let Some(rest) = trimmed.strip_prefix("!!") {
         let cmd = rest.trim();
-        if !cmd.is_empty() {
-            return Some(run_bash_command(app, raw_text, cmd.to_string(), true));
-        }
+        return Some(if cmd.is_empty() {
+            app.store.push_notification(NotifyLevel::Info, "Usage: !!<command>");
+            Vec::new()
+        } else {
+            run_bash_command(app, raw_text, cmd.to_string(), true)
+        });
     } else if let Some(rest) = trimmed.strip_prefix('!') {
         let cmd = rest.trim();
-        if !cmd.is_empty() {
-            return Some(run_bash_command(app, raw_text, cmd.to_string(), false));
-        }
+        return Some(if cmd.is_empty() {
+            app.store.push_notification(NotifyLevel::Info, "Usage: !<command>");
+            Vec::new()
+        } else {
+            run_bash_command(app, raw_text, cmd.to_string(), false)
+        });
     }
 
     if !trimmed.starts_with('/') {

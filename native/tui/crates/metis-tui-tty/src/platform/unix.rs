@@ -10,6 +10,7 @@ use super::{TerminalSize, TtyBackend, env_fallback_size};
 
 static RESIZE_PENDING: AtomicBool = AtomicBool::new(false);
 static JOB_RESUMED: AtomicBool = AtomicBool::new(false);
+static TERMINATE_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 struct SigwinchPipe {
     read: UnixStream,
@@ -126,6 +127,43 @@ pub fn install_sigwinch_handler() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+extern "C" fn handle_terminate_signal(sig: libc::c_int) {
+    let _ = TERMINATE_SIGNAL.compare_exchange(0, sig, Ordering::AcqRel, Ordering::Acquire);
+    let fd = SIGWINCH_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = [1u8; 1];
+        unsafe {
+            let _ = libc::write(fd, byte.as_ptr().cast(), 1);
+        }
+    }
+}
+
+pub fn install_terminate_signal_handlers() -> io::Result<()> {
+    let _ = ensure_sigwinch_pipe();
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handle_terminate_signal as *const () as usize;
+    action.sa_flags = libc::SA_RESTART;
+    unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut old_hup: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old_hup) == 0
+            && old_hup.sa_sigaction != libc::SIG_IGN
+            && libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut()) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+pub fn take_terminate_signal() -> Option<i32> {
+    let sig = TERMINATE_SIGNAL.swap(0, Ordering::AcqRel);
+    (sig > 0).then_some(sig)
 }
 
 /// Returns `true` once if `SIGWINCH` was received since the last call.

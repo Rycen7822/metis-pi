@@ -70,6 +70,8 @@ impl StdinPauseGate {
 pub(super) enum StdinMsg {
     Bytes(Vec<u8>),
     Resize,
+    #[cfg(unix)]
+    Terminate(i32),
 }
 
 pub(super) fn spawn_stdin_reader_thread(
@@ -99,6 +101,11 @@ pub(super) fn spawn_stdin_reader_thread(
                         }
                     }
                     continue;
+                }
+                #[cfg(unix)]
+                if let Some(sig) = metis_tui_tty::platform::unix::take_terminate_signal() {
+                    let _ = tx.blocking_send(StdinMsg::Terminate(sig));
+                    break;
                 }
                 #[cfg(unix)]
                 if metis_tui_tty::platform::unix::take_resize_pending()

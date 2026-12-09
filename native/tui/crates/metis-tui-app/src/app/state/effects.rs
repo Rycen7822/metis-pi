@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use metis_tui_protocol::{
-    AckPayload, ActionPayload, CreditPayload, DecisionKind, EditorReadTextReplyPayload, Lane,
-    Message, NativeViewKind, NotifyLevel, OpCancelPayload, TurnDisposition, WireEnvelope,
+    AckPayload, ActionPayload, CreditPayload, DecisionKind, EditorReadTextReplyPayload,
+    HistoryViewKind, Lane, Message, NativeViewKind, NotifyLevel, OpCancelPayload, TurnDisposition,
+    WireEnvelope,
 };
 use metis_tui_render::{CopySpanKind, RowBreakKind, Style, StyledRow, StyledSpan, ThemeToken};
 use metis_tui_widgets::{GitChangeSummary, find_git_root_and_branch};
@@ -441,6 +442,9 @@ impl AppState {
                 )
             })
             .collect();
+        if self.store.doc.awaiting_initial_open() && self.store.connection.is_ready() {
+            cmds.push(self.build_history_open_cmd(HistoryViewKind::Chat));
+        }
         cmds.extend(self.build_ext_viewport_cmd());
         cmds.extend(self.request_ext_render_entries_cmds(false));
         cmds

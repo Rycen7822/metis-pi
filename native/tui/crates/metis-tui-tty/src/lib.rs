@@ -180,14 +180,31 @@ impl<B: TtyBackend> TtySession<B> {
         .min()
     }
 
+    fn finish_tty_handoff<T>(
+        &mut self,
+        env: &impl EnvLookup,
+        res: Result<T, TtyError>,
+    ) -> Result<T, TtyError> {
+        self.negotiator.reset_after_teardown();
+        match res {
+            Ok(val) => {
+                self.apply_enter_modes(env)?;
+                Ok(val)
+            }
+            Err(err) => {
+                if self.guard.state() == TtyState::Acquired {
+                    let _ = self.apply_enter_modes(env);
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Suspend (`SIGTSTP`) and re-enter configured terminal modes upon `SIGCONT`.
     pub fn suspend_and_resume(&mut self, env: &impl EnvLookup) -> Result<ResumeOutcome, TtyError> {
         self.stdin_buffer.clear();
         let res = self.guard.suspend_and_resume();
-        self.negotiator.reset_after_teardown();
-        let outcome = res?;
-        self.apply_enter_modes(env)?;
-        Ok(outcome)
+        self.finish_tty_handoff(env, res)
     }
 
     /// Lend the TTY to an external `$EDITOR` (strict argv, no shell) and re-enter modes afterward.
@@ -199,10 +216,7 @@ impl<B: TtyBackend> TtySession<B> {
     ) -> Result<(ExitStatus, ResumeOutcome), TtyError> {
         self.stdin_buffer.clear();
         let res = self.guard.run_editor_command(program, args);
-        self.negotiator.reset_after_teardown();
-        let (status, outcome) = res?;
-        self.apply_enter_modes(env)?;
-        Ok((status, outcome))
+        self.finish_tty_handoff(env, res)
     }
 
     /// Cleanly drain input (if configured) and synchronously restore all terminal modes.

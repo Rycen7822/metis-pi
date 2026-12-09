@@ -783,7 +783,11 @@ export class DualLaneScheduler {
 
 	enqueueBinary(frame: BinaryFrame, latestSnapshot?: SnapshotKey): "enqueued" | "reset_triggered" {
 		const encoded = encodeWireFrame({ kind: "binary", frame }, this.maxLineBytes, this.maxBinaryBytes);
-		if (this.dataInReset || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
+		if (
+			this.dataInReset ||
+			(this.maxDataCreditWindow > 0 && encoded.length > this.maxDataCreditWindow) ||
+			this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes
+		) {
 			const lastItem = this.dataQueue[this.dataQueue.length - 1];
 			const droppedThroughSeq = lastItem?.seq ?? lastItem?.envelope?.seq;
 			return this.triggerDataReset(droppedThroughSeq, latestSnapshot);

@@ -408,12 +408,28 @@ impl Composer {
     }
 
     fn expand_pastes_in(&self, text: &str) -> String {
-        let mut out = text.to_string();
-        for paste in &self.pastes {
-            let marker = paste.marker();
-            if out.contains(&marker) {
-                out = out.replace(&marker, &paste.content);
-            }
+        if self.pastes.is_empty() {
+            return text.to_string();
+        }
+        let markers: Vec<(String, &str)> = self
+            .pastes
+            .iter()
+            .map(|p| (p.marker(), p.content.as_ref()))
+            .collect();
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while !rest.is_empty() {
+            let next_hit = markers
+                .iter()
+                .filter_map(|(m, content)| rest.find(m.as_str()).map(|pos| (pos, m.len(), *content)))
+                .min_by_key(|(pos, _, _)| *pos);
+            let Some((pos, len, content)) = next_hit else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..pos]);
+            out.push_str(content);
+            rest = &rest[pos + len..];
         }
         out
     }
@@ -2027,6 +2043,26 @@ fn tokenize_for_wrap(logical: &str, line_offset: usize, markers: &[MarkerSpan]) 
     out
 }
 
+fn skip_csi_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for c in chars.by_ref() {
+        if ('@'..='~').contains(&c) {
+            break;
+        }
+    }
+}
+
+fn skip_st_terminated(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        if c == '\x07' || c == '\u{009c}' {
+            break;
+        }
+        if c == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
 fn sanitize_pasted_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -2039,30 +2075,21 @@ fn sanitize_pasted_text(raw: &str) -> String {
                 out.push('\n');
             }
             '\t' => out.push_str("    "),
-            '\x1b' => {
-                if chars.peek() == Some(&'[') {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
                     chars.next();
-                    while let Some(&c) = chars.peek() {
-                        chars.next();
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                } else if chars.peek() == Some(&']') {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
+                    skip_csi_sequence(&mut chars);
                 }
-            }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    skip_st_terminated(&mut chars);
+                }
+                _ => {}
+            },
+            '\u{009b}' => skip_csi_sequence(&mut chars),
+            '\u{009d}' | '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => skip_st_terminated(&mut chars),
             '\n' => out.push('\n'),
-            c if (c as u32) < 0x20 || c == '\x7f' => {}
+            c if (c as u32) < 0x20 || c == '\x7f' || (0x80..=0x9f).contains(&(c as u32)) => {}
             c => out.push(c),
         }
     }

@@ -279,6 +279,18 @@ pub fn build_condense_form_from_decision(payload: &DecisionOpenPayload) -> Conde
             } else {
                 0
             };
+            let is_text_field = f.options.is_empty() && f.kind.eq_ignore_ascii_case("text");
+            let text_default = if is_text_field {
+                Some(
+                    f.default_value
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            } else {
+                None
+            };
             CondenseField {
                 id: f.id.clone(),
                 label: f.label.clone(),
@@ -286,6 +298,8 @@ pub fn build_condense_form_from_decision(payload: &DecisionOpenPayload) -> Conde
                 options,
                 selected,
                 default_index: selected,
+                text_value: text_default.clone(),
+                default_text: text_default,
             }
         })
         .collect();

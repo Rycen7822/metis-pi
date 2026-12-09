@@ -479,6 +479,11 @@ impl DocStore {
     }
 
     pub fn apply_entry_link(&mut self, payload: EntryLinkPayload) {
+        if let Some(snap) = self.snapshot.as_mut()
+            && payload.store_generation > snap.store_generation
+        {
+            snap.store_generation = payload.store_generation;
+        }
         let Some(live_id) = payload.live_id.as_deref() else {
             return;
         };

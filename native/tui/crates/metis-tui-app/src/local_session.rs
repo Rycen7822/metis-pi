@@ -501,7 +501,7 @@ pub fn resolve_session_file_by_id(
     if session_id.is_empty() {
         return None;
     }
-    let dir = resolve_session_dir_from_args(passthrough_args)
+    let dir = resolve_effective_custom_session_dir(passthrough_args, env)
         .or_else(|| default_session_dir_for_cwd(cwd, passthrough_args, env))?;
     let suffix_jsonl = format!("_{session_id}.jsonl");
     let suffix_db = format!("_{session_id}.db");
@@ -600,25 +600,19 @@ pub fn build_wake_passthrough_args(
     let Some(path) = session_path else {
         return original.to_vec();
     };
-    let mut has_session_flag = false;
     let mut out = Vec::with_capacity(original.len() + 2);
     let mut i = 0usize;
     while i < original.len() {
         let tok = original[i].to_str();
         match tok {
             Some("--session") => {
-                has_session_flag = true;
-                out.push(original[i].clone());
-                if let Some(next) = original.get(i + 1) {
-                    out.push(next.clone());
+                if original.get(i + 1).is_some() {
                     i += 2;
                 } else {
                     i += 1;
                 }
             }
             Some(t) if t.starts_with("--session=") => {
-                has_session_flag = true;
-                out.push(original[i].clone());
                 i += 1;
             }
             Some("-c") | Some("--continue") | Some("-r") | Some("--resume") => {
@@ -630,10 +624,8 @@ pub fn build_wake_passthrough_args(
             }
         }
     }
-    if !has_session_flag {
-        out.push(OsString::from("--session"));
-        out.push(path.as_os_str().to_os_string());
-    }
+    out.push(OsString::from("--session"));
+    out.push(path.as_os_str().to_os_string());
     out
 }
 
@@ -1879,6 +1871,7 @@ fn read_sqlite_tree_children(
         ..Default::default()
     };
     let mut store = SessionStore::open_or_create(path, opts, false).map_err(io::Error::other)?;
+    let labels = store.read_entry_labels().unwrap_or_default();
     let max_items = (req.max_items as usize).clamp(1, 512);
     if req.window == Some(true) {
         let leaf = req.snapshot.snapshot_leaf_id.as_deref().or(fallback_leaf);
@@ -1919,13 +1912,14 @@ fn read_sqlite_tree_children(
                 None
             };
             let child_count = child_counts.get(&row.seq).copied().unwrap_or(0);
+            let label = labels.get(&row.id).cloned();
             items.push(TreeChildItem {
                 entry_id: row.id,
                 parent_id,
                 entry_type: ss_entry_type_str(row.type_code).to_string(),
                 role: ss_role_str(row.role_code).map(String::from),
                 timestamp: metis_session_idx::format_iso8601_ms(row.ts_ms),
-                label: None,
+                label,
                 preview,
                 child_count,
             });
@@ -1976,13 +1970,14 @@ fn read_sqlite_tree_children(
             None
         };
         let child_count = child_counts.get(&row.seq).copied().unwrap_or(0);
+        let label = labels.get(&row.id).cloned();
         items.push(TreeChildItem {
             entry_id: row.id,
             parent_id: req.parent_id.clone(),
             entry_type: ss_entry_type_str(row.type_code).to_string(),
             role: ss_role_str(row.role_code).map(String::from),
             timestamp: metis_session_idx::format_iso8601_ms(row.ts_ms),
-            label: None,
+            label,
             preview,
             child_count,
         });
@@ -2706,8 +2701,9 @@ mod tests {
         let explicit = vec![OsString::from("--session"), OsString::from("/tmp/b.jsonl")];
         assert_eq!(
             build_wake_passthrough_args(&explicit, Some(Path::new("/tmp/a.jsonl"))),
-            explicit
+            vec![OsString::from("--session"), OsString::from("/tmp/a.jsonl")]
         );
+        assert_eq!(build_wake_passthrough_args(&explicit, None), explicit);
     }
 
     #[test]

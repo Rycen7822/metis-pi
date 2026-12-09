@@ -250,7 +250,9 @@ pub fn classify_cli_args(args: &[OsString], stdin_is_tty: bool, stdout_is_tty: b
 }
 
 fn is_non_interactive_mode(mode: &str) -> bool {
-    mode.eq_ignore_ascii_case("rpc") || mode.eq_ignore_ascii_case("json")
+    mode.eq_ignore_ascii_case("rpc")
+        || mode.eq_ignore_ascii_case("json")
+        || mode.eq_ignore_ascii_case("text")
 }
 
 fn is_passthrough_subcommand(token: &str) -> bool {

@@ -24,19 +24,31 @@ pub struct CondenseField {
     pub options: Vec<CondenseOption>,
     pub selected: usize,
     pub default_index: usize,
+    pub text_value: Option<String>,
+    pub default_text: Option<String>,
 }
 
 impl CondenseField {
     pub fn current_value(&self) -> Value {
+        if let Some(text) = &self.text_value {
+            return Value::String(text.clone());
+        }
         self.options
             .get(self.selected)
             .map_or(Value::Null, |o| o.value.clone())
     }
 
     pub fn current_label(&self) -> &str {
+        if let Some(text) = &self.text_value {
+            return if text.is_empty() { "(empty)" } else { text.as_str() };
+        }
         self.options
             .get(self.selected)
             .map_or("—", |o| o.label.as_str())
+    }
+
+    pub fn is_text(&self) -> bool {
+        self.text_value.is_some()
     }
 }
 
@@ -78,6 +90,8 @@ impl CondenseFormModal {
                 ],
                 selected: 0,
                 default_index: 0,
+                text_value: None,
+                default_text: None,
             },
             CondenseField {
                 id: "batchingMode".to_string(),
@@ -89,6 +103,8 @@ impl CondenseFormModal {
                 ],
                 selected: 0,
                 default_index: 0,
+                text_value: None,
+                default_text: None,
             },
             CondenseField {
                 id: "summarizerThinking".to_string(),
@@ -102,6 +118,8 @@ impl CondenseFormModal {
                 ],
                 selected: 0,
                 default_index: 0,
+                text_value: None,
+                default_text: None,
             },
             CondenseField {
                 id: "autoBudget".to_string(),
@@ -115,6 +133,8 @@ impl CondenseFormModal {
                 ],
                 selected: 2,
                 default_index: 2,
+                text_value: None,
+                default_text: None,
             },
             CondenseField {
                 id: "showPruneStatusLine".to_string(),
@@ -123,6 +143,8 @@ impl CondenseFormModal {
                 options: vec![opt(json!(true), "ON"), opt(json!(false), "OFF")],
                 selected: 0,
                 default_index: 0,
+                text_value: None,
+                default_text: None,
             },
             CondenseField {
                 id: "quietOversizedSkips".to_string(),
@@ -131,6 +153,8 @@ impl CondenseFormModal {
                 options: vec![opt(json!(false), "OFF"), opt(json!(true), "ON")],
                 selected: 0,
                 default_index: 0,
+                text_value: None,
+                default_text: None,
             },
         ])
     }
@@ -153,10 +177,36 @@ impl CondenseFormModal {
         }
         if key.is_ctrl('r') {
             for f in &mut self.fields {
-                f.selected = f.default_index.min(f.options.len().saturating_sub(1));
+                if let Some(def) = &f.default_text {
+                    f.text_value = Some(def.clone());
+                } else {
+                    f.selected = f.default_index.min(f.options.len().saturating_sub(1));
+                }
             }
             self.dirty = true;
             return SelectorOutcome::Handled;
+        }
+        if !self.fields.is_empty() && self.fields[self.selected].is_text() {
+            let f = &mut self.fields[self.selected];
+            if key.modifiers.is_empty() || key.modifiers.shift {
+                match key.code {
+                    KeyCode::Backspace => {
+                        if let Some(text) = &mut f.text_value {
+                            text.pop();
+                            self.dirty = true;
+                        }
+                        return SelectorOutcome::Handled;
+                    }
+                    KeyCode::Char(c) if !c.is_control() => {
+                        if let Some(text) = &mut f.text_value {
+                            text.push(c);
+                            self.dirty = true;
+                        }
+                        return SelectorOutcome::Handled;
+                    }
+                    _ => {}
+                }
+            }
         }
         if key.modifiers.is_empty() && !self.fields.is_empty() {
             match key.code {

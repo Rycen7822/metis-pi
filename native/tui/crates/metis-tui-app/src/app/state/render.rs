@@ -44,11 +44,19 @@ impl AppState {
         self.selection.extract_text_from_abs_rows(s.row, &rows)
     }
 
-    fn append_cursor_escape(cursor: Option<(u16, u16)>, show_hardware_cursor: bool, ansi: &mut String) {
+    fn append_cursor_escape(
+        cursor: Option<(u16, u16)>,
+        cols: u16,
+        rows: u16,
+        show_hardware_cursor: bool,
+        ansi: &mut String,
+    ) {
         if let Some((cx, cy)) = cursor {
             use std::fmt::Write as _;
             let vis = if show_hardware_cursor { "\x1b[?25h" } else { "\x1b[?25l" };
-            let _ = write!(ansi, "\x1b[{};{}H{vis}", cy + 1, cx + 1);
+            let clamped_x = cx.min(cols.saturating_sub(1));
+            let clamped_y = cy.min(rows.saturating_sub(1));
+            let _ = write!(ansi, "\x1b[{};{}H{vis}", clamped_y + 1, clamped_x + 1);
         } else {
             ansi.push_str("\x1b[?25l");
         }
@@ -69,8 +77,8 @@ impl AppState {
     }
 
     pub(super) fn can_shimmer_only(&self, cols: u16, rows: u16) -> Option<Rect> {
-        let cols_c = cols.max(16);
-        let rows_c = rows.max(6);
+        let cols_c = cols.max(1);
+        let rows_c = rows.max(1);
         if !self.has_front_buf
             || self.full_dirty
             || !self.shimmer_only_pending
@@ -137,7 +145,7 @@ impl AppState {
         rows: u16,
         emitter: &DiffEmitter,
     ) -> (CellBuffer, String) {
-        let mut buf = CellBuffer::new(cols.max(16), rows.max(6));
+        let mut buf = CellBuffer::new(cols.max(1), rows.max(1));
         let (meta, transcript_rows) = {
             let mut ctx = self.render_ctx();
             render_fullscreen_frame_into(cols, rows, &mut ctx, &mut buf, true)
@@ -152,7 +160,7 @@ impl AppState {
             ansi.push_str(&kitty_deletions);
         }
         ansi.push_str(&emitter.emit(prev, &buf));
-        Self::append_cursor_escape(cursor, self.show_hardware_cursor, &mut ansi);
+        Self::append_cursor_escape(cursor, cols.max(1), rows.max(1), self.show_hardware_cursor, &mut ansi);
         (buf, ansi)
     }
 
@@ -178,6 +186,8 @@ impl AppState {
                 if !self.ansi_buf.is_empty() {
                     Self::append_cursor_escape(
                         self.last_geometry.hardware_cursor,
+                        cols.max(1),
+                        rows.max(1),
                         self.show_hardware_cursor,
                         &mut self.ansi_buf,
                     );
@@ -209,7 +219,7 @@ impl AppState {
         }
         let full_redraw = !self.has_front_buf;
         emitter.emit_into(&self.front_buf, &self.back_buf, full_redraw, &mut self.ansi_buf);
-        Self::append_cursor_escape(cursor, self.show_hardware_cursor, &mut self.ansi_buf);
+        Self::append_cursor_escape(cursor, cols.max(1), rows.max(1), self.show_hardware_cursor, &mut self.ansi_buf);
 
         std::mem::swap(&mut self.front_buf, &mut self.back_buf);
         self.has_front_buf = true;

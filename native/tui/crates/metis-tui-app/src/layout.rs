@@ -119,7 +119,7 @@ pub struct FrameRenderCtx<'a> {
 }
 
 pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_>) -> RenderedFrame {
-    let mut buf = CellBuffer::new(cols.max(16), rows.max(6));
+    let mut buf = CellBuffer::new(cols.max(1), rows.max(1));
     let (meta, transcript_rows) = render_fullscreen_frame_into(cols, rows, ctx, &mut buf, true);
     RenderedFrame {
         buffer: buf,
@@ -140,8 +140,8 @@ pub fn render_fullscreen_frame_into(
     buf: &mut CellBuffer,
     collect_transcript_rows: bool,
 ) -> (RenderedFrameMeta, Vec<StyledRow>) {
-    let cols = cols.max(16);
-    let rows = rows.max(6);
+    let cols = cols.max(1);
+    let rows = rows.max(1);
     let screen = Rect::new(0, 0, cols, rows);
     if buf.width() != cols || buf.height() != rows {
         *buf = CellBuffer::new(cols, rows);
@@ -158,8 +158,11 @@ pub fn render_fullscreen_frame_into(
     } else {
         0
     };
-    let avail_w = cols.saturating_sub(margin.saturating_mul(2)).max(16);
-    let content_w = cfg.max_content_width.map_or(avail_w, |max_w| avail_w.min(max_w.max(20)));
+    let avail_w = cols.saturating_sub(margin.saturating_mul(2)).max(1);
+    let content_w = cfg
+        .max_content_width
+        .map_or(avail_w, |max_w| avail_w.min(max_w.max(20)))
+        .min(cols);
     let content_x = (cols.saturating_sub(content_w)) / 2;
     let content = Rect::new(content_x, 0, content_w, rows);
 
@@ -482,12 +485,17 @@ pub fn render_fullscreen_frame_into(
         theme.fg(ThemeToken::Muted),
     );
 
-    let avail_for_composer = dock.bottom().saturating_sub(y + below_widget_h + footer_h).max(1);
+    let comp_y = y.min(rows.saturating_sub(1));
+    let avail_for_composer = dock
+        .bottom()
+        .saturating_sub(comp_y + below_widget_h + footer_h)
+        .max(1)
+        .min(rows.saturating_sub(comp_y).max(1));
     let actual_comp_h = composer_box_h.min(avail_for_composer);
-    let composer_box = Rect::new(content_x, y, content_w, actual_comp_h);
+    let composer_box = Rect::new(content_x, comp_y, content_w, actual_comp_h);
     let composer_inner = Rect::new(
-        content_x + prefix_w,
-        y + u16::from(actual_comp_h >= 3),
+        (content_x + prefix_w).min(cols.saturating_sub(1)),
+        (comp_y + u16::from(actual_comp_h >= 3)).min(rows.saturating_sub(1)),
         content_w.saturating_sub(prefix_w + 1).max(1),
         actual_comp_h.saturating_sub(if actual_comp_h >= 3 { 2 } else { 0 }).max(1),
     );

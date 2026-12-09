@@ -408,6 +408,13 @@ impl BackendSupervisor {
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => {
+                    #[cfg(unix)]
+                    if let Some(pgid) = self.child_pgid
+                        && pgid > 0
+                        && unix_pgid_alive(pgid)
+                    {
+                        self.force_terminate().await;
+                    }
                     self.endpoint.cleanup();
                     return ShutdownReport {
                         clean_exit: status.success(),
@@ -434,7 +441,7 @@ impl BackendSupervisor {
         }
     }
 
-    async fn force_terminate(&mut self) {
+    pub(crate) async fn force_terminate(&mut self) {
         #[cfg(unix)]
         {
             if let Some(pgid) = self.child_pgid
