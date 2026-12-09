@@ -1032,7 +1032,7 @@ mod tests {
         ] {
             assert_eq!(classify_cli_args(&os_vec(argv), in_tty, out_tty), CliRoute::Version);
         }
-        assert_eq!(format_metis_version("0.25.0", "1.8.0"), "metis 0.25.0 (pi 1.8.0)");
+        assert_eq!(format_metis_version("0.25.0", "1.9.0"), "metis 0.25.0 (pi 1.9.0)");
     }
 
     #[test]

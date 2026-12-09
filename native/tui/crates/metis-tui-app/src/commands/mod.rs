@@ -343,6 +343,8 @@ pub fn open_model_selector_with_query(app: &mut AppState, prefill: Option<String
                 .unwrap_or_else(|| "default".to_string()),
             display_name: model_id.clone(),
             model_id,
+            label: None,
+            rank: 0,
             context_window: app
                 .store
                 .footer_snapshot

@@ -161,6 +161,10 @@ impl AppState {
         });
         let mut store = AppStore::new(DocStore::default());
         store.set_cwd(&cwd_display, initial_git);
+        let keybindings = crate::keybindings::KeybindingsConfig::load();
+        if let Some(err) = keybindings.load_error() {
+            store.push_notification(NotifyLevel::Warning, err.to_string());
+        }
         Self {
             store,
             composer: Composer::new(),
@@ -184,7 +188,7 @@ impl AppState {
             external_editor: None,
             available_thinking_levels: Vec::new(),
             extension_shortcuts: Vec::new(),
-            keybindings: crate::keybindings::KeybindingsConfig::load(),
+            keybindings,
             last_geometry: FrameGeometry::default(),
             last_scroll_top: 0,
             last_total_transcript_rows: 0,

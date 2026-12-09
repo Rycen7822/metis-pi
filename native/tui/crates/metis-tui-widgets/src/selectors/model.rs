@@ -9,13 +9,17 @@ use crate::ui::{
     move_list_selection, paint_clipped, paint_scrollbar, paint_selectable_row, scroll_window,
 };
 
-use super::fuzzy::fuzzy_filter_indices_into;
+use super::fuzzy::{fuzzy_filter_indices_into, fuzzy_filter_indices_into_with_penalty};
+
+const RANK_SEARCH_PENALTY: f64 = 5.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelChoice {
     pub provider: String,
     pub model_id: String,
     pub display_name: String,
+    pub label: Option<String>,
+    pub rank: i32,
     pub context_window: Option<u64>,
     pub input_cost_per_m: Option<f64>,
     pub output_cost_per_m: Option<f64>,
@@ -98,13 +102,22 @@ impl ModelSelector {
     }
 
     fn refilter(&mut self) {
-        let raw = fuzzy_filter_indices_into(&self.items, self.query.text(), |m, buf| {
-            buf.push_str(&m.provider);
-            buf.push(' ');
-            buf.push_str(&m.model_id);
-            buf.push(' ');
-            buf.push_str(&m.display_name);
-        });
+        let raw = fuzzy_filter_indices_into_with_penalty(
+            &self.items,
+            self.query.text(),
+            |m, buf| {
+                buf.push_str(&m.provider);
+                buf.push(' ');
+                buf.push_str(&m.model_id);
+                buf.push(' ');
+                buf.push_str(&m.display_name);
+                if let Some(label) = m.label.as_deref() {
+                    buf.push(' ');
+                    buf.push_str(label);
+                }
+            },
+            |m| f64::from(m.rank) * RANK_SEARCH_PENALTY,
+        );
         self.filtered = raw
             .into_iter()
             .filter(|&i| self.items.get(i).is_some_and(|m| self.matches_scope(m)))
@@ -237,7 +250,13 @@ impl ModelSelector {
                 if let (Some(inp), Some(out)) = (item.input_cost_per_m, item.output_cost_per_m) {
                     badges.push(format!("${inp:.2}/${out:.2}"));
                 }
-                let line = format!("{marker}{}  [{}]", item.model_id, badges.join(" · "));
+                let label_suffix = item
+                    .label
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" · {s}"))
+                    .unwrap_or_default();
+                let line = format!("{marker}{}{label_suffix}  [{}]", item.model_id, badges.join(" · "));
                 let row_rect = Rect::new(inner.x, y, list_w, 1);
                 paint_selectable_row(buf, row_rect, &line, idx == self.selected, text_s, sel_bg);
                 self.row_targets.push(HitTarget::new(row_rect, idx));
@@ -476,6 +495,8 @@ impl ThinkingSelector {
 pub struct ScopedModelEntry {
     pub provider: String,
     pub model_id: String,
+    pub label: Option<String>,
+    pub rank: i32,
     pub enabled: bool,
 }
 
@@ -526,11 +547,20 @@ impl ScopedModelsSelector {
     }
 
     fn refilter(&mut self) {
-        self.filtered = fuzzy_filter_indices_into(&self.items, self.query.text(), |m, buf| {
-            buf.push_str(&m.provider);
-            buf.push(' ');
-            buf.push_str(&m.model_id);
-        });
+        self.filtered = fuzzy_filter_indices_into_with_penalty(
+            &self.items,
+            self.query.text(),
+            |m, buf| {
+                buf.push_str(&m.provider);
+                buf.push(' ');
+                buf.push_str(&m.model_id);
+                if let Some(label) = m.label.as_deref() {
+                    buf.push(' ');
+                    buf.push_str(label);
+                }
+            },
+            |m| f64::from(m.rank) * RANK_SEARCH_PENALTY,
+        );
         if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len().saturating_sub(1);
         }
@@ -701,7 +731,13 @@ impl ScopedModelsSelector {
             let item = &self.items[item_idx];
             let y = list_y + dy as u16;
             let check = if item.enabled { "[x]" } else { "[ ]" };
-            let line = format!("{check} {} / {}", item.provider, item.model_id);
+            let label_suffix = item
+                .label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default();
+            let line = format!("{check} {} / {}{label_suffix}", item.provider, item.model_id);
             let row_rect = Rect::new(inner.x, y, inner.width, 1);
             paint_selectable_row(
                 buf,
