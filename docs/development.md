@@ -14,8 +14,8 @@ npm run prepare:subagents
 
 - **目录划分**：`test/core/`（纯逻辑/渲染）、`test/contract/`（真实宿主与扩展契约）、`test/io/`、`test/protocol/`、`test/resource/`、`test/lsp/`、`test/ask-user-question/`、`test/subagents/`、`test/formal/`；共享夹具在 `test/helpers/`，一次性实验与临时日志放 `.work/`。
 - **Node / Bun / Vitest**：`scripts/test.mjs` 按套件筛选测试；问卷套件中经验证的用例在 [Bun 清单](../config/bun/ask-files.json) 中由 Bun 运行，依赖 Vitest mock/假时钟或 Unicode 差异的用例及新增文件留在 Vitest。CI 对根测试与 Web Access 使用 `--test-shard=1/2` / `2/2`（问卷套件只在根测试第 1 片执行）。
-- **Web Access**：测试位于 `src/pi-web-access/test/` 并直接消费预构建产物；修改 Web 源码后须先 `npm run build:web-access`，再 `npm run test:web-access`（Linux CI 校验产物与提交一致）。
-- **扩展分包与无头宿主**：修改 `extensions/` 或其懒加载门面后运行 `npm run build:extensions`；修改 `src/tui-host/` 后运行 `npm run build:tui-host`（构建自动拦截任何 `pi-tui` / `modes/interactive` 依赖）。
+- **Web Access**：测试位于 `src/pi-web-access/test/` 并直接消费预构建产物；`src/pi-web-access/dist/` 不进 Git，修改 Web 源码后运行 `npm run build:web-access` 再 `npm run test:web-access`。
+- **扩展分包与无头宿主**：`src/extensions-bundle/dist/` 与 `src/tui-host/dist/` 不进 Git（由 CI、`prepack` 与发版构建生成）；本地修改 `extensions/` 或 `src/tui-host/` 后分别运行 `npm run build:extensions`、`npm run build:tui-host`（构建自动拦截任何 `pi-tui` / `modes/interactive` 依赖）。
 - **终端 PTY 与形式化**：`npm run test:pty:strict`（Classic Pi）与 `npm run test:pty:metis`（Native TUI）依赖 `tmux`、离线提供商与测试剪贴板；单场景可用 `npm run test:pty -- --journey=E3`。`npm run test:formal` 需 Java 与 TLC，见 [模型说明](../test/formal/README.md)。[Benchmarks](../benchmarks/README.md) 独立于产品测试。
 
 ## 静态检查与门禁

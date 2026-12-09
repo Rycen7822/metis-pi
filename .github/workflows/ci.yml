@@ -167,6 +167,8 @@ jobs:
         if: matrix.lane.suite != 'web-access'
       - run: npm run build:plugins
         if: "!matrix.lane.python_args"
+      - run: npm run build:tui-host && npm run build:extensions
+        if: matrix.lane.suite != 'web-access' && !matrix.lane.python_args
       - name: Cache TypeScript build info
         if: matrix.lane.name == 'Checks'
         uses: actions/cache@v4
@@ -196,11 +198,6 @@ jobs:
         run: >-
           npm run lint:tests && npm run lint:comments && npm run lint:types &&
           npm run lint:repo && npm run verify:native-assets && npm run check && npm run check:test
-      - name: Require rebuilt Web Access bundles to match the checkout
-        if: runner.os == 'Linux' && matrix.lane.name == 'Web 1'
-        run: |
-          changes=$(git status --porcelain -- src/pi-web-access/dist)
-          if [[ -n "$changes" ]]; then printf '%s\n' "$changes"; exit 1; fi
       - name: Run ${{ matrix.lane.name }} tests
         if: matrix.lane.shard
         run: node scripts/test.mjs ${{ matrix.lane.suite }} --test-shard=${{ matrix.lane.shard }}
