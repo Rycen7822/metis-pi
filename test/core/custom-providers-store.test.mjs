@@ -80,7 +80,7 @@ test("store ensures custom. ids, strips inline apiKey to 0600 auth file, and imp
   assert.equal(piAuthAfter.moveme, undefined);
 });
 
-test("registrar pushes live Pi 1.8.0 registrations and unregisters deleted providers", (t) => {
+test("registrar pushes live Pi 1.9.0 registrations and unregisters deleted providers", (t) => {
   const dir = makeTempDir(t);
   const store = new CustomProviderStore(dir);
   const registered = new Map();

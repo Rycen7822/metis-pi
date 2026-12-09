@@ -25,8 +25,12 @@ const METIS_COPY_ITEMS = [
 ];
 const EXCLUDED_DIRS = new Set(["target", "evidence", "test", ".work", "node_modules", "__pycache__"]);
 
-function findPi18NodeModules() {
-	const candidates = [process.env.METIS_PI18_NODE_MODULES, path.join(REPO_ROOT, "node_modules")];
+function findPiSdkNodeModules() {
+	const candidates = [
+		process.env.METIS_PI_NODE_MODULES,
+		process.env.METIS_PI18_NODE_MODULES,
+		path.join(REPO_ROOT, "node_modules"),
+	];
 	try {
 		const commonDir = execFileSync("git", ["-C", REPO_ROOT, "rev-parse", "--git-common-dir"], {
 			encoding: "utf8",
@@ -41,7 +45,7 @@ function findPi18NodeModules() {
 		const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
 		if (pkg.version === sdkVersion) return path.resolve(dir);
 	}
-	throw new Error(`Could not locate physical Pi ${sdkVersion} node_modules; set METIS_PI18_NODE_MODULES`);
+	throw new Error(`Could not locate physical Pi ${sdkVersion} node_modules; set METIS_PI_NODE_MODULES`);
 }
 
 function assertNoSymlinks(dir) {
@@ -155,18 +159,19 @@ if (origLoad) {
 	"utf8",
 );
 
-const srcNodeModules = findPi18NodeModules();
-const seedReleaseDir = path.join(dirs.managed, "releases", "1.8.0-seed");
+const srcNodeModules = findPiSdkNodeModules();
+const seedVersion = `${sdkVersion}-seed`;
+const seedReleaseDir = path.join(dirs.managed, "releases", seedVersion);
 fs.mkdirSync(path.join(seedReleaseDir, "node_modules"), { recursive: true });
 fs.cpSync(srcNodeModules, path.join(seedReleaseDir, "node_modules"), { recursive: true, dereference: true });
 fs.writeFileSync(
 	path.join(dirs.managed, "managed-install.json"),
 	JSON.stringify({ kind: "pi-managed-install", schemaVersion: 1, layout: "releases-v1" }, null, 2) + "\n",
 );
-fs.writeFileSync(path.join(dirs.managed, "current-version"), "1.8.0-seed\n", { mode: 0o600 });
+fs.writeFileSync(path.join(dirs.managed, "current-version"), `${seedVersion}\n`, { mode: 0o600 });
 
 const sdkResult = await ensureSDK({ managedRoot: dirs.managed });
-assert.equal(sdkResult.status, "installed", "ensureSDK should install isolated managed Pi 1.8.0 + metis release");
+assert.equal(sdkResult.status, "installed", `ensureSDK should install isolated managed Pi ${sdkVersion} + metis release`);
 assert.equal(sdkResult.patches, sdkPatchCount, `expected ${sdkPatchCount} SDK patches`);
 const RELEASE_DIR = path.dirname(path.dirname(path.dirname(sdkResult.metisBin)));
 const PI_BIN = path.join(RELEASE_DIR, "node_modules", ".bin", "pi");
