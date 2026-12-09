@@ -569,25 +569,9 @@ export class SearchDaemonClient {
     return this.ensureStdioProcess();
   }
 
-  private wrapIpcSocket(socket: Socket): DaemonProcess {
+  private createProcess(transport: DaemonTransport): DaemonProcess {
     let resolveExit!: () => void;
     const exitPromise = new Promise<void>(resolve => { resolveExit = resolve; });
-    const transport: DaemonTransport = {
-      kind: "ipc",
-      pid: null,
-      get writable() { return !socket.destroyed && socket.writable; },
-      write(chunk, cb) { socket.write(chunk, "utf8", cb); },
-      end(chunk) {
-        if (chunk !== undefined) socket.end(chunk, "utf8");
-        else socket.end();
-      },
-      destroy() { socket.destroy(); },
-      setRef(keepAlive) {
-        if (socket.destroyed) return;
-        if (keepAlive) socket.ref();
-        else socket.unref();
-      },
-    };
     const proc: DaemonProcess = {
       transport,
       pending: new Map(),
@@ -608,6 +592,26 @@ export class SearchDaemonClient {
       closed: false,
     };
     this.current = proc;
+    return proc;
+  }
+
+  private wrapIpcSocket(socket: Socket): DaemonProcess {
+    const proc = this.createProcess({
+      kind: "ipc",
+      pid: null,
+      get writable() { return !socket.destroyed && socket.writable; },
+      write(chunk, cb) { socket.write(chunk, "utf8", cb); },
+      end(chunk) {
+        if (chunk !== undefined) socket.end(chunk, "utf8");
+        else socket.end();
+      },
+      destroy() { socket.destroy(); },
+      setRef(keepAlive) {
+        if (socket.destroyed) return;
+        if (keepAlive) socket.ref();
+        else socket.unref();
+      },
+    });
     socket.on("data", (chunk: Buffer) => this.onStdoutChunk(proc, chunk));
     socket.on("error", error => {
       if (!proc.shuttingDown && !proc.exited) {
@@ -631,9 +635,7 @@ export class SearchDaemonClient {
         windowsHide: true,
       },
     );
-    let resolveExit!: () => void;
-    const exitPromise = new Promise<void>(resolve => { resolveExit = resolve; });
-    const transport: DaemonTransport = {
+    const proc = this.createProcess({
       kind: "stdio",
       get pid() { return child.pid ?? null; },
       get writable() { return child.stdin.writable; },
@@ -645,27 +647,7 @@ export class SearchDaemonClient {
       destroy() { child.stdin.destroy(); },
       kill(signal) { child.kill(signal); },
       setRef(keepAlive) { setProcessRef(child, keepAlive); },
-    };
-    const proc: DaemonProcess = {
-      transport,
-      pending: new Map(),
-      abandonedCreates: new Set(),
-      exitPromise,
-      resolveExit,
-      lineChunks: [],
-      lineBytes: 0,
-      stderrChunks: [],
-      stderrBytes: 0,
-      activeHandles: 0,
-      inFlightCreates: 0,
-      shutdownWaiters: 0,
-      handshakeSucceeded: false,
-      shutdownWhenDrained: false,
-      shuttingDown: false,
-      exited: false,
-      closed: false,
-    };
-    this.current = proc;
+    });
 
     child.on("error", error => {
       this.failProcess(proc, new Error(`Search daemon failed to start (${this.binaryPath}): ${error.message}`, { cause: error }));
@@ -932,17 +914,9 @@ class DaemonFileFinder implements AsyncFileFinderApi {
     }, data => data as MixedSearchResult);
   }
 
-  async grep(pattern: string, options: GrepOptions = {}): Promise<Result<GrepResult>> {
-    if (pattern.includes("\0") || options.constraints?.includes("\0")) {
-      return err("NUL is not supported in native search input.");
-    }
-    if (options.cursor && !validIndexVersion(options.cursor._indexVersion)) {
-      return err("Native content cursor has no valid index revision; restart the query without a cursor.");
-    }
-    return this.invoke("grep", {
-      pattern,
+  private grepWireOptions(options: Omit<GrepOptions, "mode">): Record<string, unknown> {
+    return {
       constraints: options.constraints ?? "",
-      mode: options.mode ?? "plain",
       maxFileSize: nonNegInt(options.maxFileSize),
       maxMatchesPerFile: nonNegInt(options.maxMatchesPerFile),
       smartCase: options.smartCase === false ? false : true,
@@ -953,6 +927,20 @@ class DaemonFileFinder implements AsyncFileFinderApi {
       beforeContext: nonNegInt(options.beforeContext),
       afterContext: nonNegInt(options.afterContext),
       expectedIndexVersion: nonNegInt(options.cursor?._indexVersion),
+    };
+  }
+
+  async grep(pattern: string, options: GrepOptions = {}): Promise<Result<GrepResult>> {
+    if (pattern.includes("\0") || options.constraints?.includes("\0")) {
+      return err("NUL is not supported in native search input.");
+    }
+    if (options.cursor && !validIndexVersion(options.cursor._indexVersion)) {
+      return err("Native content cursor has no valid index revision; restart the query without a cursor.");
+    }
+    return this.invoke("grep", {
+      pattern,
+      mode: options.mode ?? "plain",
+      ...this.grepWireOptions(options),
     }, data => decodeGrepResult(data as WireGrepResult));
   }
 
@@ -970,17 +958,7 @@ class DaemonFileFinder implements AsyncFileFinderApi {
     }
     return this.invoke("multi_grep", {
       patterns: options.patterns,
-      constraints: options.constraints ?? "",
-      maxFileSize: nonNegInt(options.maxFileSize),
-      maxMatchesPerFile: nonNegInt(options.maxMatchesPerFile),
-      smartCase: options.smartCase === false ? false : true,
-      fileOffset: nonNegInt(options.cursor?._offset),
-      pageSize: nonNegInt(options.pageSize),
-      timeBudgetMs: nonNegInt(options.timeBudgetMs),
-      enforceTimeBudget: Boolean(options.enforceTimeBudget),
-      beforeContext: nonNegInt(options.beforeContext),
-      afterContext: nonNegInt(options.afterContext),
-      expectedIndexVersion: nonNegInt(options.cursor?._indexVersion),
+      ...this.grepWireOptions(options),
     }, data => decodeGrepResult(data as WireGrepResult));
   }
 

@@ -36,63 +36,15 @@ export async function queryInputBudget(model: Model<Api>, system: string, inputT
 	const perMessage = model.id === "gpt-3.5-turbo-0301" ? 4 : 3;
 	// Neither pre-tokenizer can join a newline to a following '[' or '#'. Keep trailing newlines on the left.
 	const splitPieces = (text: string) => text.split(/(?<=\n\n)(?=\[|#)/u);
-	const addon = loadNativeAddon();
-	if (addon) {
-		const encoderPath = require.resolve(`tiktoken/encoders/${name}.json`);
-		const countSync = (texts: string[], stopAfter: number): number => {
-			signal?.throwIfAborted();
-			const raw = addon.countTokensJson(JSON.stringify({
-				encoder_path: encoderPath,
-				texts: texts.map(toWellFormedUtf8),
-				...(Number.isFinite(stopAfter) ? { stop_after: stopAfter } : {}),
-				max_bpe_run: MAX_BPE_RUN,
-			}));
-			return (JSON.parse(raw) as { total: number }).total;
-		};
-		try {
-			const fixed = 3 + 2 * perMessage + countSync(["system", "user", system], Infinity);
-			return {
-				name,
-				limit: inputTokens - fixed,
-				unitsPerToken: 1,
-				async measure(text, stopAfter = Infinity) {
-					const pieces = splitPieces(text);
-					if (text.length <= MAX_HELPER_BATCH_UNITS || pieces.length === 1) return countSync(pieces, stopAfter);
-					let total = 0;
-					let batch: string[] = [];
-					let units = 0;
-					for (const piece of pieces) {
-						signal?.throwIfAborted();
-						if (batch.length && units + piece.length > MAX_HELPER_BATCH_UNITS) {
-							total += countSync(batch, stopAfter - total);
-							if (total > stopAfter) return total;
-							batch = [];
-							units = 0;
-						}
-						batch.push(piece);
-						units += piece.length;
-					}
-					return batch.length ? total + countSync(batch, stopAfter - total) : total;
-				},
-			};
-		} catch {
-			signal?.throwIfAborted();
-		}
-	}
-	const helperBin = resolveServeIpcBinary();
-	const sharedClient = helperBin ? getSharedHelperClient(helperBin) : undefined;
-	if (sharedClient) {
-		const encoderPath = require.resolve(`tiktoken/encoders/${name}.json`);
-		const countBatch = async (texts: string[], stopAfter: number): Promise<number> => {
-			const client = getSharedHelperClient(helperBin) ?? sharedClient;
-			const response = await client.request<{ total: number }>("token_count", {
-				encoder_path: encoderPath,
-				texts: texts.map(toWellFormedUtf8),
-				...(Number.isFinite(stopAfter) ? { stop_after: stopAfter } : {}),
-				max_bpe_run: MAX_BPE_RUN,
-			}, signal);
-			return response.total;
-		};
+	const buildRequest = (encoderPath: string, texts: string[], stopAfter: number) => ({
+		encoder_path: encoderPath,
+		texts: texts.map(toWellFormedUtf8),
+		...(Number.isFinite(stopAfter) ? { stop_after: stopAfter } : {}),
+		max_bpe_run: MAX_BPE_RUN,
+	});
+	const tryBatchedBudget = async (
+		countBatch: (texts: string[], stopAfter: number) => Promise<number> | number,
+	): Promise<QueryInputBudget | undefined> => {
 		try {
 			const fixed = 3 + 2 * perMessage + await countBatch(["system", "user", system], Infinity);
 			return {
@@ -121,7 +73,29 @@ export async function queryInputBudget(model: Model<Api>, system: string, inputT
 			};
 		} catch {
 			signal?.throwIfAborted();
+			return undefined;
 		}
+	};
+	const addon = loadNativeAddon();
+	if (addon) {
+		const encoderPath = require.resolve(`tiktoken/encoders/${name}.json`);
+		const budget = await tryBatchedBudget((texts, stopAfter) => {
+			signal?.throwIfAborted();
+			const raw = addon.countTokensJson(JSON.stringify(buildRequest(encoderPath, texts, stopAfter)));
+			return (JSON.parse(raw) as { total: number }).total;
+		});
+		if (budget) return budget;
+	}
+	const helperBin = resolveServeIpcBinary();
+	const sharedClient = helperBin ? getSharedHelperClient(helperBin) : undefined;
+	if (sharedClient) {
+		const encoderPath = require.resolve(`tiktoken/encoders/${name}.json`);
+		const budget = await tryBatchedBudget(async (texts, stopAfter) => {
+			const client = getSharedHelperClient(helperBin) ?? sharedClient;
+			const response = await client.request<{ total: number }>("token_count", buildRequest(encoderPath, texts, stopAfter), signal);
+			return response.total;
+		});
+		if (budget) return budget;
 	}
 
 	const { get_encoding } = await import("tiktoken");
