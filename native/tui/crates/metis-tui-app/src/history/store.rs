@@ -29,7 +29,7 @@ use super::{
 const MAX_PENDING_LIVE_BUFFER: usize = 512;
 
 #[derive(Debug, Default)]
-pub(self) struct RowStartsCache {
+struct RowStartsCache {
     starts: Vec<usize>,
     total_rows: usize,
     dirty: bool,
@@ -229,7 +229,7 @@ impl DocStore {
         next
     }
 
-    pub(self) fn drop_rendered_at(&mut self, idx: usize) {
+    fn drop_rendered_at(&mut self, idx: usize) {
         if let Some(rendered) = self.entries[idx].rendered.take() {
             self.cached_bytes = self.cached_bytes.saturating_sub(rendered.accounted_bytes);
         }
@@ -703,7 +703,7 @@ impl DocStore {
         }
     }
 
-    pub(self) fn mutate_entry_body(
+    fn mutate_entry_body(
         &mut self,
         idx: usize,
         mark_live: Option<bool>,
@@ -729,7 +729,7 @@ impl DocStore {
         self.invalidate_row_starts();
     }
 
-    pub(self) fn push_entry(
+    fn push_entry(
         &mut self,
         id: String,
         kind: EntryKind,
@@ -786,12 +786,12 @@ impl DocStore {
         idx
     }
 
-    pub(self) fn next_touch(&mut self) -> u64 {
+    fn next_touch(&mut self) -> u64 {
         self.touch_clock = self.touch_clock.saturating_add(1);
         self.touch_clock
     }
 
-    pub(self) fn reconcile_tool_results_for_slice(&mut self, range: Range<usize>) {
+    fn reconcile_tool_results_for_slice(&mut self, range: Range<usize>) {
         for idx in range {
             match self.entries[idx].kind {
                 EntryKind::Assistant => self.reconcile_assistant_child_tools(idx),
@@ -826,7 +826,7 @@ impl DocStore {
         }
     }
 
-    pub(self) fn reconcile_tool_result_with_assistant_call(&mut self, result_idx: usize) {
+    fn reconcile_tool_result_with_assistant_call(&mut self, result_idx: usize) {
         let Some(tool_call_id) = self
             .entries
             .get(result_idx)
@@ -914,7 +914,7 @@ impl DocStore {
         }
     }
 
-    pub(self) fn index_hydrated_tools(&mut self, idx: usize) {
+    fn index_hydrated_tools(&mut self, idx: usize) {
         let entry = &self.entries[idx];
         let Some(body) = &entry.hydrated else {
             return;
@@ -954,11 +954,11 @@ impl DocStore {
         }
     }
 
-    pub(self) fn invalidate_row_starts(&mut self) {
+    fn invalidate_row_starts(&mut self) {
         self.row_starts_cache.get_mut().dirty = true;
     }
 
-    pub(self) fn ensure_row_starts(&self) -> Ref<'_, RowStartsCache> {
+    fn ensure_row_starts(&self) -> Ref<'_, RowStartsCache> {
         if self.row_starts_cache.borrow().dirty {
             let mut cache = self.row_starts_cache.borrow_mut();
             if cache.dirty {
@@ -976,7 +976,7 @@ impl DocStore {
         self.row_starts_cache.borrow()
     }
 
-    pub(self) fn update_row_start_for_entry(&mut self, idx: usize, old_rows: usize, new_rows: usize) {
+    fn update_row_start_for_entry(&mut self, idx: usize, old_rows: usize, new_rows: usize) {
         if old_rows == new_rows {
             return;
         }
@@ -1039,7 +1039,7 @@ fn extract_prompt_preview(body: &HydratedBody) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-pub(self) fn find_tool_card_mut<'a>(
+fn find_tool_card_mut<'a>(
     body: &'a mut HydratedBody,
     tool_call_id: &str,
 ) -> Option<&'a mut super::ToolCardData> {

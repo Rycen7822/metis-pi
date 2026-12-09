@@ -27,8 +27,8 @@ pub const BASH_USER_PREVIEW_LINES: usize = 20;
 pub const CODEMODE_SCRIPT_PREVIEW_ROWS: usize = 12;
 pub const CODEMODE_NESTED_CAP: usize = 8;
 
-pub(self) const CODEX_CYAN: Color = Color::Rgb(58, 150, 221);
-pub(self) const CODEMODE_ORANGE: Color = Color::Rgb(217, 119, 6);
+const CODEX_CYAN: Color = Color::Rgb(58, 150, 221);
+const CODEMODE_ORANGE: Color = Color::Rgb(217, 119, 6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThinkingRenderOptions {
@@ -86,11 +86,11 @@ impl ToolCardStatus {
         }
     }
 
-    pub(self) fn is_running(&self) -> bool {
+    fn is_running(&self) -> bool {
         matches!(self, Self::Pending | Self::Running)
     }
 
-    pub(self) fn bullet_style(&self, theme: &Theme) -> Style {
+    fn bullet_style(&self, theme: &Theme) -> Style {
         match self {
             Self::Pending | Self::Running => theme.fg(ThemeToken::Dim),
             Self::Succeeded { .. } => theme.fg(ThemeToken::Success),
@@ -348,14 +348,14 @@ pub struct BashExecutionCard {
     pub expanded: bool,
 }
 
-pub(self) struct CardRenderCtx<'a> {
+struct CardRenderCtx<'a> {
     pub width: usize,
     pub theme: &'a Theme,
     pub global_expanded: bool,
     pub color_cap: ColorCapability,
 }
 
-pub(self) fn header_row_with_decor(
+fn header_row_with_decor(
     spans: Vec<StyledSpan>,
     decor_count: usize,
     width: usize,
@@ -375,7 +375,7 @@ pub(self) fn header_row_with_decor(
     build_mixed_row(parts, width, RowBreakKind::HardNewline)
 }
 
-pub(self) fn rail_notice_row(
+fn rail_notice_row(
     body_prefix: &str,
     connector: &str,
     text: impl Into<String>,
@@ -395,7 +395,7 @@ pub(self) fn rail_notice_row(
     )
 }
 
-pub(self) fn build_mixed_row(
+fn build_mixed_row(
     parts: Vec<(StyledSpan, CopySpanKind)>,
     max_width: usize,
     break_kind: RowBreakKind,
@@ -435,7 +435,7 @@ pub(self) fn build_mixed_row(
     StyledRow::from_parts(clipped, break_kind)
 }
 
-pub(self) fn parse_safe_sgr_spans(line: &str, base: Style, cap: ColorCapability) -> Vec<StyledSpan> {
+fn parse_safe_sgr_spans(line: &str, base: Style, cap: ColorCapability) -> Vec<StyledSpan> {
     let unsafe_mods = Modifiers::UNDERLINE
         .union(Modifiers::BLINK)
         .union(Modifiers::REVERSE)
@@ -466,7 +466,7 @@ pub(self) fn parse_safe_sgr_spans(line: &str, base: Style, cap: ColorCapability)
     out
 }
 
-pub(self) fn append_wrapped_plain_lines(
+fn append_wrapped_plain_lines(
     lines: &[&str],
     style: Style,
     wrap_w: usize,
@@ -481,7 +481,7 @@ pub(self) fn append_wrapped_plain_lines(
     }
 }
 
-pub(self) fn append_wrapped_highlighted_lines(
+fn append_wrapped_highlighted_lines(
     lines: &[&str],
     lang: &str,
     theme: &Theme,
@@ -499,7 +499,7 @@ pub(self) fn append_wrapped_highlighted_lines(
     }
 }
 
-pub(self) fn append_rail_output_rows(
+fn append_rail_output_rows(
     text: &str,
     body_prefix: &str,
     width: usize,

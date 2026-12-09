@@ -223,43 +223,46 @@ impl UsagePanel {
         }
     }
 
+    fn send(kind: &str, payload: serde_json::Value) -> SelectorOutcome<UsageAction> {
+        SelectorOutcome::Action(UsageAction::Send {
+            kind: kind.into(),
+            payload,
+        })
+    }
+
+    fn send_empty(kind: &str) -> SelectorOutcome<UsageAction> {
+        Self::send(kind, json!({}))
+    }
+
     pub fn handle_paste(&mut self, text: &str) -> SelectorOutcome<UsageAction> {
         if !self.filtering {
             return SelectorOutcome::Ignored;
         }
         self.filter_field.insert_str(text);
-        SelectorOutcome::Action(UsageAction::Send {
-            kind: "set_filter".into(),
-            payload: json!({ "filter": self.filter_field.text() }),
-        })
+        Self::send("set_filter", json!({ "filter": self.filter_field.text() }))
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<UsageAction> {
         if self.filtering {
             let prev = self.filter_field.text().to_string();
-            match self.filter_field.handle_inline_edit_key(key) {
+            return match self.filter_field.handle_inline_edit_key(key) {
                 InlineEditEvent::Cancelled => {
                     self.filtering = false;
                     self.filter_field.set_text("");
-                    return SelectorOutcome::Action(UsageAction::Send {
-                        kind: "set_filter".into(),
-                        payload: json!({ "filter": "" }),
-                    });
+                    Self::send("set_filter", json!({ "filter": "" }))
                 }
                 InlineEditEvent::Submitted(_) => {
                     self.filtering = false;
-                    return SelectorOutcome::Handled;
+                    SelectorOutcome::Handled
                 }
                 InlineEditEvent::Continue => {
                     if self.filter_field.text() != prev {
-                        return SelectorOutcome::Action(UsageAction::Send {
-                            kind: "set_filter".into(),
-                            payload: json!({ "filter": self.filter_field.text() }),
-                        });
+                        Self::send("set_filter", json!({ "filter": self.filter_field.text() }))
+                    } else {
+                        SelectorOutcome::Handled
                     }
-                    return SelectorOutcome::Handled;
                 }
-            }
+            };
         }
 
         if self.state.status == "loading" {
@@ -273,56 +276,23 @@ impl UsagePanel {
             KeyCode::Esc => {
                 if self.state.view == "table" && !self.filter_field.text().is_empty() {
                     self.filter_field.set_text("");
-                    return SelectorOutcome::Action(UsageAction::Send {
-                        kind: "set_filter".into(),
-                        payload: json!({ "filter": "" }),
-                    });
+                    return Self::send("set_filter", json!({ "filter": "" }));
                 }
                 return SelectorOutcome::Action(UsageAction::Close);
             }
             KeyCode::Char('q') => return SelectorOutcome::Action(UsageAction::Close),
-            KeyCode::Char('v') => {
-                return SelectorOutcome::Action(UsageAction::Send {
-                    kind: "cycle_view".into(),
-                    payload: json!({}),
-                });
-            }
-            KeyCode::Tab if key.modifiers.shift => {
-                return SelectorOutcome::Action(UsageAction::Send {
-                    kind: "step_period".into(),
-                    payload: json!({ "delta": -1 }),
-                });
-            }
-            KeyCode::BackTab | KeyCode::Left => {
-                return SelectorOutcome::Action(UsageAction::Send {
-                    kind: "step_period".into(),
-                    payload: json!({ "delta": -1 }),
-                });
-            }
-            KeyCode::Tab | KeyCode::Right => {
-                return SelectorOutcome::Action(UsageAction::Send {
-                    kind: "step_period".into(),
-                    payload: json!({ "delta": 1 }),
-                });
-            }
-            KeyCode::Char('e') => {
-                return SelectorOutcome::Action(UsageAction::Send {
-                    kind: "export".into(),
-                    payload: json!({}),
-                });
-            }
+            KeyCode::Char('v') => return Self::send_empty("cycle_view"),
+            KeyCode::Tab if key.modifiers.shift => return Self::send("step_period", json!({ "delta": -1 })),
+            KeyCode::BackTab | KeyCode::Left => return Self::send("step_period", json!({ "delta": -1 })),
+            KeyCode::Tab | KeyCode::Right => return Self::send("step_period", json!({ "delta": 1 })),
+            KeyCode::Char('e') => return Self::send_empty("export"),
             KeyCode::Char('y') => {
                 if !self.state.copy_text.is_empty() {
                     return SelectorOutcome::Action(UsageAction::CopyText(self.state.copy_text.clone()));
                 }
                 return SelectorOutcome::Handled;
             }
-            KeyCode::Char('r') => {
-                return SelectorOutcome::Action(UsageAction::Send {
-                    kind: "refresh".into(),
-                    payload: json!({}),
-                });
-            }
+            KeyCode::Char('r') => return Self::send_empty("refresh"),
             _ => {}
         }
 
@@ -337,22 +307,10 @@ impl UsagePanel {
     fn handle_graph_key(&mut self, key: KeyEvent) -> SelectorOutcome<UsageAction> {
         let len = self.state.graph.as_ref().map_or(0, |g| g.series.len());
         match key.code {
-            KeyCode::Char('m') => SelectorOutcome::Action(UsageAction::Send {
-                kind: "cycle_metric".into(),
-                payload: json!({}),
-            }),
-            KeyCode::Char('g') => SelectorOutcome::Action(UsageAction::Send {
-                kind: "cycle_group".into(),
-                payload: json!({}),
-            }),
-            KeyCode::Char('c') => SelectorOutcome::Action(UsageAction::Send {
-                kind: "toggle_cumulative".into(),
-                payload: json!({}),
-            }),
-            KeyCode::Char('a') => SelectorOutcome::Action(UsageAction::Send {
-                kind: "show_all_series".into(),
-                payload: json!({}),
-            }),
+            KeyCode::Char('m') => Self::send_empty("cycle_metric"),
+            KeyCode::Char('g') => Self::send_empty("cycle_group"),
+            KeyCode::Char('c') => Self::send_empty("toggle_cumulative"),
+            KeyCode::Char('a') => Self::send_empty("show_all_series"),
             KeyCode::Up | KeyCode::Char('k') if len > 0 => {
                 self.legend_selected = wrap_step(self.legend_selected, len, -1);
                 SelectorOutcome::Handled
@@ -363,10 +321,7 @@ impl UsagePanel {
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if let Some(s) = self.state.graph.as_ref().and_then(|g| g.series.get(self.legend_selected)) {
-                    return SelectorOutcome::Action(UsageAction::Send {
-                        kind: "toggle_series".into(),
-                        payload: json!({ "key": s.key }),
-                    });
+                    return Self::send("toggle_series", json!({ "key": s.key }));
                 }
                 SelectorOutcome::Handled
             }
@@ -393,28 +348,19 @@ impl UsagePanel {
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if let Some(row) = self.state.table.as_ref().and_then(|t| t.rows.get(self.table_selected)) {
-                    return SelectorOutcome::Action(UsageAction::Send {
-                        kind: "toggle_provider".into(),
-                        payload: json!({ "provider": row.provider }),
-                    });
+                    return Self::send("toggle_provider", json!({ "provider": row.provider }));
                 }
                 SelectorOutcome::Handled
             }
             KeyCode::Char('x') => {
                 if let Some(row) = self.state.table.as_ref().and_then(|t| t.rows.get(self.table_selected)) {
-                    return SelectorOutcome::Action(UsageAction::Send {
-                        kind: "hide_provider".into(),
-                        payload: json!({ "provider": row.provider }),
-                    });
+                    return Self::send("hide_provider", json!({ "provider": row.provider }));
                 }
                 SelectorOutcome::Handled
             }
             KeyCode::Char('a') => {
                 self.filter_field.set_text("");
-                SelectorOutcome::Action(UsageAction::Send {
-                    kind: "reset_table".into(),
-                    payload: json!({}),
-                })
+                Self::send_empty("reset_table")
             }
             _ => SelectorOutcome::Ignored,
         }
@@ -490,43 +436,35 @@ impl UsagePanel {
                     return SelectorOutcome::Ignored;
                 };
                 match hit {
-                    UsageHit::View(view) => SelectorOutcome::Action(UsageAction::Send {
-                        kind: "set_view".into(),
-                        payload: json!({ "view": view }),
-                    }),
-                    UsageHit::Period(idx) => {
-                        if let Some(tab) = self.state.period_tabs.get(idx) {
-                            return SelectorOutcome::Action(UsageAction::Send {
-                                kind: "set_period".into(),
-                                payload: json!({ "period": tab.id }),
-                            });
-                        }
-                        SelectorOutcome::Handled
-                    }
+                    UsageHit::View(view) => Self::send("set_view", json!({ "view": view })),
+                    UsageHit::Period(idx) => self
+                        .state
+                        .period_tabs
+                        .get(idx)
+                        .map_or(SelectorOutcome::Handled, |tab| {
+                            Self::send("set_period", json!({ "period": tab.id }))
+                        }),
                     UsageHit::Series(idx) => {
                         self.legend_selected = idx;
-                        if let Some(s) = self.state.graph.as_ref().and_then(|g| g.series.get(idx)) {
-                            return SelectorOutcome::Action(UsageAction::Send {
-                                kind: "toggle_series".into(),
-                                payload: json!({ "key": s.key }),
-                            });
-                        }
-                        SelectorOutcome::Handled
+                        self.state
+                            .graph
+                            .as_ref()
+                            .and_then(|g| g.series.get(idx))
+                            .map_or(SelectorOutcome::Handled, |s| {
+                                Self::send("toggle_series", json!({ "key": s.key }))
+                            })
                     }
                     UsageHit::Provider(idx) => {
                         self.table_selected = idx;
-                        if let Some(r) = self.state.table.as_ref().and_then(|t| t.rows.get(idx)) {
-                            return SelectorOutcome::Action(UsageAction::Send {
-                                kind: "toggle_provider".into(),
-                                payload: json!({ "provider": r.provider }),
-                            });
-                        }
-                        SelectorOutcome::Handled
+                        self.state
+                            .table
+                            .as_ref()
+                            .and_then(|t| t.rows.get(idx))
+                            .map_or(SelectorOutcome::Handled, |r| {
+                                Self::send("toggle_provider", json!({ "provider": r.provider }))
+                            })
                     }
-                    UsageHit::Control(kind) => SelectorOutcome::Action(UsageAction::Send {
-                        kind: kind.into(),
-                        payload: json!({}),
-                    }),
+                    UsageHit::Control(kind) => Self::send_empty(kind),
                 }
             }
             _ => SelectorOutcome::Ignored,

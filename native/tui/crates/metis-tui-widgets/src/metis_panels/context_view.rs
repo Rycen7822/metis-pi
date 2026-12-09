@@ -214,19 +214,50 @@ impl ContextViewPanel {
         }
     }
 
+    fn send(kind: &str, payload: serde_json::Value) -> SelectorOutcome<ContextViewAction> {
+        SelectorOutcome::Action(ContextViewAction::Send {
+            kind: kind.into(),
+            payload,
+        })
+    }
+
+    fn send_empty(kind: &str) -> SelectorOutcome<ContextViewAction> {
+        Self::send(kind, json!({}))
+    }
+
+    fn prompt_action_kind(mode: PromptMode) -> Option<&'static str> {
+        match mode {
+            PromptMode::UsageSearch => Some("set_usage_search"),
+            PromptMode::InjFilter => Some("set_inj_filter"),
+            PromptMode::InjSearch => Some("set_inj_search"),
+            PromptMode::None => None,
+        }
+    }
+
+    fn selectable_legend_indices(&self) -> Vec<usize> {
+        self.state
+            .usage
+            .as_ref()
+            .map(|u| {
+                u.legend
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.selectable)
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn clamp_selection(&mut self) {
-        if let Some(u) = &self.state.usage {
-            let selectable: Vec<usize> = u
-                .legend
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.selectable)
-                .map(|(i, _)| i)
-                .collect();
+        if self.state.usage.is_some() {
+            let selectable = self.selectable_legend_indices();
             if !selectable.contains(&self.legend_sel) {
                 self.legend_sel = selectable.first().copied().unwrap_or(0);
             }
-            self.block_sel = self.block_sel.min(u.blocks.len().saturating_sub(1));
+            if let Some(u) = &self.state.usage {
+                self.block_sel = self.block_sel.min(u.blocks.len().saturating_sub(1));
+            }
         }
         if let Some(inj) = &self.state.injections {
             self.inj_sel = self.inj_sel.min(inj.rows.len().saturating_sub(1));
@@ -242,29 +273,17 @@ impl ContextViewPanel {
     }
 
     fn emit_prompt_update(&self) -> SelectorOutcome<ContextViewAction> {
-        let q = self.prompt_field.text();
-        let kind = match self.prompt_mode {
-            PromptMode::UsageSearch => "set_usage_search",
-            PromptMode::InjFilter => "set_inj_filter",
-            PromptMode::InjSearch => "set_inj_search",
-            PromptMode::None => return SelectorOutcome::Handled,
+        let Some(kind) = Self::prompt_action_kind(self.prompt_mode) else {
+            return SelectorOutcome::Handled;
         };
-        SelectorOutcome::Action(ContextViewAction::Send {
-            kind: kind.into(),
-            payload: json!({ "query": q }),
-        })
+        Self::send(kind, json!({ "query": self.prompt_field.text() }))
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<ContextViewAction> {
         if self.prompt_mode != PromptMode::None {
             if self.prompt_mode == PromptMode::InjFilter {
                 match key.code {
-                    KeyCode::Tab => {
-                        return SelectorOutcome::Action(ContextViewAction::Send {
-                            kind: "toggle_inj_filter_mode".into(),
-                            payload: json!({}),
-                        });
-                    }
+                    KeyCode::Tab => return Self::send_empty("toggle_inj_filter_mode"),
                     KeyCode::Up => {
                         let len = self.state.injections.as_ref().map_or(0, |i| i.rows.len());
                         if len > 0 {
@@ -283,43 +302,34 @@ impl ContextViewPanel {
                 }
             }
             let prev = self.prompt_field.text().to_string();
-            match self.prompt_field.handle_inline_edit_key(key) {
+            return match self.prompt_field.handle_inline_edit_key(key) {
                 InlineEditEvent::Cancelled => {
                     let mode = self.prompt_mode;
                     self.prompt_mode = PromptMode::None;
                     self.prompt_field.set_text("");
-                    let kind = match mode {
-                        PromptMode::UsageSearch => "set_usage_search",
-                        PromptMode::InjFilter => "set_inj_filter",
-                        PromptMode::InjSearch => "set_inj_search",
-                        PromptMode::None => return SelectorOutcome::Handled,
-                    };
-                    return SelectorOutcome::Action(ContextViewAction::Send {
-                        kind: kind.into(),
-                        payload: json!({ "query": "" }),
-                    });
+                    Self::prompt_action_kind(mode).map_or(SelectorOutcome::Handled, |kind| {
+                        Self::send(kind, json!({ "query": "" }))
+                    })
                 }
                 InlineEditEvent::Submitted(_) => {
                     self.prompt_mode = PromptMode::None;
                     self.jump_match(0);
-                    return SelectorOutcome::Handled;
+                    SelectorOutcome::Handled
                 }
                 InlineEditEvent::Continue => {
                     if self.prompt_field.text() != prev {
-                        return self.emit_prompt_update();
+                        self.emit_prompt_update()
+                    } else {
+                        SelectorOutcome::Handled
                     }
-                    return SelectorOutcome::Handled;
                 }
-            }
+            };
         }
 
         if !self.state.error.is_empty() {
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => SelectorOutcome::Action(ContextViewAction::Close),
-                KeyCode::Char('r') => SelectorOutcome::Action(ContextViewAction::Send {
-                    kind: "refresh".into(),
-                    payload: json!({}),
-                }),
+                KeyCode::Char('r') => Self::send_empty("refresh"),
                 _ => SelectorOutcome::Handled,
             };
         }
@@ -327,30 +337,10 @@ impl ContextViewPanel {
         let level = self.current_level();
         if level == 1 {
             match key.code {
-                KeyCode::Tab | KeyCode::BackTab => {
-                    return SelectorOutcome::Action(ContextViewAction::Send {
-                        kind: "toggle_tab".into(),
-                        payload: json!({}),
-                    });
-                }
-                KeyCode::Char('1') => {
-                    return SelectorOutcome::Action(ContextViewAction::Send {
-                        kind: "set_tab".into(),
-                        payload: json!({ "tab": "usage" }),
-                    });
-                }
-                KeyCode::Char('2') => {
-                    return SelectorOutcome::Action(ContextViewAction::Send {
-                        kind: "set_tab".into(),
-                        payload: json!({ "tab": "injections" }),
-                    });
-                }
-                KeyCode::Char('r') => {
-                    return SelectorOutcome::Action(ContextViewAction::Send {
-                        kind: "refresh".into(),
-                        payload: json!({}),
-                    });
-                }
+                KeyCode::Tab | KeyCode::BackTab => return Self::send_empty("toggle_tab"),
+                KeyCode::Char('1') => return Self::send("set_tab", json!({ "tab": "usage" })),
+                KeyCode::Char('2') => return Self::send("set_tab", json!({ "tab": "injections" })),
+                KeyCode::Char('r') => return Self::send_empty("refresh"),
                 _ => {}
             }
         }
@@ -365,19 +355,7 @@ impl ContextViewPanel {
     fn handle_usage_key(&mut self, key: KeyEvent) -> SelectorOutcome<ContextViewAction> {
         let level = self.state.usage.as_ref().map_or(1, |u| u.level);
         if level == 1 {
-            let selectable: Vec<usize> = self
-                .state
-                .usage
-                .as_ref()
-                .map(|u| {
-                    u.legend
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, r)| r.selectable)
-                        .map(|(i, _)| i)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let selectable = self.selectable_legend_indices();
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => SelectorOutcome::Action(ContextViewAction::Close),
                 KeyCode::Up | KeyCode::Char('k') if !selectable.is_empty() => {
@@ -402,10 +380,7 @@ impl ContextViewPanel {
                     if let Some(row) = self.state.usage.as_ref().and_then(|u| u.legend.get(self.legend_sel))
                         && row.selectable
                     {
-                        return SelectorOutcome::Action(ContextViewAction::Send {
-                            kind: "open_category".into(),
-                            payload: json!({ "id": row.id }),
-                        });
+                        return Self::send("open_category", json!({ "id": row.id }));
                     }
                     SelectorOutcome::Handled
                 }
@@ -417,32 +392,17 @@ impl ContextViewPanel {
                         .and_then(|u| u.legend.get(self.legend_sel))
                         .map(|r| r.id.clone())
                         .unwrap_or_default();
-                    SelectorOutcome::Action(ContextViewAction::Send {
-                        kind: "copy".into(),
-                        payload: json!({ "id": id }),
-                    })
+                    Self::send("copy", json!({ "id": id }))
                 }
-                KeyCode::Char('z') => SelectorOutcome::Action(ContextViewAction::Send {
-                    kind: "toggle_zoom".into(),
-                    payload: json!({}),
-                }),
-                KeyCode::Char('p') => SelectorOutcome::Action(ContextViewAction::Send {
-                    kind: "toggle_pct".into(),
-                    payload: json!({}),
-                }),
-                KeyCode::Char('i') => SelectorOutcome::Action(ContextViewAction::Send {
-                    kind: "cycle_icon_style".into(),
-                    payload: json!({}),
-                }),
+                KeyCode::Char('z') => Self::send_empty("toggle_zoom"),
+                KeyCode::Char('p') => Self::send_empty("toggle_pct"),
+                KeyCode::Char('i') => Self::send_empty("cycle_icon_style"),
                 _ => SelectorOutcome::Ignored,
             }
         } else if level == 2 {
             let len = self.state.usage.as_ref().map_or(0, |u| u.blocks.len());
             match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => SelectorOutcome::Action(ContextViewAction::Send {
-                    kind: "usage_back".into(),
-                    payload: json!({}),
-                }),
+                KeyCode::Esc | KeyCode::Char('q') => Self::send_empty("usage_back"),
                 KeyCode::Up | KeyCode::Char('k') if len > 0 => {
                     self.block_sel = wrap_step(self.block_sel, len, -1);
                     SelectorOutcome::Handled
@@ -451,10 +411,7 @@ impl ContextViewPanel {
                     self.block_sel = wrap_step(self.block_sel, len, 1);
                     SelectorOutcome::Handled
                 }
-                KeyCode::Enter => SelectorOutcome::Action(ContextViewAction::Send {
-                    kind: "open_block".into(),
-                    payload: json!({ "index": self.block_sel }),
-                }),
+                KeyCode::Enter => Self::send("open_block", json!({ "index": self.block_sel })),
                 KeyCode::Char('c') => {
                     if let Some(b) = self.state.usage.as_ref().and_then(|u| u.blocks.get(self.block_sel)) {
                         return SelectorOutcome::Action(ContextViewAction::CopyText(b.lines.join("\n")));
@@ -477,10 +434,7 @@ impl ContextViewPanel {
                     let has_filter = self.state.injections.as_ref().is_some_and(|i| !i.filter.is_empty());
                     if has_filter {
                         self.prompt_field.set_text("");
-                        return SelectorOutcome::Action(ContextViewAction::Send {
-                            kind: "set_inj_filter".into(),
-                            payload: json!({ "query": "" }),
-                        });
+                        return Self::send("set_inj_filter", json!({ "query": "" }));
                     }
                     SelectorOutcome::Action(ContextViewAction::Close)
                 }
@@ -516,10 +470,7 @@ impl ContextViewPanel {
                 }
                 KeyCode::Enter => {
                     if let Some(row) = self.state.injections.as_ref().and_then(|i| i.rows.get(self.inj_sel)) {
-                        return SelectorOutcome::Action(ContextViewAction::Send {
-                            kind: "open_injection".into(),
-                            payload: json!({ "id": row.id }),
-                        });
+                        return Self::send("open_injection", json!({ "id": row.id }));
                     }
                     SelectorOutcome::Handled
                 }
@@ -531,10 +482,7 @@ impl ContextViewPanel {
                         .and_then(|i| i.rows.get(self.inj_sel))
                         .map(|r| r.id.clone())
                         .unwrap_or_default();
-                    SelectorOutcome::Action(ContextViewAction::Send {
-                        kind: "copy".into(),
-                        payload: json!({ "id": id }),
-                    })
+                    Self::send("copy", json!({ "id": id }))
                 }
                 _ => SelectorOutcome::Ignored,
             }
@@ -550,10 +498,7 @@ impl ContextViewPanel {
         search_mode: PromptMode,
     ) -> SelectorOutcome<ContextViewAction> {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => SelectorOutcome::Action(ContextViewAction::Send {
-                kind: back_kind.into(),
-                payload: json!({}),
-            }),
+            KeyCode::Esc | KeyCode::Char('q') => Self::send_empty(back_kind),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.preview_scroll = self.preview_scroll.saturating_sub(1);
                 SelectorOutcome::Handled
@@ -645,12 +590,7 @@ impl ContextViewPanel {
                     self.inj_sel = self.inj_sel.saturating_sub(1);
                 } else {
                     self.legend_scroll = self.legend_scroll.saturating_sub(2);
-                    let selectable: Vec<usize> = self
-                        .state
-                        .usage
-                        .as_ref()
-                        .map(|u| u.legend.iter().enumerate().filter(|(_, r)| r.selectable).map(|(i, _)| i).collect())
-                        .unwrap_or_default();
+                    let selectable = self.selectable_legend_indices();
                     if let Some(pos) = selectable.iter().position(|&i| i == self.legend_sel) {
                         self.legend_sel = selectable[pos.saturating_sub(1)];
                     }
@@ -674,12 +614,7 @@ impl ContextViewPanel {
                     }
                 } else {
                     self.legend_scroll = self.legend_scroll.saturating_add(2);
-                    let selectable: Vec<usize> = self
-                        .state
-                        .usage
-                        .as_ref()
-                        .map(|u| u.legend.iter().enumerate().filter(|(_, r)| r.selectable).map(|(i, _)| i).collect())
-                        .unwrap_or_default();
+                    let selectable = self.selectable_legend_indices();
                     if let Some(pos) = selectable.iter().position(|&i| i == self.legend_sel)
                         && !selectable.is_empty()
                     {
@@ -693,43 +628,31 @@ impl ContextViewPanel {
                     return SelectorOutcome::Ignored;
                 };
                 match hit {
-                    CtxHit::Tab(tab) => SelectorOutcome::Action(ContextViewAction::Send {
-                        kind: "set_tab".into(),
-                        payload: json!({ "tab": tab }),
-                    }),
+                    CtxHit::Tab(tab) => Self::send("set_tab", json!({ "tab": tab })),
                     CtxHit::Legend(idx) => {
                         self.legend_sel = idx;
                         if let Some(r) = self.state.usage.as_ref().and_then(|u| u.legend.get(idx))
                             && r.selectable
                         {
-                            return SelectorOutcome::Action(ContextViewAction::Send {
-                                kind: "open_category".into(),
-                                payload: json!({ "id": r.id }),
-                            });
+                            return Self::send("open_category", json!({ "id": r.id }));
                         }
                         SelectorOutcome::Handled
                     }
                     CtxHit::Block(idx) => {
                         self.block_sel = idx;
-                        SelectorOutcome::Action(ContextViewAction::Send {
-                            kind: "open_block".into(),
-                            payload: json!({ "index": idx }),
-                        })
+                        Self::send("open_block", json!({ "index": idx }))
                     }
                     CtxHit::InjRow(idx) => {
                         self.inj_sel = idx;
-                        if let Some(r) = self.state.injections.as_ref().and_then(|i| i.rows.get(idx)) {
-                            return SelectorOutcome::Action(ContextViewAction::Send {
-                                kind: "open_injection".into(),
-                                payload: json!({ "id": r.id }),
-                            });
-                        }
-                        SelectorOutcome::Handled
+                        self.state
+                            .injections
+                            .as_ref()
+                            .and_then(|i| i.rows.get(idx))
+                            .map_or(SelectorOutcome::Handled, |r| {
+                                Self::send("open_injection", json!({ "id": r.id }))
+                            })
                     }
-                    CtxHit::Control(kind) => SelectorOutcome::Action(ContextViewAction::Send {
-                        kind: kind.into(),
-                        payload: json!({}),
-                    }),
+                    CtxHit::Control(kind) => Self::send_empty(kind),
                 }
             }
             _ => SelectorOutcome::Ignored,

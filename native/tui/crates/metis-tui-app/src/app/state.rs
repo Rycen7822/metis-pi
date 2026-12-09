@@ -63,7 +63,7 @@ const DORMANT_SLASH_CATALOG: &[(&str, &str)] = &[
 ];
 
 #[derive(Debug, Clone)]
-pub(self) struct PendingSearchQuery {
+struct PendingSearchQuery {
     daemon_gen: Option<u64>,
     draft_rev: u64,
     replace_start: u32,
@@ -132,7 +132,7 @@ pub struct AppState {
     history_seeded_for_epoch: u64,
 }
 
-pub(self) fn boot_resume_confirm_cmd(modal: BootDecisionModal, session_id: String) -> AppCommand {
+fn boot_resume_confirm_cmd(modal: BootDecisionModal, session_id: String) -> AppCommand {
     if modal.local_native {
         let chosen = modal.resume.as_ref().and_then(|r| {
             r.sessions
@@ -467,7 +467,7 @@ impl AppState {
         }
     }
 
-    pub(self) fn restore_submitted_prompt(&mut self, submitted: String, attached: Vec<PastedImageFile>) {
+    fn restore_submitted_prompt(&mut self, submitted: String, attached: Vec<PastedImageFile>) {
         if submitted.is_empty() && attached.is_empty() {
             return;
         }
@@ -543,18 +543,18 @@ impl AppState {
         self.modals.active_focus(self.composer.autocomplete.is_some())
     }
 
-    pub(self) fn transcript_view_h(&self) -> usize {
+    fn transcript_view_h(&self) -> usize {
         usize::from(self.last_geometry.transcript.height.max(6))
     }
 
-    pub(self) fn copy_with_toast(&mut self, text: String) -> Vec<AppCommand> {
+    fn copy_with_toast(&mut self, text: String) -> Vec<AppCommand> {
         let chars = text.chars().count();
         self.store
             .push_notification(NotifyLevel::Info, format!("Copied {chars} chars"));
         vec![AppCommand::CopyToClipboard(text)]
     }
 
-    pub(self) fn find_thinking_card_at(&self, y: u16) -> Option<ClickableTranscriptCard> {
+    fn find_thinking_card_at(&self, y: u16) -> Option<ClickableTranscriptCard> {
         let transcript = self.last_geometry.transcript;
         if !transcript.contains(transcript.x, y) {
             return None;
@@ -570,7 +570,7 @@ impl AppState {
             .cloned()
     }
 
-    pub(self) fn quit_boot_resume_cancelled(&mut self, msg: String) {
+    fn quit_boot_resume_cancelled(&mut self, msg: String) {
         self.modals.boot = None;
         self.store.boot_resume_loading = false;
         self.boot_resume_cancelling = true;
@@ -578,7 +578,7 @@ impl AppState {
         self.should_quit = true;
     }
 
-    pub(self) fn build_history_open_cmd(&mut self, view_kind: HistoryViewKind) -> AppCommand {
+    fn build_history_open_cmd(&mut self, view_kind: HistoryViewKind) -> AppCommand {
         let req_id = self.next_req_id("hopen");
         let viewport_generation = self
             .store
@@ -596,7 +596,7 @@ impl AppState {
         )
     }
 
-    pub(self) fn build_body_part_cmd(
+    fn build_body_part_cmd(
         &mut self,
         snapshot: SnapshotKey,
         entry_id: String,
@@ -620,7 +620,7 @@ impl AppState {
         )
     }
 
-    pub(self) fn history_cmds_after_scroll(&mut self, scrolling_up: bool, view_h: usize) -> Vec<AppCommand> {
+    fn history_cmds_after_scroll(&mut self, scrolling_up: bool, view_h: usize) -> Vec<AppCommand> {
         if scrolling_up {
             self.sync_viewport_history_cmds(view_h)
         } else {
@@ -628,13 +628,13 @@ impl AppState {
         }
     }
 
-    pub(self) fn sync_viewport_history_cmds(&mut self, viewport_height: usize) -> Vec<AppCommand> {
+    fn sync_viewport_history_cmds(&mut self, viewport_height: usize) -> Vec<AppCommand> {
         let mut cmds = self.maybe_prefetch_older_cmd(viewport_height);
         cmds.extend(self.maybe_rehydrate_visible_cmds(viewport_height));
         cmds
     }
 
-    pub(self) fn maybe_expand_truncated_tools_cmds(&mut self) -> Vec<AppCommand> {
+    fn maybe_expand_truncated_tools_cmds(&mut self) -> Vec<AppCommand> {
         if self.store.connection.is_disconnected() {
             return Vec::new();
         }
@@ -647,7 +647,7 @@ impl AppState {
             .collect()
     }
 
-    pub(self) fn maybe_rehydrate_visible_cmds(&mut self, viewport_height: usize) -> Vec<AppCommand> {
+    fn maybe_rehydrate_visible_cmds(&mut self, viewport_height: usize) -> Vec<AppCommand> {
         if self.store.connection.is_disconnected() {
             return Vec::new();
         }
@@ -698,7 +698,7 @@ impl AppState {
         )]
     }
 
-    pub(self) fn maybe_completion_query_cmd(&mut self) -> Vec<AppCommand> {
+    fn maybe_completion_query_cmd(&mut self) -> Vec<AppCommand> {
         if self.store.connection.is_disconnected() {
             self.composer.autocomplete = None;
             self.pending_search = None;
@@ -791,7 +791,7 @@ impl AppState {
         vec![AppCommand::SendEnvelope(Box::new(host_env))]
     }
 
-    pub(self) fn matches_action(&self, action: &str, seq: &str, ctx: KeyContext) -> bool {
+    fn matches_action(&self, action: &str, seq: &str, ctx: KeyContext) -> bool {
         self.keybindings.matches(action, seq, ctx)
     }
 }
