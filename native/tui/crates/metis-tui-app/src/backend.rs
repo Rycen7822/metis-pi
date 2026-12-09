@@ -189,35 +189,7 @@ fn resolve_node_v8_args(env: &impl EnvLookup) -> Vec<OsString> {
 }
 
 pub(crate) fn resolve_agent_dir_for_spawn(passthrough_args: &[OsString], env: &impl EnvLookup) -> Option<PathBuf> {
-    let mut i = 0usize;
-    while i < passthrough_args.len() {
-        let Some(tok) = passthrough_args[i].to_str() else {
-            i += 1;
-            continue;
-        };
-        if tok == "--agent-dir" {
-            if let Some(val) = passthrough_args.get(i + 1).and_then(|s| s.to_str()) {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return Some(PathBuf::from(trimmed));
-                }
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(val) = tok.strip_prefix("--agent-dir=") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
-            }
-        }
-        i += 1;
-    }
-    if let Some(dir) = env.get("PI_CODING_AGENT_DIR").filter(|s| !s.trim().is_empty()) {
-        return Some(PathBuf::from(dir.trim()));
-    }
-    let home = env.get("HOME").or_else(|| env.get("USERPROFILE"))?;
-    Some(PathBuf::from(home).join(".pi").join("agent"))
+    crate::local_session::resolve_agent_dir_with_args(passthrough_args, env)
 }
 
 #[derive(Debug)]

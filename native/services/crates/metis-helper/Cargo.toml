@@ -25,7 +25,10 @@ anyhow = "1"
 base64 = "0.22"
 fancy-regex = "0.14"
 indexmap = { version = "2", features = ["serde"] }
+metis-ipc = { path = "../../../core/crates/metis-ipc" }
+metis-session-idx = { path = "../../../storage/crates/metis-session-idx" }
 metis-session-store = { path = "../../../storage/crates/metis-session-store", optional = true }
+metis-sys = { path = "../../../core/crates/metis-sys" }
 rustc-hash = "2"
 same-file = "1"
 serde = { version = "1", features = ["derive"] }

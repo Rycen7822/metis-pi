@@ -2,17 +2,20 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fileHash, hash, sourceInputs } from "../../scripts/lib/native-assets.mjs";
+import { fileHash, hash } from "../../scripts/lib/native-assets.mjs";
+import { collectRustInputs } from "../../scripts/lib/native-build.mjs";
 
 export const root = fileURLToPath(new URL("../../", import.meta.url));
 export const rustFlags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=x86-64"];
 
 const buildInputs = [
 	"scripts/lib/native-assets.mjs",
+	"scripts/lib/native-build.mjs",
 	"native/tui/tui-assets.mjs",
 	"native/tui/build-linux-x64.mjs",
 	"native/tui/build-win32-x64.mjs",
 ];
+const sharedDirs = ["native/core", "native/storage"];
 
 export function checkoutCommand(command, args, options = {}) {
 	return execFileSync(command, args, {
@@ -25,11 +28,7 @@ export function checkoutCommand(command, args, options = {}) {
 }
 
 export function collectTuiInputs() {
-	const include = (name) => name.endsWith(".rs") || name === "Cargo.toml" || name === "Cargo.lock";
-	return [
-		...sourceInputs(root, join(root, "native/tui"), include, buildInputs),
-		...sourceInputs(root, join(root, "native/storage/crates/metis-session-store"), include),
-	];
+	return collectRustInputs(root, ["native/tui", ...sharedDirs], buildInputs);
 }
 
 export function publishAtomic(targetPath, write) {
@@ -108,7 +107,7 @@ export function writeTuiManifestAndBinary({
 			baseRevision: checkoutCommand("git", ["rev-parse", "HEAD"]),
 			baseRef: checkoutCommand("git", ["describe", "--tags", "--always", "HEAD"]),
 			modified: Boolean(
-				checkoutCommand("git", ["status", "--porcelain", "--", "native/tui", "native/storage/crates/metis-session-store"]),
+				checkoutCommand("git", ["status", "--porcelain", "--", "native/tui", ...sharedDirs]),
 			),
 			verification: "Requires a source checkout; installed packages contain binary bytes only.",
 			sha256: hash(JSON.stringify(inputsBefore)),

@@ -12,8 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
-metis-session-idx = { path = "../metis-session-idx" }
+metis-session-idx = { path = "../../../storage/crates/metis-session-idx", features = ["sqlite"] }
 metis-session-store = { path = "../../../storage/crates/metis-session-store" }
+metis-sys = { path = "../../../core/crates/metis-sys" }
 metis-tui-protocol = { path = "../metis-tui-protocol" }
 metis-tui-render = { path = "../metis-tui-render" }
 metis-tui-tty = { path = "../metis-tui-tty" }

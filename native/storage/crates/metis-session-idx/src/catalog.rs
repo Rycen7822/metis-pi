@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 use memchr::memchr;
+#[cfg(feature = "sqlite")]
 use metis_session_store::{SessionStore, StoreOptions, is_sqlite_session_path};
 use serde_json::Value;
 
@@ -538,6 +539,7 @@ fn scan_work_item(item: &ScanWorkItem, threads: usize) -> ScannedWorkOutcome {
     if item.file_size == 0 {
         return empty();
     }
+    #[cfg(feature = "sqlite")]
     if is_sqlite_session_path(&item.path) {
         let entry = scan_sqlite_file(&item.path, item.file_size, item.mtime_ns);
         return ScannedWorkOutcome {
@@ -596,6 +598,7 @@ fn scan_work_item(item: &ScanWorkItem, threads: usize) -> ScannedWorkOutcome {
     }
 }
 
+#[cfg(feature = "sqlite")]
 fn scan_sqlite_file(path: &Path, file_size: u64, mtime_ns: u64) -> Option<SessionCatalogEntry> {
     let opts = StoreOptions {
         read_only: true,

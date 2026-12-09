@@ -3,19 +3,51 @@
   "target": "x86_64-unknown-linux-gnu",
   "source": {
     "root": "native",
-    "baseRevision": "8e35dabf0b24106c46075533bdbdf8a1bddd05cf",
-    "baseRef": "v1.0.0-3-g8e35dabf",
+    "baseRevision": "2c0b0047dad610f77cd0b36bf85e37cbd198e186",
+    "baseRef": "v1.0.0-4-g2c0b0047",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain addon bytes only.",
-    "sha256": "9570ed6b2b1680e3a38146b3d2a2f83dea119bcc63a52a9c703b53c21c6a1669",
+    "sha256": "69ab6f9a33606a56dc01774b47f28cdd476b1ed77bdee20826916fd9efa1dac9",
     "inputs": [
       {
+        "path": "native/core/Cargo.lock",
+        "sha256": "c5be1ff330abf50f025f5c85986e4c33ae6bd7c8131b2d84b68c371a4b9f4d15"
+      },
+      {
+        "path": "native/core/Cargo.toml",
+        "sha256": "a660f828c4f11ec57df41c662959495a994ad54cabd1e318e9ef724ca35c3682"
+      },
+      {
+        "path": "native/core/crates/metis-ipc/Cargo.toml",
+        "sha256": "9409ad58bc2ee907e27ec6c8182af106f33f5e6756f4205031e66441f7c21d12"
+      },
+      {
+        "path": "native/core/crates/metis-ipc/src/lib.rs",
+        "sha256": "00fa08f8b0cdabad66ebae89a6c7413de1b0023b8b6a688f9bd9493ba2c4e8a5"
+      },
+      {
+        "path": "native/core/crates/metis-ipc/src/server.rs",
+        "sha256": "653377b5d6bf1702ab852d2ea421192d18e39b1ad07349170affa4d9fd93d55d"
+      },
+      {
+        "path": "native/core/crates/metis-ipc/src/windows_pipe.rs",
+        "sha256": "ef0b5623e8a7c7cee5b1e54f86292d3f613e958765fc94f71c6bfb1ed826c742"
+      },
+      {
+        "path": "native/core/crates/metis-sys/Cargo.toml",
+        "sha256": "0daa9c6c36ac6736aa5a01aa8da0bc723533775bc38d1a81720261aa9c92778e"
+      },
+      {
+        "path": "native/core/crates/metis-sys/src/lib.rs",
+        "sha256": "dd3811932fe6b2bc5e195d5871f79df034dedace2f2884ba2f9764dbda963672"
+      },
+      {
         "path": "native/services/crates/metis-helper/Cargo.lock",
-        "sha256": "a339fd8b51873bdc68dfbddd8cbf234058c60b53452f2c917e0d3a974dc6b1f0"
+        "sha256": "1147ac2052e49ca4a43eb4102722db71da1ca822b639e75831ea2b35cc069cc0"
       },
       {
         "path": "native/services/crates/metis-helper/Cargo.toml",
-        "sha256": "92336f9286ef361845ea888811167a7a4ff7b2cb8fa181a2a24333e7e4bdfdb0"
+        "sha256": "8d38ff968f94333ec4a5fff6630d458d196ec1ee7360db3f36b524fe04d466f3"
       },
       {
         "path": "native/services/crates/metis-helper/src/bash_parse.rs",
@@ -55,7 +87,7 @@
       },
       {
         "path": "native/services/crates/metis-helper/src/ipc.rs",
-        "sha256": "c044ab4364ad28a55e5c2646a759840e6866064acf8c2282fc3fa67daa41e09c"
+        "sha256": "4a4116b588076cd1e6bf71d962cd9e4a1e8104b3ba03767924ee1b70f7e5770b"
       },
       {
         "path": "native/services/crates/metis-helper/src/json_size.rs",
@@ -71,7 +103,7 @@
       },
       {
         "path": "native/services/crates/metis-helper/src/mtsx_reader.rs",
-        "sha256": "496e35476fb8d497bbbda44195fc433dc890747d6d52f932546ba12e1e234edc"
+        "sha256": "0722554cbe5e60e7562901963e17150aa87e0e1baecbe9d92ffc2084a6892fcd"
       },
       {
         "path": "native/services/crates/metis-helper/src/napi_addon.rs",
@@ -90,24 +122,40 @@
         "sha256": "17bd656a0853e1fa9a4e69b00f0696eb3c670dc5fb3b22ee54a2191f1e56bf93"
       },
       {
-        "path": "native/tools/addon-assets.mjs",
-        "sha256": "9d73f8e88cd3cb53da96974ee5f64c36efe91bdcd2fb03745275d8b9eca6880b"
+        "path": "native/storage/crates/metis-session-idx/Cargo.toml",
+        "sha256": "7be50c24254a37ad7ef20454fe59a1459417d411ee8fcb98793846b2e20fef00"
       },
       {
-        "path": "native/tools/build-addon-linux-x64.mjs",
-        "sha256": "baf18007742de5f699530f9e42fd59716c90c26753f6999f10872f4c77789ba1"
+        "path": "native/storage/crates/metis-session-idx/src/builder.rs",
+        "sha256": "912aed481c39761e65e5bf625d033dd42749b7c29f92f2379fab3938390a8942"
       },
       {
-        "path": "native/tools/build-addon-win32-x64.mjs",
-        "sha256": "4508079c6d91d79bcc09790e930bea2ab4ef7bc114cb866f462552a15d35c638"
+        "path": "native/storage/crates/metis-session-idx/src/catalog.rs",
+        "sha256": "177637d204ae7f1993b647114ad32e03d88dc3b51a2351f764bfc0b173407222"
       },
       {
-        "path": "scripts/lib/native-assets.mjs",
-        "sha256": "5a4a865a01a3683dc9dcc13d057f2b4c45b569faf51640cf97f2b9046bdd4d82"
+        "path": "native/storage/crates/metis-session-idx/src/format.rs",
+        "sha256": "6c4b941369b1c134fc99d3aa57202facaeae7192c175d82f0ce0cd183c736167"
+      },
+      {
+        "path": "native/storage/crates/metis-session-idx/src/io_ext.rs",
+        "sha256": "6ae8cfd86ebcc70291d9bc01aa3cc8d82247cc43f80098f8cca0540458bcd8b5"
+      },
+      {
+        "path": "native/storage/crates/metis-session-idx/src/lib.rs",
+        "sha256": "2ff9807bf317a6d8f79a33613e384c19f2a859e57f4184a4078cbf01d6327717"
+      },
+      {
+        "path": "native/storage/crates/metis-session-idx/src/reader.rs",
+        "sha256": "0584485c1aeeb6cc474218e5253a1a27d9124119e64fbd93376d8d2f3a2d53b2"
+      },
+      {
+        "path": "native/storage/crates/metis-session-idx/src/scanner.rs",
+        "sha256": "ceedf14bfb6bcca945be3db0cb0affcaa648f75efe4afd413b177729bfc6a605"
       },
       {
         "path": "native/storage/crates/metis-session-store/Cargo.toml",
-        "sha256": "0cac3ef1c965653e4ed662510f20d80f95d5b2313afa01f73cd31bb98e3d08c5"
+        "sha256": "7b9f03f8e547177f43fb2c8ff95a999ef23bddd016e69d1ec1d0fde209ef2889"
       },
       {
         "path": "native/storage/crates/metis-session-store/src/attachments.rs",
@@ -123,7 +171,7 @@
       },
       {
         "path": "native/storage/crates/metis-session-store/src/metadata.rs",
-        "sha256": "a6ad08a90b8e62918ca0615fb9c619fd281ae8caa7143906467a4da0c8c7b67b"
+        "sha256": "b34d1ab672cc8dbefbeb1cca9ea41ab48a3cbca4bb9d73613296c692a85512f2"
       },
       {
         "path": "native/storage/crates/metis-session-store/src/safety.rs",
@@ -132,6 +180,26 @@
       {
         "path": "native/storage/crates/metis-session-store/src/store.rs",
         "sha256": "625ca833e8979a334bc2be110d75ec331bf6994be6a6a5e8a7daa9d2af6066ee"
+      },
+      {
+        "path": "native/tools/addon-assets.mjs",
+        "sha256": "95f69a86563477d9fb195e6bde62ef7e1a2eeed90939119a37acdb7e8daa47c4"
+      },
+      {
+        "path": "native/tools/build-addon-linux-x64.mjs",
+        "sha256": "baf18007742de5f699530f9e42fd59716c90c26753f6999f10872f4c77789ba1"
+      },
+      {
+        "path": "native/tools/build-addon-win32-x64.mjs",
+        "sha256": "df784196b00c37aa4298a78ae7266a6a1251ea3feb5bc3878980764981dd6f54"
+      },
+      {
+        "path": "scripts/lib/native-assets.mjs",
+        "sha256": "5a4a865a01a3683dc9dcc13d057f2b4c45b569faf51640cf97f2b9046bdd4d82"
+      },
+      {
+        "path": "scripts/lib/native-build.mjs",
+        "sha256": "83cc4fd973533b2fbfe5de29201521d866aa77f7d98120be50f619d9b1f002fd"
       }
     ]
   },
@@ -164,8 +232,8 @@
   },
   "asset": {
     "path": "assets/native-tools/addon/linux-x64/metis_native.node",
-    "sha256": "b95cd99f2bbc93cc6060e6a8dd4c493dc2a19b7000598e016e996ccd828a9f51",
-    "bytes": 6985248,
+    "sha256": "a535c13acae37bc1f410b2de5bc7487d069700e4c6a10bea9f311e0f7e6f5d2c",
+    "bytes": 6985856,
     "abi": {
       "format": "elf64-x86-64-cdylib",
       "maxGlibc": "2.34",

@@ -1,0 +1,9 @@
+[package]
+name = "metis-sys"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Lightweight cross-platform OS, path, timestamp, and private file helpers for Metis native crates"
+
+[dependencies]

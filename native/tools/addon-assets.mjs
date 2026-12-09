@@ -2,13 +2,19 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fileHash, hash, sourceInputs } from "../../scripts/lib/native-assets.mjs";
+import { fileHash, hash } from "../../scripts/lib/native-assets.mjs";
+import { collectRustInputs } from "../../scripts/lib/native-build.mjs";
 
 export const root = fileURLToPath(new URL("../../", import.meta.url));
 const crateDir = "native/services/crates/metis-helper";
-const storageCrateDir = "native/storage/crates/metis-session-store";
+const extraCrateDirs = [
+  "native/core",
+  "native/storage/crates/metis-session-idx",
+  "native/storage/crates/metis-session-store",
+];
 const buildInputs = [
   "scripts/lib/native-assets.mjs",
+  "scripts/lib/native-build.mjs",
   "native/tools/addon-assets.mjs",
   "native/tools/build-addon-linux-x64.mjs",
   "native/tools/build-addon-win32-x64.mjs",
@@ -19,11 +25,7 @@ export function checkoutCommand(command, args) {
 }
 
 export function collectAddonInputs() {
-  const include = name => name.endsWith(".rs") || name === "Cargo.toml" || name === "Cargo.lock";
-  return [
-    ...sourceInputs(root, join(root, crateDir), include, buildInputs),
-    ...sourceInputs(root, join(root, storageCrateDir), include),
-  ];
+  return collectRustInputs(root, [crateDir, ...extraCrateDirs], buildInputs);
 }
 
 function publish(path, write) {
@@ -105,7 +107,7 @@ export function runAddonAssets({ platform, target, rustFlags, targetDirectory, a
         root: "native",
         baseRevision: checkoutCommand("git", ["rev-parse", "HEAD"]),
         baseRef: checkoutCommand("git", ["describe", "--tags", "--always", "HEAD"]),
-        modified: Boolean(checkoutCommand("git", ["status", "--porcelain", "--", crateDir, storageCrateDir])),
+        modified: Boolean(checkoutCommand("git", ["status", "--porcelain", "--", crateDir, ...extraCrateDirs])),
         verification: "Requires a source checkout; installed packages contain addon bytes only.",
         sha256: sourceDigest,
         inputs,

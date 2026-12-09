@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/metis-session-store",
+    "crates/metis-session-idx",
 ]
 
 [profile.release]

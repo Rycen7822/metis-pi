@@ -2,15 +2,21 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fileHash, hash, sourceInputs } from "../../scripts/lib/native-assets.mjs";
+import { fileHash, hash } from "../../scripts/lib/native-assets.mjs";
+import { collectRustInputs } from "../../scripts/lib/native-build.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const crates = [
   { directory: "native/tools", folder: "exec", bins: ["metis_exec_bridge"] },
   { directory: "native/services/crates/metis-helper", folder: "helper", bins: ["metis_serve_ipc", "metis_condense"] },
 ];
+const sharedDirs = [
+  "native/core",
+  "native/storage/crates/metis-session-idx",
+];
 const buildInputs = [
-  "scripts/lib/native-assets.mjs", "native/tools/helper-assets.mjs",
+  "scripts/lib/native-assets.mjs", "scripts/lib/native-build.mjs",
+  "native/tools/helper-assets.mjs",
   "native/tools/build-linux-x64.mjs", "native/tools/build-win32-x64.mjs",
 ];
 const rustFlags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=x86-64"];
@@ -20,8 +26,7 @@ export function checkoutCommand(command, args) {
 }
 
 function collectInputs() {
-  const include = name => name.endsWith(".rs") || name === "Cargo.toml" || name === "Cargo.lock";
-  return crates.flatMap(({ directory }, index) => sourceInputs(root, join(root, directory), include, index === 0 ? buildInputs : []));
+  return collectRustInputs(root, [...crates.map(c => c.directory), ...sharedDirs], buildInputs);
 }
 
 function publish(path, write) {

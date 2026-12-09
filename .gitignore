@@ -24,6 +24,8 @@ skills-lock.json
 .worktree/
 
 # Local native build outputs; packaged binaries stay tracked with their component.
+native/core/target/
+native/services/crates/*/target/
 native/storage/target/
 native/tools/target/
 src/neural-search/engine/target/

@@ -1707,16 +1707,8 @@ fn apply_local_setting(app: &mut AppState, id: &str, value: &Value) {
 }
 
 fn write_debug_dump(app: &AppState, summary: &str) -> std::io::Result<std::path::PathBuf> {
-    let base_dir = std::env::var("PI_CODING_AGENT_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|d| std::path::PathBuf::from(d).join("debug"))
-        .or_else(|| {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .ok()
-                .map(|h| std::path::PathBuf::from(h).join(".pi").join("agent").join("debug"))
-        })
+    let base_dir = metis_sys::resolve_agent_dir()
+        .map(|d| d.join("debug"))
         .unwrap_or_else(std::env::temp_dir);
     std::fs::create_dir_all(&base_dir)?;
     let ts = std::time::SystemTime::now()

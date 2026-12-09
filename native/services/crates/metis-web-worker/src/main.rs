@@ -128,49 +128,10 @@ fn parse_cli_config() -> CliConfig {
 }
 
 pub(crate) fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<StdinEvent> {
-    let mut buf = Vec::new();
-    let mut exceeded = false;
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            if exceeded {
-                return Ok(StdinEvent::TooLong);
-            }
-            if buf.is_empty() {
-                return Ok(StdinEvent::Eof);
-            }
-            return Ok(StdinEvent::Line(buf));
-        }
-
-        if let Some(nl) = memchr::memchr(b'\n', available) {
-            if !exceeded {
-                if buf.len().saturating_add(nl) > limit {
-                    exceeded = true;
-                } else {
-                    buf.extend_from_slice(&available[..nl]);
-                }
-            }
-            reader.consume(nl + 1);
-            if exceeded {
-                return Ok(StdinEvent::TooLong);
-            }
-            if buf.ends_with(b"\r") {
-                buf.pop();
-            }
-            return Ok(StdinEvent::Line(buf));
-        }
-
-        let chunk_len = available.len();
-        if !exceeded {
-            if buf.len().saturating_add(chunk_len) > limit {
-                exceeded = true;
-                buf.clear();
-                buf.shrink_to_fit();
-            } else {
-                buf.extend_from_slice(available);
-            }
-        }
-        reader.consume(chunk_len);
+    match metis_ipc::read_bounded_line_bytes(reader, limit)? {
+        metis_ipc::ReadBytesStatus::Eof => Ok(StdinEvent::Eof),
+        metis_ipc::ReadBytesStatus::TooLong => Ok(StdinEvent::TooLong),
+        metis_ipc::ReadBytesStatus::Line(buf) => Ok(StdinEvent::Line(buf)),
     }
 }
 

@@ -8,6 +8,7 @@ export const root = fileURLToPath(new URL("../../", import.meta.url));
 const crateDir = "native/services/crates/metis-subagent-bridge";
 const buildInputs = [
   "scripts/lib/native-assets.mjs",
+  "scripts/lib/native-build.mjs",
   "native/tools/subagent-assets.mjs",
   "native/tools/build-subagent-linux-x64.mjs",
   "native/tools/build-subagent-win32-x64.mjs",

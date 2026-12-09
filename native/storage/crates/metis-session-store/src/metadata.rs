@@ -122,43 +122,7 @@ fn map_role(s: &str) -> i64 {
 }
 
 pub fn parse_iso8601_ms(s: &str) -> i64 {
-    let b = s.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') {
-        return 0;
-    }
-    let d = |i: usize, n: usize| -> Option<i64> {
-        let mut v = 0i64;
-        for &c in b.get(i..i + n)? {
-            if !c.is_ascii_digit() {
-                return None;
-            }
-            v = v * 10 + (c - b'0') as i64;
-        }
-        Some(v)
-    };
-    let (Some(y), Some(mo), Some(day), Some(h), Some(mi), Some(se)) = (
-        d(0, 4),
-        d(5, 2),
-        d(8, 2),
-        d(11, 2),
-        d(14, 2),
-        d(17, 2),
-    ) else {
-        return 0;
-    };
-    let ms = if b.len() >= 23 && b[19] == b'.' {
-        d(20, 3).unwrap_or(0)
-    } else {
-        0
-    };
-    let y_adj = y - if mo <= 2 { 1 } else { 0 };
-    let era = y_adj.div_euclid(400);
-    let yoe = y_adj - era * 400;
-    let mp = if mo > 2 { mo - 3 } else { mo + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    ((days * 86400 + h * 3600 + mi * 60 + se) * 1000) + ms
+    metis_sys::parse_iso8601_ms_str(s).unwrap_or(0)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -437,11 +437,7 @@ pub fn resolve_agent_dir_with_args(
 }
 
 fn resolve_agent_dir(env: &impl EnvLookup) -> Option<PathBuf> {
-    if let Some(dir) = env.get("PI_CODING_AGENT_DIR").filter(|s| !s.trim().is_empty()) {
-        return Some(PathBuf::from(dir.trim()));
-    }
-    let home = env.get("HOME").or_else(|| env.get("USERPROFILE"))?;
-    Some(PathBuf::from(home).join(".pi").join("agent"))
+    metis_sys::resolve_agent_dir_with(|k| env.get(k))
 }
 
 pub fn idx_cache_path_for(

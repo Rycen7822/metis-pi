@@ -700,75 +700,8 @@ pub fn special_kind_for_record(entry_type: u8, role: u8) -> Option<u8> {
 }
 
 #[inline]
-fn parse_2d(b: &[u8], i: usize) -> Option<i64> {
-    let d0 = b[i].wrapping_sub(b'0');
-    let d1 = b[i + 1].wrapping_sub(b'0');
-    if d0 <= 9 && d1 <= 9 {
-        Some((d0 as i64) * 10 + (d1 as i64))
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn parse_4d(b: &[u8], i: usize) -> Option<i64> {
-    let a = parse_2d(b, i)?;
-    let c = parse_2d(b, i + 2)?;
-    Some(a * 100 + c)
-}
-
-#[inline]
 pub fn parse_iso8601_ms(b: &[u8]) -> Option<i64> {
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't') {
-        return None;
-    }
-    if b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let y = parse_4d(b, 0)?;
-    let m = parse_2d(b, 5)?;
-    let d = parse_2d(b, 8)?;
-    let hh = parse_2d(b, 11)?;
-    let mm = parse_2d(b, 14)?;
-    let ss = parse_2d(b, 17)?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
-        return None;
-    }
-    let mut pos = 19;
-    let mut ms: i64 = 0;
-    if pos < b.len() && b[pos] == b'.' {
-        pos += 1;
-        let mut scale = 100i64;
-        while pos < b.len() && b[pos].is_ascii_digit() {
-            if scale > 0 {
-                ms += ((b[pos] - b'0') as i64) * scale;
-                scale /= 10;
-            }
-            pos += 1;
-        }
-    }
-    let mut tz_offset_ms: i64 = 0;
-    if pos < b.len() {
-        match b[pos] {
-            b'Z' | b'z' => {}
-            b'+' | b'-' if pos + 6 <= b.len() && b[pos + 3] == b':' => {
-                let sign = if b[pos] == b'+' { 1 } else { -1 };
-                let th = parse_2d(b, pos + 1)?;
-                let tm = parse_2d(b, pos + 4)?;
-                tz_offset_ms = sign * (th * 3600 + tm * 60) * 1000;
-            }
-            _ => return None,
-        }
-    }
-    let y_adj = y - if m <= 2 { 1 } else { 0 };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = y_adj - era * 400;
-    let mp = m + if m > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + hh * 3_600 + mm * 60 + ss;
-    Some(secs * 1000 + ms - tz_offset_ms)
+    metis_sys::parse_iso8601_ms(b)
 }
 
 pub fn format_iso8601_ms(ts_ms: i64) -> String {
