@@ -379,6 +379,23 @@ export function extractBoundedToolImages(
 	return { images, truncated, totalBase64Bytes };
 }
 
+export function findToolCallArgsInEntry(entry: unknown, toolCallId: string): unknown {
+	const raw = entry as { message?: { content?: unknown } } | undefined;
+	const content = raw?.message?.content;
+	if (!Array.isArray(content)) return undefined;
+	for (const block of content) {
+		if (
+			block &&
+			typeof block === "object" &&
+			(block as { type?: unknown }).type === "toolCall" &&
+			(block as { id?: unknown }).id === toolCallId
+		) {
+			return (block as { arguments?: unknown }).arguments ?? {};
+		}
+	}
+	return undefined;
+}
+
 export class DeltaOffsetTracker {
 	private readonly offsets = new Map<string, number>();
 
