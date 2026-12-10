@@ -2,7 +2,7 @@ use metis_tui_render::{CellBuffer, Rect, Theme, ThemeToken};
 
 use crate::input::{KeyCode, KeyEvent, TextField};
 use crate::ui::{
-    FilterListKey, SelectorOutcome, centered_rect, draw_panel_box, format_pct,
+    FilterListKey, SelectorOutcome, draw_inline_panel, format_pct,
     format_tokens_compact, handle_filterable_list_key, move_list_selection, paint_clipped,
 };
 
@@ -28,7 +28,7 @@ impl HotkeysModal {
     }
 
     pub fn modal_rect(&self, area: Rect) -> Rect {
-        centered_rect(area, area.width.min(84), area.height.min(24))
+        Rect::new(area.x, area.y, area.width, (self.entries.len().max(1) as u16 + 4).min(area.height))
     }
 
     pub fn filtered(&self) -> Vec<&HotkeyEntry> {
@@ -78,8 +78,7 @@ impl HotkeysModal {
     }
 
     pub fn render(&self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
-        let modal = self.modal_rect(area);
-        let inner = draw_panel_box(buf, modal, "Keyboard Shortcuts", Some("Esc close"), theme);
+        let inner = draw_inline_panel(buf, area, "Keyboard Shortcuts", Some("Esc close"), ThemeToken::BorderAccent, theme);
         if inner.is_empty() {
             return;
         }
@@ -158,7 +157,7 @@ impl SessionStatsModal {
     }
 
     pub fn modal_rect(&self, area: Rect) -> Rect {
-        centered_rect(area, area.width.min(78), (self.line_count() as u16 + 4).min(area.height))
+        Rect::new(area.x, area.y, area.width, (self.line_count() as u16 + 3).min(area.height))
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -223,8 +222,7 @@ impl SessionStatsModal {
 
     pub fn render(&self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
         let lines = self.lines();
-        let modal = self.modal_rect(area);
-        let inner = draw_panel_box(buf, modal, "Session Stats", Some("Esc close"), theme);
+        let inner = draw_inline_panel(buf, area, "Session Stats", Some("Esc close"), ThemeToken::BorderAccent, theme);
         if inner.is_empty() {
             return;
         }

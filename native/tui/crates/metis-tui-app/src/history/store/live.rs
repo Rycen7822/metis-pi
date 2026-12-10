@@ -44,6 +44,23 @@ impl DocStore {
         self.push_local_entry_with_images(id, kind, text, Vec::new(), is_live);
     }
 
+    pub fn upsert_local_entry(&mut self, id: String, kind: EntryKind, text: String) {
+        if let Some(&idx) = self.id_to_index.get(&id) {
+            self.mutate_entry_body(idx, Some(false), |_, body| {
+                body.blocks.clear();
+                body.blocks.push(ContentBlock {
+                    part_id: "0".into(),
+                    block_kind: "text".into(),
+                    text,
+                    next_byte_offset: 0,
+                });
+                body.fetched_body = None;
+            });
+            return;
+        }
+        self.push_local_entry(id, kind, text, false);
+    }
+
     pub fn push_local_entry_with_images(
         &mut self,
         id: String,

@@ -218,6 +218,13 @@ impl AppState {
     }
 
     fn try_handle_modal_mouse(&mut self, event: MouseEvent, now: Instant) -> Option<Vec<AppCommand>> {
+        if matches!(event.action, MouseAction::WheelUp | MouseAction::WheelDown)
+            && !self.last_geometry.inline_panel.is_empty()
+            && !self.last_geometry.inline_panel.contains(event.x, event.y)
+            && self.last_geometry.transcript.contains(event.x, event.y)
+        {
+            return None;
+        }
         if self.modals.boot.as_ref().is_some_and(|b| b.resume.is_some()) {
             let w_ev = self.translate_widget_mouse(event);
             let outcome = self

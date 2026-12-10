@@ -5,7 +5,7 @@ use metis_tui_render::{CellBuffer, Rect, Style, Theme, ThemeToken, display_width
 
 use crate::input::{InlineEditEvent, KeyCode, KeyEvent, MouseButton, MouseEvent, MouseKind, TextField};
 use crate::ui::{
-    FilterListKey, SelectorOutcome, centered_rect, draw_panel_box, handle_filterable_list_key,
+    FilterListKey, SelectorOutcome, draw_inline_panel, handle_filterable_list_key,
     handle_wheel_scroll, move_list_selection, paint_clipped, paint_selectable_row, scroll_window,
     shorten_home,
 };
@@ -117,8 +117,14 @@ impl TreeSelector {
         }
     }
 
+    pub fn desired_inline_height(&self, max_height: u16) -> u16 {
+        (self.visible_indices().len().max(1) as u16 + 5)
+            .clamp(7, 22)
+            .min(max_height.max(1))
+    }
+
     pub fn modal_rect(&self, area: Rect) -> Rect {
-        centered_rect(area, area.width.min(96), area.height.min(26))
+        Rect::new(area.x, area.y, area.width, self.desired_inline_height(area.height))
     }
 
     pub fn visible_indices(&self) -> Vec<usize> {
@@ -414,9 +420,8 @@ impl TreeSelector {
     }
 
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
-        let modal = self.modal_rect(area);
         let badge = format!("filter: {}", self.filter.label());
-        let inner = draw_panel_box(buf, modal, "Session Tree", Some(&badge), theme);
+        let inner = draw_inline_panel(buf, area, "Session Tree", Some(&badge), ThemeToken::BorderAccent, theme);
         if inner.is_empty() {
             return;
         }

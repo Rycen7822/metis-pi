@@ -4,9 +4,9 @@ use metis_tui_render::{CellBuffer, Rect, Theme, ThemeToken};
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
 use crate::ui::{
-    FilterListKey, HitTarget, SelectorOutcome, centered_rect, draw_panel_box,
-    format_tokens_compact, handle_filterable_list_key, handle_wheel_scroll, hit_test,
-    paint_clipped, paint_scrollbar, paint_selectable_row, scroll_window,
+    FilterListKey, HitTarget, SelectorOutcome, draw_inline_panel, format_tokens_compact,
+    handle_filterable_list_key, handle_wheel_scroll, hit_test, paint_clipped, paint_scrollbar,
+    paint_selectable_row, scroll_window,
 };
 
 use super::fuzzy::{fuzzy_filter_indices_into, fuzzy_filter_indices_into_with_penalty};
@@ -81,8 +81,12 @@ impl ModelSelector {
         sel
     }
 
+    pub fn desired_inline_height(&self, max_height: u16) -> u16 {
+        (self.filtered.len().max(1) as u16 + 4).clamp(6, 18).min(max_height.max(1))
+    }
+
     pub fn modal_rect(&self, area: Rect) -> Rect {
-        centered_rect(area, area.width.min(92), area.height.min(24))
+        Rect::new(area.x, area.y, area.width, self.desired_inline_height(area.height))
     }
 
     pub fn filtered_len(&self) -> usize {
@@ -203,12 +207,12 @@ impl ModelSelector {
 
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
         self.row_targets.clear();
-        let modal = self.modal_rect(area);
-        let inner = draw_panel_box(
+        let inner = draw_inline_panel(
             buf,
-            modal,
+            area,
             "Select Model",
             Some("Enter select · Ctrl+S save default"),
+            ThemeToken::BorderAccent,
             theme,
         );
         if inner.is_empty() {
@@ -379,9 +383,12 @@ impl ThinkingSelector {
         self.filtered.len()
     }
 
+    pub fn desired_inline_height(&self, max_height: u16) -> u16 {
+        (self.items.len().max(1) as u16 + 4).clamp(5, 12).min(max_height.max(1))
+    }
+
     pub fn modal_rect(&self, area: Rect) -> Rect {
-        let h = (self.items.len() as u16 + 5).min(area.height);
-        centered_rect(area, area.width.min(64), h)
+        Rect::new(area.x, area.y, area.width, self.desired_inline_height(area.height))
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<ThinkingSelectorAction> {
@@ -442,12 +449,12 @@ impl ThinkingSelector {
 
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
         self.row_targets.clear();
-        let modal = self.modal_rect(area);
-        let inner = draw_panel_box(
+        let inner = draw_inline_panel(
             buf,
-            modal,
+            area,
             "Thinking Level",
             Some("Type to filter · Enter apply · Ctrl+S save"),
+            ThemeToken::BorderAccent,
             theme,
         );
         if inner.is_empty() {
@@ -527,8 +534,12 @@ impl ScopedModelsSelector {
         }
     }
 
+    pub fn desired_inline_height(&self, max_height: u16) -> u16 {
+        (self.filtered.len().max(1) as u16 + 4).clamp(6, 18).min(max_height.max(1))
+    }
+
     pub fn modal_rect(&self, area: Rect) -> Rect {
-        centered_rect(area, area.width.min(84), area.height.min(22))
+        Rect::new(area.x, area.y, area.width, self.desired_inline_height(area.height))
     }
 
     pub fn enabled_models(&self) -> Vec<String> {
@@ -696,12 +707,12 @@ impl ScopedModelsSelector {
 
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
         self.row_targets.clear();
-        let modal = self.modal_rect(area);
-        let inner = draw_panel_box(
+        let inner = draw_inline_panel(
             buf,
-            modal,
+            area,
             "Scoped Models",
             Some("Space toggle · Ctrl+P group · Alt+↑↓ reorder · Ctrl+S save"),
+            ThemeToken::BorderAccent,
             theme,
         );
         if inner.is_empty() {

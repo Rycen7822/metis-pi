@@ -1165,6 +1165,11 @@ impl AppStore {
         self.doc.jump_to_bottom();
     }
 
+    pub fn record_local_info(&mut self, id: String, label: impl Into<String>, markdown: String) {
+        self.doc.upsert_local_entry(id, EntryKind::Custom(label.into()), markdown);
+        self.doc.jump_to_bottom();
+    }
+
     fn apply_appearance_telemetry(&mut self, raw: &str) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
             return;

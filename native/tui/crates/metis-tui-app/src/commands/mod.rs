@@ -10,11 +10,11 @@ use metis_tui_protocol::{
     TreeChildrenRequestPayload, TrustGetPayload, TrustSetPayload, TurnCompactPayload,
 };
 use metis_tui_widgets::{
-    AuthLoginAction, AuthLoginModal, HotkeyEntry, HotkeysModal, KeyCode, KeyEvent, LogoutAction,
+    AuthLoginAction, AuthLoginModal, HotkeyEntry, KeyCode, KeyEvent, LogoutAction,
     LogoutSelector, ModelChoice, ModelSelector, ModelSelectorAction, MouseEvent, ResumeScope,
     ResumeSelector, ResumeSelectorAction, ScopedModelsAction, ScopedModelsSelector,
-    SearchOverlayAction, SelectorOutcome, SessionStatsData, SessionStatsModal, SettingItem,
-    SettingKind, SettingsAction, SettingsSelector, ThinkingDisplayMode, ThinkingSelector,
+    SearchOverlayAction, SelectorOutcome, SessionStatsData, SettingItem, SettingKind,
+    SettingsAction, SettingsSelector, ThinkingDisplayMode, ThinkingSelector,
     ThinkingSelectorAction, TreeNode, TreeSelector, TreeSelectorAction,
 };
 use serde_json::{Value, json};
@@ -49,7 +49,7 @@ pub enum PendingControlOp {
     AuthLoginReply { provider: String, login_id: Option<String> },
     TrustGet,
     TrustSet,
-    SessionStats,
+    SessionStats { entry_id: String },
     Bash { entry_id: String },
     Export,
     TreeNavigate,
@@ -153,7 +153,9 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                     description: desc.clone(),
                 });
             }
-            let _ = app.modals.open_selector(ActiveSelector::Hotkeys(HotkeysModal::new(keys)));
+            let entry_id = format!("local-{}", app.next_req_id("hotkeys"));
+            app.store
+                .record_local_info(entry_id, "Keyboard Shortcuts", format_hotkeys_markdown(&keys));
             Vec::new()
         }
         "/session" => open_session_stats(app),
@@ -662,6 +664,95 @@ pub fn dispatch_trust(app: &mut AppState, arg: &str) -> Vec<AppCommand> {
     )
 }
 
+pub(crate) fn format_session_stats_markdown(
+    data: &SessionStatsData,
+    session_file: Option<&str>,
+    session_id: Option<&str>,
+) -> String {
+    let mut lines = Vec::new();
+    if let Some(name) = data.session_name.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("- **Name:** {name}"));
+    }
+    if let Some(file) = session_file.filter(|s| !s.is_empty()) {
+        lines.push(format!("- **File:** `{file}`"));
+    }
+    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+        lines.push(format!("- **ID:** `{sid}`"));
+    }
+    if let Some(model) = data.model_id.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("- **Model:** `{model}`"));
+    }
+    lines.push(format!(
+        "- **Activity:** {} turns · {} messages · {} tool calls",
+        data.turns, data.messages, data.tool_calls
+    ));
+    lines.push(format!(
+        "- **Tokens:** ↑{} input · ↓{} output",
+        metis_tui_widgets::format_tokens_compact(data.input_tokens),
+        metis_tui_widgets::format_tokens_compact(data.output_tokens),
+    ));
+    lines.push(format!(
+        "- **Cache:** {} read · {} write · hit {}",
+        metis_tui_widgets::format_tokens_compact(data.cache_read_tokens),
+        metis_tui_widgets::format_tokens_compact(data.cache_write_tokens),
+        data.cache_hit_pct
+            .and_then(metis_tui_widgets::format_pct)
+            .unwrap_or_else(|| "—".to_string()),
+    ));
+    lines.push(format!("- **Cost:** ${:.4}", data.total_cost_usd));
+    if !data.by_model.is_empty() {
+        lines.push(String::new());
+        lines.push("**Per-Model Usage**".to_string());
+        for m in &data.by_model {
+            lines.push(format!(
+                "- `{}` — ↑{} ↓{} · ${:.4}",
+                m.model,
+                metis_tui_widgets::format_tokens_compact(m.input_tokens),
+                metis_tui_widgets::format_tokens_compact(m.output_tokens),
+                m.cost_usd,
+            ));
+        }
+    }
+    if !data.cache_waste.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "**Cache Re-billed** ({} tokens)",
+            metis_tui_widgets::format_tokens_compact(data.total_wasted_tokens())
+        ));
+        for w in &data.cache_waste {
+            lines.push(format!(
+                "- {} — {} tokens ({}x)",
+                w.reason,
+                metis_tui_widgets::format_tokens_compact(w.wasted_tokens),
+                w.occurrences,
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_hotkeys_markdown(entries: &[HotkeyEntry]) -> String {
+    let mut categories: Vec<&str> = Vec::new();
+    for entry in entries {
+        if !categories.contains(&entry.category.as_str()) {
+            categories.push(entry.category.as_str());
+        }
+    }
+    let mut out = Vec::new();
+    for cat in categories {
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push(format!("**{cat}**"));
+        out.push("| Key | Action |".to_string());
+        out.push("|---|---|".to_string());
+        for entry in entries.iter().filter(|e| e.category == cat) {
+            out.push(format!("| `{}` | {} |", entry.shortcut, entry.description));
+        }
+    }
+    out.join("\n")
+}
+
 pub fn open_session_stats(app: &mut AppState) -> Vec<AppCommand> {
     let snap = &app.store.footer_snapshot;
     let initial = SessionStatsData {
@@ -685,9 +776,13 @@ pub fn open_session_stats(app: &mut AppState) -> Vec<AppCommand> {
         by_model: Vec::new(),
         cache_waste: Vec::new(),
     };
-    let _ = app
-        .modals
-        .open_selector(ActiveSelector::SessionStats(SessionStatsModal::new(initial)));
+    let sid = app.store.doc.snapshot().map(|s| s.session_id.clone());
+    let entry_id = format!("local-{}", app.next_req_id("sinfo"));
+    app.store.record_local_info(
+        entry_id.clone(),
+        "Session Info",
+        format_session_stats_markdown(&initial, None, sid.as_deref()),
+    );
     if app.store.connection.is_disconnected() {
         return Vec::new();
     }
@@ -695,7 +790,7 @@ pub fn open_session_stats(app: &mut AppState) -> Vec<AppCommand> {
         app,
         "stats",
         Message::SessionStats(SessionOpPayload { params: json!({}) }),
-        PendingControlOp::SessionStats,
+        PendingControlOp::SessionStats { entry_id },
     )
 }
 
@@ -706,11 +801,9 @@ pub fn open_changelog(app: &mut AppState) {
             format!("metis-tui v{}", env!("CARGO_PKG_VERSION")),
         ]
     });
-    let _ = app.modals.open_selector(ActiveSelector::Changelog {
-        title: "Changelog".to_string(),
-        lines,
-        scroll: 0,
-    });
+    let entry_id = format!("local-{}", app.next_req_id("changelog"));
+    app.store
+        .record_local_info(entry_id, "Changelog", lines.join("\n"));
 }
 
 pub fn copy_latest_assistant(app: &mut AppState) -> Vec<AppCommand> {

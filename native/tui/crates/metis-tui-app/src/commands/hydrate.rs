@@ -264,8 +264,8 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                 },
             );
         }
-        PendingControlOp::SessionStats => {
-            apply_session_stats_response(app, &result);
+        PendingControlOp::SessionStats { entry_id } => {
+            apply_session_stats_response(app, &entry_id, &result);
         }
         PendingControlOp::Bash { entry_id } => {
             let output = str_field(&result, &["output", "stdout", "text"]).unwrap_or_default();
@@ -906,7 +906,7 @@ fn parse_auth_login_modal(provider: &str, v: &Value) -> Option<AuthLoginModal> {
     Some(AuthLoginModal::api_key_with_login_id(provider, login_id, prompt))
 }
 
-fn apply_session_stats_response(app: &mut AppState, v: &Value) {
+fn apply_session_stats_response(app: &mut AppState, entry_id: &str, v: &Value) {
     let tokens_obj = v.get("tokens").filter(|t| t.is_object());
     let input = tokens_obj
         .and_then(|t| u64_field(t, &["input"]))
@@ -946,36 +946,41 @@ fn apply_session_stats_response(app: &mut AppState, v: &Value) {
         app.store.footer_snapshot.cost_usd = Some(c);
     }
 
-    if let Some(ActiveSelector::SessionStats(modal)) = &mut app.modals.selector {
-        modal.data.turns = u64_field(v, &["turns", "turnCount", "userMessages", "assistantMessages"])
-            .unwrap_or(modal.data.turns as u64) as u32;
-        modal.data.messages = u64_field(v, &["messages", "messageCount", "totalMessages"])
-            .unwrap_or(modal.data.messages as u64) as u32;
-        modal.data.tool_calls =
-            u64_field(v, &["toolCalls", "tool_calls"]).unwrap_or(modal.data.tool_calls as u64) as u32;
-        modal.data.input_tokens = input;
-        modal.data.output_tokens = output;
-        modal.data.cache_read_tokens = cache_read;
-        modal.data.cache_write_tokens = cache_write;
-        modal.data.cache_hit_pct = hit_pct;
-        if let Some(c) = cost {
-            modal.data.total_cost_usd = c;
-        }
-        if let Some(arr) = array_field(v, &["byModel", "by_model"]) {
-            modal.data.by_model = arr
-                .iter()
-                .filter_map(|item| {
-                    let model = str_field(item, &["model", "modelId", "id"])?;
-                    Some(metis_tui_widgets::ModelCostBreakdown {
-                        model,
-                        input_tokens: u64_field(item, &["input", "inputTokens"]).unwrap_or(0),
-                        output_tokens: u64_field(item, &["output", "outputTokens"]).unwrap_or(0),
-                        cost_usd: f64_field(item, &["cost", "costUsd"]).unwrap_or(0.0),
-                    })
+    let mut data = metis_tui_widgets::SessionStatsData {
+        session_name: app.store.footer_snapshot.session_name.clone(),
+        model_id: app.store.footer_snapshot.model_id.clone(),
+        turns: u64_field(v, &["turns", "turnCount", "userMessages", "assistantMessages"]).unwrap_or(0) as u32,
+        messages: u64_field(v, &["messages", "messageCount", "totalMessages"]).unwrap_or(0) as u32,
+        tool_calls: u64_field(v, &["toolCalls", "tool_calls"]).unwrap_or(0) as u32,
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        cache_hit_pct: hit_pct,
+        total_cost_usd: cost.unwrap_or_else(|| app.store.footer_snapshot.cost_usd.unwrap_or(0.0)),
+        by_model: Vec::new(),
+        cache_waste: Vec::new(),
+    };
+    if let Some(arr) = array_field(v, &["byModel", "by_model"]) {
+        data.by_model = arr
+            .iter()
+            .filter_map(|item| {
+                let model = str_field(item, &["model", "modelId", "id"])?;
+                Some(metis_tui_widgets::ModelCostBreakdown {
+                    model,
+                    input_tokens: u64_field(item, &["input", "inputTokens"]).unwrap_or(0),
+                    output_tokens: u64_field(item, &["output", "outputTokens"]).unwrap_or(0),
+                    cost_usd: f64_field(item, &["cost", "costUsd"]).unwrap_or(0.0),
                 })
-                .collect();
-        }
+            })
+            .collect();
     }
+    let session_file = str_field(v, &["sessionFile", "session_file"]);
+    let session_id = str_field(v, &["sessionId", "session_id"])
+        .or_else(|| app.store.doc.snapshot().map(|s| s.session_id.clone()));
+    let md = super::format_session_stats_markdown(&data, session_file.as_deref(), session_id.as_deref());
+    app.store
+        .record_local_info(entry_id.to_string(), "Session Info", md);
 }
 
 fn apply_host_display_settings(app: &mut AppState, result: &Value) {

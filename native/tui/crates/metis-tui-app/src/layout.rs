@@ -20,7 +20,8 @@ use crate::store::{AppStore, ConnectionState};
 
 use composer_paint::{ComposerPaintCtx, paint_autocomplete_inline, paint_composer};
 use overlays::{
-    paint_boot_modal, paint_decision_modal, paint_metis_overlay, paint_selector,
+    inline_dock_height, paint_boot_fullscreen_resume, paint_fullscreen_selector, paint_inline_dock,
+    paint_metis_overlay,
 };
 
 pub use selection::{MouseSelectionState, SelectionDragMode, scrollbar_thumb_metrics};
@@ -78,6 +79,7 @@ pub struct FrameGeometry {
     pub composer_box: Rect,
     pub composer_inner: Rect,
     pub autocomplete: Rect,
+    pub inline_panel: Rect,
     pub auth_login: Rect,
     pub footer: Rect,
     pub hardware_cursor: Option<(u16, u16)>,
@@ -257,18 +259,8 @@ pub fn render_fullscreen_frame_into(
         (vis + scroll_row) as u16
     });
 
-    let has_inline_auth = ctx.modals.boot.is_none()
-        && !ctx.modals.questionnaire.as_ref().is_some_and(|q| !q.collapsed)
-        && ctx.modals.decisions.is_empty()
-        && matches!(ctx.modals.selector, Some(crate::modals::ActiveSelector::AuthLogin(_)));
-    let max_auth_h = rows.saturating_sub(composer_box_h + footer_h + 4).clamp(4, 24);
-    let auth_login_h: u16 = if has_inline_auth
-        && let Some(crate::modals::ActiveSelector::AuthLogin(auth)) = &ctx.modals.selector
-    {
-        auth.desired_inline_height(content_w, max_auth_h, theme)
-    } else {
-        0
-    };
+    let max_inline_h = rows.saturating_sub(composer_box_h + footer_h + 2).clamp(4, 24);
+    let inline_panel_h = inline_dock_height(ctx.modals, content_w, max_inline_h, theme);
 
     let raw_dock_h = disconnected_h
         + toast_h
@@ -281,7 +273,7 @@ pub fn render_fullscreen_frame_into(
         + above_widget_h
         + composer_box_h
         + autocomplete_h
-        + auth_login_h
+        + inline_panel_h
         + below_widget_h
         + footer_h;
     let dock_h = raw_dock_h.min(rows.saturating_sub(2));
@@ -513,7 +505,7 @@ pub fn render_fullscreen_frame_into(
     let comp_y = y.min(rows.saturating_sub(1));
     let avail_for_composer = dock
         .bottom()
-        .saturating_sub(comp_y + auth_login_h + below_widget_h + footer_h)
+        .saturating_sub(comp_y + inline_panel_h + below_widget_h + footer_h)
         .max(1)
         .min(rows.saturating_sub(comp_y).max(1));
     let actual_comp_h = composer_box_h.min(avail_for_composer);
@@ -560,24 +552,30 @@ pub fn render_fullscreen_frame_into(
         Rect::default()
     };
 
-    let (auth_login, auth_cursor) = if has_inline_auth
-        && let Some(crate::modals::ActiveSelector::AuthLogin(auth)) = &mut ctx.modals.selector
-    {
-        let avail_for_auth = dock.bottom().saturating_sub(y + below_widget_h + footer_h);
-        let actual_auth_h = auth_login_h.min(avail_for_auth);
-        if actual_auth_h > 0 {
-            let rect = Rect::new(content_x, y, content_w, actual_auth_h);
-            let cur = auth.render_inline(buf, rect, theme);
+    let (inline_panel, inline_cursor) = if inline_panel_h > 0 {
+        let avail_for_inline = dock.bottom().saturating_sub(y + below_widget_h + footer_h);
+        let actual_inline_h = inline_panel_h.min(avail_for_inline);
+        if actual_inline_h > 0 {
+            let rect = Rect::new(content_x, y, content_w, actual_inline_h);
+            let cur = paint_inline_dock(buf, rect, ctx.modals, theme);
             y = rect.bottom();
             (rect, cur)
         } else {
-            auth.last_area = Rect::default();
             (Rect::default(), None)
         }
     } else {
         (Rect::default(), None)
     };
-    let hardware_cursor = auth_cursor.or(hardware_cursor);
+    let auth_login = if matches!(ctx.modals.selector, Some(crate::modals::ActiveSelector::AuthLogin(_)))
+        && ctx.modals.boot.is_none()
+        && !ctx.modals.questionnaire.as_ref().is_some_and(|q| !q.collapsed)
+        && ctx.modals.decisions.is_empty()
+    {
+        inline_panel
+    } else {
+        Rect::default()
+    };
+    let hardware_cursor = inline_cursor.or(hardware_cursor);
 
     y = paint_extension_widgets(
         buf,
@@ -633,6 +631,7 @@ pub fn render_fullscreen_frame_into(
                 composer_box,
                 composer_inner,
                 autocomplete,
+                inline_panel,
                 auth_login,
                 footer,
                 hardware_cursor,
@@ -790,28 +789,29 @@ fn paint_active_overlays(
     }
 
     if let Some(overlay) = ctx.modals.top_visible_overlay_mut() {
-        overlay_rects.push(paint_metis_overlay(buf, content, overlay, theme));
-    }
-    if let Some(selector) = &mut ctx.modals.selector {
-        let rect = paint_selector(buf, content, selector, theme);
+        let rect = paint_metis_overlay(buf, content, overlay, theme);
         if !rect.is_empty() {
             overlay_rects.push(rect);
         }
     }
-    if let Some(decision) = ctx.modals.active_decision_mut() {
-        overlay_rects.push(paint_decision_modal(buf, content, decision, theme));
+    if let Some(selector) = &mut ctx.modals.selector {
+        let rect = paint_fullscreen_selector(buf, content, selector, theme);
+        if !rect.is_empty() {
+            overlay_rects.push(rect);
+        }
     }
-    if let Some(q) = &mut ctx.modals.questionnaire {
-        let q_area = if q.collapsed {
-            Rect::new(content.x, 0, content.width, upper_h.max(1))
-        } else {
-            content
-        };
+    if let Some(q) = &mut ctx.modals.questionnaire
+        && q.collapsed
+    {
+        let q_area = Rect::new(content.x, 0, content.width, upper_h.max(1));
         q.render(buf, q_area, theme);
         overlay_rects.push(q.modal_rect(q_area));
     }
     if let Some(boot) = &mut ctx.modals.boot {
-        overlay_rects.push(paint_boot_modal(buf, content, boot, theme));
+        let rect = paint_boot_fullscreen_resume(buf, content, boot, theme);
+        if !rect.is_empty() {
+            overlay_rects.push(rect);
+        }
     } else if ctx.store.boot_resume_loading {
         let mut loading_sel = metis_tui_widgets::ResumeSelector::new(Vec::new()).with_capabilities(false, true);
         loading_sel.loading = true;

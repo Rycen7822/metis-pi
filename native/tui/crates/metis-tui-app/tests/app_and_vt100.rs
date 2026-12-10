@@ -3788,19 +3788,17 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
             error: None,
         }),
     ));
-    if let Some(ActiveSelector::SessionStats(modal)) = &app3.modals.selector {
-        assert_eq!(modal.data.turns, 3);
-        assert_eq!(modal.data.messages, 11);
-        assert_eq!(modal.data.tool_calls, 5);
-        assert_eq!(modal.data.input_tokens, 9_000);
-        assert_eq!(modal.data.output_tokens, 2_400);
-        assert_eq!(modal.data.cache_read_tokens, 10_000);
-        assert_eq!(modal.data.cache_write_tokens, 1_000);
-        assert!((modal.data.total_cost_usd - 0.145).abs() < 1e-6);
-        assert!((modal.data.cache_hit_pct.unwrap_or(0.0) - 50.0).abs() < 1e-6);
-    } else {
-        panic!("expected SessionStats modal open");
-    }
+    assert!(app3.modals.selector.is_none(), "/session must print into transcript instead of opening a popup");
+    let sess_emitter = DiffEmitter::new(DiffOptions::default());
+    let (sess_buf, _) = app3.render_ansi(None, 100, 24, &sess_emitter);
+    let sess_screen: String = (0..24)
+        .map(|y| (0..100).map(|x| sess_buf.get(x, y).map_or(" ", |c| c.grapheme.as_str())).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(sess_screen.contains("Session Info"), "transcript must contain Session Info entry:\n{sess_screen}");
+    assert!(sess_screen.contains("3 turns · 11 messages · 5 tool calls"), "stats missing:\n{sess_screen}");
+    assert!(sess_screen.contains("$0.1450"), "cost missing:\n{sess_screen}");
+    assert!(sess_screen.contains("hit 50%"), "cache hit pct missing:\n{sess_screen}");
     assert_eq!(
         app3.store.footer_snapshot.cache_hit_pct,
         Some(0.0),
@@ -4753,6 +4751,130 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
         copy_x_cmds.iter().any(|c| matches!(c, AppCommand::CopyToClipboard(u) if u == &long_oauth_url)),
         "Ctrl+X in OAuth panel must copy the complete authorization URL"
     );
+
+    let assert_inline_no_box = |app: &mut AppState, label: &str| {
+        let (buf, _) = app.render_ansi(None, 100, 28, &emitter);
+        let inline = app.last_geometry.inline_panel;
+        let comp = app.last_geometry.composer_box;
+        assert!(!inline.is_empty(), "{label} must render in inline bottom dock");
+        assert!(
+            inline.y >= comp.bottom(),
+            "{label} must sit below composer_box: inline={inline:?} comp={comp:?}"
+        );
+        let text: String = (inline.y..inline.bottom())
+            .map(|y| {
+                (inline.x..inline.right())
+                    .map(|x| buf.get(x, y).map_or(" ", |c| c.grapheme.as_str()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains('│') && !text.contains('╭') && !text.contains('╰') && !text.contains('┌') && !text.contains('└'),
+            "{label} must not render boxed popup walls:\n{text}"
+        );
+    };
+
+    let mut ui_app = ready_app();
+    ui_app.modals.open_selector(ActiveSelector::Model(metis_tui_widgets::ModelSelector::new(vec![
+        metis_tui_widgets::ModelChoice {
+            provider: "openai".into(),
+            model_id: "gpt-5".into(),
+            display_name: "GPT-5".into(),
+            label: None,
+            rank: 0,
+            context_window: Some(128_000),
+            input_cost_per_m: None,
+            output_cost_per_m: None,
+            is_subscription: false,
+            is_current: true,
+        },
+    ])));
+    assert_inline_no_box(&mut ui_app, "ModelSelector");
+
+    ui_app.modals.open_selector(ActiveSelector::Thinking(
+        metis_tui_widgets::ThinkingSelector::for_levels(&["off".into(), "high".into()], "high"),
+    ));
+    assert_inline_no_box(&mut ui_app, "ThinkingSelector");
+
+    ui_app.modals.open_selector(ActiveSelector::Settings(metis_tui_widgets::SettingsSelector::new(vec![
+        metis_tui_widgets::SettingItem {
+            id: "autoCompact".into(),
+            label: "Auto compact".into(),
+            description: "Compact automatically".into(),
+            kind: metis_tui_widgets::SettingKind::Bool(true),
+        },
+    ])));
+    assert_inline_no_box(&mut ui_app, "SettingsSelector");
+
+    ui_app.modals.open_selector(ActiveSelector::Trust {
+        cwd: "/repo".into(),
+        current_trusted: false,
+        selected: 0,
+    });
+    assert_inline_no_box(&mut ui_app, "TrustSelector");
+    ui_app.modals.close_selector();
+
+    ui_app.modals.decisions.push(metis_tui_app::modals::DecisionModal::new(DecisionOpenPayload {
+        request_id: "dec-inline".into(),
+        kind: DecisionKind::Confirm,
+        title: "Confirm Action".into(),
+        message: Some("Proceed?".into()),
+        options: Vec::new(),
+        fields: Vec::new(),
+        placeholder: None,
+        prefill: None,
+        cancellable: true,
+        deadline_ms: None,
+        blocked_kind: BlockedKind::Permission,
+    }));
+    assert_inline_no_box(&mut ui_app, "DecisionModal");
+    ui_app.modals.decisions.clear();
+
+    let _ = ui_app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(88),
+        Message::ViewOpen(ViewOpenPayload {
+            view_id: "ext-inline".into(),
+            kind: NativeViewKind::Unknown("ext_custom".into()),
+            title: "Inline Ext".into(),
+            generation: 1,
+            state: json!({ "overlay": false, "lines": ["line 1", "line 2", "line 3"] }),
+        }),
+    ));
+    assert_inline_no_box(&mut ui_app, "ExtCustomOverlay(overlay=false)");
+    ui_app.modals.overlays.clear();
+
+    ui_app.composer.set_text("/hotkeys".into());
+    let _ = ui_app.handle_key_sequence("\r", ctx, now);
+    assert!(ui_app.modals.selector.is_none(), "/hotkeys must print into transcript");
+    assert!(
+        ui_app
+            .store
+            .doc
+            .entries()
+            .iter()
+            .any(|e| e.kind == metis_tui_app::history::EntryKind::Custom("Keyboard Shortcuts".into())),
+        "/hotkeys must append Keyboard Shortcuts entry to transcript"
+    );
+    ui_app.composer.set_text("/changelog".into());
+    let _ = ui_app.handle_key_sequence("\r", ctx, now);
+    assert!(ui_app.modals.selector.is_none(), "/changelog must print into transcript");
+    assert!(
+        ui_app
+            .store
+            .doc
+            .entries()
+            .iter()
+            .any(|e| e.kind == metis_tui_app::history::EntryKind::Custom("Changelog".into())),
+        "/changelog must append Changelog entry to transcript"
+    );
+    let (info_buf, _) = ui_app.render_ansi(None, 100, 28, &emitter);
+    assert!(
+        ui_app.last_geometry.inline_panel.is_empty(),
+        "info commands must not open an inline or floating modal"
+    );
+    let _ = info_buf;
 
     let mut btw_busy_app = ready_app();
     let _ = btw_busy_app.handle_host_envelope(WireEnvelope::control(

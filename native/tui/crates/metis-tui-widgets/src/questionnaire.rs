@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
 use crate::ui::{
-    HitTarget, centered_rect, draw_panel_box, format_duration_ms, hit_test, paint_clipped,
+    HitTarget, draw_inline_panel, format_duration_ms, hit_test, paint_clipped,
     paint_selectable_row, wrap_step,
 };
 
@@ -284,12 +284,29 @@ impl QuestionnaireModal {
         self.is_multi_question() && self.current_tab == self.params.questions.len()
     }
 
-    /// Canonical screen footprint of this modal (collapsed bottom bar or centered panel).
+    pub fn desired_inline_height(&self, max_height: u16) -> u16 {
+        if self.collapsed {
+            return 1;
+        }
+        let tab_rows = u16::from(self.is_multi_question());
+        let body_rows = if self.is_on_submit_tab() {
+            (self.params.questions.len() as u16 + 5).clamp(7, 18)
+        } else if let Some(q) = self.params.questions.get(self.current_tab) {
+            let opt_rows = q.options.len() as u16 + 1;
+            let preview_rows = if q.options.iter().any(|o| o.preview.is_some()) { 6 } else { 0 };
+            let note_rows = if self.input_mode || self.notes_visible { 2 } else { 0 };
+            (opt_rows + preview_rows + note_rows + 5).clamp(8, 22)
+        } else {
+            8
+        };
+        (body_rows + tab_rows + 2).min(max_height.max(1))
+    }
+
     pub fn modal_rect(&self, area: Rect) -> Rect {
         if self.collapsed {
             Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1)
         } else {
-            centered_rect(area, area.width.min(104), area.height.min(28))
+            Rect::new(area.x, area.y, area.width, self.desired_inline_height(area.height))
         }
     }
 
@@ -963,10 +980,10 @@ impl QuestionnaireModal {
         let accent = theme.fg(ThemeToken::Accent).bold();
         let sel_bg = theme.color(ThemeToken::SelectedBg);
 
-        let modal = self.modal_rect(area);
         if self.collapsed {
+            let bar = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
             let bg = theme.color(ThemeToken::CustomMessageBg);
-            buf.fill_rect(modal, ' ', dim.bg(bg));
+            buf.fill_rect(bar, ' ', dim.bg(bg));
             let countdown = self
                 .remaining_skip_ms()
                 .map(|ms| format!(" · {} left", format_duration_ms(ms)))
@@ -976,8 +993,8 @@ impl QuestionnaireModal {
                 self.answers.len(),
                 self.params.questions.len(),
             );
-            paint_clipped(buf, modal.x, modal.y, modal.width, &line, dim.bg(bg));
-            self.hits.push(HitTarget::new(modal, ModalHit::ToggleCollapse));
+            paint_clipped(buf, bar.x, bar.y, bar.width, &line, dim.bg(bg));
+            self.hits.push(HitTarget::new(bar, ModalHit::ToggleCollapse));
             return;
         }
 
@@ -985,7 +1002,7 @@ impl QuestionnaireModal {
             || "Ctrl+] hide · Esc cancel".to_string(),
             |ms| format!("{} left · Ctrl+] hide", format_duration_ms(ms)),
         );
-        let inner = draw_panel_box(buf, modal, "Question", Some(&right_badge), theme);
+        let inner = draw_inline_panel(buf, area, "Question", Some(&right_badge), ThemeToken::BorderAccent, theme);
         if inner.is_empty() {
             return;
         }

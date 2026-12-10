@@ -68,8 +68,8 @@ pub use tool_cards::{
 };
 pub use ui::{
     CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, SelectorOutcome, centered_percent_rect,
-    centered_rect, draw_codex_rail_surface, draw_panel_box, format_duration_ms, format_pct,
-    format_tokens_compact, handle_scroll_key, handle_wheel_scroll, hit_test, move_list_selection,
-    paint_clipped, paint_hit_bar, paint_rows_clamped, paint_scrollbar, paint_selectable_row,
-    scroll_window, shorten_home, wrap_step,
+    centered_rect, draw_codex_rail_surface, draw_inline_panel, draw_panel_box, format_duration_ms,
+    format_pct, format_tokens_compact, handle_scroll_key, handle_wheel_scroll, hit_test,
+    move_list_selection, paint_clipped, paint_hit_bar, paint_rows_clamped, paint_scrollbar,
+    paint_selectable_row, scroll_window, shorten_home, wrap_step,
 };

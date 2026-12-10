@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, TextField};
 use crate::ui::{
-    FilterListKey, SelectorOutcome, centered_rect, draw_panel_box,
+    FilterListKey, SelectorOutcome, draw_inline_panel,
     handle_filterable_list_key, handle_wheel_scroll, move_list_selection, paint_clipped,
     paint_selectable_row, scroll_window,
 };
@@ -66,8 +66,14 @@ impl SettingsSelector {
         }
     }
 
+    pub fn desired_inline_height(&self, max_height: u16) -> u16 {
+        (self.filtered_len().max(1) as u16 + 5)
+            .clamp(7, 18)
+            .min(max_height.max(1))
+    }
+
     pub fn modal_rect(&self, area: Rect) -> Rect {
-        centered_rect(area, area.width.min(86), area.height.min(22))
+        Rect::new(area.x, area.y, area.width, self.desired_inline_height(area.height))
     }
 
     pub fn depth(&self) -> usize {
@@ -209,9 +215,15 @@ impl SettingsSelector {
     }
 
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
-        let modal = self.modal_rect(area);
         let title = if self.path.is_empty() { "Settings" } else { "Settings ▸ Submenu" };
-        let inner = draw_panel_box(buf, modal, title, Some("Enter/←/→ change · Esc back"), theme);
+        let inner = draw_inline_panel(
+            buf,
+            area,
+            title,
+            Some("Enter/←/→ change · Esc back"),
+            ThemeToken::BorderAccent,
+            theme,
+        );
         if inner.is_empty() {
             return;
         }
@@ -1052,12 +1064,14 @@ impl LogoutSelector {
         }
     }
 
+    pub fn desired_inline_height(&self, max_height: u16) -> u16 {
+        (self.credentials.len().max(1) as u16 + 3)
+            .clamp(4, 14)
+            .min(max_height.max(1))
+    }
+
     pub fn modal_rect(&self, area: Rect) -> Rect {
-        centered_rect(
-            area,
-            area.width.min(68),
-            (self.credentials.len().max(1) as u16 + 4).min(area.height),
-        )
+        Rect::new(area.x, area.y, area.width, self.desired_inline_height(area.height))
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<LogoutAction> {
@@ -1086,8 +1100,14 @@ impl LogoutSelector {
     }
 
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
-        let modal = self.modal_rect(area);
-        let inner = draw_panel_box(buf, modal, "Logout Provider", Some("Enter remove · Esc cancel"), theme);
+        let inner = draw_inline_panel(
+            buf,
+            area,
+            "Logout Provider",
+            Some("Enter remove · Esc cancel"),
+            ThemeToken::BorderAccent,
+            theme,
+        );
         if inner.is_empty() {
             return;
         }

@@ -55,6 +55,35 @@ pub fn centered_percent_rect(area: Rect, width_pct: u16, height_pct: u16) -> Rec
     centered_rect(area, w, h)
 }
 
+fn paint_header_title_and_badge(
+    buf: &mut CellBuffer,
+    x0: u16,
+    x1: u16,
+    y0: u16,
+    title: &str,
+    right_badge: Option<&str>,
+    title_style: Style,
+    badge_style: Style,
+    inset: u16,
+) {
+    let inner_top_w = x1.saturating_sub(x0).saturating_sub(inset.saturating_mul(2));
+    if !title.is_empty() && inner_top_w > 0 {
+        let badge_w = right_badge.map_or(0, |b| display_width(b) + 2);
+        let title_budget = usize::from(inner_top_w).saturating_sub(badge_w).max(1);
+        let title_str = format!(" {} ", truncate_to_width(title, title_budget, "…"));
+        buf.write_str(x0 + inset, y0, x1, &title_str, title_style, None);
+    }
+    if let Some(badge) = right_badge
+        && !badge.is_empty()
+        && inner_top_w >= 4
+    {
+        let label = format!(" {} ", truncate_to_width(badge, usize::from(inner_top_w) / 2, "…"));
+        let w = display_width(&label) as u16;
+        let bx = x1.saturating_sub(w + inset.saturating_sub(1)).max(x0 + inset);
+        buf.write_str(bx, y0, x1, &label, badge_style, None);
+    }
+}
+
 /// Paint a rounded panel box with optional left title and right badge; returns inner content `Rect`.
 pub fn draw_panel_box(
     buf: &mut CellBuffer,
@@ -100,24 +129,46 @@ pub fn draw_panel_box(
         buf.set_cell(x1, y, "│", 1, border, 0);
     }
 
-    let inner_top_w = clip.width.saturating_sub(4);
-    if !title.is_empty() && inner_top_w > 0 {
-        let badge_w = right_badge.map_or(0, |b| display_width(b) + 2);
-        let title_budget = usize::from(inner_top_w).saturating_sub(badge_w).max(1);
-        let title_str = format!(" {} ", truncate_to_width(title, title_budget, "…"));
-        buf.write_str(x0 + 2, y0, x1, &title_str, title_style, None);
-    }
-    if let Some(badge) = right_badge
-        && !badge.is_empty()
-        && inner_top_w >= 4
-    {
-        let label = format!(" {} ", truncate_to_width(badge, usize::from(inner_top_w) / 2, "…"));
-        let w = display_width(&label) as u16;
-        let bx = x1.saturating_sub(w + 1).max(x0 + 2);
-        buf.write_str(bx, y0, x1, &label, badge_style, None);
-    }
+    paint_header_title_and_badge(buf, x0, x1, y0, title, right_badge, title_style, badge_style, 2);
 
     Rect::new(x0 + 2, y0 + 1, clip.width.saturating_sub(4), clip.height.saturating_sub(2))
+}
+
+pub fn draw_inline_panel(
+    buf: &mut CellBuffer,
+    area: Rect,
+    title: &str,
+    right_badge: Option<&str>,
+    border_tok: ThemeToken,
+    theme: &Theme,
+) -> Rect {
+    let clip = area.intersect(buf.bounds());
+    if clip.is_empty() {
+        return clip;
+    }
+    buf.fill_rect(clip, ' ', Style::default());
+
+    let title_style = theme.fg(ThemeToken::Accent).bold();
+    if clip.width < 4 || clip.height < 3 {
+        if !title.is_empty() {
+            paint_clipped(buf, clip.x, clip.y, clip.width, title, title_style);
+        }
+        return clip;
+    }
+
+    let border = theme.fg(border_tok);
+    let badge_style = theme.fg(ThemeToken::Muted);
+    let x0 = clip.x;
+    let y0 = clip.y;
+    let x1 = clip.right();
+    let y1 = clip.bottom() - 1;
+    let rule = "─".repeat(usize::from(clip.width));
+    buf.write_str(x0, y0, x1, &rule, border, None);
+    buf.write_str(x0, y1, x1, &rule, border, None);
+    paint_header_title_and_badge(buf, x0, x1, y0, title, right_badge, title_style, badge_style, 1);
+
+    let pad = u16::from(clip.width >= 4);
+    Rect::new(x0 + pad, y0 + 1, clip.width.saturating_sub(pad * 2), clip.height.saturating_sub(2))
 }
 
 /// Paint a Codex left-rail surface box (`▏` accent bar + tinted background); returns inner `Rect`.
