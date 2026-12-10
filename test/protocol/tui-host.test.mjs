@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -8,7 +8,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { adaptRuntimeToAdapter, createBootPrompter } from "../../src/tui-host/cli.ts";
-import { ExtensionRenderHost } from "../../src/tui-host/ext-render.ts";
+import { ExtensionRenderHost, resolveMetisPackageRoots } from "../../src/tui-host/ext-render.ts";
 import { MetisBridgeRegistry } from "../../src/tui-host/metis-bridges/index.ts";
 import { NativeUiController } from "../../src/tui-host/native-ui-context.ts";
 import { extractBoundedToolDiff, summarizeToolArgsFor } from "../../src/tui-host/stream-helpers.ts";
@@ -4053,4 +4053,337 @@ test("DualLaneScheduler avoids sub-threshold credit deadlock and cancelAllPendin
 	assert.equal(customSettled, true);
 	assert.ok(closedViews.length >= 1);
 	extRender.dispose();
+});
+
+test("cutover host contracts: fail-closed metis-pi.toml, live-leaf /tree, auth loginId, non-blocking idle steer, and non-resurrecting widget", async (t) => {
+	const [
+		{ applyHostSettingsPatch, readHostSettings },
+		{ NativeAuthController },
+		{ GoalBridge, isSystemGoalCancelReason, isUserGoalCancelReason },
+		{ BtwBridge },
+	] = await Promise.all([
+		import("../../src/tui-host/control-ops.ts"),
+		import("../../src/tui-host/auth-ops.ts"),
+		import("../../src/tui-host/metis-bridges/goal.ts"),
+		import("../../src/tui-host/metis-bridges/btw.ts"),
+	]);
+	const dir = mkdtempSync(path.join(os.tmpdir(), "metis-cutover-host-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const noop = () => {};
+	const widgetCalls = [];
+	const uiCtrl = new NativeUiController({
+		isConnected: () => true,
+		sendDecisionOpen: noop, sendDecisionDismiss: noop, sendEditorReadText: noop, sendEditorSetText: noop,
+		sendViewOpen: noop, sendViewStatePatch: noop, sendViewClose: noop, sendNotify: noop, sendStatus: noop,
+		sendWidget: (key, lines) => widgetCalls.push({ key, lines }),
+		sendWorking: noop, sendTitle: noop, sendEditorLabel: noop,
+	});
+	const bridges = new MetisBridgeRegistry({
+		ui: uiCtrl.context, getViewGeneration: (id) => uiCtrl.getViewGeneration(id), getSessionEpoch: () => 1,
+		setWorking: noop, emitStreamStarted: noop, emitBlockDelta: noop,
+		emitToolStarted: noop, emitToolPreview: noop, emitToolFinished: noop, emitRunSettled: noop,
+	});
+	const makeRenderHost = (opts = {}) =>
+		new ExtensionRenderHost({
+			ui: uiCtrl.context,
+			uiBridge: { sendWidget: noop, sendOverlay: noop },
+			bridges,
+			themeSearchDirs: [],
+			...opts,
+		});
+	const connectServer = async (id, bootstrap) => {
+		const h = await createIpcHarness(t, (transport) => new NativeHostServer({ transport, release: "0.25.0", bootstrap }));
+		h.send({
+			v: PROTOCOL_MAJOR, lane: "control", id, type: "hello",
+			payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+		});
+		await h.nextFrame((f) => f.type === "host.ready");
+		return h;
+	};
+	let hideThinking = false;
+	const sm = {
+		getHideThinkingBlock: () => hideThinking,
+		setHideThinkingBlock: (v) => { hideThinking = v; },
+	};
+	const makeFakeRuntime = (sessionOverrides = {}, runtimeOverrides = {}) => ({
+		session: {
+			isStreaming: false,
+			subscribe: () => noop,
+			bindExtensions: async () => {},
+			prompt: async () => {},
+			abort: async () => {},
+			...sessionOverrides,
+		},
+		services: { settingsManager: sm },
+		...runtimeOverrides,
+	});
+	const createDeferredBtw = () => {
+		let resolveSide;
+		let promptCalls = 0;
+		const btw = new BtwBridge({
+			createSideSession: () => new Promise((r) => { resolveSide = r; }),
+		});
+		return {
+			btw,
+			getPromptCalls: () => promptCalls,
+			resolveSide: () => resolveSide({
+				model: { provider: "openai", id: "gpt-5.4" },
+				setActiveToolsByName: noop,
+				subscribe: () => noop,
+				prompt: async () => { promptCalls += 1; },
+				abort: async () => {},
+				dispose: noop,
+			}),
+		};
+	};
+
+	const tomlPath = path.join(dir, "metis-pi.toml");
+	const brokenToml = "[mcp]\nenabled = true\nbroken =\n";
+	writeFileSync(tomlPath, brokenToml, "utf8");
+	await assert.rejects(() => applyHostSettingsPatch(sm, { "footer.details": false }, dir), /invalid TOML/i);
+	assert.equal(readFileSync(tomlPath, "utf8"), brokenToml, "broken metis-pi.toml must never be wiped");
+
+	writeFileSync(tomlPath, "[mcp]\nenabled = true\n", "utf8");
+	await applyHostSettingsPatch(sm, { "ui.thinkingMode": "peek", "footer.details": false }, dir);
+	const readBack = readHostSettings(sm, dir);
+	assert.equal(readBack["ui.thinkingMode"], "peek");
+	assert.equal(readBack["footer.details"], false);
+	assert.match(readFileSync(tomlPath, "utf8"), /\[mcp\]/);
+
+	const bootSm = new FakeSessionManager("sess-live-tree");
+	const hv = new HistoryViewService(bootSm, { connectionId: "conn-tree" });
+	const emptyOpen = hv.open({ viewKind: "chat", maxItems: 20, maxBytes: 64 * 1024, viewportGeneration: 1 });
+	assert.equal(emptyOpen.snapshot.snapshotLeafId, null);
+	bootSm.append({ id: "u1", parentId: null, type: "message", timestamp: "2026-01-01T00:00:01Z", message: { role: "user", content: "hi" } });
+	bootSm.append({ id: "a1", parentId: "u1", type: "message", timestamp: "2026-01-01T00:00:02Z", message: { role: "assistant", content: "yo" } });
+	const win = hv.readTreeChildren({ snapshot: emptyOpen.snapshot, maxItems: 40, window: true });
+	assert.deepEqual(win.items.map((it) => it.entryId), ["u1", "a1"]);
+	assert.equal(win.snapshot.snapshotLeafId, "a1");
+
+	const mockProvider = { id: "mockp", name: "Mock", auth: { apiKey: { login: noop } } };
+	const authOps = new NativeAuthController({
+		getUiContext: () => undefined,
+		getModelRuntime: () => ({
+			getProviders: () => [mockProvider],
+			getProvider: () => mockProvider,
+			login: async (_id, _t, { prompt }) => { await prompt({ type: "secret", message: "Key" }); },
+		}),
+	});
+	const step1 = await authOps.loginBegin("mockp");
+	assert.equal(step1.done, false);
+	assert.ok(step1.loginId);
+	const step2 = await authOps.loginReply(step1.loginId, "secret", false);
+	assert.equal(step2.done, true);
+	assert.equal(step2.loginId, step1.loginId);
+
+	const extRender = makeRenderHost({ uiBridge: { sendWidget: (key, lines) => widgetCalls.push({ key, lines }) } });
+	let lateRequestRender;
+	extRender.setComponentWidget("w1", (tui) => {
+		lateRequestRender = () => tui.requestRender();
+		return { render: () => ["alive"], invalidate: noop };
+	});
+	extRender.setComponentWidget("w1", undefined);
+	const countAfterClear = widgetCalls.length;
+	lateRequestRender();
+	await new Promise((r) => setTimeout(r, 35));
+	assert.equal(widgetCalls.length, countAfterClear, "disposed component widget must not resurrect");
+	extRender.dispose();
+
+	let resolveSlowPrompt;
+	let subListener;
+	let bashRecorded = 0;
+	const adapter = adaptRuntimeToAdapter(makeFakeRuntime({
+		sessionManager: bootSm,
+		subscribe: (fn) => { subListener = fn; return noop; },
+		prompt: () => {
+			subListener?.({ type: "agent_start" });
+			return new Promise((resolve) => { resolveSlowPrompt = resolve; });
+		},
+		recordBashResult: () => { bashRecorded += 1; },
+		extensionRunner: {
+			hasHandlers: (name) => name === "user_bash",
+			emitUserBash: async () => ({ result: { output: "hooked", exitCode: 0, cancelled: false, truncated: false } }),
+		},
+	}), []);
+	const unsub = adapter.subscribe(noop);
+	await adapter.steer({ text: "idle-steer" });
+	resolveSlowPrompt?.();
+	const bashRes = await adapter.runBash({ command: "echo hi", excludeFromContext: false });
+	assert.equal(bashRes.output, "hooked");
+	assert.equal(bashRecorded, 1);
+	unsub();
+
+	const prevPkgRoot = process.env.METIS_PACKAGE_ROOT;
+	const fakePkg = path.join(dir, "managed-pkg");
+	mkdirSync(path.join(fakePkg, "themes"), { recursive: true });
+	mkdirSync(path.join(fakePkg, "extensions"), { recursive: true });
+	writeFileSync(path.join(fakePkg, "themes", "metis-pi.json"), JSON.stringify({ name: "metis-pi", vars: {}, colors: {} }));
+	try {
+		process.env.METIS_PACKAGE_ROOT = fakePkg;
+		assert.ok(resolveMetisPackageRoots().includes(fakePkg));
+		const toolRenderHost = makeRenderHost({
+			getRunner: () => ({
+				getAllRegisteredTools: () => [
+					{
+						definition: { name: "bash", renderCall: () => ({ render: () => ["custom-bash"] }) },
+						sourceInfo: { source: "local", path: path.join(dir, "third-party-ext.ts") },
+					},
+					{
+						definition: { name: "condense", renderCall: () => ({ render: () => ["metis-condense"] }) },
+						sourceInfo: { source: "local", path: path.join(fakePkg, "extensions", "condense.ts") },
+					},
+					{
+						definition: { name: "grep", renderCall: () => ({ render: () => ["metis-bundle-grep"] }) },
+						sourceInfo: { source: "local", path: path.join(fakePkg, "src", "extensions-bundle", "dist", "metis-extensions.mjs") },
+					},
+				],
+				getToolDefinition: (name) => (name === "bash" ? { renderCall: () => ({ render: () => ["custom-bash"] }) } : undefined),
+				resolveToolRenderers: (name, base) => (name === "read" ? { renderCall: () => ({ render: () => ["resolver-read"] }) } : base()),
+			}),
+			themeSearchDirs: [path.join(fakePkg, "themes")],
+		});
+		assert.equal(toolRenderHost.hasCustomToolRenderer("bash"), true, "third-party bash renderer must not be suppressed");
+		assert.equal(toolRenderHost.hasCustomToolRenderer("read"), true, "registerToolRenderer override on built-in tool must work");
+		assert.equal(toolRenderHost.hasCustomToolRenderer("condense"), false, "managed Metis extension fast-path tool stays native");
+		assert.equal(toolRenderHost.hasCustomToolRenderer("grep"), false, "bundled Metis extension fast-path tool stays native");
+		assert.ok(toolRenderHost.listThemes().some((th) => th.name === "metis-pi"));
+		toolRenderHost.dispose();
+	} finally {
+		if (prevPkgRoot === undefined) delete process.env.METIS_PACKAGE_ROOT;
+		else process.env.METIS_PACKAGE_ROOT = prevPkgRoot;
+	}
+
+	const smSwitch = new FakeSessionManager("s1");
+	let releaseSwitch;
+	const promptLog = [];
+	const switchHarness = await connectServer("h-sw-race", async (ctx) => {
+		const hostRender = new ExtensionRenderHost({
+			ui: ctx.uiController.context, uiBridge: ctx.uiController.uiBridge, bridges: ctx.bridges, themeSearchDirs: [],
+		});
+		return {
+			sessionManager: smSwitch, hasModel: true, projectTrusted: true, subscribe: () => noop, abort: async () => {},
+			bindExtensions: async () => { hostRender.setComponentWidget("sticky", () => ({ render: () => ["keep-on-tree"] })); },
+			prompt: async (req) => {
+				promptLog.push({ sid: smSwitch.getSessionId(), text: req.text });
+				return { disposition: "started", runId: "r-post-switch" };
+			},
+			handleControlOp: async (type) => {
+				if (type === "session.navigate_tree") return { cancelled: false };
+				if (type === "session.switch") {
+					await new Promise((r) => { releaseSwitch = r; });
+					smSwitch.sessionId = "s2";
+					return { cancelled: false, replaced: true };
+				}
+				return {};
+			},
+			dispose: () => hostRender.dispose(),
+		};
+	});
+	switchHarness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "nav-1", type: "session.navigate_tree", payload: { params: { targetId: "x" } } });
+	assert.equal((await switchHarness.nextFrame((f) => f.type === "response" && f.payload.requestId === "nav-1")).payload.ok, true);
+	await assert.rejects(
+		() => switchHarness.nextFrame((f) => f.type === "widget" && f.payload.key === "sticky" && f.payload.lines === null, 60),
+		/Timed out/,
+		"session.navigate_tree must not wipe mounted component widgets",
+	);
+	switchHarness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "sw-race", type: "session.switch", payload: { params: { sessionPath: "/tmp/s2" } } });
+	switchHarness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "pr-race", type: "turn.prompt", payload: { text: "for s2" } });
+	await new Promise((r) => setTimeout(r, 25));
+	assert.equal(promptLog.length, 0, "turn.prompt must wait for in-flight session.switch");
+	releaseSwitch?.();
+	await switchHarness.nextFrame((f) => f.type === "turn.ack" && f.payload.runId === "r-post-switch");
+	assert.deepEqual(promptLog, [{ sid: "s2", text: "for s2" }]);
+
+	const liveSent = [];
+	const themeHost = makeRenderHost({ uiBridge: { sendWidget: (_k, lines) => liveSent.push(lines) }, getThemeName: () => "dark" });
+	themeHost.setComponentWidget("live-theme", (_tui, th) => ({ render: () => [th.fg("accent", th.name)] }));
+	const beforeThemeLine = liveSent.at(-1)?.[0];
+	themeHost.refreshTheme("light");
+	assert.notEqual(beforeThemeLine, liveSent.at(-1)?.[0], "mounted component widget must reflect refreshed theme");
+	themeHost.addAutocompleteProvider(() => ({ getSuggestions: () => ({ items: [{ value: "stale-ac" }], prefix: "" }) }));
+	await bridges.onSessionTransition("session_reload");
+	const acAfterReload = await bridges.queryCompletions(
+		{ draftRev: 1, lineText: "x", cursor: 1, coordUnit: "utf16", prefix: "x", limit: 10 },
+		new AbortController().signal,
+	);
+	assert.equal(acAfterReload.items.length, 0, "autocomplete provider must reset on session transition");
+	themeHost.dispose();
+
+	assert.equal(isSystemGoalCancelReason("peer_closed"), true);
+	assert.equal(isSystemGoalCancelReason("protocol_error:LINE_TOO_LONG"), true);
+	assert.equal(isSystemGoalCancelReason("escape"), false);
+	assert.equal(isUserGoalCancelReason("goal_judge_esc"), true);
+	assert.equal(isUserGoalCancelReason("goal_popup_esc"), true);
+	const gb = new GoalBridge();
+	let judgeReason;
+	const gOp = gb.beginJudgeOperation(new AbortController(), (r) => { judgeReason = r; });
+	gb.onSessionTransition("peer_closed");
+	assert.equal(gOp.cancelledByUser(), false, "peer_closed must not be classified as Esc user cancel");
+	assert.equal(judgeReason, "peer_closed");
+	gOp.finish();
+
+	let boundCmdActions;
+	let waitedForIdle = 0;
+	const cmdAdapter = adaptRuntimeToAdapter(makeFakeRuntime({
+		isStreaming: true,
+		sessionManager: bootSm,
+		bindExtensions: async (bindings) => { boundCmdActions = bindings.commandContextActions; },
+		waitForIdle: async () => { waitedForIdle += 1; },
+	}), []);
+	await cmdAdapter.bindExtensions(uiCtrl.context, "native-ui");
+	assert.equal(typeof boundCmdActions?.waitForIdle, "function");
+	assert.equal(typeof boundCmdActions?.newSession, "function");
+	await boundCmdActions.waitForIdle();
+	assert.equal(waitedForIdle, 1);
+	await assert.rejects(() => cmdAdapter.handleControlOp("trust.set", { trusted: true }), /Wait for the current response to finish/);
+
+	let sameIdBoundActions;
+	let sameIdSubCount = 0;
+	const sameIdHarness = await connectServer("h-same", async (ctx) =>
+		adaptRuntimeToAdapter(
+			makeFakeRuntime(
+				{
+					sessionManager: new FakeSessionManager("same-id"),
+					subscribe: () => { sameIdSubCount += 1; return noop; },
+					bindExtensions: async (b) => { sameIdBoundActions = b.commandContextActions; },
+				},
+				{ switchSession: async () => ({ cancelled: false }), dispose: async () => {} },
+			),
+			[],
+			ctx,
+		),
+	);
+	const subsBefore = sameIdSubCount;
+	await sameIdBoundActions.switchSession("/tmp/same.db");
+	await sameIdHarness.nextFrame((f) => f.type === "session.replaced");
+	assert.ok(sameIdSubCount > subsBefore, "same-ID switchSession must rebind NativeHostServer subscriptions");
+
+	const btwAbort = createDeferredBtw();
+	const runPromise = btwAbort.btw.runPrompt("abort while starting");
+	await btwAbort.btw.abortActivePrompt();
+	btwAbort.resolveSide();
+	assert.equal((await runPromise).status, "BTW request aborted.");
+	assert.equal(btwAbort.getPromptCalls(), 0, "abortActivePrompt during ensureSideSession must prevent side.session.prompt");
+	await btwAbort.btw.dispose("test_done");
+
+	const btwAccess = createDeferredBtw();
+	await btwAccess.btw.setAccess("write");
+	const runPromise2 = btwAccess.btw.runPrompt("cancel via access");
+	await btwAccess.btw.setAccess("read");
+	btwAccess.resolveSide();
+	await runPromise2;
+	assert.equal(btwAccess.getPromptCalls(), 0, "setAccess(read) during ensureSideSession must cancel startup prompt");
+	await btwAccess.btw.dispose("test_done");
+
+	let cachedWidgetLines;
+	let widgetInvalidates = 0;
+	const invWidgetHost = makeRenderHost({ getThemeName: () => "dark" });
+	invWidgetHost.setComponentWidget("cached-w", (_tui, theme) => ({
+		render: () => (cachedWidgetLines ??= [theme.fg("accent", "hi")]),
+		invalidate: () => { widgetInvalidates += 1; cachedWidgetLines = undefined; },
+	}));
+	invWidgetHost.refreshTheme("light", true);
+	assert.equal(widgetInvalidates, 1, "refreshTheme must invalidate width-caching component widgets");
+	invWidgetHost.dispose();
 });

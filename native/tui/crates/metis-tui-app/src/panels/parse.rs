@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use metis_tui_protocol::DecisionOpenPayload;
-use metis_tui_render::{CopySpanKind, RowBreakKind, StyledRow, StyledSpan, Theme, ThemeToken};
+use metis_tui_render::{CopySpanKind, RowBreakKind, Style, StyledRow, StyledSpan, Theme, ThemeToken};
 use metis_tui_widgets::{
-    BgShellSession, BtwAccess, BtwPanel, CondenseFormModal, CondenseProgressWidget,
+    BgShellSession, BtwAccess, BtwPanel, BtwRowKind, CondenseFormModal, CondenseProgressWidget,
     ContextViewState, CustomProvidersState, GoalGateView,
     GoalJudgeViewer, GoalPopup, GoalSnapshot, GoalStatus, GoalWaitBarrier, JudgeTurnView,
     McpServerItem, McpServerStatus, QuestionData, QuestionMode, QuestionOption, QuestionParams,
@@ -236,47 +236,76 @@ pub(super) fn apply_btw_state(btw: &mut BtwPanel, state: &Value, theme: &Theme) 
         btw.draft.set_text(draft);
     }
     if state.get("thread").is_some() || state.get("pendingQuestion").is_some() {
-        let mut rows = Vec::new();
+        let mut tagged = Vec::new();
+        let thinking_style = theme.fg(ThemeToken::ThinkingText);
         if let Some(thread) = state.get("thread").and_then(Value::as_array) {
             for item in thread {
                 if let Some(q) = str_field(item, &["question"]) {
-                    rows.push(plain_styled_row(&format!("› {q}"), theme));
+                    tagged.push((plain_styled_row(&format!("› {q}"), theme), BtwRowKind::Normal));
+                }
+                if let Some(thinking) = str_field(item, &["thinking"])
+                    && !thinking.is_empty()
+                {
+                    for line in thinking.lines() {
+                        tagged.push((styled_row(line, thinking_style), BtwRowKind::Thinking));
+                    }
+                }
+                if let Some(tools) = item.get("tools").and_then(Value::as_array) {
+                    for tool in tools {
+                        let Some(name) = str_field(tool, &["name"]) else {
+                            continue;
+                        };
+                        let icon = if bool_field(tool, &["isError"]).unwrap_or(false) { "✗" } else { "✓" };
+                        let preview = str_field(tool, &["preview"]);
+                        let summary = if preview.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                            format!("{icon} {name} (Ctrl+O to expand)")
+                        } else {
+                            format!("{icon} {name}")
+                        };
+                        push_btw_tool_rows(
+                            &mut |row, kind| tagged.push((row, kind)),
+                            &summary,
+                            preview.as_deref(),
+                            theme,
+                        );
+                    }
                 }
                 if let Some(ans) = str_field(item, &["answer"])
                     && !ans.is_empty()
                 {
                     for line in ans.lines() {
-                        rows.push(plain_styled_row(line, theme));
+                        tagged.push((plain_styled_row(line, theme), BtwRowKind::Normal));
                     }
                 }
                 if let Some(err) = str_field(item, &["error"])
                     && !err.is_empty()
                 {
-                    rows.push(plain_styled_row(&format!("Error: {err}"), theme));
+                    tagged.push((plain_styled_row(&format!("Error: {err}"), theme), BtwRowKind::Normal));
                 }
             }
         }
         if let Some(pending) = str_field(state, &["pendingQuestion"])
             && !pending.is_empty()
         {
-            rows.push(plain_styled_row(&format!("› {pending}"), theme));
-            rows.push(plain_styled_row("…", theme));
+            tagged.push((plain_styled_row(&format!("› {pending}"), theme), BtwRowKind::Normal));
+            tagged.push((plain_styled_row("…", theme), BtwRowKind::Normal));
         }
-        btw.rows = rows;
+        btw.set_tagged_rows(tagged);
     } else if let Some(lines) = array_field(state, &["lines", "rows", "messages"]) {
-        btw.rows = lines
+        let tagged = lines
             .iter()
             .filter_map(|item| {
                 if let Some(s) = item.as_str() {
-                    Some(plain_styled_row(s, theme))
+                    Some((plain_styled_row(s, theme), BtwRowKind::Normal))
                 } else {
                     let role = str_field(item, &["role"]).unwrap_or_default();
                     let text = str_field(item, &["text", "content"])?;
                     let line = if role.is_empty() { text } else { format!("{role}: {text}") };
-                    Some(plain_styled_row(&line, theme))
+                    Some((plain_styled_row(&line, theme), BtwRowKind::Normal))
                 }
             })
             .collect();
+        btw.set_tagged_rows(tagged);
     }
 }
 
@@ -804,12 +833,28 @@ pub(super) fn parse_context_view_state(v: &Value) -> ContextViewState {
     serde_json::from_value(v.clone()).unwrap_or_default()
 }
 
-pub(super) fn plain_styled_row(line: &str, theme: &Theme) -> StyledRow {
+pub(crate) fn styled_row(line: &str, style: Style) -> StyledRow {
     StyledRow::from_parts(
-        vec![(
-            StyledSpan::new(line.to_string(), theme.fg(ThemeToken::Text)),
-            CopySpanKind::Literal(line.to_string()),
-        )],
+        vec![(StyledSpan::new(line, style), CopySpanKind::Literal(line.to_string()))],
         RowBreakKind::HardNewline,
     )
+}
+
+pub(crate) fn push_btw_tool_rows(
+    push: &mut impl FnMut(StyledRow, BtwRowKind),
+    summary: &str,
+    preview: Option<&str>,
+    theme: &Theme,
+) {
+    push(styled_row(summary, theme.fg(ThemeToken::ToolTitle)), BtwRowKind::ToolSummary);
+    if let Some(prev) = preview {
+        let dim = theme.fg(ThemeToken::Dim);
+        for line in prev.lines() {
+            push(styled_row(&format!("  {line}"), dim), BtwRowKind::ToolDetail);
+        }
+    }
+}
+
+pub(super) fn plain_styled_row(line: &str, theme: &Theme) -> StyledRow {
+    styled_row(line, theme.fg(ThemeToken::Text))
 }

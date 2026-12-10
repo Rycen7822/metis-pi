@@ -1,4 +1,4 @@
-mod parse;
+pub(crate) mod parse;
 
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -333,14 +333,39 @@ pub fn apply_questionnaire_outcome(
         }],
         QuestionnaireOutcome::Done(result) => {
             app.modals.advance_questionnaire();
-            vec![build_questionnaire_reply_cmd(request_id, result)]
+            vec![bounded_decision_reply_cmd(app, build_questionnaire_reply_payload(request_id, result))]
         }
     }
 }
 
-/// Encodes `values` keyed by `"q:<idx>"` and optional `"global_note"` to match
-/// `mapDecisionReplyToQuestionnaireResult` in `src/tui-host/metis-bridges/questionnaire.ts`.
-pub fn build_questionnaire_reply_cmd(request_id: String, result: QuestionnaireResult) -> AppCommand {
+pub(crate) fn fits_control_ipc_frame(id: Option<String>, msg: Message) -> bool {
+    let probe = metis_tui_protocol::WireEnvelope::control(id, None, msg);
+    metis_tui_protocol::encode_json_line(&probe, metis_tui_protocol::DEFAULT_MAX_JSON_LINE_BYTES).is_ok()
+}
+
+pub(crate) fn bounded_decision_reply_cmd(app: &mut AppState, reply: DecisionReplyPayload) -> AppCommand {
+    if !fits_control_ipc_frame(None, Message::DecisionReply(reply.clone())) {
+        app.store.push_notification(
+            NotifyLevel::Error,
+            "Dialog reply exceeds the 1 MiB IPC frame limit; cancelled",
+        );
+        return AppCommand::control(
+            None,
+            Message::DecisionReply(DecisionReplyPayload {
+                request_id: reply.request_id,
+                choice_id: None,
+                confirmed: Some(false),
+                value: None,
+                values: None,
+                cancelled: true,
+                timed_out: false,
+            }),
+        );
+    }
+    AppCommand::control(None, Message::DecisionReply(reply))
+}
+
+fn build_questionnaire_reply_payload(request_id: String, result: QuestionnaireResult) -> DecisionReplyPayload {
     let timed_out = result.timed_out.unwrap_or(false);
     let cancelled = result.cancelled || timed_out;
     let mut values_map = Map::new();
@@ -361,25 +386,30 @@ pub fn build_questionnaire_reply_cmd(request_id: String, result: QuestionnaireRe
     {
         values_map.insert("global_note".into(), json!(global_note));
     }
-    AppCommand::control(
-        None,
-        Message::DecisionReply(DecisionReplyPayload {
-            request_id,
-            choice_id: None,
-            confirmed: Some(!cancelled),
-            value: None,
-            values: Some(Value::Object(values_map)),
-            cancelled,
-            timed_out,
-        }),
-    )
+    DecisionReplyPayload {
+        request_id,
+        choice_id: None,
+        confirmed: Some(!cancelled),
+        value: None,
+        values: Some(Value::Object(values_map)),
+        cancelled,
+        timed_out,
+    }
 }
 
-fn build_condense_decision_reply(request_id: String, values: Option<Map<String, Value>>) -> AppCommand {
+pub fn build_questionnaire_reply_cmd(request_id: String, result: QuestionnaireResult) -> AppCommand {
+    AppCommand::control(None, Message::DecisionReply(build_questionnaire_reply_payload(request_id, result)))
+}
+
+fn build_condense_decision_reply(
+    app: &mut AppState,
+    request_id: String,
+    values: Option<Map<String, Value>>,
+) -> AppCommand {
     let confirmed = values.is_some();
-    AppCommand::control(
-        None,
-        Message::DecisionReply(DecisionReplyPayload {
+    bounded_decision_reply_cmd(
+        app,
+        DecisionReplyPayload {
             request_id,
             choice_id: None,
             confirmed: Some(confirmed),
@@ -387,7 +417,7 @@ fn build_condense_decision_reply(request_id: String, values: Option<Map<String, 
             values: values.map(Value::Object),
             cancelled: !confirmed,
             timed_out: false,
-        }),
+        },
     )
 }
 
@@ -404,9 +434,10 @@ fn apply_outcome<A>(
 }
 
 pub fn handle_metis_overlay_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand> {
-    let Some(mut entry) = app.modals.overlays.pop() else {
+    let Some(idx) = app.modals.top_visible_overlay_index() else {
         return Vec::new();
     };
+    let mut entry = app.modals.overlays.remove(idx);
     let mut keep = true;
     let mut cmds = Vec::new();
     let generation = entry.generation;
@@ -446,7 +477,7 @@ pub fn handle_metis_overlay_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCom
             SelectorOutcome::Action(CondenseFormAction::Save(map)) => {
                 keep = false;
                 if let Some(req_id) = decision_request_id.take() {
-                    cmds.push(build_condense_decision_reply(req_id, Some(map)));
+                    cmds.push(build_condense_decision_reply(app, req_id, Some(map)));
                 } else {
                     cmds.push(build_action_cmd(app, "pruner", generation, "save", Value::Object(map)));
                     app.store
@@ -456,7 +487,7 @@ pub fn handle_metis_overlay_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCom
             SelectorOutcome::Action(CondenseFormAction::Close) | SelectorOutcome::Closed => {
                 keep = false;
                 if let Some(req_id) = decision_request_id.take() {
-                    cmds.push(build_condense_decision_reply(req_id, None));
+                    cmds.push(build_condense_decision_reply(app, req_id, None));
                 }
             }
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
@@ -495,15 +526,16 @@ pub fn handle_metis_overlay_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCom
     }
 
     if keep {
-        app.modals.overlays.push(entry);
+        app.modals.overlays.insert(idx, entry);
     }
     cmds
 }
 
 pub fn handle_metis_overlay_mouse(app: &mut AppState, event: MouseEvent) -> Vec<AppCommand> {
-    let Some(mut entry) = app.modals.overlays.pop() else {
+    let Some(idx) = app.modals.top_visible_overlay_index() else {
         return Vec::new();
     };
+    let mut entry = app.modals.overlays.remove(idx);
     let mut keep = true;
     let mut cmds = Vec::new();
     let generation = entry.generation;
@@ -580,7 +612,7 @@ pub fn handle_metis_overlay_mouse(app: &mut AppState, event: MouseEvent) -> Vec<
     }
 
     if keep {
-        app.modals.overlays.push(entry);
+        app.modals.overlays.insert(idx, entry);
     }
     cmds
 }
@@ -589,7 +621,7 @@ pub fn handle_metis_overlay_paste(app: &mut AppState, text: &str) -> Vec<AppComm
     if text.is_empty() {
         return Vec::new();
     }
-    let Some(entry) = app.modals.overlays.last_mut() else {
+    let Some(entry) = app.modals.top_visible_overlay_mut() else {
         return Vec::new();
     };
     let mut cmds = Vec::new();
@@ -722,6 +754,9 @@ fn encode_key_to_vt(key: KeyEvent) -> Option<String> {
 }
 
 pub fn handle_bg_shell_action(app: &mut AppState, action: BgShellAction) -> Vec<AppCommand> {
+    if app.store.connection.is_disconnected() {
+        return Vec::new();
+    }
     match action {
         BgShellAction::ToggledFold(_) => {
             vec![build_action_cmd(app, "bg_shell", 0, "toggle", json!({}))]
@@ -793,6 +828,9 @@ pub fn open_goal_judge_from_entry(app: &mut AppState, entry_id: &str) -> Vec<App
         kind: NativeViewKind::Unknown("goal_judge".into()),
         panel: ActiveMetisPanel::GoalJudge(GoalJudgeViewer::new(title, turns, active_op_id)),
     });
+    if app.store.connection.is_disconnected() {
+        return Vec::new();
+    }
     let action_payload = match turn_id {
         Some(tid) => json!({ "turnId": tid }),
         None => json!({}),
@@ -801,6 +839,9 @@ pub fn open_goal_judge_from_entry(app: &mut AppState, entry_id: &str) -> Vec<App
 }
 
 pub fn open_subagent_viewer_for(app: &mut AppState, agent_id: String) -> Vec<AppCommand> {
+    if app.store.connection.is_disconnected() {
+        return Vec::new();
+    }
     let tabs: Vec<SubagentViewerTab> = app
         .store
         .subagent_widget
@@ -1030,6 +1071,15 @@ fn handle_mcp_action(
                 json!({ "server": server, "mode": "login" }),
             ));
         }
+        McpAction::Logout { server } => {
+            cmds.push(build_action_cmd(
+                app,
+                "mcp",
+                generation,
+                "auth",
+                json!({ "server": server, "mode": "logout" }),
+            ));
+        }
         McpAction::ToggleEnabled { server, enabled } => {
             cmds.push(build_action_cmd(
                 app,
@@ -1041,6 +1091,9 @@ fn handle_mcp_action(
         }
         McpAction::Refresh => {
             cmds.push(build_action_cmd(app, "mcp", generation, "refresh", json!({})));
+        }
+        McpAction::Reload => {
+            cmds.push(build_action_cmd(app, "mcp", generation, "reload", json!({})));
         }
         McpAction::Close => {
             *keep = false;

@@ -83,7 +83,21 @@ export interface PiAgentSessionLike {
 		getSkills?(): { skills?: ReadonlyArray<{ name: string; description?: string }> };
 	};
 	subscribe(listener: (event: Record<string, unknown>) => void): () => void;
-	bindExtensions(bindings: { uiContext: unknown; mode: "native-ui"; uiCapabilities?: readonly string[] }): Promise<void>;
+	bindExtensions(bindings: {
+		uiContext: unknown;
+		mode: "native-ui";
+		uiCapabilities?: readonly string[];
+		commandContextActions?: {
+			waitForIdle: () => Promise<void>;
+			newSession: (options?: Record<string, unknown>) => Promise<{ cancelled: boolean }>;
+			fork: (entryId: string, options?: Record<string, unknown>) => Promise<{ cancelled: boolean }>;
+			navigateTree: (targetId: string, options?: Record<string, unknown>) => Promise<{ cancelled: boolean }>;
+			switchSession: (sessionPath: string, options?: Record<string, unknown>) => Promise<{ cancelled: boolean }>;
+			reload: () => Promise<void>;
+		};
+		onError?: (err: { extensionPath?: string; event?: string; error?: string }) => void;
+	}): Promise<void>;
+	waitForIdle?(): Promise<void>;
 	prompt(
 		text: string,
 		options?: {
@@ -105,8 +119,13 @@ export interface PiAgentSessionLike {
 	executeBash?(
 		command: string,
 		onChunk?: (chunk: string) => void,
-		options?: { excludeFromContext?: boolean; signal?: AbortSignal },
+		options?: { excludeFromContext?: boolean; signal?: AbortSignal; operations?: unknown },
 	): Promise<unknown>;
+	recordBashResult?(
+		command: string,
+		result: unknown,
+		options?: { excludeFromContext?: boolean },
+	): void;
 	abortBash?(): void;
 	setModel?(model: unknown, options?: { persist?: boolean }): Promise<void>;
 	cycleModel?(direction?: "forward" | "backward"): Promise<unknown>;
@@ -174,6 +193,7 @@ export interface PiSettingsManagerLike {
 	setEditorPaddingX?(padding: number): void;
 	getAutocompleteMaxVisible?(): number;
 	setAutocompleteMaxVisible?(maxVisible: number): void;
+	getFullscreenScrollbar?(): string;
 	setFullscreenScrollbar?(mode: string): void;
 	getDoubleEscapeAction?(): string;
 	setDoubleEscapeAction?(action: string): void;
@@ -196,10 +216,13 @@ export interface PiRuntimeLike {
 		modelRuntime?: PiModelRuntimeLike;
 	};
 	setRebindSession?(fn?: (session: PiAgentSessionLike) => Promise<void>): void;
-	newSession?(): Promise<{ cancelled: boolean }>;
-	switchSession?(sessionPath: string): Promise<{ cancelled: boolean }>;
+	newSession?(options?: Record<string, unknown>): Promise<{ cancelled: boolean }>;
+	switchSession?(sessionPath: string, options?: Record<string, unknown>): Promise<{ cancelled: boolean }>;
 	importFromJsonl?(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }>;
-	fork?(entryId: string, options?: { position?: "before" | "at" }): Promise<{ cancelled: boolean; selectedText?: string }>;
+	fork?(
+		entryId: string,
+		options?: { position?: "before" | "at" } & Record<string, unknown>,
+	): Promise<{ cancelled: boolean; selectedText?: string }>;
 	dispose(): Promise<void>;
 }
 
@@ -238,6 +261,7 @@ export interface AdaptRuntimeOptions {
 	sessionDir?: string;
 	initialPrompt?: StartupPromptSpec;
 	sendAuthResult?: HostBootstrapContext["sendAuthResult"];
+	runSessionTransition?: HostBootstrapContext["runSessionTransition"];
 	persistProjectTrust?: (cwd: string, trusted: boolean) => void;
 	setProjectTrust?: (cwd: string, trusted: boolean, remember?: boolean) => Promise<boolean>;
 	resolveModelScope?: PiModelScopeResolver;

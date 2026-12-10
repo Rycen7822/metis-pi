@@ -326,6 +326,12 @@ impl ContextViewPanel {
             };
         }
 
+        if key.is_ctrl('c') {
+            return SelectorOutcome::Action(ContextViewAction::Close);
+        }
+        if key.modifiers.ctrl || key.modifiers.alt {
+            return SelectorOutcome::Ignored;
+        }
         if !self.state.error.is_empty() {
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => SelectorOutcome::Action(ContextViewAction::Close),

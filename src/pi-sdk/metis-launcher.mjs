@@ -72,6 +72,17 @@ export async function metisReleasePayloadHash({ platform = process.platform, arc
 	return digest(JSON.stringify({ platform, arch, supported: true, binHash, hostHash }));
 }
 
+export async function syncMetisPackageRoot(releaseDir) {
+	const binDir = path.join(releaseDir, "node_modules", ".bin");
+	await mkdir(binDir, { recursive: true });
+	const expected = `${packagedMetisRoot()}\n`;
+	const target = path.join(binDir, "metis-package-root.txt");
+	try {
+		if ((await readFile(target, "utf8")) === expected) return;
+	} catch {}
+	await writeFile(target, expected);
+}
+
 export async function materializeMetisReleaseBin(
 	releaseDir,
 	{ platform = process.platform, arch = process.arch } = {},
@@ -84,7 +95,7 @@ export async function materializeMetisReleaseBin(
 	const hostTarget = path.join(binDir, "metis-tui-host.mjs");
 	await copyFile(hostSource, hostTarget);
 	if (platform !== "win32") await chmod(hostTarget, 0o755);
-	await writeFile(path.join(binDir, "metis-package-root.txt"), `${packagedMetisRoot()}\n`);
+	await syncMetisPackageRoot(releaseDir);
 
 	const asset = packagedMetisAsset(platform, arch);
 	if (asset) {
@@ -136,7 +147,8 @@ function renderPosixLauncher(managedRoot, { binName = "metis", win32 = false } =
 		`metis_root='${defaultRoot}'`,
 		'if [ -n "${PI_MANAGED_INSTALL_ROOT:-}" ]; then metis_root=$PI_MANAGED_INSTALL_ROOT; fi',
 		"metis_current_file=$metis_root/current-version",
-		'if ! IFS= read -r metis_current_version < "$metis_current_file"; then',
+		"metis_current_version=",
+		'if ! IFS= read -r metis_current_version < "$metis_current_file" && [ -z "$metis_current_version" ]; then',
 		"  printf 'Could not read managed Pi version from %s.\\n' \"$metis_current_file\" >&2",
 		"  exit 1",
 		"fi",
@@ -163,34 +175,46 @@ function renderPosixLauncher(managedRoot, { binName = "metis", win32 = false } =
 
 function renderWindowsCmdLauncher(managedRoot, binName) {
 	const invoke = binName.endsWith(".cmd") ? 'call "%METIS_RELEASE_BIN%" %*' : '"%METIS_RELEASE_BIN%" %*';
-	const invalidChecks = ['"%METIS_CURRENT_VERSION%"==""', ...["..", "\\", "/"].map(
-		(bad) => `"%METIS_CURRENT_VERSION%" neq "%METIS_CURRENT_VERSION:${bad}=%"`,
-	)].flatMap((cond) => [
-		`if ${cond} (`,
-		'  echo Managed Pi version file is invalid: %METIS_CURRENT_FILE% 1>&2',
-		"  exit /b 1",
-		")",
-	]);
+	const alnum = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 	return [
 		"@echo off",
 		`:: ${METIS_LAUNCHER_MARKER}`,
-		"setlocal",
+		"setlocal DisableDelayedExpansion",
 		'set "METIS_ROOT=%PI_MANAGED_INSTALL_ROOT%"',
-		`if "%METIS_ROOT%"=="" set "METIS_ROOT=${managedRoot.replaceAll("%", "%%")}"`,
+		`if not defined METIS_ROOT set "METIS_ROOT=${managedRoot.replaceAll("%", "%%")}"`,
 		'set "METIS_CURRENT_FILE=%METIS_ROOT%\\current-version"',
-		'if not exist "%METIS_CURRENT_FILE%" (',
-		'  echo Could not read managed Pi version from %METIS_CURRENT_FILE%. 1>&2',
+		'set "METIS_CURRENT_VERSION="',
+		'if exist "%METIS_CURRENT_FILE%" set /p "METIS_CURRENT_VERSION="<"%METIS_CURRENT_FILE%"',
+		"setlocal EnableDelayedExpansion",
+		'if not exist "!METIS_CURRENT_FILE!" (',
+		'  echo Could not read managed Pi version from "!METIS_CURRENT_FILE!". 1>&2',
 		"  exit /b 1",
 		")",
-		'set "METIS_CURRENT_VERSION="',
-		'for /f "usebackq delims=" %%v in ("%METIS_CURRENT_FILE%") do if not defined METIS_CURRENT_VERSION set "METIS_CURRENT_VERSION=%%v"',
-		...invalidChecks,
-		`set "METIS_RELEASE_BIN=%METIS_ROOT%\\releases\\%METIS_CURRENT_VERSION%\\node_modules\\.bin\\${binName}"`,
-		'if not exist "%METIS_RELEASE_BIN%" (',
-		'  echo Managed Metis executable is missing: %METIS_RELEASE_BIN% 1>&2',
+		'set "METIS_VER_BAD="',
+		'if not defined METIS_CURRENT_VERSION set "METIS_VER_BAD=1"',
+		"if not defined METIS_VER_BAD (",
+		'  set "METIS_NOQ=!METIS_CURRENT_VERSION:"=!"',
+		'  if not "!METIS_NOQ!"=="!METIS_CURRENT_VERSION!" set "METIS_VER_BAD=1"',
+		")",
+		"if not defined METIS_VER_BAD (",
+		'  if not "!METIS_CURRENT_VERSION!"=="!METIS_CURRENT_VERSION:..=!" set "METIS_VER_BAD=1"',
+		'  if not "!METIS_CURRENT_VERSION:~128!"=="" set "METIS_VER_BAD=1"',
+		'  set "METIS_FIRST=!METIS_CURRENT_VERSION:~0,1!"',
+		`  for /f "eol=a delims=${alnum}" %%x in ("0!METIS_FIRST!") do set "METIS_VER_BAD=1"`,
+		`  for /f "eol=a delims=${alnum}._+-" %%x in ("0!METIS_CURRENT_VERSION!") do set "METIS_VER_BAD=1"`,
+		")",
+		"if defined METIS_VER_BAD (",
+		'  echo Managed Pi version file is invalid: "!METIS_CURRENT_FILE!" 1>&2',
+		"  exit /b 1",
+		")",
+		`set "METIS_RELEASE_BIN=!METIS_ROOT!\\releases\\!METIS_CURRENT_VERSION!\\node_modules\\.bin\\${binName}"`,
+		'if not exist "!METIS_RELEASE_BIN!" (',
+		'  echo Managed Metis executable is missing: "!METIS_RELEASE_BIN!" 1>&2',
 		'  echo Run "pi update --extensions" to install Metis for this Pi release. 1>&2',
 		"  exit /b 1",
 		")",
+		"endlocal",
+		`set "METIS_RELEASE_BIN=%METIS_ROOT%\\releases\\%METIS_CURRENT_VERSION%\\node_modules\\.bin\\${binName}"`,
 		'if defined LOCALAPPDATA if exist "%LOCALAPPDATA%\\pi-node\\current\\node.exe" set "PATH=%LOCALAPPDATA%\\pi-node\\current;%PATH%"',
 		'set "PI_MANAGED_INSTALL_ROOT=%METIS_ROOT%"',
 		invoke,

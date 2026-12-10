@@ -928,11 +928,17 @@ export class HistoryViewService {
 		childrenByParent: Map<string | null, HistoryEntryMetadata[]>,
 	): TreeChildrenResultPayload {
 		const limit = Math.min(Math.max(1, req.maxItems || DEFAULT_MAX_PAGE_ITEMS), 512);
-		const branch = this.projectedSequence("branch", req.snapshot.snapshotLeafId);
+		const liveLeafId = this.source.getLeafId();
+		const effectiveLeafId = liveLeafId ?? req.snapshot.snapshotLeafId;
+		const treeSnapshot =
+			effectiveLeafId === req.snapshot.snapshotLeafId
+				? req.snapshot
+				: { ...req.snapshot, snapshotLeafId: effectiveLeafId };
+		const branch = this.projectedSequence("branch", effectiveLeafId);
 		if (branch.length === 0) {
 			const roots = (childrenByParent.get(null) ?? []).slice(0, limit);
 			return {
-				snapshot: req.snapshot,
+				snapshot: treeSnapshot,
 				items: roots.map((m) => this.toTreeChildItem(m, childrenByParent)),
 				hasMore: false,
 				windowComplete: true,
@@ -976,7 +982,7 @@ export class HistoryViewService {
 		}
 
 		return {
-			snapshot: req.snapshot,
+			snapshot: treeSnapshot,
 			items: ordered.map((m) => this.toTreeChildItem(m, childrenByParent)),
 			hasMore: false,
 			windowComplete: true,

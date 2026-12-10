@@ -46,6 +46,7 @@ import {
   GOAL_BRIDGE_ID,
   GoalBridge,
   buildGoalJudgeSummaryActionMeta,
+  isUserGoalCancelReason,
 } from "../tui-host/metis-bridges/goal.ts";
 import { ensureNativeBridge, isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
 import { lazyRequireSync } from "../lazy-extension.ts";
@@ -1271,10 +1272,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       else externalAbortSignal?.addEventListener("abort", onHostAbort, { once: true });
       const nativeJudgeOp = isNativeUiMode(ctx)
         ? ensureNativeGoalBridge(ctx)?.beginJudgeOperation(ac, (reason) => {
-            const isSystem = reason.startsWith("session_transition")
-              || reason === "dispose" || reason === "shutdown" || reason === "replaced"
-              || reason === "reload" || reason === "superseded";
-            abortThisJudge(isSystem ? "system" : "escape");
+            abortThisJudge(isUserGoalCancelReason(reason) ? "escape" : "system");
           })
         : undefined;
       const offTerminalInput = installEscapeAbortListener(ctx, () => abortThisJudge("escape"));

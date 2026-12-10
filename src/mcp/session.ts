@@ -504,6 +504,24 @@ export class McpServerSession {
     }
     return close;
   }
+  async logout(): Promise<boolean> {
+    if (!this.credentials) return false;
+    const cleared = await this.credentials.clear();
+    await this.suspend();
+    if (!this.closed) {
+      this.catalog = emptyCatalog();
+      this.cached = false;
+      this.error = undefined;
+      this.state = "disconnected";
+      const identity = await this.identity(false).catch(() => undefined);
+      if (identity) {
+        this.scope = identity.scope;
+        this.key = identity.key;
+      }
+      this.changed();
+    }
+    return cleared;
+  }
   shutdown(): Promise<void> {
     return (this.shutdownTask ??= this.closeSession());
   }

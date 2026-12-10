@@ -46,11 +46,13 @@ export interface NativeUiExtensionAdapter {
 		key: string,
 		factory: ((...args: unknown[]) => unknown) | undefined,
 		placement: WidgetPlacement,
+		sendClear?: boolean,
 	): void;
 	openCustomOverlay<T>(factory: (...args: unknown[]) => unknown, options?: unknown): Promise<T>;
 	addAutocompleteProvider(factory: (...args: unknown[]) => unknown): void;
 	getToolsExpanded?(): boolean;
 	setToolsExpanded(expanded: boolean): void;
+	replayComponentWidgets?(): void;
 }
 
 export interface NativeExtensionUIContext {
@@ -244,6 +246,7 @@ export class NativeUiController {
 				this.bridge.sendWidget(key, entry.lines, entry.placement);
 			}
 		}
+		if (connected) this.extensionAdapter?.replayComponentWidgets?.();
 	}
 
 	setWorkingState(visible: boolean, message?: string, hiddenThinkingLabel?: string): void {
@@ -409,7 +412,7 @@ export class NativeUiController {
 				this.bridge.sendNotify(type, message);
 			},
 			setStatus: (key, text) => {
-				if (!key.startsWith("metis:") && key !== "codex-summary") {
+				if ((!key.startsWith("metis:") || key === "metis:telemetry") && key !== "codex-summary") {
 					if (text === undefined) this.trackedStatuses.delete(key);
 					else this.trackedStatuses.set(key, { text, gen: this.uiGeneration });
 				}
@@ -447,6 +450,7 @@ export class NativeUiController {
 					this.extensionAdapter.setComponentWidget(key, undefined, placement);
 					return;
 				}
+				this.extensionAdapter?.setComponentWidget(key, undefined, placement, false);
 				if (!content || content.length === 0) this.trackedWidgets.delete(key);
 				else this.trackedWidgets.set(key, { lines: content, placement, gen: this.uiGeneration });
 				this.bridge.sendWidget(key, content ?? null, placement);

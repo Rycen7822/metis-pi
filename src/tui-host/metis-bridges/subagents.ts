@@ -257,6 +257,8 @@ export class SubagentsBridge implements MetisBridge {
 	private host: MetisBridgeHost | undefined;
 	private controller: SubagentsBridgeController | undefined;
 	private unregisterAction: (() => void) | undefined;
+	private lifecycleEpoch = 0;
+	private disposed = false;
 	private readonly view = new ManagedViewSlot(SUBAGENTS_VIEW_ID, "agents", "Subagents");
 
 	private agents: WidgetAgent[] = [];
@@ -320,11 +322,15 @@ export class SubagentsBridge implements MetisBridge {
 	}
 
 	async open(options: { agentId?: string } = {}): Promise<SubagentsViewState> {
+		if (this.disposed) return this.getState();
+		const epoch = this.lifecycleEpoch;
 		if (this.agents.length === 0 && this.controller?.listAgents) {
+			let listed: unknown;
 			try {
-				const listed = await this.controller.listAgents();
-				if (Array.isArray(listed)) this.agents = [...listed];
+				listed = await this.controller.listAgents();
 			} catch {}
+			if (this.disposed || this.lifecycleEpoch !== epoch) return this.getState();
+			if (Array.isArray(listed)) this.agents = [...listed];
 		}
 		this.view.openOrPatch(this.host, () => this.getState());
 		if (options.agentId) {
@@ -340,6 +346,7 @@ export class SubagentsBridge implements MetisBridge {
 	}
 
 	async inspect(agentId: string, options: { reset?: boolean } = {}): Promise<SubagentsViewState> {
+		if (this.disposed) return this.getState();
 		const controller = this.requireController(agentId, "inspect");
 		if (!this.view.isOpen) {
 			this.view.openOrPatch(this.host, () => this.getState());
@@ -428,6 +435,7 @@ export class SubagentsBridge implements MetisBridge {
 	}
 
 	close(reason = "user_closed"): void {
+		this.lifecycleEpoch += 1;
 		this.clearPollTimer();
 		this.cancelActiveInspect();
 		this.view.close(this.host, reason);
@@ -445,9 +453,11 @@ export class SubagentsBridge implements MetisBridge {
 	}
 
 	dispose(reason: string): void {
+		this.disposed = true;
 		this.onSessionTransition(reason);
 		this.unregisterAction?.();
 		this.unregisterAction = undefined;
+		this.controller = undefined;
 		this.host = undefined;
 	}
 
@@ -459,7 +469,7 @@ export class SubagentsBridge implements MetisBridge {
 
 	private schedulePoll(): void {
 		this.clearPollTimer();
-		if (!this.view.isOpen || !this.selectedAgentId || !this.controller) return;
+		if (this.disposed || !this.view.isOpen || !this.selectedAgentId || !this.controller) return;
 		const agentId = this.selectedAgentId;
 		const delay = this.lastHasMore ? 250 : 1000;
 		const timer = setTimeout(() => {

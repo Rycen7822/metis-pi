@@ -531,6 +531,16 @@ impl Theme {
             .clone()
     }
 
+    pub fn light_default() -> Self {
+        static LIGHT: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
+        LIGHT
+            .get_or_init(|| {
+                Self::from_json_str(DEFAULT_LIGHT_THEME_JSON)
+                    .expect("built-in light theme JSON must be valid")
+            })
+            .clone()
+    }
+
     pub const fn color(&self, token: ThemeToken) -> Color {
         self.colors[token as usize]
     }
@@ -763,6 +773,89 @@ const DEFAULT_METIS_THEME_JSON: &str = r##"{
     "pageBg": "#111111",
     "cardBg": "#171717",
     "infoBg": "#222222"
+  }
+}"##;
+
+const DEFAULT_LIGHT_THEME_JSON: &str = r##"{
+  "name": "light",
+  "appearance": "light",
+  "vars": {
+    "muted": "#525252",
+    "dim": "#737373",
+    "border": "#a3a3a3",
+    "accent": "#0066cc",
+    "link": "#0066cc",
+    "green": "#15803d",
+    "red": "#b91c1c",
+    "yellow": "#a16207",
+    "violet": "#6d28d9",
+    "selection": "#e5e5e5",
+    "userMessageSurface": "#f5f5f5",
+    "headingGold": "#9a6700",
+    "codeGreen": "#116329"
+  },
+  "colors": {
+    "accent": "accent",
+    "border": "border",
+    "borderAccent": "accent",
+    "borderMuted": "border",
+    "success": "green",
+    "error": "red",
+    "warning": "yellow",
+    "muted": "muted",
+    "dim": "dim",
+    "text": "",
+    "thinkingText": "muted",
+    "selectedBg": "selection",
+    "scrollbarTrack": "border",
+    "scrollbarThumb": "muted",
+    "searchMatchBg": "selection",
+    "searchMatchText": "",
+    "userMessageBg": "userMessageSurface",
+    "userMessageText": "",
+    "customMessageBg": "",
+    "customMessageText": "",
+    "customMessageLabel": "violet",
+    "toolPendingBg": "",
+    "toolSuccessBg": "",
+    "toolErrorBg": "",
+    "toolTitle": "#1d4ed8",
+    "toolOutput": "muted",
+    "mdHeading": "headingGold",
+    "mdLink": "link",
+    "mdLinkUrl": "link",
+    "mdCode": "accent",
+    "mdCodeBlock": "codeGreen",
+    "mdCodeBlockBorder": "border",
+    "mdQuote": "green",
+    "mdQuoteBorder": "border",
+    "mdHr": "border",
+    "mdListBullet": "accent",
+    "toolDiffAdded": "green",
+    "toolDiffRemoved": "red",
+    "toolDiffContext": "muted",
+    "syntaxComment": "#6e7781",
+    "syntaxKeyword": "#8250df",
+    "syntaxFunction": "#0550ae",
+    "syntaxVariable": "#24292f",
+    "syntaxString": "#0a3069",
+    "syntaxNumber": "#953800",
+    "syntaxType": "#953800",
+    "syntaxOperator": "accent",
+    "syntaxPunctuation": "#57606a",
+    "thinkingOff": "border",
+    "thinkingMinimal": "dim",
+    "thinkingLow": "muted",
+    "thinkingMedium": "link",
+    "thinkingHigh": "violet",
+    "thinkingXhigh": "#7e22ce",
+    "thinkingMax": "#a21caf",
+    "bashMode": "yellow"
+  },
+  "export": {
+    "pageBg": "#ffffff",
+    "cardBg": "#f5f5f5",
+    "infoBg": "#eeeeee"
   }
 }"##;
 

@@ -494,6 +494,19 @@ impl DocStore {
             return;
         };
 
+        if live_id.starts_with("bash-") {
+            if let Some(&idx) = self
+                .id_to_index
+                .get(live_id)
+                .or_else(|| self.live_id_to_index.get(live_id))
+            {
+                self.live_id_to_index.insert(live_id.to_string(), idx);
+                self.entries[idx].live_id = Some(live_id.to_string());
+                self.rebind_entry_id(idx, payload.entry_id, payload.parent_id, payload.durability);
+            }
+            return;
+        }
+
         if live_id.starts_with("local-") {
             if let Some(&idx) = self.id_to_index.get(live_id) {
                 self.rebind_entry_id(idx, payload.entry_id, payload.parent_id, payload.durability);
@@ -551,7 +564,12 @@ impl DocStore {
             return;
         }
 
-        if let Some(&idx) = self.live_id_to_index.get(live_id) {
+        if let Some(idx) = self
+            .live_id_to_index
+            .get(live_id)
+            .copied()
+            .or_else(|| self.id_to_index.get(live_id).copied())
+        {
             self.rebind_entry_id(idx, payload.entry_id, payload.parent_id, payload.durability);
             if self.entries[idx].kind == EntryKind::Assistant {
                 self.close_thinking_runs_for_entry(idx, Instant::now());

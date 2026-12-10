@@ -31,7 +31,11 @@ import {
 	UnsupportedControlOpError,
 	type ScopedModelsSnapshot,
 } from "./control-ops.ts";
-import { ExtensionRenderHost, type ExtensionRunnerLike } from "./ext-render.ts";
+import {
+	ExtensionRenderHost,
+	type ExtensionRunnerLike,
+	resolveMetisPackageRoots,
+} from "./ext-render.ts";
 import type {
 	HeadlessSessionAdapter,
 	HeadlessSessionEvent,
@@ -241,6 +245,7 @@ export function adaptRuntimeToAdapter(
 	let startupPromptConsumed = false;
 	let retryCountdownTimer: ReturnType<typeof setInterval> | undefined;
 	const pendingAssistantLiveIds: string[] = [];
+	const pendingBashLiveIds: Array<{ liveId: string; command: string }> = [];
 	const pendingClientPrompts: Array<{ liveId: string; text: string }> = [];
 	const sessionPathById = new Map<string, string>();
 	const cachedSessionLists = new Map<string, { expiresAt: number; sessions: readonly PiSessionInfoLike[] }>();
@@ -404,7 +409,7 @@ export function adaptRuntimeToAdapter(
 				resolveAck({ disposition: result });
 			}
 		};
-		pendingPromptStarter = finishPreflight;
+		if (!currentRunId) pendingPromptStarter = finishPreflight;
 		const promptOptions = {
 			...(images && images.length > 0 ? { images } : {}),
 			...(expandTemplates !== undefined ? { expandPromptTemplates: expandTemplates } : {}),
@@ -426,7 +431,10 @@ export function adaptRuntimeToAdapter(
 					resolveAck({ disposition: "error", error: message });
 					return;
 				}
-				if (!startedRun || currentRunId !== candidateRunId) return;
+				if (!startedRun || currentRunId !== candidateRunId) {
+					if (message) boundUiContext?.notify(message, "error");
+					return;
+				}
 				resetRunTracking();
 				emitEvent({ type: "agent_settled", runId: candidateRunId, aborted: false, error: message });
 			});
@@ -476,6 +484,11 @@ export function adaptRuntimeToAdapter(
 		if (msg.role === "toolResult" && typeof msg.toolCallId === "string" && msg.toolCallId.length > 0) {
 			return msg.toolCallId;
 		}
+		if (msg.role === "bashExecution") {
+			const cmd = typeof (msg as { command?: unknown }).command === "string" ? (msg as { command: string }).command : undefined;
+			const idx = cmd !== undefined ? pendingBashLiveIds.findIndex((b) => b.command === cmd) : 0;
+			return (idx >= 0 ? pendingBashLiveIds.splice(idx, 1)[0] : pendingBashLiveIds.shift())?.liveId;
+		}
 		return undefined;
 	};
 
@@ -488,6 +501,13 @@ export function adaptRuntimeToAdapter(
 
 	const themeSearchDirs: string[] = [];
 	if (options.agentDir) themeSearchDirs.push(path.join(options.agentDir, "themes"));
+	for (const root of resolveMetisPackageRoots(import.meta.url)) {
+		const cand = path.join(root, "themes");
+		if (existsSync(cand) && !themeSearchDirs.includes(cand)) {
+			themeSearchDirs.push(cand);
+			break;
+		}
+	}
 	const piThemeUrl = resolvePairedPiModuleUrl("modes/interactive/theme/dark.json", import.meta.url);
 	if (piThemeUrl) themeSearchDirs.push(path.dirname(fileURLToPath(piThemeUrl)));
 
@@ -510,7 +530,7 @@ export function adaptRuntimeToAdapter(
 			? new ExtensionRenderHost({
 					getRunner: () => currentSession().extensionRunner as ExtensionRunnerLike | undefined,
 					getCwd: () => currentSession().sessionManager.getCwd?.() ?? process.cwd(),
-					getThemeName: () => runtime.services.settingsManager.getTheme?.(),
+					getThemeName: () => runtime.services.settingsManager.getTheme?.() ?? "metis-pi",
 					getEntryById: (entryId) => {
 						const sm = currentSession().sessionManager;
 						return sm.getEntryForScan?.(entryId) ?? sm.getEntry?.(entryId);
@@ -527,23 +547,53 @@ export function adaptRuntimeToAdapter(
 			getTheme: () => extRender.currentTheme,
 			getThemeByName: (name) => extRender.getThemeByName(name),
 			listThemes: () => extRender.listThemes(),
-			setComponentWidget: (key, factory, placement) =>
-				extRender.setComponentWidget(key, factory as never, placement),
+			setComponentWidget: (key, factory, placement, sendClear) =>
+				extRender.setComponentWidget(key, factory as never, placement, sendClear),
 			openCustomOverlay: (factory, opts) => extRender.openCustomOverlay(factory as never, opts as never),
 			addAutocompleteProvider: (factory) => extRender.addAutocompleteProvider(factory as never),
 			getToolsExpanded: () => extRender.isToolsExpanded,
 			setToolsExpanded: (expanded) => extRender.setToolsExpanded(expanded),
+			replayComponentWidgets: () => extRender.replayComponentWidgets(),
 		});
 	}
 
+	const clearUiForReload = async (gen: number | undefined, afterClear?: () => void) => {
+		options.uiController?.cancelAllPending("session_reload");
+		await options.bridges?.onSessionTransition("session_reload");
+		if (gen !== undefined) options.uiController?.clearTrackedUiBefore(gen);
+		afterClear?.();
+		extRender?.refreshTheme(undefined, true);
+	};
 	const reloadSession = async (target: PiAgentSessionLike) => {
 		const gen = options.uiController?.markTransitionStart();
-		await target.reload?.({
-			beforeSessionStart: () => {
-				if (gen !== undefined) options.uiController?.clearTrackedUiBefore(gen);
-			},
-		});
+		await target.reload?.({ beforeSessionStart: () => clearUiForReload(gen) });
 	};
+	const reloadAndInvalidate = async (target: PiAgentSessionLike) => {
+		lastScopedSnapshot = undefined;
+		completions.invalidate();
+		try {
+			await reloadSession(target);
+		} finally {
+			completions.invalidate();
+		}
+	};
+	const wrapCommandTransition = <T>(
+		reason: string,
+		op: () => Promise<T>,
+		opts?: { kind?: "replace" | "reload" | "branch_switch" },
+	): Promise<T> => (options.runSessionTransition ? options.runSessionTransition(reason, op, opts) : op());
+	const runRuntimeReplace = (
+		reason: string,
+		op: (() => Promise<{ cancelled?: boolean }>) | undefined,
+	): Promise<{ cancelled: boolean }> =>
+		op
+			? wrapCommandTransition(reason, async () => {
+					invalidateSessionListCache();
+					const res = await op();
+					return { cancelled: Boolean(res?.cancelled) };
+				})
+			: Promise.resolve({ cancelled: true });
+
 	const ensureBound = async (
 		target: PiAgentSessionLike,
 		uiContext: unknown,
@@ -552,17 +602,47 @@ export function adaptRuntimeToAdapter(
 	) => {
 		if (boundSessions.has(target)) return;
 		boundSessions.add(target);
-		await target.bindExtensions({ uiContext, mode, uiCapabilities });
+		await target.bindExtensions({
+			uiContext,
+			mode,
+			uiCapabilities,
+			commandContextActions: {
+				waitForIdle: () => currentSession().waitForIdle?.() ?? Promise.resolve(),
+				newSession: (newOpts) => runRuntimeReplace("session.new", runtime.newSession && (() => runtime.newSession!(newOpts))),
+				fork: (entryId, forkOpts) => runRuntimeReplace("session.fork", runtime.fork && (() => runtime.fork!(entryId, forkOpts))),
+				navigateTree: (targetId, navOpts) =>
+					wrapCommandTransition(
+						"session.navigate_tree",
+						async () => {
+							const active = currentSession();
+							if (!active.navigateTree) return { cancelled: true };
+							const res = (await active.navigateTree(targetId, navOpts)) as { cancelled?: boolean } | undefined;
+							return { cancelled: Boolean(res?.cancelled) };
+						},
+						{ kind: "branch_switch" },
+					),
+				switchSession: (sessionPath, switchOpts) =>
+					runRuntimeReplace("session.switch", runtime.switchSession && (() => runtime.switchSession!(sessionPath, switchOpts))),
+				reload: () => wrapCommandTransition("session.reload", () => reloadAndInvalidate(currentSession()), { kind: "reload" }),
+			},
+			onError: (err) => {
+				const detail = err?.error?.trim();
+				if (!detail) return;
+				const source = err?.extensionPath ? `Extension error (${err.extensionPath}): ` : "Extension error: ";
+				boundUiContext?.notify(`${source}${detail}`, "error");
+			},
+		});
 	};
 	const enqueueStreamingPrompt = async (req: TurnPromptPayload, streamingBehavior: "steer" | "followUp") => {
 		const images = await loadPromptImages(req);
 		const sess = currentSession();
-		if (sess.prompt) {
-			await sess.prompt(req.text, {
-				images,
-				streamingBehavior,
-				...(req.expandTemplates !== undefined ? { expandPromptTemplates: req.expandTemplates } : {}),
-			});
+		if (typeof sess.prompt === "function") {
+			const { ack, done } = startPromptRun(req.text, images, req.expandTemplates, streamingBehavior);
+			void done;
+			const res = await ack;
+			if (res.disposition === "error") {
+				throw new Error(res.error ?? "Failed to submit prompt");
+			}
 			return;
 		}
 		await (streamingBehavior === "steer" ? sess.steer : sess.followUp)?.(req.text, images);
@@ -868,6 +948,8 @@ export function adaptRuntimeToAdapter(
 				compactionInFlight = undefined;
 				resetRunTracking();
 				completions.invalidate();
+				options.uiController?.cancelAllPending("session_rebind");
+				await options.bridges?.onSessionTransition("session_rebind");
 				await ensureBound(nextSession, uiContext, mode, uiContext.capabilities);
 			});
 			await ensureBound(currentSession(), uiContext, mode, uiContext.capabilities);
@@ -937,7 +1019,7 @@ export function adaptRuntimeToAdapter(
 				clearCompactionIndicator();
 			}
 		},
-		async runBash(command, excludeFromContext, signal) {
+		async runBash(command, excludeFromContext, signal, liveId) {
 			const sess = currentSession();
 			const userBashResult = await sess.extensionRunner?.emitUserBash?.({
 				type: "user_bash",
@@ -945,14 +1027,35 @@ export function adaptRuntimeToAdapter(
 				excludeFromContext,
 				cwd: sess.sessionManager.getCwd?.() ?? process.cwd(),
 			});
-			if (userBashResult?.result !== undefined) return userBashResult.result;
-			return sess.executeBash?.(
-				command,
-				(chunk) => {
-					if (chunk) boundUiContext?.setStatus("metis:bash-chunk", chunk.slice(-2048));
-				},
-				{ excludeFromContext, signal },
-			);
+			const bashEntry = liveId ? { liveId, command } : undefined;
+			if (bashEntry) pendingBashLiveIds.push(bashEntry);
+			let shouldDropPending = true;
+			try {
+				if (userBashResult?.result !== undefined) {
+					sess.recordBashResult?.(command, userBashResult.result, { excludeFromContext });
+					const bashRes = userBashResult.result as { cancelled?: unknown } | null;
+					shouldDropPending = Boolean(bashRes?.cancelled) || !sess.isStreaming;
+					return userBashResult.result;
+				}
+				const result = await sess.executeBash?.(
+					command,
+					(chunk) => {
+						if (chunk) boundUiContext?.setStatus("metis:bash-chunk", chunk.slice(-2048));
+					},
+					{
+						excludeFromContext,
+						signal,
+						...(userBashResult?.operations !== undefined ? { operations: userBashResult.operations } : {}),
+					},
+				);
+				shouldDropPending = !result || Boolean((result as { cancelled?: unknown }).cancelled) || !sess.isStreaming;
+				return result;
+			} finally {
+				if (bashEntry && shouldDropPending) {
+					const idx = pendingBashLiveIds.indexOf(bashEntry);
+					if (idx >= 0) pendingBashLiveIds.splice(idx, 1);
+				}
+			}
 		},
 		async abortBash() {
 			currentSession().abortBash?.();
@@ -1221,8 +1324,25 @@ export function adaptRuntimeToAdapter(
 					const cwd = activeCwd || (typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd());
 					const trusted = Boolean(params.trusted);
 					const remember = params.remember !== false;
+					if (session.isStreaming || session.isCompacting) {
+						throw new Error("Wait for the current response to finish before reloading.");
+					}
+					lastScopedSnapshot = undefined;
 					if (options.setProjectTrust) {
-						return { cwd, trusted: await options.setProjectTrust(cwd, trusted, remember) };
+						const prevTrusted = Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true);
+						await clearUiForReload(options.uiController?.markTransitionStart(), () =>
+							runtime.services.settingsManager.setProjectTrusted?.(trusted),
+						);
+						completions.invalidate();
+						try {
+							return { cwd, trusted: await options.setProjectTrust(cwd, trusted, remember) };
+						} catch (err) {
+							runtime.services.settingsManager.setProjectTrusted?.(prevTrusted);
+							throw err;
+						} finally {
+							extRender?.refreshTheme(undefined, true);
+							completions.invalidate();
+						}
 					}
 					runtime.services.settingsManager.setProjectTrusted?.(trusted);
 					if (remember) options.persistProjectTrust?.(cwd, trusted);
@@ -1232,13 +1352,7 @@ export function adaptRuntimeToAdapter(
 				}
 				case "session.reload":
 					if (!session.reload) throw new UnsupportedControlOpError(type);
-					lastScopedSnapshot = undefined;
-					completions.invalidate();
-					try {
-						await reloadSession(session);
-					} finally {
-						completions.invalidate();
-					}
+					await reloadAndInvalidate(session);
 					return { reloaded: true };
 				case "session.set_name":
 					if (typeof params.name !== "string") throw new UnsupportedControlOpError(type);
@@ -1309,7 +1423,7 @@ export function adaptRuntimeToAdapter(
 					return { handled: true };
 				}
 				case "settings.get": {
-					const settings = readHostSettings(runtime.services.settingsManager);
+					const settings = readHostSettings(runtime.services.settingsManager, options.agentDir);
 					const effectiveKeybindings = loadEffectivePiKeybindings();
 					const extensionShortcuts = readExtensionShortcuts(session, effectiveKeybindings).map(
 						({ key, description }) => ({ key, description }),
@@ -1320,8 +1434,13 @@ export function adaptRuntimeToAdapter(
 							: session.model?.reasoning === false
 								? ["off"]
 								: undefined;
+					const availableThemes = extRender
+						? extRender.listThemes().map((t) => t.name)
+						: ["metis-pi", "dark", "light"];
 					return {
+						theme: "metis-pi",
 						...settings,
+						availableThemes,
 						effectiveKeybindings,
 						...(extensionShortcuts.length > 0 ? { extensionShortcuts } : {}),
 						...(availableThinkingLevels && availableThinkingLevels.length > 0 ? { availableThinkingLevels } : {}),
@@ -1332,9 +1451,9 @@ export function adaptRuntimeToAdapter(
 						params.patch && typeof params.patch === "object"
 							? (params.patch as Record<string, unknown>)
 							: params;
-					await applyHostSettingsPatch(runtime.services.settingsManager, patch);
+					await applyHostSettingsPatch(runtime.services.settingsManager, patch, options.agentDir);
 					if (typeof patch.theme === "string") extRender?.refreshTheme(patch.theme);
-					return { updated: true, settings: readHostSettings(runtime.services.settingsManager) };
+					return { updated: true, settings: readHostSettings(runtime.services.settingsManager, options.agentDir) };
 				}
 				case "auth.list_providers":
 					return auth.listProviders();
@@ -1500,6 +1619,7 @@ export function createPiNativeHostBootstrap(
 			sessionDir: result.sessionDir,
 			initialPrompt,
 			sendAuthResult: ctx.sendAuthResult,
+			runSessionTransition: ctx.runSessionTransition,
 			persistProjectTrust,
 			setProjectTrust: result.setProjectTrust,
 			resolveModelScope: mod.resolveModelScopeWithDiagnostics,

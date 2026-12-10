@@ -25,7 +25,8 @@ export default function mcp(pi: ExtensionAPI) {
   let ready = new Map<string, Promise<void>>();
   let current: ExtensionContext;
   let generation = 0,
-    trusted = false;
+    trusted = false,
+    resetting = false;
   let config: McpConfiguration | undefined;
   const enabledOverrides = new Map<string, boolean>();
   const warnings = new Set<string>();
@@ -36,7 +37,7 @@ export default function mcp(pi: ExtensionAPI) {
     const raw = String(server.state);
     if (raw === "connected" || raw === "ready") return "connected";
     if (raw === "connecting" || raw === "discovering") return "connecting";
-    if (raw === "auth-required" || raw === "auth_required") return "auth_required";
+    if (raw === "auth-required" || raw === "auth_required" || raw === "needs-auth") return "auth_required";
     if (raw === "error" || raw === "failed" || server.error) return "error";
     return "disconnected";
   }
@@ -89,6 +90,8 @@ export default function mcp(pi: ExtensionAPI) {
         if (generation === epoch && servers.get(entry.name) === server) sync();
       },
     );
+    const prev = servers.get(entry.name);
+    if (prev) void prev.shutdown().catch(() => {});
     servers.set(entry.name, server);
     return server;
   }
@@ -111,13 +114,13 @@ export default function mcp(pi: ExtensionAPI) {
       if (existing) await existing.shutdown().catch(() => {});
       return;
     }
-    if (!entry || !config?.policy.enabled || servers.has(serverName)) {
+    if (!entry || !config?.policy.enabled || resetting || servers.has(serverName)) {
       sync();
       return;
     }
     const epoch = generation;
     runtime ??= await load();
-    if (generation !== epoch || enabledOverrides.get(serverName) !== true || servers.has(serverName)) {
+    if (generation !== epoch || resetting || enabledOverrides.get(serverName) !== true || servers.has(serverName)) {
       sync();
       return;
     }
@@ -152,16 +155,37 @@ export default function mcp(pi: ExtensionAPI) {
         await Promise.all(selected.map((s) => s.refresh().catch(() => {})));
       },
       authenticate: async (serverName, mode) => {
-        const actionVerb = mode === "logout" ? "sign out of" : "sign in to";
-        current?.ui.notify(
-          `Run \`pi mcp ${mode} ${serverName}\` in a terminal to ${actionVerb} ${serverName}, then press r to refresh.`,
-          "info",
-        );
         const target = servers.get(serverName);
+        if (mode === "logout") {
+          let cleared = false;
+          if (target) {
+            cleared = await target.logout();
+          } else {
+            const entry = config?.servers.find((item) => item.name === serverName);
+            if (entry && "url" in entry.config) {
+              const { McpCredentials } = await import("../src/mcp/auth.ts");
+              cleared = await new McpCredentials(agentDir, entry).clear();
+            }
+          }
+          sync();
+          current?.ui.notify(
+            cleared
+              ? `Signed out of MCP server "${serverName}".`
+              : `No saved OAuth credentials found for "${serverName}".`,
+            "info",
+          );
+          return;
+        }
         if (target && (await target.authorizationChanged().catch(() => false))) {
           await target.discover(true).catch(() => {});
           sync();
+          current?.ui.notify(`Refreshed OAuth authorization for "${serverName}".`, "info");
+          return;
         }
+        current?.ui.notify(
+          `Run \`pi mcp login ${serverName}\` in a terminal to sign in to ${serverName}, then press r to refresh.`,
+          "info",
+        );
       },
       toggle: async (serverName, enabled) => {
         await toggleServer(serverName, enabled);
@@ -209,40 +233,48 @@ export default function mcp(pi: ExtensionAPI) {
   }
   async function reset(ctx: ExtensionContext) {
     const epoch = ++generation;
-    current = ctx;
-    trusted = ctx.isProjectTrusted();
-    warnings.clear();
-    const old = [...servers.values()];
-    servers = new Map();
-    ready = new Map();
-    sync();
-    await Promise.allSettled(old.map((server) => server.shutdown()));
-    if (epoch !== generation) return;
-    config = readMcpConfiguration(agentDir, ctx.cwd, trusted, pi.getMcpServers());
-    if (config.errors.length) ctx.ui.notify(config.errors.join("\n"), "warning");
-    if (!config.policy.enabled) {
-      syncAndRefreshPanel(ctx);
-      return;
-    }
-    const activeEntries = config.servers.filter(
-      (entry) =>
+    resetting = true;
+    try {
+      current = ctx;
+      trusted = ctx.isProjectTrusted();
+      warnings.clear();
+      const old = [...servers.values()];
+      servers = new Map();
+      ready = new Map();
+      sync();
+      await Promise.allSettled(old.map((server) => server.shutdown()));
+      if (epoch !== generation) return;
+      config = readMcpConfiguration(agentDir, ctx.cwd, trusted, pi.getMcpServers());
+      if (config.errors.length) ctx.ui.notify(config.errors.join("\n"), "warning");
+      if (!config.policy.enabled) {
+        syncAndRefreshPanel(ctx);
+        return;
+      }
+      const hasActive = (entry: McpConfiguration["servers"][number]) =>
         isServerEnabled(entry) &&
         !(
           entry.config.exposure === "hidden" &&
           !Object.values(entry.config.toolExposure ?? {}).some((exposure) => exposure !== "hidden")
-        ),
-    );
-    if (activeEntries.length === 0) {
+        );
+      if (!config.servers.some(hasActive)) {
+        syncAndRefreshPanel(ctx);
+        return;
+      }
+      runtime ??= await load();
+      if (epoch !== generation) return;
+      const activeEntries = config.servers.filter(hasActive);
+      if (activeEntries.length === 0) {
+        syncAndRefreshPanel(ctx);
+        return;
+      }
+      const cache = new runtime.CatalogCache(agentDir);
+      for (const entry of activeEntries) {
+        createServerSession(entry, ctx.cwd, epoch, cache);
+      }
       syncAndRefreshPanel(ctx);
-      return;
+    } finally {
+      if (epoch === generation) resetting = false;
     }
-    runtime ??= await load();
-    if (epoch !== generation) return;
-    const cache = new runtime.CatalogCache(agentDir);
-    for (const entry of activeEntries) {
-      createServerSession(entry, ctx.cwd, epoch, cache);
-    }
-    syncAndRefreshPanel(ctx);
     const pending = [...servers.values()].map(server => {
       const { promise, resolve: done } = Promise.withResolvers<void>();
       ready.set(server.entry.name, promise);
@@ -267,6 +299,8 @@ export default function mcp(pi: ExtensionAPI) {
         // A reload/shutdown also releases callers waiting for queued servers that never opened.
         for (const task of missing) task.done();
       })();
+    } else {
+      for (const task of missing) task.done();
     }
   }
   pi.on("session_start", (_event, ctx) => reset(ctx));

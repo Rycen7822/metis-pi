@@ -186,6 +186,18 @@ impl DocStore {
         }
     }
 
+    pub fn set_thinking_policies(
+        &mut self,
+        streaming: ThinkingDisplayMode,
+        completed: ThinkingDisplayMode,
+    ) {
+        if self.thinking_streaming_policy != streaming || self.thinking_completed_policy != completed {
+            self.thinking_streaming_policy = streaming;
+            self.thinking_completed_policy = completed;
+            self.invalidate_all_renders();
+        }
+    }
+
     fn effective_thinking_mode_for_run(
         &self,
         entry: &DocEntry,
@@ -195,10 +207,10 @@ impl DocStore {
         if let Some(&override_mode) = self.thinking_overrides.get(&(entry.id.clone(), run_index)) {
             return override_mode;
         }
-        if global_mode != ThinkingDisplayMode::Hidden {
-            return global_mode;
+        if global_mode == ThinkingDisplayMode::Expanded {
+            return ThinkingDisplayMode::Expanded;
         }
-        if self.thinking_explicitly_hidden {
+        if global_mode == ThinkingDisplayMode::Hidden && self.thinking_explicitly_hidden {
             return ThinkingDisplayMode::Hidden;
         }
         let actively_thinking = entry.is_live
@@ -208,7 +220,11 @@ impl DocStore {
                 .and_then(|h| h.thinking_runs.get(run_index))
                 .is_some_and(ThinkingRunClock::is_open);
         if actively_thinking {
-            self.thinking_streaming_policy
+            if global_mode == ThinkingDisplayMode::Peek {
+                ThinkingDisplayMode::Peek
+            } else {
+                self.thinking_streaming_policy
+            }
         } else {
             self.thinking_completed_policy
         }

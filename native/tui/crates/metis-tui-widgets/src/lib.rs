@@ -19,7 +19,7 @@ pub use input::{
     TextField,
 };
 pub use metis_panels::{
-    BackgroundShellWidget, BgShellAction, BgShellSession, BtwAccess, BtwAction, BtwPanel,
+    BackgroundShellWidget, BgShellAction, BgShellSession, BtwAccess, BtwAction, BtwPanel, BtwRowKind,
     CondenseField, CondenseFormAction, CondenseFormModal, CondenseOption, CondenseProgressWidget,
     ContextViewAction, ContextViewPanel, ContextViewState,
     CpActionSpec, CpDetailField, CpDetailSection, CpFieldEditor, CpItem, CustomProvidersAction,

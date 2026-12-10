@@ -1,4 +1,7 @@
-use metis_tui_render::{CellBuffer, Rect, SanitizeMode, StyledRow, Theme, ThemeToken, sanitize_untrusted};
+use metis_tui_render::{
+    CellBuffer, CopySpanKind, Rect, RowBreakKind, SanitizeMode, StyledRow, StyledSpan, Theme, ThemeToken,
+    sanitize_untrusted,
+};
 
 use super::{rows_fingerprint, wrap_panel_rows};
 
@@ -49,12 +52,23 @@ enum BtwHit {
     Close,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BtwRowKind {
+    #[default]
+    Normal,
+    Thinking,
+    ToolSummary,
+    ToolDetail,
+}
+
 #[derive(Debug, Clone)]
 struct BtwWrappedCache {
     width: usize,
     rows_len: usize,
     hash_a: u64,
     hash_b: u64,
+    thinking_visible: bool,
+    tools_expanded: bool,
     wrapped: Vec<StyledRow>,
 }
 
@@ -65,6 +79,7 @@ pub struct BtwPanel {
     pub model: Option<String>,
     pub busy: bool,
     pub rows: Vec<StyledRow>,
+    pub row_kinds: Vec<BtwRowKind>,
     pub scroll: usize,
     pub auto_scroll: bool,
     pub draft: TextField,
@@ -89,6 +104,7 @@ impl BtwPanel {
             model: None,
             busy: false,
             rows: Vec::new(),
+            row_kinds: Vec::new(),
             scroll: 0,
             auto_scroll: true,
             draft: TextField::single_line(),
@@ -102,6 +118,64 @@ impl BtwPanel {
 
     pub fn handle_paste(&mut self, text: &str) -> bool {
         self.draft.insert_str_nonempty(text)
+    }
+
+    pub fn push_tagged_row(&mut self, row: StyledRow, kind: BtwRowKind) {
+        self.rows.push(row);
+        self.row_kinds.push(kind);
+    }
+
+    pub fn set_tagged_rows(&mut self, tagged: Vec<(StyledRow, BtwRowKind)>) {
+        (self.rows, self.row_kinds) = tagged.into_iter().unzip();
+    }
+
+    pub fn pop_row(&mut self) -> Option<StyledRow> {
+        if self.row_kinds.len() == self.rows.len() {
+            self.row_kinds.pop();
+        }
+        self.rows.pop()
+    }
+
+    pub fn truncate_rows(&mut self, len: usize) {
+        self.rows.truncate(len);
+        self.row_kinds.truncate(len);
+    }
+
+    fn visible_rows(&self, theme: &Theme) -> Vec<StyledRow> {
+        let mut out = Vec::with_capacity(self.rows.len());
+        let mut in_hidden_thinking = false;
+        let dim = theme.fg(ThemeToken::Dim);
+        for (idx, row) in self.rows.iter().enumerate() {
+            let kind = self.row_kinds.get(idx).copied().unwrap_or(BtwRowKind::Normal);
+            match kind {
+                BtwRowKind::Thinking => {
+                    if self.thinking_visible {
+                        in_hidden_thinking = false;
+                        out.push(row.clone());
+                    } else if !in_hidden_thinking {
+                        in_hidden_thinking = true;
+                        out.push(StyledRow::from_parts(
+                            vec![(
+                                StyledSpan::new("▸ Thinking (Ctrl+T to expand)", dim),
+                                CopySpanKind::Decoration,
+                            )],
+                            RowBreakKind::HardNewline,
+                        ));
+                    }
+                }
+                BtwRowKind::ToolDetail => {
+                    in_hidden_thinking = false;
+                    if self.tools_expanded {
+                        out.push(row.clone());
+                    }
+                }
+                BtwRowKind::Normal | BtwRowKind::ToolSummary => {
+                    in_hidden_thinking = false;
+                    out.push(row.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Compute the canonical 90%x70% centered modal rectangle inside `viewport`.
@@ -244,15 +318,23 @@ impl BtwPanel {
         let wrap_w = usize::from(transcript_rect.width);
         let (rows_len, hash_a, hash_b) = rows_fingerprint(&self.rows);
         let cache_hit = self.wrapped_cache.as_ref().is_some_and(|c| {
-            c.width == wrap_w && c.rows_len == rows_len && c.hash_a == hash_a && c.hash_b == hash_b
+            c.width == wrap_w
+                && c.rows_len == rows_len
+                && c.hash_a == hash_a
+                && c.hash_b == hash_b
+                && c.thinking_visible == self.thinking_visible
+                && c.tools_expanded == self.tools_expanded
         });
         if !cache_hit {
-            let wrapped = wrap_panel_rows(&self.rows, wrap_w);
+            let visible = self.visible_rows(theme);
+            let wrapped = wrap_panel_rows(&visible, wrap_w);
             self.wrapped_cache = Some(BtwWrappedCache {
                 width: wrap_w,
                 rows_len,
                 hash_a,
                 hash_b,
+                thinking_visible: self.thinking_visible,
+                tools_expanded: self.tools_expanded,
                 wrapped,
             });
         }
@@ -286,7 +368,7 @@ impl BtwPanel {
 
         let footer_y = inner.bottom().saturating_sub(1);
         let hint = format!(
-            "{} · Alt+P access · Ctrl+R reset · Ctrl+H handoff · Esc close",
+            "{} · Alt+P access · Ctrl+O tools · Ctrl+T thinking · Ctrl+R reset · Ctrl+H handoff · Esc close",
             sanitize_untrusted(&self.status, SanitizeMode::SingleLine)
         );
         paint_clipped(buf, inner.x, footer_y, inner.width, &hint, dim);

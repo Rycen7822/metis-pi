@@ -1,3 +1,10 @@
+import {
+	isMetisConfigTable,
+	parseMetisConfig,
+	patchMetisConfig,
+	readMetisConfigText,
+	type MetisConfig,
+} from "../configuration/store.ts";
 import type {
 	PiAgentSessionLike,
 	PiModelLike,
@@ -146,13 +153,66 @@ const HOST_SETTINGS_SPECS: readonly HostSettingSpec[] = [
 	{ key: "steeringMode", kind: "string", read: (sm) => sm.getSteeringMode?.(), write: (sm, v: string) => sm.setSteeringMode?.(v) },
 	{ key: "followUpMode", kind: "string", read: (sm) => sm.getFollowUpMode?.(), write: (sm, v: string) => sm.setFollowUpMode?.(v) },
 	{ key: "externalEditor", kind: "string", read: (sm) => sm.getExternalEditor?.(), write: (sm, v: string) => sm.setExternalEditor?.(v) },
+	{
+		key: "fullscreenScrollbar",
+		kind: "string",
+		read: (sm) => sm.getFullscreenScrollbar?.(),
+		write: (sm, v: string) => sm.setFullscreenScrollbar?.(v),
+	},
 	{ key: "ui.thinkingMode", kind: "string", write: (sm, v: string) => sm.setHideThinkingBlock?.(v === "hidden") },
 	{ key: "ui.scrollbar", kind: "string", write: (sm, v: string) => sm.setFullscreenScrollbar?.(v) },
 ];
 
 const HOST_SETTINGS_BY_KEY = new Map<string, HostSettingSpec>(HOST_SETTINGS_SPECS.map((spec) => [spec.key, spec]));
 
-export function readHostSettings(sm: PiSettingsManagerLike): Record<string, boolean | number | string> {
+const METIS_APPEARANCE_BOOL_SPECS: readonly (readonly [string, string, string, boolean?])[] = [
+	["footer.details", "footer", "details"],
+	["footer.showCache", "footer", "showCache"],
+	["footer.showChanges", "footer", "showChanges"],
+	["footer.showSpeed", "footer", "showSpeed"],
+	["footer.showCost", "footer", "showCost"],
+	["ui.toolsExpanded", "ui", "toolsExpanded"],
+	["ui.reducedMotion", "working", "animation", true],
+];
+const METIS_APPEARANCE_BOOL_BY_KEY = new Map(METIS_APPEARANCE_BOOL_SPECS.map((s) => [s[0], s]));
+
+function readMetisAppearanceOverlay(
+	agentDir: string | undefined,
+	out: Record<string, boolean | number | string>,
+): void {
+	if (!agentDir) return;
+	let parsed: MetisConfig;
+	try {
+		const raw = readMetisConfigText(agentDir);
+		if (raw === undefined) return;
+		parsed = parseMetisConfig(raw);
+	} catch {
+		return;
+	}
+	const app = isMetisConfigTable(parsed.appearance) ? parsed.appearance : undefined;
+	if (!app) return;
+	for (const [key, section, field, invert] of METIS_APPEARANCE_BOOL_SPECS) {
+		const tbl = isMetisConfigTable(app[section]) ? app[section] : undefined;
+		if (tbl && typeof tbl[field] === "boolean") out[key] = invert ? !tbl[field] : tbl[field];
+	}
+	const thinking = isMetisConfigTable(app.thinking) ? app.thinking : undefined;
+	if (thinking) {
+		const streaming = typeof thinking.streaming === "string" ? thinking.streaming.trim().toLowerCase() : undefined;
+		const completed = typeof thinking.completed === "string" ? thinking.completed.trim().toLowerCase() : undefined;
+		if (completed === "full" || streaming === "full") {
+			out["ui.thinkingMode"] = "expanded";
+		} else if (streaming === "peek") {
+			out["ui.thinkingMode"] = out.hideThinkingBlock === true ? "hidden" : "peek";
+		} else if (streaming === "collapsed" || completed === "collapsed") {
+			out["ui.thinkingMode"] = "hidden";
+		}
+	}
+}
+
+export function readHostSettings(
+	sm: PiSettingsManagerLike,
+	agentDir?: string,
+): Record<string, boolean | number | string> {
 	const out: Record<string, boolean | number | string> = {};
 	const setIf = (key: string, val: unknown) => {
 		if (
@@ -174,10 +234,40 @@ export function readHostSettings(sm: PiSettingsManagerLike): Record<string, bool
 	if (Object.keys(out).length === 0 && sm.getSettings) {
 		for (const [k, v] of Object.entries(sm.getSettings())) setIf(k, v);
 	}
+	readMetisAppearanceOverlay(agentDir, out);
 	return out;
 }
 
-export async function applyHostSettingsPatch(sm: PiSettingsManagerLike, patch: Record<string, unknown>): Promise<void> {
+function buildMetisAppearancePatch(patch: Record<string, unknown>): MetisConfig | undefined {
+	const appearance: Record<string, Record<string, unknown>> = {};
+	const setNested = (section: string, field: string, value: unknown) => {
+		appearance[section] ??= {};
+		appearance[section][field] = value;
+	};
+	const setThinking = (streaming: string, completed: string) => {
+		setNested("thinking", "streaming", streaming);
+		setNested("thinking", "completed", completed);
+	};
+	for (const [key, val] of Object.entries(patch)) {
+		const boolSpec = METIS_APPEARANCE_BOOL_BY_KEY.get(key);
+		if (boolSpec && typeof val === "boolean") {
+			setNested(boolSpec[1], boolSpec[2], boolSpec[3] ? !val : val);
+		} else if (key === "ui.thinkingMode" && typeof val === "string") {
+			if (val === "expanded") setThinking("full", "full");
+			else if (val === "peek") setThinking("peek", "collapsed");
+			else setThinking("collapsed", "collapsed");
+		} else if (key === "hideThinkingBlock" && typeof val === "boolean" && patch["ui.thinkingMode"] === undefined) {
+			setThinking(val ? "collapsed" : "full", val ? "collapsed" : "full");
+		}
+	}
+	return Object.keys(appearance).length > 0 ? { appearance } : undefined;
+}
+
+export async function applyHostSettingsPatch(
+	sm: PiSettingsManagerLike,
+	patch: Record<string, unknown>,
+	agentDir?: string,
+): Promise<void> {
 	for (const [key, val] of Object.entries(patch)) {
 		const spec = HOST_SETTINGS_BY_KEY.get(key);
 		if (spec) {
@@ -187,6 +277,12 @@ export async function applyHostSettingsPatch(sm: PiSettingsManagerLike, patch: R
 		}
 	}
 	await sm.flush?.();
+	if (agentDir) {
+		const metisPatch = buildMetisAppearancePatch(patch);
+		if (metisPatch) {
+			patchMetisConfig(agentDir, metisPatch);
+		}
+	}
 }
 
 export interface ExtensionShortcutEntry {

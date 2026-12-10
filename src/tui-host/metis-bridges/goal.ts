@@ -120,15 +120,23 @@ interface ActiveOpEntry {
 	abort: (reason?: string) => void;
 }
 
-function isSystemCancelReason(reason: string): boolean {
-	return (
-		reason.startsWith("session_transition") ||
-		reason === "dispose" ||
-		reason === "shutdown" ||
-		reason === "replaced" ||
-		reason === "reload" ||
-		reason === "superseded"
-	);
+const USER_GOAL_CANCEL_REASONS = new Set([
+	"escape",
+	"user_cancel",
+	"user_esc",
+	"goal_judge_esc",
+	"goal_popup_esc",
+	"cancelled",
+	"user_abort",
+	"abort",
+]);
+
+export function isUserGoalCancelReason(reason: string): boolean {
+	return USER_GOAL_CANCEL_REASONS.has(reason);
+}
+
+export function isSystemGoalCancelReason(reason: string): boolean {
+	return !USER_GOAL_CANCEL_REASONS.has(reason);
 }
 
 export class GoalBridge implements MetisBridge {
@@ -222,7 +230,7 @@ export class GoalBridge implements MetisBridge {
 		const abort = (reason = defaultReason) => {
 			if (cancelled) return;
 			cancelled = true;
-			if (!isSystemCancelReason(reason)) {
+			if (isUserGoalCancelReason(reason)) {
 				cancelledByUserFlag = true;
 			}
 			onCancel?.(reason);
@@ -289,9 +297,10 @@ export class GoalBridge implements MetisBridge {
 	}
 
 	onSessionTransition(reason: string): void {
+		const normalizedReason = isSystemGoalCancelReason(reason) ? reason : "session_transition";
 		const hadActive = this.activeOps.gate !== null || this.activeOps.judge !== null;
 		for (const kind of ["gate", "judge"] as const) {
-			this.activeOps[kind]?.abort(reason);
+			this.activeOps[kind]?.abort(normalizedReason);
 			this.activeOps[kind]?.unregister();
 			this.activeOps[kind] = null;
 		}

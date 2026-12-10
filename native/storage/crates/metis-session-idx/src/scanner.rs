@@ -207,9 +207,12 @@ fn scan_cost_object(buf: &[u8], pos: usize) -> Option<(f64, usize)> {
         }
         i = skip_ws(buf, i + 1);
         if key == b"total" {
-            let (v, next) = parse_f64_val(buf, i)?;
-            total = v;
-            i = next;
+            if let Some((v, next)) = parse_f64_val(buf, i) {
+                total = v;
+                i = next;
+            } else {
+                i = skip_json_value(buf, i)?;
+            }
         } else {
             i = skip_json_value(buf, i)?;
         }
@@ -856,5 +859,21 @@ mod tests {
         assert_eq!(cmp_res.entry_type, ETYPE_COMPACTION);
         assert_eq!(cmp_res.aux_target_id.as_deref(), Some(b"a2".as_slice()));
         assert_eq!(cmp_res.tokens_before, 99999);
+    }
+
+    #[test]
+    fn tolerates_null_cost_total_without_dropping_entry() {
+        let line = concat!(
+            r#"{"type":"message","id":"m1","parentId":"u0","timestamp":"2026-11-01T00:00:05.000Z","#,
+            r#""message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"#,
+            r#""usage":{"input":10,"output":5,"cost":{"total":null}}}}"#
+        )
+        .as_bytes();
+        let scanned = scan_jsonl_line(line, 0).expect("null cost.total must not drop entry");
+        assert_eq!(scanned.id, b"m1");
+        assert_eq!(scanned.parent_id.as_deref(), Some(b"u0".as_slice()));
+        assert_eq!(scanned.usage.input, 10);
+        assert_eq!(scanned.usage.output, 5);
+        assert_eq!(scanned.usage.cost_total, 0.0);
     }
 }

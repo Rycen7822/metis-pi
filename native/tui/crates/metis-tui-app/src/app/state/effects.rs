@@ -6,7 +6,7 @@ use metis_tui_protocol::{
     HistoryViewKind, Lane, Message, NativeViewKind, NotifyLevel, OpCancelPayload, TurnDisposition,
     WireEnvelope,
 };
-use metis_tui_render::{CopySpanKind, RowBreakKind, Style, StyledRow, StyledSpan, ThemeToken};
+use metis_tui_render::{Style, ThemeToken};
 use metis_tui_widgets::{GitChangeSummary, find_git_root_and_branch};
 
 use crate::app::AppCommand;
@@ -209,12 +209,43 @@ impl AppState {
                 }
             }
             StoreEffect::ReadEditorText(req) => {
-                let reply = EditorReadTextReplyPayload {
+                let mut reply = EditorReadTextReplyPayload {
                     request_id: req.request_id,
                     draft_rev: self.composer.draft_rev(),
                     text: self.composer.expand_text(),
                     cancelled: false,
                 };
+                let fits = |r: &EditorReadTextReplyPayload| {
+                    panels::fits_control_ipc_frame(None, Message::EditorReadTextReply(r.clone()))
+                };
+                if !fits(&reply) {
+                    let mut lo = 0usize;
+                    let mut hi = reply.text.len();
+                    let full = std::mem::take(&mut reply.text);
+                    while lo < hi {
+                        let mid = (lo + hi).div_ceil(2);
+                        let mut b = mid;
+                        while b > lo && !full.is_char_boundary(b) {
+                            b -= 1;
+                        }
+                        if b == lo {
+                            break;
+                        }
+                        reply.text.clear();
+                        reply.text.push_str(&full[..b]);
+                        if fits(&reply) {
+                            lo = b;
+                        } else {
+                            hi = b.saturating_sub(1);
+                        }
+                    }
+                    reply.text.clear();
+                    reply.text.push_str(&full[..lo]);
+                    self.store.push_notification(
+                        NotifyLevel::Warning,
+                        "Editor text exceeded the 1 MiB IPC frame limit and was truncated",
+                    );
+                }
                 cmds.push(AppCommand::control(None, Message::EditorReadTextReply(reply)));
             }
             StoreEffect::SetEditorText(set) => {
@@ -304,8 +335,14 @@ impl AppState {
             StoreEffect::HandleTreeChildren(res) => {
                 cmds.extend(commands::handle_tree_children(self, res));
             }
-            StoreEffect::BtwStreamUpdate { delta, status, clear } => {
-                self.apply_btw_stream_update(delta, status, clear);
+            StoreEffect::BtwStreamUpdate {
+                delta,
+                is_thinking,
+                tool_line,
+                status,
+                clear,
+            } => {
+                self.apply_btw_stream_update(delta, is_thinking, tool_line, status, clear);
             }
             StoreEffect::RefreshGitChanges => {
                 cmds.push(AppCommand::RefreshGitChanges);
@@ -352,29 +389,37 @@ impl AppState {
         self.active_bash_entry_id = None;
         self.btw_stream_tail.clear();
         self.btw_stream_row_count = 0;
+        self.btw_stream_is_thinking = false;
         self.modals.clear_on_disconnect();
         self.store.mark_disconnected(reason, diagnostics);
     }
 
-    fn push_btw_stream_rows(btw_rows: &mut Vec<StyledRow>, text: &str, style: Style) -> usize {
+    fn push_btw_stream_rows(
+        btw: &mut metis_tui_widgets::BtwPanel,
+        text: &str,
+        style: Style,
+        kind: metis_tui_widgets::BtwRowKind,
+    ) -> usize {
         let mut count = 0usize;
         for line in text.split('\n') {
-            btw_rows.push(StyledRow::from_parts(
-                vec![(
-                    StyledSpan::new(line, style),
-                    CopySpanKind::Literal(line.to_string()),
-                )],
-                RowBreakKind::HardNewline,
-            ));
+            btw.push_tagged_row(panels::parse::styled_row(line, style), kind);
             count += 1;
         }
         count
     }
 
-    pub(super) fn apply_btw_stream_update(&mut self, delta: Option<String>, status: Option<String>, clear: bool) {
+    pub(super) fn apply_btw_stream_update(
+        &mut self,
+        delta: Option<String>,
+        is_thinking: bool,
+        tool_line: Option<(String, Option<String>)>,
+        status: Option<String>,
+        clear: bool,
+    ) {
         if clear {
             self.btw_stream_tail.clear();
             self.btw_stream_row_count = 0;
+            self.btw_stream_is_thinking = false;
             return;
         }
         let Some(overlay) = self
@@ -392,27 +437,50 @@ impl AppState {
         if let Some(st) = status {
             btw.status = st;
         }
-        if let Some(chunk) = delta {
-            let style = self.theme.fg(ThemeToken::Text);
+        if let Some((summary, preview)) = tool_line {
             if self.btw_stream_row_count == 0 && btw.rows.last().is_some_and(|r| r.plain_text() == "…") {
-                btw.rows.pop();
+                btw.pop_row();
             }
+            self.btw_stream_tail.clear();
+            self.btw_stream_row_count = 0;
+            self.btw_stream_is_thinking = false;
+            panels::parse::push_btw_tool_rows(
+                &mut |row, kind| btw.push_tagged_row(row, kind),
+                &summary,
+                preview.as_deref(),
+                &self.theme,
+            );
+        }
+        if let Some(chunk) = delta {
+            let (style, kind) = if is_thinking {
+                (self.theme.fg(ThemeToken::ThinkingText), metis_tui_widgets::BtwRowKind::Thinking)
+            } else {
+                (self.theme.fg(ThemeToken::Text), metis_tui_widgets::BtwRowKind::Normal)
+            };
+            if self.btw_stream_row_count == 0 && btw.rows.last().is_some_and(|r| r.plain_text() == "…") {
+                btw.pop_row();
+            }
+            if self.btw_stream_row_count > 0 && self.btw_stream_is_thinking != is_thinking {
+                self.btw_stream_tail.clear();
+                self.btw_stream_row_count = 0;
+            }
+            self.btw_stream_is_thinking = is_thinking;
             if self.btw_stream_row_count > 0
                 && btw.rows.last().is_some_and(|r| r.plain_text() == self.btw_stream_tail)
             {
-                btw.rows.pop();
+                btw.pop_row();
                 self.btw_stream_row_count -= 1;
                 self.btw_stream_tail.push_str(&chunk);
-                self.btw_stream_row_count += Self::push_btw_stream_rows(&mut btw.rows, &self.btw_stream_tail, style);
+                self.btw_stream_row_count += Self::push_btw_stream_rows(btw, &self.btw_stream_tail, style, kind);
             } else {
                 if self.btw_stream_row_count > 0 {
                     let keep = btw.rows.len().saturating_sub(self.btw_stream_row_count);
-                    btw.rows.truncate(keep);
+                    btw.truncate_rows(keep);
                     self.btw_stream_row_count = 0;
                 }
                 self.btw_stream_tail.clear();
                 self.btw_stream_tail.push_str(&chunk);
-                self.btw_stream_row_count = Self::push_btw_stream_rows(&mut btw.rows, &self.btw_stream_tail, style);
+                self.btw_stream_row_count = Self::push_btw_stream_rows(btw, &self.btw_stream_tail, style, kind);
             }
             if let Some(pos) = self.btw_stream_tail.rfind('\n') {
                 self.btw_stream_tail.drain(..=pos);

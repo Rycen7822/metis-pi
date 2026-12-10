@@ -144,18 +144,19 @@ export class ToolCallIndexer {
 
   private async sync(client: NativeHelperClient, reader: Reader, leaf: string | null, path: string | undefined,
     verify: () => void, signal?: AbortSignal) {
+    const journalPath = path && !path.toLowerCase().endsWith(".db") ? path : undefined;
     const sync = (leafId: string | null, entries?: unknown[]) =>
-      client.request<SyncResult>("condense_index_sync", { leafId, path, entries }, signal);
+      client.request<SyncResult>("condense_index_sync", { leafId, path: journalPath, entries }, signal);
     const ready = await sync(leaf);
     verify();
     if (ready.missing) {
       if (ready.disk) throw new Error("Condense could not verify the persisted session branch");
-      // SDK sessions without a file still keep their source entries. Forward only
-      // the new metadata and Condense payloads, without projecting a second index.
+      // SDK sessions without a JSONL file (in-memory or SQLite .db) still keep their source entries.
+      // Forward only the new metadata and Condense payloads, without projecting a second index.
       const tail = [];
       for (const entry of reverseBranchEntryReferences(reader)) {
         if (entry.id === ready.indexed) break;
-        if (path && entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant")) {
+        if (journalPath && entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant")) {
           throw new Error("Persisted Condense session journal is unavailable");
         }
         tail.push(entry);

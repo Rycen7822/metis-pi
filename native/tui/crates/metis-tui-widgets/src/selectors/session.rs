@@ -784,11 +784,15 @@ impl ResumeSelector {
                 return SelectorOutcome::Handled;
             }
             ResumeMode::DeleteConfirm { session_id } => {
-                if key.code == KeyCode::Esc || key.is_ctrl('c') || key.is_plain_char('n') || key.is_plain_char('N') {
+                if key.code == KeyCode::Esc
+                    || key.is_ctrl('c')
+                    || key.is_plain_char('n')
+                    || key.is_shift_char('N')
+                {
                     self.mode = ResumeMode::Browse;
                     return SelectorOutcome::Handled;
                 }
-                if key.code == KeyCode::Enter || key.is_plain_char('y') || key.is_plain_char('Y') {
+                if key.code == KeyCode::Enter || key.is_plain_char('y') || key.is_shift_char('Y') {
                     let sid = session_id.clone();
                     self.mode = ResumeMode::Browse;
                     return SelectorOutcome::Action(ResumeSelectorAction::Delete {

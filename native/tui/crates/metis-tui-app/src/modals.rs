@@ -939,13 +939,22 @@ impl ModalStack {
         }
     }
 
-    pub fn has_visible_overlay(&self) -> bool {
-        self.overlays.iter().any(|entry| {
+    pub fn top_visible_overlay_index(&self) -> Option<usize> {
+        self.overlays.iter().rposition(|entry| {
             !matches!(
                 &entry.panel,
                 crate::panels::ActiveMetisPanel::ExtCustom(ov) if ov.hidden
             )
         })
+    }
+
+    pub fn has_visible_overlay(&self) -> bool {
+        self.top_visible_overlay_index().is_some()
+    }
+
+    pub fn top_visible_overlay_mut(&mut self) -> Option<&mut MetisOverlayEntry> {
+        let idx = self.top_visible_overlay_index()?;
+        self.overlays.get_mut(idx)
     }
 
     pub fn has_blocking_modal(&self) -> bool {

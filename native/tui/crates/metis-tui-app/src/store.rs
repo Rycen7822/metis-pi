@@ -100,6 +100,8 @@ pub enum StoreEffect {
     HandleTreeChildren(TreeChildrenResultPayload),
     BtwStreamUpdate {
         delta: Option<String>,
+        is_thinking: bool,
+        tool_line: Option<(String, Option<String>)>,
         status: Option<String>,
         clear: bool,
     },
@@ -117,6 +119,7 @@ pub struct AppStore {
     pub connection: ConnectionState,
     pub limits: WireLimits,
     pub session_epoch: u64,
+    pub host_session_epoch: u64,
     pub active_run_id: Option<String>,
     settled_runs: VecDeque<String>,
     btw_runs: VecDeque<String>,
@@ -173,6 +176,7 @@ impl AppStore {
             connection: ConnectionState::Connecting,
             limits: WireLimits::default(),
             session_epoch: 0,
+            host_session_epoch: 0,
             active_run_id: None,
             settled_runs: VecDeque::new(),
             btw_runs: VecDeque::new(),
@@ -399,12 +403,6 @@ impl AppStore {
         }
     }
 
-    pub fn toggle_tools_expanded(&mut self) -> bool {
-        self.tools_expanded = !self.tools_expanded;
-        self.doc.clear_local_expanded_overrides();
-        self.tools_expanded
-    }
-
     fn close_thinking_clock(&mut self, now: Instant) {
         if let Some(t_start) = self.thinking_started_at.take() {
             let chunk = now.saturating_duration_since(t_start).as_millis() as u64;
@@ -483,6 +481,10 @@ impl AppStore {
 
     pub fn mark_disconnected(&mut self, reason: String, diagnostics: String) {
         self.reset_active_run_state();
+        self.pending_steering.clear();
+        self.pending_follow_up.clear();
+        self.bg_shell.sessions.clear();
+        self.subagent_widget.agents.clear();
         self.doc.close_active_thinking(Instant::now());
         let summary = summarize_disconnect_diagnostics(&diagnostics);
         self.connection = ConnectionState::Disconnected { reason, diagnostics };
@@ -565,7 +567,24 @@ impl AppStore {
                 }
             }
             Message::ToolFinished(p) => {
-                if !self.is_btw_run(&p.run_id) {
+                if self.is_btw_run(&p.run_id) {
+                    let is_settled = self.settled_runs.iter().any(|id| id == &p.run_id);
+                    if !is_settled {
+                        let summary = if p.is_error {
+                            format!("✗ {} (Ctrl+O to expand)", p.tool_name)
+                        } else {
+                            format!("✓ {} (Ctrl+O to expand)", p.tool_name)
+                        };
+                        let preview = (!p.preview_text.trim().is_empty()).then_some(p.preview_text);
+                        effects.push(StoreEffect::BtwStreamUpdate {
+                            delta: None,
+                            is_thinking: false,
+                            tool_line: Some((summary, preview)),
+                            status: None,
+                            clear: false,
+                        });
+                    }
+                } else {
                     if let Some(pos) = self.active_tools.iter().position(|t| t == &p.tool_name) {
                         self.active_tools.remove(pos);
                     }
@@ -663,6 +682,10 @@ impl AppStore {
     fn reduce_host_ready(&mut self, p: metis_tui_protocol::HostReadyPayload, effects: &mut Vec<StoreEffect>) {
         self.boot_resume_loading = false;
         self.session_epoch = self.session_epoch.saturating_add(1);
+        self.host_session_epoch = 1;
+        self.clear_live_speed_tracking();
+        self.last_throughput_seq = None;
+        self.last_unsequenced_throughput = None;
         let conn_id = p.snapshot.connection_id.clone();
         self.pending_startup_diagnostics = p
             .diagnostics
@@ -714,6 +737,8 @@ impl AppStore {
             }
             effects.push(StoreEffect::BtwStreamUpdate {
                 delta: None,
+                is_thinking: false,
+                tool_line: None,
                 status: None,
                 clear: true,
             });
@@ -746,9 +771,11 @@ impl AppStore {
     fn reduce_block_delta(&mut self, p: metis_tui_protocol::BlockDeltaPayload, effects: &mut Vec<StoreEffect>) {
         let is_settled = self.settled_runs.iter().any(|id| id == &p.run_id);
         if self.is_btw_run(&p.run_id) {
-            if !is_settled && p.block_kind != "thinking" && !p.delta.is_empty() {
+            if !is_settled && !p.delta.is_empty() {
                 effects.push(StoreEffect::BtwStreamUpdate {
                     delta: Some(p.delta),
+                    is_thinking: p.block_kind == "thinking",
+                    tool_line: None,
                     status: None,
                     clear: false,
                 });
@@ -812,6 +839,8 @@ impl AppStore {
             if !is_settled {
                 effects.push(StoreEffect::BtwStreamUpdate {
                     delta: None,
+                    is_thinking: false,
+                    tool_line: None,
                     status: Some(format!("Running tool: {}...", p.tool_name)),
                     clear: false,
                 });
@@ -836,6 +865,8 @@ impl AppStore {
             self.btw_runs.retain(|id| id != &p.run_id);
             effects.push(StoreEffect::BtwStreamUpdate {
                 delta: None,
+                is_thinking: false,
+                tool_line: None,
                 status: None,
                 clear: true,
             });
@@ -912,6 +943,7 @@ impl AppStore {
         effects: &mut Vec<StoreEffect>,
     ) {
         self.session_epoch = self.session_epoch.saturating_add(1);
+        self.host_session_epoch = self.host_session_epoch.saturating_add(1);
         self.reset_active_run_state();
         self.clear_live_speed_tracking();
         self.last_throughput_seq = None;

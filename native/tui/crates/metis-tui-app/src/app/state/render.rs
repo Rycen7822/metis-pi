@@ -218,7 +218,7 @@ impl AppState {
             self.ansi_buf.push_str(&kitty_deletions);
         }
         let full_redraw = !self.has_front_buf;
-        emitter.emit_into(&self.front_buf, &self.back_buf, full_redraw, &mut self.ansi_buf);
+        emitter.emit_append_into(&self.front_buf, &self.back_buf, full_redraw, &mut self.ansi_buf);
         Self::append_cursor_escape(cursor, cols.max(1), rows.max(1), self.show_hardware_cursor, &mut self.ansi_buf);
 
         std::mem::swap(&mut self.front_buf, &mut self.back_buf);

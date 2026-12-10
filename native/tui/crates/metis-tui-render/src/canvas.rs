@@ -1034,6 +1034,16 @@ impl DiffEmitter {
         out: &mut String,
     ) {
         out.clear();
+        self.emit_append_into(prev, next, full_redraw, out);
+    }
+
+    pub fn emit_append_into(
+        &self,
+        prev: &CellBuffer,
+        next: &CellBuffer,
+        full_redraw: bool,
+        out: &mut String,
+    ) {
         let prev_opt = if full_redraw { None } else { Some(prev) };
         self.emit_internal(prev_opt, next, out);
     }

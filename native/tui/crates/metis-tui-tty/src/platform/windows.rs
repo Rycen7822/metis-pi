@@ -48,8 +48,11 @@ impl InputRecord {
         let key_down = self.event[0] != 0;
         let vk = (self.event[1] >> 16) as u16;
         let unicode_char = (self.event[2] >> 16) as u16;
-        let modifier_only = matches!(vk, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5);
-        key_down && (unicode_char != 0 || (vk != 0 && !modifier_only))
+        let vt_special_vk = matches!(
+            vk,
+            0x08 | 0x09 | 0x0D | 0x1B | 0x20..=0x28 | 0x2D | 0x2E | 0x70..=0x7B
+        );
+        key_down && (unicode_char != 0 || vt_special_vk)
     }
 }
 

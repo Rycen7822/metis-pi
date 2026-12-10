@@ -290,7 +290,7 @@ export class NativeAuthController {
 				this.pending.delete(loginId);
 				if (abortController.signal.aborted) {
 					if (tx.waiter) {
-						deliverStep(tx, { done: true, cancelled: true, provider: provider.id });
+						deliverStep(tx, { done: true, cancelled: true, loginId, provider: provider.id });
 					}
 					return;
 				}
@@ -298,6 +298,7 @@ export class NativeAuthController {
 				if (abortController.signal.aborted) return;
 				const finalStep: AuthStepResult = {
 					done: true,
+					loginId,
 					provider: provider.id,
 					...(model ? { model } : {}),
 				};
@@ -332,7 +333,7 @@ export class NativeAuthController {
 		if (!tx) throw new Error(`No active login session: ${loginId}`);
 		if (cancelled) {
 			this.loginCancel(loginId);
-			return { done: true, cancelled: true, provider: tx.providerId };
+			return { done: true, cancelled: true, loginId, provider: tx.providerId };
 		}
 		if (!tx.pendingPrompt) {
 			throw new Error("Login session is not waiting for input");
@@ -354,7 +355,7 @@ export class NativeAuthController {
 		tx.pendingPrompt?.reject(new Error("Login cancelled"));
 		tx.pendingPrompt = undefined;
 		if (tx.waiter) {
-			deliverStep(tx, { done: true, cancelled: true, provider: tx.providerId });
+			deliverStep(tx, { done: true, cancelled: true, loginId, provider: tx.providerId });
 		}
 		return { cancelled: true };
 	}

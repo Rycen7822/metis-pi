@@ -8,7 +8,7 @@ use std::io as std_io;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use metis_tui_protocol::{
@@ -45,9 +45,9 @@ use crate::local_session::{
     checkpoint_sqlite_session_truncate, default_index_threads, delete_session_file_local,
     direct_session_list_enabled, direct_tree_enabled, has_no_session_flag, hibernate_idle_duration,
     idx_cache_path_for, list_resume_items, local_resume_uncached_bytes, read_local_chrome_defaults,
-    resolve_agent_dir_with_args, resolve_effective_custom_session_dir, resolve_session_file_by_id,
-    resolve_session_plan, resolve_wake_leaf_restore, should_auto_wake_backend,
-    should_start_dormant, try_direct_tree_children, zero_node_mode,
+    read_session_id_from_path, resolve_agent_dir_with_args, resolve_effective_custom_session_dir,
+    resolve_session_file_by_id, resolve_session_plan, resolve_wake_leaf_restore,
+    should_auto_wake_backend, should_start_dormant, try_direct_tree_children, zero_node_mode,
 };
 use crate::modals::{BootDecisionModal, FocusTarget};
 use crate::store::{ConnectionState, WorkingState};
@@ -126,23 +126,33 @@ struct TuiRuntime<'a, E: EnvLookup> {
     size: TerminalSize,
 }
 
-fn is_bootstrap_control_envelope(msg: &Message) -> bool {
+fn is_pre_ready_control_envelope(msg: &Message) -> bool {
     matches!(
         msg,
         Message::Hello(_)
             | Message::BootReply(_)
             | Message::DecisionReply(_)
             | Message::EditorReadTextReply(_)
-            | Message::AuthListProviders(_)
-            | Message::AuthLoginBegin(_)
-            | Message::AuthLoginReply(_)
-            | Message::AuthLogout(_)
-            | Message::HistoryOpen(_)
-            | Message::SettingsGet(_)
             | Message::Ack(_)
             | Message::Credit(_)
             | Message::OpCancel(_)
-            | Message::SessionNavigateTree(_)
+            | Message::TurnAbort(_)
+            | Message::HostShutdown(_)
+    )
+}
+
+fn is_post_ready_bootstrap_envelope(msg: &Message) -> bool {
+    matches!(
+        msg,
+        Message::AuthListProviders(_)
+            | Message::AuthListCredentials(_)
+            | Message::AuthLoginBegin(_)
+            | Message::AuthLoginReply(_)
+            | Message::AuthLoginCancel(_)
+            | Message::AuthLogout(_)
+            | Message::Action(_)
+            | Message::HistoryOpen(_)
+            | Message::SettingsGet(_)
     )
 }
 
@@ -264,14 +274,38 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
     fn with_tty_lease<T>(&mut self, run: impl FnOnce(&mut AppState, &mut TtySession<NativeTty>, &E) -> T) -> T {
         self.pause_gate.pause_and_wait();
         let res = run(&mut self.state, &mut self.tty, self.env);
-        self.pause_gate.resume();
         self.state.invalidate_frame_cache();
-        let _ = self.tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
+        if self.tty.is_acquired() {
+            self.pause_gate.resume();
+            let _ = self.tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
+        } else {
+            self.state.should_quit = true;
+        }
         res
     }
 
     fn note_activity(&mut self) {
         self.last_activity_at = Instant::now();
+    }
+
+    fn resolve_session_path_for_cwd(&self, session_id: &str, cwd_hint: Option<&str>) -> Option<PathBuf> {
+        let lookup_cwd = cwd_hint
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.launch_cwd.clone());
+        resolve_session_file_by_id(session_id, &self.passthrough_args, &lookup_cwd, self.env).or_else(
+            || {
+                (lookup_cwd != self.launch_cwd)
+                    .then(|| {
+                        resolve_session_file_by_id(
+                            session_id,
+                            &self.passthrough_args,
+                            &self.launch_cwd,
+                            self.env,
+                        )
+                    })
+                    .flatten()
+            },
+        )
     }
 
     fn open_local_reader_if_indexed(&mut self, session_id: String, leaf_id: Option<String>) {
@@ -460,10 +494,9 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                 .or_else(|| self.state.store.doc.snapshot().map(|s| s.session_id.clone()));
             if let Some(id) = sid
                 && let Some(resolved) =
-                    resolve_session_file_by_id(&id, &self.passthrough_args, &self.launch_cwd, self.env)
+                    resolve_session_file_by_id(&id, &self.passthrough_args, &self.state.cwd_path, self.env)
             {
-                self.known_idx_path = idx_cache_path_for(&resolved, &self.passthrough_args, self.env);
-                self.known_session_path = Some(resolved);
+                self.set_known_session_path(Some(resolved));
             }
         }
         if let Some(reason) = self.hibernation_blocker() {
@@ -524,6 +557,13 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         self.tty.pacer_mut().request_immediate(Instant::now());
     }
 
+    fn set_known_session_path(&mut self, resolved: Option<PathBuf>) {
+        self.known_idx_path = resolved
+            .as_ref()
+            .and_then(|rp| idx_cache_path_for(rp, &self.passthrough_args, self.env));
+        self.known_session_path = resolved;
+    }
+
     fn flush_pending_wake_envelopes(&mut self) {
         if matches!(
             self.state.store.connection,
@@ -570,17 +610,12 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                 if self.known_session_id.as_deref() != Some(new_sid.as_str()) {
                     self.local_reader = None;
                     let prev = self.known_session_id.replace(new_sid.clone());
-                    if prev.is_some() {
-                        let resolved = resolve_session_file_by_id(
-                            &new_sid,
-                            &self.passthrough_args,
-                            &self.launch_cwd,
-                            self.env,
-                        );
-                        self.known_idx_path = resolved
-                            .as_ref()
-                            .and_then(|rp| idx_cache_path_for(rp, &self.passthrough_args, self.env));
-                        self.known_session_path = resolved;
+                    let stale_path = self.known_session_path.as_deref().is_some_and(|kp| {
+                        read_session_id_from_path(kp).as_deref() != Some(new_sid.as_str())
+                    });
+                    if prev.is_some() || stale_path || (self.session_persisted && self.known_session_path.is_none()) {
+                        let resolved = self.resolve_session_path_for_cwd(&new_sid, p.cwd.as_deref());
+                        self.set_known_session_path(resolved);
                     }
                 }
                 self.open_local_reader_if_indexed(new_sid, p.snapshot.snapshot_leaf_id.clone());
@@ -609,37 +644,23 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                 if link.snapshot_leaf_id.is_some() {
                     self.known_leaf_id = link.snapshot_leaf_id.clone();
                 }
+                if self.session_persisted
+                    && self.known_session_path.is_none()
+                    && !matches!(link.durability, metis_tui_protocol::Durability::Memory)
+                    && let Some(sid) = self.known_session_id.as_deref()
+                {
+                    let cwd_str = self.state.cwd_path.to_string_lossy().into_owned();
+                    let resolved = self.resolve_session_path_for_cwd(sid, Some(&cwd_str));
+                    self.set_known_session_path(resolved);
+                }
             }
             Message::SessionReplaced(rep) => {
                 let new_sid = rep.snapshot.session_id.clone();
-                if self.known_session_id.as_deref() != Some(new_sid.as_str()) {
-                    self.local_reader = None;
-                    self.known_session_id = Some(new_sid.clone());
-                    let lookup_cwd = rep
-                        .cwd
-                        .as_deref()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| self.launch_cwd.clone());
-                    let resolved = resolve_session_file_by_id(
-                        &new_sid,
-                        &self.passthrough_args,
-                        &lookup_cwd,
-                        self.env,
-                    )
-                    .or_else(|| {
-                        resolve_session_file_by_id(
-                            &new_sid,
-                            &self.passthrough_args,
-                            &self.launch_cwd,
-                            self.env,
-                        )
-                    });
-                    self.known_idx_path = resolved
-                        .as_ref()
-                        .and_then(|rp| idx_cache_path_for(rp, &self.passthrough_args, self.env));
-                    self.known_session_path = resolved;
-                    self.open_local_reader_if_indexed(new_sid, rep.snapshot.snapshot_leaf_id.clone());
-                }
+                self.local_reader = None;
+                self.known_session_id = Some(new_sid.clone());
+                let resolved = self.resolve_session_path_for_cwd(&new_sid, rep.cwd.as_deref());
+                self.set_known_session_path(resolved);
+                self.open_local_reader_if_indexed(new_sid, rep.snapshot.snapshot_leaf_id.clone());
                 self.known_leaf_id = rep.snapshot.snapshot_leaf_id.clone();
                 self.restore_leaf_on_wake = false;
             }
@@ -809,6 +830,9 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         while let Some(cmd) = queue.pop_front() {
             match cmd {
                 AppCommand::SendEnvelope(env_msg) => {
+                    if self.state.store.connection.is_disconnected() {
+                        continue;
+                    }
                     if let Message::SessionList(req) = &env_msg.message
                         && let Some(req_id) = env_msg.id.clone()
                     {
@@ -853,10 +877,13 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                             queue.extend(self.state.handle_host_envelope(resp));
                             continue;
                         }
-                        let ready_to_send = self.state.store.connection.is_ready()
+                        let is_ready = self.state.store.connection.is_ready();
+                        let ready_to_send = is_ready
                             && !self.awaiting_post_wake_history
                             && self.awaiting_leaf_restore_req.is_none();
-                        if ready_to_send || is_bootstrap_control_envelope(&env_msg.message) {
+                        let bypass = is_pre_ready_control_envelope(&env_msg.message)
+                            || (is_ready && is_post_ready_bootstrap_envelope(&env_msg.message));
+                        if ready_to_send || bypass {
                             let _ = ipc.try_send_envelope(*env_msg);
                             self.note_activity();
                         } else {
@@ -1053,6 +1080,11 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                     let outcome = self.with_tty_lease(|_, tty, env| tty.suspend_and_resume(env));
                     match outcome {
                         Ok(resumed) => self.size = resumed.size,
+                        Err(metis_tui_tty::platform::TtyError::Io(err))
+                            if err.kind() == std::io::ErrorKind::Interrupted =>
+                        {
+                            self.state.should_quit = true;
+                        }
                         Err(err) => self.state.store.push_notification(
                             NotifyLevel::Warning,
                             format!("Suspend unavailable: {err}"),
@@ -1153,6 +1185,7 @@ pub async fn run_tui(
     let pkg_root = resolve_package_root(exe_path.as_deref(), &env);
     let theme = load_theme(cli_theme.as_deref(), agent_dir.as_deref(), pkg_root.as_deref());
     let glyph_presenter = appearance_cfg.glyph_presenter();
+    state.set_theme_paths(agent_dir.clone(), pkg_root.clone());
     state.apply_appearance(appearance_cfg, theme, color_cap);
     state.store.doc.set_kitty_graphics(detect_kitty_graphics(&env));
     state.search_daemon_enabled = services.has_search();
@@ -1584,13 +1617,15 @@ pub async fn run_tui(
             FlushResult::None => {}
         }
 
-        if rt.hibernate_requested {
-            rt.hibernate_requested = false;
-            rt.perform_hibernate(true).await;
-        } else if let Some(due) = rt.hibernate_deadline()
-            && Instant::now() >= due
-        {
-            rt.perform_hibernate(false).await;
+        if !rt.state.should_quit {
+            if rt.hibernate_requested {
+                rt.hibernate_requested = false;
+                rt.perform_hibernate(true).await;
+            } else if let Some(due) = rt.hibernate_deadline()
+                && Instant::now() >= due
+            {
+                rt.perform_hibernate(false).await;
+            }
         }
 
         if let Some(due) = next_anim_at
@@ -1614,6 +1649,25 @@ pub async fn run_tui(
             rt.tty.pacer_mut().schedule(Instant::now());
         }
 
+        if rt.state.should_quit || !rt.tty.is_acquired() {
+            #[cfg(unix)]
+            if term_exit_code == 0 {
+                while let Ok(queued) = stdin_rx.try_recv() {
+                    if let StdinMsg::Terminate(sig) = queued {
+                        term_exit_code = 128 + sig;
+                        break;
+                    }
+                }
+            }
+            #[cfg(unix)]
+            if term_exit_code == 0
+                && let Some(sig) = metis_tui_tty::platform::unix::take_terminate_signal()
+            {
+                term_exit_code = 128 + sig;
+            }
+            break;
+        }
+
         if rt.tty.pacer_mut().take_due(Instant::now()).is_some() {
             let ansi = rt.state.render_ansi_reused(rt.size.cols, rt.size.rows, &emitter);
             if !ansi.is_empty() {
@@ -1625,8 +1679,7 @@ pub async fn run_tui(
     }
     .await;
 
-    stop_reader.store(true, Ordering::Release);
-    rt.pause_gate.resume();
+    rt.pause_gate.stop_and_resume(&stop_reader);
     rt.pause_gate.wake();
     // Drop receiver before joining so a full channel cannot deadlock `tx.blocking_send`.
     drop(stdin_rx);

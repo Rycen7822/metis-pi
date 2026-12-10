@@ -233,10 +233,11 @@ impl ColdBlockCache {
             if let Some((_k, old)) = self.lru.pop_lru() {
                 self.bytes = self.bytes.saturating_sub(old.len());
             } else {
+                self.bytes = 0;
                 break;
             }
         }
-        if let Some(prev) = self.lru.put(block_id, data) {
+        if let Some((_k, prev)) = self.lru.push(block_id, data) {
             self.bytes = self.bytes.saturating_sub(prev.len());
         }
         self.bytes += len;
@@ -779,15 +780,54 @@ impl SessionStore {
             .map_err(|e| format!("get_header: {e}"))
     }
 
+    fn read_meta_i64_on(conn: &Connection, key: &str) -> Result<Option<i64>, String> {
+        let raw: Option<Vec<u8>> = conn
+            .query_row("SELECT v FROM meta WHERE k = ?1", params![key], |r| r.get(0))
+            .optional()
+            .map_err(|e| format!("read meta {key}: {e}"))?;
+        Ok(raw.and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.parse().ok())))
+    }
+
     fn read_rewrite_gen(conn: &Connection) -> i64 {
-        conn.query_row("SELECT v FROM meta WHERE k = 'rewrite_gen'", [], |r| {
-            r.get::<_, Vec<u8>>(0)
-        })
-        .optional()
-        .ok()
-        .flatten()
-        .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.parse().ok()))
-        .unwrap_or(0)
+        Self::read_meta_i64_on(conn, "rewrite_gen")
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    fn with_read_savepoint<T>(
+        &mut self,
+        name: &str,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.conn
+            .execute_batch(&format!("SAVEPOINT {name}"))
+            .map_err(|e| format!("savepoint {name}: {e}"))?;
+        let res = f(self);
+        let _ = self.conn.execute_batch(&format!("RELEASE SAVEPOINT {name}"));
+        res
+    }
+
+    fn with_immediate_tx<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("{label} begin: {e}"))?;
+        match f(self) {
+            Ok(v) => {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| format!("{label} commit: {e}"))?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     pub fn rewrite_generation(&self) -> i64 {
@@ -1451,7 +1491,6 @@ impl SessionStore {
         }
 
         let prev_max_seq = self.max_seq;
-        let next_gen = self.rewrite_generation().saturating_add(1);
         let mut new_id_to_seq: HashMap<String, i64> = HashMap::with_capacity(prepared.len());
         let mut new_max_seq = 0i64;
         let mut seqs = Vec::with_capacity(prepared.len());
@@ -1459,7 +1498,8 @@ impl SessionStore {
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| format!("rewrite begin: {e}"))?;
-        let res: Result<(), String> = (|| {
+        let res: Result<i64, String> = (|| {
+            let next_gen = self.rewrite_generation().saturating_add(1);
             self.conn
                 .execute_batch(
                     "DELETE FROM entries;
@@ -1514,11 +1554,11 @@ impl SessionStore {
                 }
                 seqs.push(seq);
             }
-            Ok(())
+            Ok(next_gen)
         })();
 
         match res {
-            Ok(()) => {
+            Ok(next_gen) => {
                 self.conn
                     .execute_batch("COMMIT")
                     .map_err(|e| format!("rewrite commit: {e}"))?;
@@ -1540,7 +1580,7 @@ impl SessionStore {
     pub fn import_from_jsonl(
         &mut self,
         jsonl_path: &Path,
-        batch_size: usize,
+        _batch_size: usize,
     ) -> Result<ImportStats, String> {
         self.ensure_writable()?;
         let file = File::open(jsonl_path)
@@ -1567,18 +1607,26 @@ impl SessionStore {
                     continue;
                 }
 
+                if !in_tx {
+                    self.conn
+                        .execute_batch("BEGIN IMMEDIATE")
+                        .map_err(|e| format!("begin import: {e}"))?;
+                    in_tx = true;
+                    let db_max: i64 = self
+                        .conn
+                        .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                        .map_err(|e| format!("import db_max: {e}"))?;
+                    if db_max != self.max_seq {
+                        self.max_seq = db_max;
+                        self.id_to_seq.clear();
+                    }
+                }
+
                 let seq_index = self.max_seq.max(0) as usize;
                 let Some(item) = self.prepare_entry_write(&line_buf, seq_index)? else {
                     stats.skipped_lines += 1;
                     continue;
                 };
-
-                if !in_tx {
-                    self.conn
-                        .execute_batch("BEGIN IMMEDIATE")
-                        .map_err(|e| format!("begin batch: {e}"))?;
-                    in_tx = true;
-                }
 
                 if item.meta.is_header {
                     if !header_saved {
@@ -1609,19 +1657,12 @@ impl SessionStore {
                     self.id_to_seq.insert(item.meta.id, seq);
                 }
                 stats.count += 1;
-
-                if (stats.count as usize).is_multiple_of(batch_size.max(1)) {
-                    self.conn
-                        .execute_batch("COMMIT")
-                        .map_err(|e| format!("commit batch: {e}"))?;
-                    in_tx = false;
-                }
             }
 
             if in_tx {
                 self.conn
                     .execute_batch("COMMIT")
-                    .map_err(|e| format!("commit final batch: {e}"))?;
+                    .map_err(|e| format!("commit import: {e}"))?;
                 in_tx = false;
             }
             Ok(())
@@ -1630,6 +1671,11 @@ impl SessionStore {
             if in_tx {
                 let _ = self.conn.execute_batch("ROLLBACK");
             }
+            self.id_to_seq.clear();
+            self.max_seq = self
+                .conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                .unwrap_or(0);
             return Err(err);
         }
         self.checkpoint("TRUNCATE")?;
@@ -1821,15 +1867,7 @@ impl SessionStore {
             }
         };
 
-        let sealed_through: i64 = self
-            .conn
-            .query_row("SELECT v FROM meta WHERE k = 'sealed_through_seq'", [], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })
-            .optional()
-            .map_err(|e| format!("read sealed_through_seq: {e}"))?
-            .and_then(|b| std::str::from_utf8(&b).ok().and_then(|s| s.parse().ok()))
-            .unwrap_or(0);
+        let sealed_through = self.read_meta_i64("sealed_through_seq")?.unwrap_or(0);
 
         if watermark <= sealed_through {
             return Ok(SealStats {
@@ -1969,95 +2007,95 @@ impl SessionStore {
             ..Default::default()
         };
 
-        if prepared_blocks.is_empty() {
-            if new_sealed_through > sealed_through {
-                self.conn
-                    .execute(
-                        "INSERT OR REPLACE INTO meta(k, v) VALUES ('sealed_through_seq', ?1)",
-                        params![new_sealed_through.to_string().as_bytes()],
-                    )
-                    .map_err(|e| format!("advance sealed_through_seq: {e}"))?;
-            }
+        if prepared_blocks.is_empty() && new_sealed_through <= sealed_through {
             return Ok(stats);
         }
 
-        self.conn
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|e| format!("seal begin: {e}"))?;
-        let swap_res: Result<(), String> = (|| {
-            if self.rewrite_generation() != start_rewrite_gen {
+        self.with_immediate_tx("seal", |this| {
+            if this.rewrite_generation() != start_rewrite_gen {
                 return Ok(());
             }
-            let mut ins_block = self
-                .conn
-                .prepare_cached(
-                    "INSERT INTO cold_blocks(start_seq, end_seq, entry_count, raw_bytes, codec, body)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
-                .map_err(|e| format!("prepare ins cold_block: {e}"))?;
-            let mut upd_entry = self
-                .conn
-                .prepare_cached(
-                    "UPDATE entries SET storage_kind = 1, block_id = ?1, block_offset = ?2,
-                                        block_len = ?3
-                     WHERE seq = ?4 AND storage_kind = 0",
-                )
-                .map_err(|e| format!("prepare upd entry: {e}"))?;
-            let mut del_hot = self
-                .conn
-                .prepare_cached("DELETE FROM hot_payloads WHERE seq = ?1")
-                .map_err(|e| format!("prepare del hot: {e}"))?;
+            if !prepared_blocks.is_empty() {
+                let mut ins_block = this
+                    .conn
+                    .prepare_cached(
+                        "INSERT INTO cold_blocks(start_seq, end_seq, entry_count, raw_bytes, codec, body)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )
+                    .map_err(|e| format!("prepare ins cold_block: {e}"))?;
+                let mut del_block = this
+                    .conn
+                    .prepare_cached("DELETE FROM cold_blocks WHERE block_id = ?1")
+                    .map_err(|e| format!("prepare del cold_block: {e}"))?;
+                let mut upd_entry = this
+                    .conn
+                    .prepare_cached(
+                        "UPDATE entries SET storage_kind = 1, block_id = ?1, block_offset = ?2,
+                                            block_len = ?3
+                         WHERE seq = ?4 AND storage_kind = 0",
+                    )
+                    .map_err(|e| format!("prepare upd entry: {e}"))?;
+                let mut del_hot = this
+                    .conn
+                    .prepare_cached("DELETE FROM hot_payloads WHERE seq = ?1")
+                    .map_err(|e| format!("prepare del hot: {e}"))?;
 
-            for blk in &prepared_blocks {
-                ins_block
-                    .execute(params![
-                        blk.start_seq,
-                        blk.end_seq,
-                        blk.entries.len() as i64,
-                        blk.raw_bytes as i64,
-                        CODEC_ZSTD,
-                        blk.compressed.as_slice()
-                    ])
-                    .map_err(|e| format!("ins cold_block: {e}"))?;
-                let block_id = self.conn.last_insert_rowid();
-                for &(seq, offset, len) in &blk.entries {
-                    let changed = upd_entry
-                        .execute(params![block_id, offset, len, seq])
-                        .map_err(|e| format!("upd entry seq={seq}: {e}"))?;
-                    if changed > 0 {
-                        del_hot
-                            .execute(params![seq])
-                            .map_err(|e| format!("del hot seq={seq}: {e}"))?;
-                        stats.entries_sealed += 1;
+                for blk in &prepared_blocks {
+                    ins_block
+                        .execute(params![
+                            blk.start_seq,
+                            blk.end_seq,
+                            blk.entries.len() as i64,
+                            blk.raw_bytes as i64,
+                            CODEC_ZSTD,
+                            blk.compressed.as_slice()
+                        ])
+                        .map_err(|e| format!("ins cold_block: {e}"))?;
+                    let block_id = this.conn.last_insert_rowid();
+                    let mut block_sealed = 0usize;
+                    for &(seq, offset, len) in &blk.entries {
+                        let changed = upd_entry
+                            .execute(params![block_id, offset, len, seq])
+                            .map_err(|e| format!("upd entry seq={seq}: {e}"))?;
+                        if changed > 0 {
+                            del_hot
+                                .execute(params![seq])
+                                .map_err(|e| format!("del hot seq={seq}: {e}"))?;
+                            block_sealed += 1;
+                        }
+                    }
+                    if block_sealed == 0 {
+                        del_block
+                            .execute(params![block_id])
+                            .map_err(|e| format!("del orphan cold_block {block_id}: {e}"))?;
+                    } else {
+                        stats.entries_sealed += block_sealed;
+                        stats.blocks_created += 1;
+                        stats.raw_bytes_sealed += blk.raw_bytes;
+                        stats.compressed_bytes_sealed += blk.compressed.len();
                     }
                 }
-                stats.blocks_created += 1;
-                stats.raw_bytes_sealed += blk.raw_bytes;
-                stats.compressed_bytes_sealed += blk.compressed.len();
             }
 
-            self.conn
+            let current_sealed = this.read_meta_i64("sealed_through_seq")?.unwrap_or(0);
+            let target_sealed = current_sealed.max(new_sealed_through);
+            this.conn
                 .execute(
                     "INSERT OR REPLACE INTO meta(k, v) VALUES ('sealed_through_seq', ?1)",
-                    params![new_sealed_through.to_string().as_bytes()],
+                    params![target_sealed.to_string().as_bytes()],
                 )
                 .map_err(|e| format!("update sealed_through_seq: {e}"))?;
             Ok(())
-        })();
+        })?;
 
-        match swap_res {
-            Ok(()) => {
-                self.conn
-                    .execute_batch("COMMIT")
-                    .map_err(|e| format!("seal commit: {e}"))?;
-                let _ = self.incremental_vacuum(64);
-                Ok(stats)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
+        if !prepared_blocks.is_empty() {
+            let _ = self.incremental_vacuum(64);
         }
+        Ok(stats)
+    }
+
+    fn read_meta_i64(&self, key: &str) -> Result<Option<i64>, String> {
+        Self::read_meta_i64_on(&self.conn, key)
     }
 
     pub fn incremental_vacuum(&self, pages: u32) -> Result<(), String> {
@@ -2246,49 +2284,46 @@ impl SessionStore {
     }
 
     pub fn read_usage_lines_after(&mut self, after_seq: i64) -> Result<UsageScanBatch, String> {
-        let header_line = self
-            .get_header()?
-            .and_then(|b| String::from_utf8(b).ok());
-        let max_seq: i64 = self
-            .conn
-            .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
-            .map_err(|e| format!("usage max_seq: {e}"))?;
-        let seqs: Vec<i64> = {
-            let mut stmt = self
+        self.with_read_savepoint("metis_read_usage", |this| {
+            let header_line = this.get_header()?.and_then(|b| String::from_utf8(b).ok());
+            let max_seq: i64 = this
                 .conn
-                .prepare_cached(&format!(
-                    "SELECT seq FROM entries
-                     WHERE seq > ?1 AND (
-                       (type_code = {ETYPE_MESSAGE} AND role_code IN ({ROLE_ASSISTANT}, {ROLE_TOOL_RESULT}))
-                       OR type_code IN ({ETYPE_USAGE}, {ETYPE_THINKING_LEVEL_CHANGE},
-                                        {ETYPE_COMPACTION}, {ETYPE_CONTEXT_EDIT},
-                                        {ETYPE_BRANCH_SUMMARY})
-                     )
-                     ORDER BY seq ASC"
-                ))
-                .map_err(|e| format!("prepare usage seqs: {e}"))?;
-            let rows = stmt
-                .query_map(params![after_seq], |r| r.get::<_, i64>(0))
-                .map_err(|e| format!("query usage seqs: {e}"))?;
-            let mut v = Vec::new();
-            for r in rows {
-                v.push(r.map_err(|e| format!("usage seq row: {e}"))?);
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
+                .map_err(|e| format!("usage max_seq: {e}"))?;
+            let seqs: Vec<i64> = {
+                let mut stmt = this
+                    .conn
+                    .prepare_cached(&format!(
+                        "SELECT seq FROM entries
+                         WHERE seq > ?1 AND seq <= ?2 AND (
+                           (type_code = {ETYPE_MESSAGE} AND role_code IN ({ROLE_ASSISTANT}, {ROLE_TOOL_RESULT}))
+                           OR type_code IN ({ETYPE_USAGE}, {ETYPE_THINKING_LEVEL_CHANGE},
+                                            {ETYPE_COMPACTION}, {ETYPE_CONTEXT_EDIT},
+                                            {ETYPE_BRANCH_SUMMARY})
+                         )
+                         ORDER BY seq ASC"
+                    ))
+                    .map_err(|e| format!("prepare usage seqs: {e}"))?;
+                let rows = stmt
+                    .query_map(params![after_seq, max_seq], |r| r.get::<_, i64>(0))
+                    .map_err(|e| format!("query usage seqs: {e}"))?;
+                rows.map(|r| r.map_err(|e| format!("usage seq row: {e}")))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut lines = Vec::with_capacity(seqs.len());
+            for seq in seqs {
+                if let Some(raw) = this.read_entry_by_seq_in_snapshot(seq, false)?
+                    && let Ok(s) = String::from_utf8(raw)
+                {
+                    lines.push(s);
+                }
             }
-            v
-        };
-        let mut lines = Vec::with_capacity(seqs.len());
-        for seq in seqs {
-            if let Some(raw) = self.read_entry_by_seq(seq, false)?
-                && let Ok(s) = String::from_utf8(raw)
-            {
-                lines.push(s);
-            }
-        }
-        Ok(UsageScanBatch {
-            max_seq,
-            rewrite_gen: self.rewrite_generation(),
-            header_line,
-            lines,
+            Ok(UsageScanBatch {
+                max_seq,
+                rewrite_gen: this.rewrite_generation(),
+                header_line,
+                lines,
+            })
         })
     }
 
@@ -2318,6 +2353,16 @@ impl SessionStore {
     }
 
     pub fn read_entry_by_seq(
+        &mut self,
+        seq: i64,
+        restore_attachments: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.with_read_savepoint("metis_read_entry", |this| {
+            this.read_entry_by_seq_in_snapshot(seq, restore_attachments)
+        })
+    }
+
+    fn read_entry_by_seq_in_snapshot(
         &mut self,
         seq: i64,
         restore_attachments: bool,
@@ -2384,11 +2429,11 @@ impl SessionStore {
         seqs: &[i64],
         restore_attachments: bool,
     ) -> Result<Vec<Option<Vec<u8>>>, String> {
-        let mut out = Vec::with_capacity(seqs.len());
-        for &seq in seqs {
-            out.push(self.read_entry_by_seq(seq, restore_attachments)?);
-        }
-        Ok(out)
+        self.with_read_savepoint("metis_read_entries", |this| {
+            seqs.iter()
+                .map(|&seq| this.read_entry_by_seq_in_snapshot(seq, restore_attachments))
+                .collect()
+        })
     }
 
     pub fn lookup_seq_by_id(&self, id: &str) -> Result<Option<i64>, String> {
@@ -2489,7 +2534,7 @@ impl SessionStore {
         if leaf_seq == 0 {
             return Ok(Vec::new());
         }
-        let max_steps = self.max_seq.max(1) as usize + 1;
+        let max_steps = self.max_seq.max(leaf_seq).max(1) as usize + 1;
         let mut after_comp = Vec::with_capacity(256);
         let mut cur = leaf_seq;
         let mut comp: Option<EntryRowMeta> = None;
@@ -2576,7 +2621,7 @@ impl SessionStore {
         if leaf_seq == 0 {
             return Ok(Vec::new());
         }
-        let max_steps = self.max_seq.max(1) as usize + 1;
+        let max_steps = self.max_seq.max(leaf_seq).max(1) as usize + 1;
         let mut seqs = Vec::new();
         let mut cur = leaf_seq;
         let mut first_kept_id: Option<String> = None;
@@ -3577,6 +3622,131 @@ mod tests {
         assert!(a.append_raw_line(e5.as_bytes()).is_ok());
         drop(a);
         drop(b);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cutover_storage_contracts_reader_branch_import_rollback_concurrent_seal_and_missing_blob() {
+        let dir = tmp_dir("cutover-storage");
+        let db = dir.join("sess.db");
+        let hdr = br#"{"type":"session","version":3,"id":"cs","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp"}"#;
+        let msg = |id: &str, pid: Option<&str>, text: &str| {
+            let p = pid.map_or_else(|| "null".to_string(), |s| format!("\"{s}\""));
+            format!(
+                r#"{{"type":"message","id":"{id}","parentId":{p},"timestamp":"2026-01-01T00:00:01Z","message":{{"role":"user","content":"{text}"}}}}"#
+            )
+        };
+        let mut w = SessionStore::create_new(&db, SyncMode::Normal).unwrap();
+        w.append_raw_line(hdr).unwrap();
+        w.append_raw_line(msg("e1", None, "first").as_bytes()).unwrap();
+        let mut reader = SessionStore::open_read_only(&db).unwrap();
+        let mut prev = "e1".to_string();
+        for i in 2..=21 {
+            let id = format!("e{i}");
+            w.append_raw_line(msg(&id, Some(&prev), "body").as_bytes()).unwrap();
+            prev = id;
+        }
+        assert_eq!(reader.read_compaction_aware_branch_meta(None).unwrap().len(), 21);
+        assert_eq!(reader.read_active_context(None, false).unwrap().len(), 21);
+        drop(reader);
+
+        let bad_jsonl = dir.join("rollback.jsonl");
+        let n1 = msg("new1", Some("e21"), "a");
+        let n2 = msg("new2", Some("new1"), "b");
+        fs::write(&bad_jsonl, format!("{n1}\n{n2}\n{n2}\n")).unwrap();
+        assert!(w.import_from_jsonl(&bad_jsonl, 100).is_err());
+        let after = msg("e22", Some("new1"), "after");
+        let seq22 = w.append_raw_line(after.as_bytes()).unwrap().unwrap();
+        let meta22 = w.read_entry_meta_by_seq(seq22).unwrap().unwrap();
+        assert_ne!(meta22.parent_seq, seq22);
+
+        let mut s2 = SessionStore::open_or_create(&db, StoreOptions::default(), false).unwrap();
+        let img_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0x5Au8; 6144]);
+        let img_line = format!(
+            concat!(
+                r#"{{"type":"message","id":"img1","parentId":"e22","timestamp":"2026-01-01T00:00:02Z","#,
+                r#""message":{{"role":"user","content":[{{"type":"image","mimeType":"image/png","data":"{}"}}]}}}}"#
+            ),
+            img_b64
+        );
+        let img_seq = w.append_raw_line(img_line.as_bytes()).unwrap().unwrap();
+        w.conn.execute("DELETE FROM attachments", []).unwrap();
+        assert!(w.read_entry_by_seq(img_seq, true).is_err());
+
+        for i in 23..=120 {
+            let id = format!("s{i}");
+            w.append_raw_line(msg(&id, Some("e22"), "sealable payload").as_bytes()).unwrap();
+        }
+        w.opts.hot_tail_keep = 16;
+        w.opts.cold_max_rows = 16;
+        s2.opts.hot_tail_keep = 16;
+        s2.opts.cold_max_rows = 16;
+        let _ = w.seal_cold_blocks(10, false).unwrap();
+        let sealed_before = w.read_meta_i64("sealed_through_seq").unwrap().unwrap_or(0);
+        let _ = s2.seal_cold_blocks(1, false).unwrap();
+        let sealed_after = w.read_meta_i64("sealed_through_seq").unwrap().unwrap_or(0);
+        assert!(sealed_after >= sealed_before);
+        let orphans: i64 = w
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM cold_blocks cb WHERE NOT EXISTS (SELECT 1 FROM entries e WHERE e.block_id = cb.block_id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphans, 0);
+
+        let usage_db = dir.join("usage-race.db");
+        let mut uw = SessionStore::create_new(&usage_db, SyncMode::Normal).unwrap();
+        uw.append_raw_line(hdr).unwrap();
+        let make_asst = |id: &str| {
+            format!(
+                concat!(
+                    r#"{{"type":"message","id":"{}","parentId":null,"timestamp":"2026-01-01T00:00:01Z","#,
+                    r#""message":{{"role":"assistant","content":[{{"type":"text","text":"ok"}}],"#,
+                    r#""usage":{{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{{"total":0.001}}}}}}}}"#
+                ),
+                id
+            )
+        };
+        for i in 1..=10 {
+            uw.append_raw_line(make_asst(&format!("u{i}")).as_bytes()).unwrap();
+        }
+        let writer_handle = std::thread::spawn(move || {
+            for i in 11..=160 {
+                uw.append_raw_line(make_asst(&format!("u{i}")).as_bytes()).unwrap();
+            }
+        });
+        let mut ur = SessionStore::open_read_only(&usage_db).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let mut record = |lines: &[String]| {
+            for line in lines {
+                let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                let id = v["id"].as_str().unwrap().to_string();
+                assert!(seen.insert(id), "read_usage_lines_after must never double-count concurrent appends");
+            }
+        };
+        let mut cursor = 0i64;
+        for _ in 0..80 {
+            let batch = ur.read_usage_lines_after(cursor).unwrap();
+            record(&batch.lines);
+            assert!(batch.max_seq >= cursor);
+            cursor = batch.max_seq;
+        }
+        writer_handle.join().unwrap();
+        record(&ur.read_usage_lines_after(cursor).unwrap().lines);
+        assert_eq!(seen.len(), 160);
+        drop(ur);
+
+        let mut cache = ColdBlockCache::new(64 * 1024);
+        for id in 1..=1024i64 {
+            cache.put(id, Arc::new(vec![0u8; 64]));
+        }
+        assert_eq!(cache.lru.len(), 512);
+        assert_eq!(cache.bytes, 512 * 64);
+
+        drop(s2);
+        drop(w);
         let _ = fs::remove_dir_all(&dir);
     }
 }

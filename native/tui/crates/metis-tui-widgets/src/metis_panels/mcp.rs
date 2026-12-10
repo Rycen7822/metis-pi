@@ -42,8 +42,10 @@ pub struct McpServerItem {
 pub enum McpAction {
     Reconnect { server: String },
     Authenticate { server: String },
+    Logout { server: String },
     ToggleEnabled { server: String, enabled: bool },
     Refresh,
+    Reload,
     Close,
 }
 
@@ -52,8 +54,10 @@ enum McpHit {
     Row(usize),
     Reconnect,
     Auth,
+    Logout,
     Toggle,
     Refresh,
+    Reload,
 }
 
 #[derive(Debug, Clone)]
@@ -98,8 +102,14 @@ impl McpPanel {
         if key.is_plain_char('r') {
             return self.emit_reconnect();
         }
+        if key.code == KeyCode::Char('R') && !key.modifiers.ctrl && !key.modifiers.alt {
+            return SelectorOutcome::Action(McpAction::Reload);
+        }
         if key.is_plain_char('a') {
             return self.emit_auth();
+        }
+        if key.is_plain_char('x') {
+            return self.emit_logout();
         }
         if key.is_plain_char('t') {
             return self.emit_toggle();
@@ -140,8 +150,10 @@ impl McpPanel {
             }
             Some(McpHit::Reconnect) => self.emit_reconnect(),
             Some(McpHit::Auth) => self.emit_auth(),
+            Some(McpHit::Logout) => self.emit_logout(),
             Some(McpHit::Toggle) => self.emit_toggle(),
             Some(McpHit::Refresh) => SelectorOutcome::Action(McpAction::Refresh),
+            Some(McpHit::Reload) => SelectorOutcome::Action(McpAction::Reload),
             _ => SelectorOutcome::Ignored,
         }
     }
@@ -152,13 +164,21 @@ impl McpPanel {
         })
     }
 
-    fn emit_auth(&self) -> SelectorOutcome<McpAction> {
+    fn emit_remote_action(&self, make: impl FnOnce(String) -> McpAction) -> SelectorOutcome<McpAction> {
         self.selected_server().map_or(SelectorOutcome::Handled, |s| {
             if s.transport.eq_ignore_ascii_case("stdio") {
                 return SelectorOutcome::Handled;
             }
-            SelectorOutcome::Action(McpAction::Authenticate { server: s.name.clone() })
+            SelectorOutcome::Action(make(s.name.clone()))
         })
+    }
+
+    fn emit_auth(&self) -> SelectorOutcome<McpAction> {
+        self.emit_remote_action(|server| McpAction::Authenticate { server })
+    }
+
+    fn emit_logout(&self) -> SelectorOutcome<McpAction> {
+        self.emit_remote_action(|server| McpAction::Logout { server })
     }
 
     fn emit_toggle(&mut self) -> SelectorOutcome<McpAction> {
@@ -266,8 +286,10 @@ impl McpPanel {
             inner.right(),
             &[
                 ("[r Reconnect]", accent, McpHit::Reconnect),
-                ("[a Auth]", accent, McpHit::Auth),
+                ("[a Login]", accent, McpHit::Auth),
+                ("[x Logout]", accent, McpHit::Logout),
                 ("[t Toggle]", accent, McpHit::Toggle),
+                ("[R Reload]", accent, McpHit::Reload),
                 ("[Ctrl+R Refresh]", accent, McpHit::Refresh),
             ],
             &mut self.hits,

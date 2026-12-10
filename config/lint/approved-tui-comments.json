@@ -130,10 +130,6 @@
     "9f64d3b5ad0f494e9cc7688dc278da9186d11106177da0e2708969eae0cdede6",
     "cf5d25668df03592792af18b9d82ae1078f484fe0f0c2e83048d163ead32bff7"
   ],
-  "native/tui/crates/metis-tui-app/src/panels/mod.rs": [
-    "6b37f20c19bafb53285d91f3f72e8fbffabaa4d51c0114caf5a9b350b000ff14",
-    "5ebb2b4593500c56ac2111b82100504fd7e1e8b8c8d04845547416dc355fedd1"
-  ],
   "native/tui/crates/metis-tui-app/src/store.rs": [
     "a39b0c1025907a757fd945e430ede500ff5731c1437c199dd084927287f3d3f5"
   ],

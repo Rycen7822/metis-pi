@@ -1,7 +1,10 @@
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, ExitStatus};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
@@ -150,12 +153,14 @@ pub fn install_terminate_signal_handlers() -> io::Result<()> {
         if libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) != 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut old_hup: libc::sigaction = std::mem::zeroed();
-        if libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old_hup) == 0
-            && old_hup.sa_sigaction != libc::SIG_IGN
-            && libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut()) != 0
-        {
-            return Err(io::Error::last_os_error());
+        for sig in [libc::SIGHUP, libc::SIGINT] {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction != libc::SIG_IGN
+                && libc::sigaction(sig, &action, std::ptr::null_mut()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
     }
     Ok(())
@@ -494,7 +499,10 @@ impl TtyBackend for UnixTty {
             let job_pgrp = unsafe { libc::getpgrp() };
             loop {
                 if TERMINATE_SIGNAL.load(Ordering::Acquire) != 0 {
-                    break;
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "terminate signal received while suspended",
+                    ));
                 }
                 let fg = unsafe { libc::tcgetpgrp(self.stdin_fd) };
                 if fg == job_pgrp {
@@ -514,5 +522,75 @@ impl TtyBackend for UnixTty {
         }
 
         suspend_res
+    }
+
+    fn run_external_command(&mut self, program: &OsStr, args: &[OsString]) -> io::Result<ExitStatus> {
+        const CHILD_SIGS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGQUIT];
+        let mut ign: libc::sigaction = unsafe { std::mem::zeroed() };
+        ign.sa_sigaction = libc::SIG_IGN;
+        let mut saved: [(libc::sigaction, bool); 2] = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut ign.sa_mask);
+            for (i, &sig) in CHILD_SIGS.iter().enumerate() {
+                saved[i].1 = libc::sigaction(sig, &ign, &mut saved[i].0) == 0;
+            }
+        }
+
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut dfl: libc::sigaction = std::mem::zeroed();
+                dfl.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut dfl.sa_mask);
+                for &sig in &CHILD_SIGS {
+                    let _ = libc::sigaction(sig, &dfl, std::ptr::null_mut());
+                }
+                Ok(())
+            });
+        }
+        let status = match cmd.spawn() {
+            Ok(mut child) => {
+                let child_pid = child.id() as libc::pid_t;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => break Ok(st),
+                        Ok(None) => {
+                            let sig = TERMINATE_SIGNAL.load(Ordering::Acquire);
+                            if sig != 0 {
+                                if child_pid > 0 {
+                                    unsafe {
+                                        let _ = libc::kill(child_pid, sig);
+                                    }
+                                }
+                                let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                                while std::time::Instant::now() < deadline {
+                                    if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(15));
+                                }
+                                break Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "terminate signal received during external command",
+                                ));
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(err) => break Err(err),
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        };
+
+        for (i, &sig) in CHILD_SIGS.iter().enumerate() {
+            if saved[i].1 {
+                unsafe {
+                    let _ = libc::sigaction(sig, &saved[i].0, std::ptr::null_mut());
+                }
+            }
+        }
+        status
     }
 }

@@ -65,11 +65,18 @@ export class CustomProvidersBridge implements MetisBridge {
   open(): WorkbenchViewState {
     if (!this.controller) throw new BridgeActionError("CUSTOM_PROVIDERS_UNAVAILABLE", "Custom providers controller is unavailable");
     this.cancelInFlight();
-    this.workbench = this.controller.createWorkbench({
-      onStateChange: (state) => this.view.patchIfOpen(this.host, () => state),
-      onNotify: (level, message) => this.host?.notify(level, message),
+    const wb = this.controller.createWorkbench({
+      onStateChange: (state) => {
+        if (this.workbench !== wb) return;
+        this.view.patchIfOpen(this.host, () => state);
+      },
+      onNotify: (level, message) => {
+        if (this.workbench !== wb) return;
+        this.host?.notify(level, message);
+      },
     });
-    const initial = this.workbench.getViewState();
+    this.workbench = wb;
+    const initial = wb.getViewState();
     return this.view.openOrPatch(this.host, () => initial);
   }
 
@@ -103,6 +110,7 @@ export class CustomProvidersBridge implements MetisBridge {
     }
     if (!this.workbench) return this.open();
 
+    const wb = this.workbench;
     const parsed = parseAction(action);
     this.cancelInFlight();
     const ac = new AbortController();
@@ -110,7 +118,10 @@ export class CustomProvidersBridge implements MetisBridge {
     const onAbort = () => ac.abort(ctx.signal.reason);
     ctx.signal.addEventListener("abort", onAbort, { once: true });
     try {
-      const res = await this.workbench.dispatch(parsed, ac.signal);
+      const res = await wb.dispatch(parsed, ac.signal);
+      if (ac.signal.aborted || this.activeAbort !== ac || this.workbench !== wb) {
+        return { ok: false, cancelled: true };
+      }
       if (res.closed) {
         this.close("user_closed");
         return { closed: true };

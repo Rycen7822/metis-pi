@@ -1188,7 +1188,7 @@ export class NativeHostTransport {
 		return !this.closed && this.stream !== undefined;
 	}
 
-	async close(reason: string = "closed"): Promise<void> {
+	async close(reason: string = "closed", finalEnvelope?: WireEnvelope): Promise<void> {
 		if (this.closed) return;
 		this.closed = true;
 		this.clearPendingBinaryDelta();
@@ -1198,7 +1198,39 @@ export class NativeHostTransport {
 		const stream = this.stream;
 		this.stream = undefined;
 		if (stream && !stream.destroyed) {
-			stream.destroy();
+			const graceful =
+				!reason.startsWith("peer_") &&
+				!reason.startsWith("protocol_error:") &&
+				reason !== "test_done" &&
+				stream.writable &&
+				!stream.writableEnded;
+			if (graceful && finalEnvelope) {
+				await new Promise<void>((resolve) => {
+					let settled = false;
+					const done = () => {
+						if (settled) return;
+						settled = true;
+						clearTimeout(timer);
+						stream.off("finish", done);
+						stream.off("close", done);
+						stream.off("error", done);
+						resolve();
+					};
+					const timer = setTimeout(done, 100);
+					(timer as unknown as { unref?: () => void }).unref?.();
+					stream.once("finish", done);
+					stream.once("close", done);
+					stream.once("error", done);
+					try {
+						stream.end(encodeJsonLine(finalEnvelope));
+					} catch {
+						done();
+					}
+				});
+			}
+			if (!stream.destroyed) {
+				stream.destroy();
+			}
 		}
 
 		const server = this.server;

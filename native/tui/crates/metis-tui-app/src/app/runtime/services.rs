@@ -87,6 +87,7 @@ impl NativeServicesRuntime {
     }
 
     pub(super) fn poll(&mut self, state: &mut AppState) -> (bool, Vec<AppCommand>) {
+        let now = Instant::now();
         let mut dirty = false;
         let mut cmds = Vec::new();
         if self.git_pending
@@ -100,6 +101,9 @@ impl NativeServicesRuntime {
             }
             state.apply_git_changes(outcome);
         }
+        if self.git_pending && self.git_deadline.is_some_and(|d| now >= d) {
+            self.git_deadline = None;
+        }
         while self.search_pending
             && let Some(client) = &self.search
             && let Some(outcome) = client.poll_file_search()
@@ -112,6 +116,9 @@ impl NativeServicesRuntime {
                 self.search_deadline = None;
                 dirty = true;
             }
+        }
+        if self.search_pending && self.search_deadline.is_some_and(|d| now >= d) {
+            self.search_deadline = None;
         }
         (dirty, cmds)
     }

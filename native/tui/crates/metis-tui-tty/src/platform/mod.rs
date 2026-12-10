@@ -355,11 +355,22 @@ impl<B: TtyBackend> TerminalGuard<B> {
             GUARD_ACTIVE.store(false, Ordering::Release);
         }
 
-        let suspend_res = self.backend.suspend_process();
-        let reacquire_res = self.reacquire_after_yield();
-        suspend_res?;
-        reacquire_res?;
-        Ok(ResumeOutcome { needs_full_redraw: true, size: self.backend.size().unwrap_or_default() })
+        let res = self.backend.suspend_process();
+        self.finish_after_yield(res).map(|((), outcome)| outcome)
+    }
+
+    fn finish_after_yield<T>(&mut self, res: io::Result<T>) -> Result<(T, ResumeOutcome), TtyError> {
+        let value = match res {
+            Ok(v) => v,
+            Err(err) => {
+                if err.kind() != io::ErrorKind::Interrupted {
+                    let _ = self.reacquire_after_yield();
+                }
+                return Err(TtyError::Io(err));
+            }
+        };
+        self.reacquire_after_yield()?;
+        Ok((value, ResumeOutcome { needs_full_redraw: true, size: self.backend.size().unwrap_or_default() }))
     }
 
     fn reacquire_after_yield(&mut self) -> io::Result<()> {
@@ -421,10 +432,7 @@ impl<B: TtyBackend> TerminalGuard<B> {
         }
 
         let action_res = f(&mut self.backend);
-        let reacquire_res = self.reacquire_after_yield();
-        let value = action_res?;
-        reacquire_res?;
-        Ok((value, ResumeOutcome { needs_full_redraw: true, size: self.backend.size().unwrap_or_default() }))
+        self.finish_after_yield(action_res)
     }
 
     /// Run an external command (such as `$EDITOR`) with strict argv execution — never via a shell.

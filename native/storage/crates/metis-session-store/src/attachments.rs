@@ -292,7 +292,7 @@ where
         }
 
         let marker_slice = &stored_json[start..j];
-        let resolved: Option<(Vec<u8>, Option<String>)> = (|| {
+        let parsed: Option<(String, [u8; 32], Option<String>)> = (|| {
             let v: serde_json::Value = serde_json::from_slice(marker_slice).ok()?;
             let obj = v.as_object()?;
             let hex = obj.get("$metis_bin")?.as_str()?;
@@ -303,6 +303,7 @@ where
             if enc != "base64" && enc != "data_uri" {
                 return None;
             }
+            let digest = hex_decode_32(hex).ok()?;
             let prefix = if enc == "data_uri" {
                 obj.get("prefix")
                     .and_then(serde_json::Value::as_str)
@@ -310,18 +311,17 @@ where
             } else {
                 None
             };
-            let raw = if let Some(hit) = cache.get(hex) {
-                hit.clone()
-            } else {
-                let digest = hex_decode_32(hex).ok()?;
-                let bytes = resolver(&digest).ok()?;
-                cache.insert(hex.to_string(), bytes.clone());
-                bytes
-            };
-            Some((raw, prefix))
+            Some((hex.to_string(), digest, prefix))
         })();
 
-        if let Some((raw, prefix)) = resolved {
+        if let Some((hex, digest, prefix)) = parsed {
+            let raw = if let Some(hit) = cache.get(&hex) {
+                hit.clone()
+            } else {
+                let bytes = resolver(&digest)?;
+                cache.insert(hex, bytes.clone());
+                bytes
+            };
             out.extend_from_slice(&stored_json[cursor..start]);
             let b64 = STANDARD.encode(&raw);
             out.push(b'"');

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { HeadlessTheme, listAvailableThemeFiles, loadHeadlessTheme } from "./headless-theme.ts";
@@ -8,6 +9,7 @@ import {
 	matchVtDataToKeyId,
 } from "./keybindings-config.ts";
 import { emptyCompletionResult } from "./metis-bridges/bridge-helpers.ts";
+import { utf16ToUtf8ByteOffset, utf8ByteOffsetToUtf16 } from "./metis-bridges/completions.ts";
 import type { MetisBridgeRegistry } from "./metis-bridges/registry.ts";
 import type { NativeExtensionUIContext, NativeUiBridge } from "./native-ui-context.ts";
 import type {
@@ -49,17 +51,37 @@ export type MessageRendererFnLike = (
 	theme: HeadlessTheme,
 ) => ExtensionComponentLike | undefined;
 
+export interface RegisteredToolLike {
+	definition?: ToolRendererDefLike & { name?: string };
+	sourceInfo?: { source?: string; path?: string };
+}
+
 export interface ExtensionRunnerLike {
+	getAllRegisteredTools?(): RegisteredToolLike[];
 	getToolDefinition?(toolName: string): (ToolRendererDefLike & { sourceInfo?: { source?: string; path?: string } }) | undefined;
 	resolveToolRenderers?(toolName: string, base: () => unknown): ToolRendererDefLike | undefined;
 	getMessageRenderer?(customType: string): MessageRendererFnLike | undefined;
 }
 
-const HERE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const METIS_EXTENSIONS_DIRS = [
-	path.resolve(HERE_DIR, "../../extensions"),
-	path.resolve(HERE_DIR, "../../../extensions"),
-].map((dir) => `${path.normalize(dir)}${path.sep}`);
+export function resolveMetisPackageRoots(moduleUrl: string = import.meta.url): string[] {
+	const roots: string[] = [];
+	const pushUnique = (dir: string | undefined) => {
+		if (!dir) return;
+		const norm = path.resolve(dir);
+		if (!roots.includes(norm)) roots.push(norm);
+	};
+	const envRoot = process.env.METIS_PACKAGE_ROOT?.trim();
+	if (envRoot) pushUnique(envRoot);
+	const hereDir = path.dirname(fileURLToPath(moduleUrl));
+	try {
+		const raw = readFileSync(path.join(hereDir, "metis-package-root.txt"), "utf8").trim();
+		if (raw) pushUnique(raw);
+	} catch {}
+	pushUnique(path.resolve(hereDir, "../../metis-pkg"));
+	pushUnique(path.resolve(hereDir, "../.."));
+	pushUnique(path.resolve(hereDir, "../../.."));
+	return roots;
+}
 
 const NATIVE_FAST_PATH_TOOLS = new Set([
 	"read",
@@ -120,8 +142,16 @@ function isNativeOwnedToolSource(sourceInfo?: { source?: string; path?: string }
 	if (!src || src === "builtin") return true;
 	const p = sourceInfo?.path;
 	if (typeof p === "string") {
-		const norm = path.normalize(p);
-		if (METIS_EXTENSIONS_DIRS.some((dir) => norm.startsWith(dir))) return true;
+		const caseInsensitive = process.platform === "win32";
+		const normRaw = path.normalize(p);
+		const norm = caseInsensitive ? normRaw.toLowerCase() : normRaw;
+		for (const root of resolveMetisPackageRoots()) {
+			for (const sub of ["extensions", path.join("src", "extensions-bundle")]) {
+				const dirRaw = `${path.normalize(path.join(root, sub))}${path.sep}`;
+				const dir = caseInsensitive ? dirRaw.toLowerCase() : dirRaw;
+				if (norm.startsWith(dir)) return true;
+			}
+		}
 	}
 	return false;
 }
@@ -291,9 +321,17 @@ const MAX_COLLAPSED_LINES = 256;
 const MAX_EXPANDED_LINES = 4096;
 const MAX_WIDGET_LINES = 32;
 
+function createEmptyAutocompleteProvider(): AutocompleteProviderLike {
+	return {
+		getSuggestions: () => null,
+		applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol }),
+	};
+}
+
 export class ExtensionRenderHost {
 	private readonly opts: ExtensionRenderHostOptions;
 	private theme: HeadlessTheme;
+	private readonly themeProxy: HeadlessTheme;
 	private viewportWidth = 120;
 	private widgetWidth = 120;
 	private viewportHeight = 40;
@@ -302,10 +340,7 @@ export class ExtensionRenderHost {
 	private readonly toolArgsById = new Map<string, { toolName: string; args: unknown }>();
 	private readonly componentWidgets = new Map<string, MountedComponentWidget>();
 	private readonly customOverlays = new Map<string, MountedCustomOverlay>();
-	private autocompleteProvider: AutocompleteProviderLike = {
-		getSuggestions: () => null,
-		applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol }),
-	};
+	private autocompleteProvider: AutocompleteProviderLike = createEmptyAutocompleteProvider();
 	private autocompleteRegistered = false;
 	private unregisterRenderAction: (() => void) | undefined;
 	private unregisterLifecycleBridge: (() => void) | undefined;
@@ -314,6 +349,16 @@ export class ExtensionRenderHost {
 	constructor(opts: ExtensionRenderHostOptions) {
 		this.opts = opts;
 		this.theme = loadHeadlessTheme(opts.getThemeName?.(), opts.themeSearchDirs);
+		this.themeProxy = new Proxy(this.theme, {
+			get: (_target, prop) => {
+				const val = Reflect.get(this.theme, prop, this.theme);
+				return typeof val === "function" ? val.bind(this.theme) : val;
+			},
+			getOwnPropertyDescriptor: (_target, prop) => Reflect.getOwnPropertyDescriptor(this.theme, prop),
+			ownKeys: () => Reflect.ownKeys(this.theme),
+			has: (_target, prop) => Reflect.has(this.theme, prop),
+			getPrototypeOf: () => Object.getPrototypeOf(this.theme),
+		});
 		this.unregisterRenderAction = opts.bridges.registerActionHandler("ext_render", async (action) => {
 			return this.handleRenderAction(action.kind, action.payload);
 		});
@@ -323,12 +368,13 @@ export class ExtensionRenderHost {
 			onSessionTransition: () => {
 				this.settleCustomOverlays();
 				this.clearComponentWidgets();
+				this.autocompleteProvider = createEmptyAutocompleteProvider();
 			},
 		});
 	}
 
 	get currentTheme(): HeadlessTheme {
-		return this.theme;
+		return this.themeProxy;
 	}
 
 	get currentWidth(): number {
@@ -339,13 +385,13 @@ export class ExtensionRenderHost {
 		return this.toolsExpanded;
 	}
 
-	refreshTheme(themeName?: string): void {
+	refreshTheme(themeName?: string, force: boolean = false): void {
 		const nextName = themeName ?? this.opts.getThemeName?.();
-		if (nextName && nextName === this.theme.name) return;
+		if (!force && nextName && nextName === this.theme.name) return;
 		this.theme = loadHeadlessTheme(nextName, this.opts.themeSearchDirs);
 		this.renderCache.clear();
-		this.rerenderAllComponentWidgets();
-		this.rerenderAllCustomOverlays();
+		this.rerenderAllComponentWidgets(true);
+		this.rerenderAllCustomOverlays(true);
 	}
 
 	listThemes(): { name: string; path: string | undefined }[] {
@@ -384,13 +430,16 @@ export class ExtensionRenderHost {
 	private resolveCustomToolDef(toolName: string): ToolRendererDefLike | undefined {
 		const runner = this.opts.getRunner();
 		if (!runner) return undefined;
-		const baseDef = runner.getToolDefinition?.(toolName);
-		if (isNativeFastPathTool(toolName) && isNativeOwnedToolSource(baseDef?.sourceInfo)) {
-			return undefined;
-		}
+		const registered = runner.getAllRegisteredTools?.().find((t) => t?.definition?.name === toolName);
+		const baseDef = registered?.definition ?? runner.getToolDefinition?.(toolName);
+		const sourceInfo =
+			registered?.sourceInfo ??
+			(baseDef as { sourceInfo?: { source?: string; path?: string } } | undefined)?.sourceInfo;
+		const baseForResolver =
+			isNativeFastPathTool(toolName) && isNativeOwnedToolSource(sourceInfo) ? undefined : baseDef;
 		const resolved = runner.resolveToolRenderers
-			? runner.resolveToolRenderers(toolName, () => baseDef)
-			: baseDef;
+			? runner.resolveToolRenderers(toolName, () => baseForResolver)
+			: baseForResolver;
 		if (!resolved || typeof resolved !== "object") return undefined;
 		if (typeof resolved.renderCall !== "function" && typeof resolved.renderResult !== "function") {
 			return undefined;
@@ -654,6 +703,7 @@ export class ExtensionRenderHost {
 		key: string,
 		factory: ((tui: unknown, theme: HeadlessTheme) => ExtensionComponentLike) | undefined,
 		placement: WidgetPlacement,
+		sendClear = true,
 	): void {
 		const prev = this.componentWidgets.get(key);
 		if (prev) {
@@ -664,7 +714,7 @@ export class ExtensionRenderHost {
 			this.componentWidgets.delete(key);
 		}
 		if (!factory) {
-			this.opts.uiBridge.sendWidget(key, null, placement);
+			if (sendClear) this.opts.uiBridge.sendWidget(key, null, placement);
 			return;
 		}
 		const mounted: MountedComponentWidget = {
@@ -672,16 +722,18 @@ export class ExtensionRenderHost {
 			placement,
 			component: { render: () => [] },
 		};
+		const isMounted = () => !this.disposed && this.componentWidgets.get(key) === mounted;
 		const virtualTui = this.createVirtualTui(() => {
-			if (mounted.pendingTimer) return;
+			if (!isMounted() || mounted.pendingTimer) return;
 			mounted.pendingTimer = setTimeout(() => {
 				mounted.pendingTimer = undefined;
+				if (!isMounted()) return;
 				this.pushComponentWidget(mounted);
 			}, 16);
 			mounted.pendingTimer.unref?.();
 		});
 		try {
-			const comp = factory(virtualTui, this.theme);
+			const comp = factory(virtualTui, this.themeProxy);
 			if (!comp || typeof comp.render !== "function") {
 				this.opts.uiBridge.sendWidget(key, null, placement);
 				return;
@@ -698,14 +750,25 @@ export class ExtensionRenderHost {
 	}
 
 	private pushComponentWidget(mounted: MountedComponentWidget): void {
+		if (this.disposed || this.componentWidgets.get(mounted.key) !== mounted) return;
 		try {
 			const normalized = flattenRenderedLines(mounted.component.render(this.widgetWidth), MAX_WIDGET_LINES);
+			if (this.disposed || this.componentWidgets.get(mounted.key) !== mounted) return;
 			this.opts.uiBridge.sendWidget(mounted.key, normalized.length > 0 ? normalized : null, mounted.placement);
 		} catch {}
 	}
 
-	private rerenderAllComponentWidgets(): void {
+	replayComponentWidgets(): void {
+		this.rerenderAllComponentWidgets();
+	}
+
+	private rerenderAllComponentWidgets(invalidate: boolean = false): void {
 		for (const mounted of this.componentWidgets.values()) {
+			if (invalidate) {
+				try {
+					mounted.component.invalidate?.();
+				} catch {}
+			}
 			this.pushComponentWidget(mounted);
 		}
 	}
@@ -813,7 +876,7 @@ export class ExtensionRenderHost {
 			}
 			this.customOverlays.set(viewId, mounted);
 			Promise.resolve()
-				.then(() => factory(virtualTui, this.theme, makeKeybindingsAdapter(), done))
+				.then(() => factory(virtualTui, this.themeProxy, makeKeybindingsAdapter(), done))
 				.then((comp) => {
 					if (settled || this.disposed) {
 						comp?.dispose?.();
@@ -884,8 +947,13 @@ export class ExtensionRenderHost {
 		});
 	}
 
-	private rerenderAllCustomOverlays(): void {
+	private rerenderAllCustomOverlays(invalidate: boolean = false): void {
 		for (const mounted of this.customOverlays.values()) {
+			if (invalidate) {
+				try {
+					mounted.component?.invalidate?.();
+				} catch {}
+			}
 			this.pushOverlayPatch(mounted);
 		}
 	}
@@ -898,13 +966,20 @@ export class ExtensionRenderHost {
 			id: "ext-autocomplete",
 			priority: 5,
 			query: async (query: CompletionQueryPayload, signal: AbortSignal): Promise<CompletionResultPayload> => {
-				const res = await this.autocompleteProvider.getSuggestions?.([query.lineText], 0, query.cursor, {
+				const isUtf8 = query.coordUnit === "utf8_byte";
+				const cursorUtf16 = isUtf8
+					? utf8ByteOffsetToUtf16(query.lineText, query.cursor)
+					: Math.max(0, Math.min(query.lineText.length, query.cursor));
+				const res = await this.autocompleteProvider.getSuggestions?.([query.lineText], 0, cursorUtf16, {
 					signal,
 				});
 				if (!res || !Array.isArray(res.items) || res.items.length === 0) {
 					return emptyCompletionResult(query);
 				}
 				const prefixLen = typeof res.prefix === "string" ? res.prefix.length : query.prefix.length;
+				const toCoord = (u16: number) => (isUtf8 ? utf16ToUtf8ByteOffset(query.lineText, u16) : u16);
+				const replaceStart = toCoord(Math.max(0, cursorUtf16 - prefixLen));
+				const replaceEnd = toCoord(cursorUtf16);
 				const items: CompletionItem[] = res.items.slice(0, query.limit || 50).map((it) => ({
 					value: String(it.value),
 					label: String(it.label ?? it.value),
@@ -913,8 +988,8 @@ export class ExtensionRenderHost {
 				return {
 					draftRev: query.draftRev,
 					coordUnit: query.coordUnit,
-					replaceStart: Math.max(0, query.cursor - prefixLen),
-					replaceEnd: query.cursor,
+					replaceStart,
+					replaceEnd,
 					items,
 				};
 			},

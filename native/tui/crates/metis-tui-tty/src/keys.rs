@@ -296,6 +296,9 @@ pub fn parse_kitty_sequence(data: &str) -> Option<ParsedKittySequence> {
         return None;
     }
     let last = *rest.as_bytes().last()?;
+    if !matches!(last, b'u' | b'~' | b'A'..=b'D' | b'H' | b'F' | b'P' | b'Q' | b'S') {
+        return None;
+    }
     let body = &rest[..rest.len() - 1];
 
     match last {
@@ -980,22 +983,40 @@ pub fn decode_kitty_printable(data: &str) -> Option<char> {
     if is_control_codepoint(cp) || (KITTY_FUNCTIONAL_PUA_START..=KITTY_FUNCTIONAL_PUA_END).contains(&cp) {
         return None;
     }
-    char::from_u32(cp)
+    decode_shifted_char(cp, (parsed.modifier & MOD_SHIFT) != 0 && parsed.shifted_key.is_none())
+}
+
+fn decode_shifted_char(cp: u32, apply_shift_upper: bool) -> Option<char> {
+    let mut ch = char::from_u32(cp)?;
+    if apply_shift_upper && ch.is_ascii_lowercase() {
+        ch = ch.to_ascii_uppercase();
+    }
+    Some(ch)
 }
 
 /// Decode a plain or Shift-modified `modifyOtherKeys` sequence into a printable Unicode character.
 pub fn decode_modify_other_keys_printable(data: &str) -> Option<char> {
     let parsed = parse_modify_other_keys(data)?;
     let modifier = parsed.modifier & !LOCK_MASK;
-    if (modifier & !MOD_SHIFT) != 0 {
+    if (modifier & !MOD_SHIFT) != 0 || is_control_codepoint(parsed.codepoint) {
         return None;
     }
-    if is_control_codepoint(parsed.codepoint) {
-        return None;
-    }
-    char::from_u32(parsed.codepoint)
+    decode_shifted_char(parsed.codepoint, (modifier & MOD_SHIFT) != 0)
 }
 
 pub fn decode_printable_key(data: &str) -> Option<char> {
     decode_kitty_printable(data).or_else(|| decode_modify_other_keys_printable(data))
+}
+
+#[cfg(test)]
+mod round13_tests {
+    use super::*;
+
+    #[test]
+    fn parse_kitty_sequence_rejects_non_ascii_csi_tail_without_panicking() {
+        assert!(parse_kitty_sequence("\x1b[中").is_none());
+        assert!(parse_kitty_sequence("\x1b[1;5é").is_none());
+        assert!(!matches_key("\x1b[中", "ctrl+c", KeyContext::default()));
+        assert!(parse_key("\x1b[中", KeyContext::default()).is_none());
+    }
 }

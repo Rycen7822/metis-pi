@@ -166,29 +166,25 @@ impl AppState {
             }
         }
 
-        if (!self.store.pending_steering.is_empty() || !self.store.pending_follow_up.is_empty())
+        if !self.store.connection.is_disconnected()
+            && (!self.store.pending_steering.is_empty() || !self.store.pending_follow_up.is_empty())
             && self.matches_action("app.message.dequeue", seq, ctx)
             && !(!ctx.kitty_active && seq == "\x1bp" && self.matches_action("app.model.cycleBackward", seq, ctx))
         {
-            let req_id = self.next_req_id("clearq");
-            self.pending_ops.insert(req_id.clone(), PendingControlOp::ClearQueue);
-            return vec![AppCommand::control(
-                Some(req_id),
-                Message::TurnClearQueue(SessionOpPayload {
-                    params: serde_json::json!({}),
-                }),
-            )];
+            return vec![self.clear_queue_cmd()];
         }
 
-        for (ext_key, _) in &self.extension_shortcuts {
-            if matches_key(seq, ext_key, ctx) {
-                return vec![AppCommand::control(
-                    None,
-                    Message::ShortcutInvoke(ShortcutInvokePayload {
-                        key: ext_key.clone(),
-                        session_epoch: self.store.session_epoch,
-                    }),
-                )];
+        if !self.store.connection.is_disconnected() {
+            for (ext_key, _) in &self.extension_shortcuts {
+                if matches_key(seq, ext_key, ctx) {
+                    return vec![AppCommand::control(
+                        None,
+                        Message::ShortcutInvoke(ShortcutInvokePayload {
+                            key: ext_key.clone(),
+                            session_epoch: self.store.host_session_epoch,
+                        }),
+                    )];
+                }
             }
         }
 
@@ -345,14 +341,7 @@ impl AppState {
                 || !self.store.pending_follow_up.is_empty()
                 || !self.pending_prompts.is_empty()
             {
-                let req_id = self.next_req_id("clearq");
-                self.pending_ops.insert(req_id.clone(), PendingControlOp::ClearQueue);
-                cmds.push(AppCommand::control(
-                    Some(req_id),
-                    Message::TurnClearQueue(SessionOpPayload {
-                        params: serde_json::json!({}),
-                    }),
-                ));
+                cmds.push(self.clear_queue_cmd());
             }
             return cmds;
         }
@@ -408,22 +397,12 @@ impl AppState {
         if self.matches_action("app.model.cycleForward", seq, ctx) {
             return Some(commands::cycle_model(self, CycleDirection::Forward));
         }
-        if self.matches_action("app.message.dequeue", seq, ctx) {
-            if !self.store.pending_steering.is_empty() || !self.store.pending_follow_up.is_empty() {
-                let req_id = self.next_req_id("clearq");
-                self.pending_ops.insert(req_id.clone(), PendingControlOp::ClearQueue);
-                return Some(vec![AppCommand::control(
-                    Some(req_id),
-                    Message::TurnClearQueue(SessionOpPayload {
-                        params: serde_json::json!({}),
-                    }),
-                )]);
-            }
-            if matches_key(seq, "alt+up", ctx) || self.store.bg_shell.sessions.is_empty() {
-                self.store
-                    .push_notification(NotifyLevel::Info, "No queued messages to restore");
-                return Some(Vec::new());
-            }
+        if self.matches_action("app.message.dequeue", seq, ctx)
+            && (matches_key(seq, "alt+up", ctx) || self.store.bg_shell.sessions.is_empty())
+        {
+            self.store
+                .push_notification(NotifyLevel::Info, "No queued messages to restore");
+            return Some(Vec::new());
         }
         if self.matches_action("app.thinking.cycle", seq, ctx) {
             return Some(commands::cycle_thinking_level(self));
@@ -463,19 +442,25 @@ impl AppState {
             return Some(self.sync_viewport_history_cmds(view_h));
         }
         if self.matches_action("app.tools.expand", seq, ctx) {
-            let expanded = self.store.toggle_tools_expanded();
+            let expanded = !self.store.tools_expanded;
+            let cmds = self.set_tools_expanded(expanded);
             self.store.push_notification(
                 NotifyLevel::Info,
                 if expanded { "Tool output: expanded" } else { "Tool output: collapsed" },
             );
-            let mut cmds = self.request_ext_render_entries_cmds(false);
-            if expanded {
-                cmds.extend(self.maybe_expand_truncated_tools_cmds());
-            }
             return Some(cmds);
         }
         if self.matches_action("app.thinking.toggle", seq, ctx) {
-            let expanded = self.store.toggle_thinking_visible();
+            let expanded = !matches!(
+                self.store.thinking_mode,
+                metis_tui_widgets::ThinkingDisplayMode::Expanded
+            );
+            let next_mode = if expanded {
+                metis_tui_widgets::ThinkingDisplayMode::Expanded
+            } else {
+                metis_tui_widgets::ThinkingDisplayMode::Hidden
+            };
+            self.set_thinking_mode(next_mode);
             self.store.push_notification(
                 NotifyLevel::Info,
                 if expanded { "Thinking blocks: visible" } else { "Thinking blocks: hidden" },
@@ -483,50 +468,58 @@ impl AppState {
             let mut cmds = Vec::new();
             if self.store.connection.is_ready() {
                 let req_id = self.next_req_id("setthink");
+                let mode_str = if expanded { "expanded" } else { "hidden" };
                 cmds.push(AppCommand::control(
                     Some(req_id),
                     Message::SettingsUpdate(SettingsUpdatePayload {
-                        patch: serde_json::json!({ "hideThinkingBlock": !expanded }),
+                        patch: serde_json::json!({
+                            "hideThinkingBlock": !expanded,
+                            "ui.thinkingMode": mode_str,
+                        }),
                     }),
                 ));
             }
             return Some(cmds);
         }
-        if self.matches_action("app.clipboard.pasteImage", seq, ctx) {
-            return Some(vec![AppCommand::PasteFromClipboard]);
-        }
-        if self.matches_action("app.editor.external", seq, ctx) {
-            return Some(vec![AppCommand::OpenExternalEditor]);
+        if !self.store.connection.is_disconnected() {
+            if self.matches_action("app.clipboard.pasteImage", seq, ctx) {
+                return Some(vec![AppCommand::PasteFromClipboard]);
+            }
+            if self.matches_action("app.editor.external", seq, ctx) {
+                return Some(vec![AppCommand::OpenExternalEditor]);
+            }
         }
         if self.matches_action("app.suspend", seq, ctx) {
             return Some(vec![AppCommand::Suspend]);
         }
-        if !self.store.bg_shell.sessions.is_empty() {
-            let act = if matches_key(seq, &self.appearance.bg_shell_toggle_shortcut, ctx) {
-                self.store.bg_shell.trigger_toggle()
-            } else if matches_key(seq, &self.appearance.bg_shell_prev_shortcut, ctx) {
-                self.store.bg_shell.trigger_step(-1)
-            } else if matches_key(seq, &self.appearance.bg_shell_next_shortcut, ctx) {
-                self.store.bg_shell.trigger_step(1)
-            } else if matches_key(seq, &self.appearance.bg_shell_close_shortcut, ctx) {
-                self.store.bg_shell.trigger_close()
-            } else {
-                None
-            };
-            if let Some(act) = act {
-                return Some(panels::handle_bg_shell_action(self, act));
+        if !self.store.connection.is_disconnected() {
+            if !self.store.bg_shell.sessions.is_empty() {
+                let act = if matches_key(seq, &self.appearance.bg_shell_toggle_shortcut, ctx) {
+                    self.store.bg_shell.trigger_toggle()
+                } else if matches_key(seq, &self.appearance.bg_shell_prev_shortcut, ctx) {
+                    self.store.bg_shell.trigger_step(-1)
+                } else if matches_key(seq, &self.appearance.bg_shell_next_shortcut, ctx) {
+                    self.store.bg_shell.trigger_step(1)
+                } else if matches_key(seq, &self.appearance.bg_shell_close_shortcut, ctx) {
+                    self.store.bg_shell.trigger_close()
+                } else {
+                    None
+                };
+                if let Some(act) = act {
+                    return Some(panels::handle_bg_shell_action(self, act));
+                }
             }
-        }
-        if self.extension_shortcuts.is_empty() {
-            for ext_key in ["ctrl+shift+s", "ctrl+shift+w", "ctrl+shift+g", "ctrl+shift+b"] {
-                if matches_key(seq, ext_key, ctx) {
-                    return Some(vec![AppCommand::control(
-                        None,
-                        Message::ShortcutInvoke(ShortcutInvokePayload {
-                            key: ext_key.to_string(),
-                            session_epoch: self.store.session_epoch,
-                        }),
-                    )]);
+            if self.extension_shortcuts.is_empty() {
+                for ext_key in ["ctrl+shift+s", "ctrl+shift+w", "ctrl+shift+g", "ctrl+shift+b"] {
+                    if matches_key(seq, ext_key, ctx) {
+                        return Some(vec![AppCommand::control(
+                            None,
+                            Message::ShortcutInvoke(ShortcutInvokePayload {
+                                key: ext_key.to_string(),
+                                session_epoch: self.store.host_session_epoch,
+                            }),
+                        )]);
+                    }
                 }
             }
         }
@@ -725,8 +718,13 @@ impl AppState {
             self.modals.login = None;
             if let Some(lid) = login_id {
                 let req_id = self.next_req_id("lreply");
-                self.pending_ops
-                    .insert(req_id.clone(), PendingControlOp::AuthLoginReply { provider });
+                self.pending_ops.insert(
+                    req_id.clone(),
+                    PendingControlOp::AuthLoginReply {
+                        provider,
+                        login_id: Some(lid.clone()),
+                    },
+                );
                 return vec![AppCommand::control(
                     Some(req_id),
                     Message::AuthLoginReply(AuthLoginReplyPayload {
@@ -748,12 +746,23 @@ impl AppState {
         Vec::new()
     }
 
+    fn clear_queue_cmd(&mut self) -> AppCommand {
+        let req_id = self.next_req_id("clearq");
+        self.pending_ops.insert(req_id.clone(), PendingControlOp::ClearQueue);
+        AppCommand::control(
+            Some(req_id),
+            Message::TurnClearQueue(SessionOpPayload {
+                params: serde_json::json!({}),
+            }),
+        )
+    }
+
     fn try_submit_decision_modal(&mut self) -> Vec<AppCommand> {
         if let Some(modal) = self.modals.active_decision_mut()
             && let Ok(reply) = modal.submit()
         {
             self.modals.decisions.pop();
-            return vec![AppCommand::control(None, Message::DecisionReply(reply))];
+            return vec![panels::bounded_decision_reply_cmd(self, reply)];
         }
         Vec::new()
     }
@@ -850,7 +859,7 @@ impl AppState {
                 }
                 return cmds;
             }
-            if let Some(q) = self.composer.detect_tab_path_completion_query(self.store.session_epoch)
+            if let Some(q) = self.composer.detect_tab_path_completion_query(self.store.host_session_epoch)
                 && self.store.connection.is_ready()
             {
                 let req_id = self.next_req_id("comp");

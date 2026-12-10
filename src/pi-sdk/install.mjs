@@ -14,6 +14,7 @@ import {
   metisReleasePayloadHash,
   releaseMetisBinName,
   syncMetisCommandLaunchers,
+  syncMetisPackageRoot,
   validRelease,
 } from "./metis-launcher.mjs";
 import { pruneReleases } from "./retention.mjs";
@@ -199,6 +200,8 @@ export async function ensureSDK({ managedRoot, runningPackageDir, platform = pro
       active = name;
       metisBin = path.join(target, "node_modules", ".bin", path.basename(metis.metisBin));
       metisHostEntry = path.join(target, "node_modules", ".bin", "metis-tui-host.mjs");
+    } else {
+      await syncMetisPackageRoot(path.join(releases, active));
     }
     let cleanupWarning;
     const previous = activated ? source.name : installed?.previousRelease;

@@ -62,6 +62,15 @@ impl StdinPauseGate {
 
     pub(super) fn resume(&self) {
         self.drain_wake();
+        let _guard = self.in_read.lock();
+        self.paused.store(false, Ordering::Release);
+        self.cv.notify_all();
+    }
+
+    pub(super) fn stop_and_resume(&self, stop: &AtomicBool) {
+        self.drain_wake();
+        let _guard = self.in_read.lock();
+        stop.store(true, Ordering::Release);
         self.paused.store(false, Ordering::Release);
         self.cv.notify_all();
     }
@@ -286,15 +295,27 @@ fn write_private_temp(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 pub(super) fn open_url_in_browser(url: &str) {
     let clean = url.trim();
-    if !(clean.starts_with("https://") || clean.starts_with("http://") || clean.starts_with("mailto:")) {
+    if !(clean.starts_with("https://") || clean.starts_with("http://") || clean.starts_with("mailto:"))
+        || clean.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"')
+    {
         return;
     }
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(clean).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", clean])
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg(clean);
+        c
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("rundll32.exe");
+        c.args(["url.dll,FileProtocolHandler", clean]);
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(clean);
+        c
+    };
+    let _ = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(clean).spawn();
 }

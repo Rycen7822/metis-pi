@@ -394,6 +394,7 @@ fn flag_takes_value(flag: &str) -> bool {
             | "--thinking"
             | "--api-key"
             | "--agent-dir"
+            | "--session-dir"
             | "--cwd"
             | "--tools"
             | "--exclude-tools"
@@ -456,6 +457,9 @@ pub fn idx_cache_path_for(
     passthrough_args: &[OsString],
     env: &impl EnvLookup,
 ) -> Option<PathBuf> {
+    if is_sqlite_session_path(jsonl_path) {
+        return None;
+    }
     let agent_dir = resolve_agent_dir_with_args(passthrough_args, env)?;
     Some(cache_path_for_session(&agent_dir, jsonl_path))
 }
@@ -473,6 +477,23 @@ fn default_session_dir_for_cwd(
     Some(idx_default_session_dir(&agent_dir, cwd))
 }
 
+pub fn read_session_id_from_path(path: &Path) -> Option<String> {
+    if is_sqlite_session_path(path) {
+        let opts = StoreOptions {
+            read_only: true,
+            skip_quick_check: true,
+            ..Default::default()
+        };
+        let store = SessionStore::open_or_create(path, opts, false).ok()?;
+        let hdr_bytes = store.get_header().ok()??;
+        let (hdr_id, _) = parse_session_header_bytes(&hdr_bytes);
+        return hdr_id;
+    }
+    let mut f = File::open(path).ok()?;
+    let (hdr_id, _) = read_session_header(&mut f);
+    hdr_id
+}
+
 pub fn resolve_session_file_by_id(
     session_id: &str,
     passthrough_args: &[OsString],
@@ -484,50 +505,65 @@ pub fn resolve_session_file_by_id(
     }
     let dir = resolve_effective_custom_session_dir(passthrough_args, env)
         .or_else(|| default_session_dir_for_cwd(cwd, passthrough_args, env))?;
-    let suffix_jsonl = format!("_{session_id}.jsonl");
-    let suffix_db = format!("_{session_id}.db");
-    let exact_jsonl = format!("{session_id}.jsonl");
-    let exact_db = format!("{session_id}.db");
+    let suffix = format!("_{session_id}");
     let entries = fs::read_dir(&dir).ok()?;
+    let mut candidates: Vec<(bool, std::time::SystemTime, OsString, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.ends_with(&suffix_jsonl)
-            && !name.ends_with(&suffix_db)
-            && name != exact_jsonl
-            && name != exact_db
-        {
+        let (is_db, stem_str) = if let Some(s) = name.strip_suffix(".db") {
+            (true, s)
+        } else if let Some(s) = name.strip_suffix(".jsonl") {
+            (false, s)
+        } else {
+            continue;
+        };
+        if stem_str != session_id && !stem_str.ends_with(&suffix) {
             continue;
         }
-        if is_sqlite_session_path(&path) {
-            let opts = StoreOptions {
-                read_only: true,
-                skip_quick_check: true,
-                ..Default::default()
-            };
-            if let Ok(store) = SessionStore::open_or_create(&path, opts, false)
-                && let Ok(Some(hdr_bytes)) = store.get_header()
-            {
-                let (hdr_id, _) = parse_session_header_bytes(&hdr_bytes);
-                if hdr_id.as_deref() == Some(session_id) {
-                    return Some(path);
-                }
-            }
-        } else if let Ok(mut f) = File::open(&path) {
-            let (hdr_id, _) = read_session_header(&mut f);
-            if hdr_id.as_deref() == Some(session_id) {
-                return Some(path);
-            }
+        let mtime = session_file_effective_mtime(&path, is_db);
+        candidates.push((is_db, mtime, OsString::from(stem_str), path));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.3.cmp(&b.3)));
+    let mut shadowed_stems: HashSet<OsString> = HashSet::new();
+    for (is_db, _, stem, path) in candidates {
+        if !is_db && shadowed_stems.contains(&stem) {
+            continue;
+        }
+        let hdr_id = read_session_id_from_path(&path);
+        if hdr_id.as_deref() == Some(session_id) {
+            return Some(path);
+        }
+        if is_db && hdr_id.is_some() {
+            shadowed_stems.insert(stem);
         }
     }
     None
 }
 
+fn session_file_effective_mtime(path: &Path, is_db: bool) -> std::time::SystemTime {
+    let mut mtime = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    if is_db {
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        if let Ok(wm) = fs::metadata(Path::new(&wal))
+            && wm.is_file()
+            && let Ok(wt) = wm.modified()
+        {
+            mtime = mtime.max(wt);
+        }
+    }
+    mtime
+}
+
 fn find_latest_jsonl(dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
-    let mut candidates: Vec<(std::time::SystemTime, bool, PathBuf)> = Vec::new();
+    let mut candidates: Vec<(std::time::SystemTime, bool, OsString, PathBuf)> = Vec::new();
+    let mut db_by_stem: HashMap<OsString, PathBuf> = HashMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let ext = path.extension().and_then(|e| e.to_str());
@@ -540,36 +576,33 @@ fn find_latest_jsonl(dir: &Path) -> Option<PathBuf> {
         if !meta.is_file() {
             continue;
         }
-        let mut mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         let is_db = ext == Some("db");
+        let mtime = session_file_effective_mtime(&path, is_db);
+        let stem = path.file_stem().unwrap_or_default().to_os_string();
         if is_db {
-            let mut wal = path.as_os_str().to_os_string();
-            wal.push("-wal");
-            if let Ok(wm) = fs::metadata(Path::new(&wal))
-                && wm.is_file()
-                && let Ok(wt) = wm.modified()
-            {
-                mtime = mtime.max(wt);
-            }
+            db_by_stem.insert(stem.clone(), path.clone());
         }
-        candidates.push((mtime, is_db, path));
+        candidates.push((mtime, is_db, stem, path));
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, is_db, path) in candidates {
-        if !is_db {
-            return Some(path);
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut invalid_db_stems: HashSet<OsString> = HashSet::new();
+    for (_, is_db, stem, path) in candidates {
+        if is_db {
+            if read_session_id_from_path(&path).is_some() {
+                return Some(path);
+            }
+            invalid_db_stems.insert(stem);
+            continue;
         }
-        let opts = StoreOptions {
-            read_only: true,
-            skip_quick_check: true,
-            ..Default::default()
-        };
-        if let Ok(store) = SessionStore::open_or_create(&path, opts, false)
-            && let Ok(Some(hdr_bytes)) = store.get_header()
-            && parse_session_header_bytes(&hdr_bytes).0.is_some()
+        if let Some(db_path) = db_by_stem.get(&stem)
+            && !invalid_db_stems.contains(&stem)
         {
-            return Some(path);
+            if read_session_id_from_path(db_path).is_some() {
+                continue;
+            }
+            invalid_db_stems.insert(stem);
         }
+        return Some(path);
     }
     None
 }
@@ -2901,6 +2934,28 @@ mod tests {
         assert!(
             !warm_tail.defer_auto_wake_for_idx,
             "warm session with usable .v1.idx and small tail must not block auto-wake"
+        );
+
+        assert_eq!(read_session_id_from_path(&jsonl).as_deref(), Some("s-large"));
+        let db_path = dir.join("2026-12-01_fork-db.db");
+        let mut store = SessionStore::create_new(&db_path, metis_session_store::SyncMode::Normal).unwrap();
+        store
+            .append_raw_line(br#"{"type":"session","version":3,"id":"fork-db","timestamp":"2026-12-01T00:00:00Z","cwd":"/tmp"}"#)
+            .unwrap();
+        drop(store);
+        assert_eq!(read_session_id_from_path(&db_path).as_deref(), Some("fork-db"));
+        assert_eq!(idx_cache_path_for(&db_path, &[], &env), None);
+
+        let shadow_jsonl = dir.join("2026-12-01_fork-db.jsonl");
+        fs::write(
+            &shadow_jsonl,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"fork-db\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"cwd\":\"/tmp\"}\n",
+        )
+        .unwrap();
+        let dir_args = vec![OsString::from("--session-dir"), dir.as_os_str().to_os_string()];
+        assert_eq!(
+            resolve_session_file_by_id("fork-db", &dir_args, &dir, &env),
+            Some(db_path.clone())
         );
 
         let _ = fs::remove_dir_all(&dir);

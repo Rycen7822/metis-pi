@@ -108,6 +108,10 @@ impl<B: TtyBackend> TtySession<B> {
         self.guard.backend().size()
     }
 
+    pub fn is_acquired(&self) -> bool {
+        self.guard.state() == TtyState::Acquired
+    }
+
     /// Acquire raw mode and enter configured terminal modes (alt-screen, mouse, paste, Kitty query).
     pub fn start(&mut self, env: &impl EnvLookup) -> Result<(), TtyError> {
         self.guard.acquire()?;

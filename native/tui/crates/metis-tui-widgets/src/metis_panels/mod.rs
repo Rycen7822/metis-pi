@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 use metis_tui_render::{CopySpanKind, RowBreakKind, StyledRow, WrapInputSpan, WrapOptions, wrap_spans};
 
 pub use bg_shell::{BackgroundShellWidget, BgShellAction, BgShellSession};
-pub use btw::{BtwAccess, BtwAction, BtwPanel};
+pub use btw::{BtwAccess, BtwAction, BtwPanel, BtwRowKind};
 pub use condense::{
     CondenseField, CondenseFormAction, CondenseFormModal, CondenseOption, CondenseProgressWidget,
 };

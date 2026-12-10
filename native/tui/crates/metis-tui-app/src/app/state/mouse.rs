@@ -495,7 +495,9 @@ impl AppState {
                 self.store.doc.click_thinking_entry(&card.entry_id, card.run_index, true);
                 return Vec::new();
             }
-            if self.last_geometry.composer_box.contains(event.x, event.y) {
+            if !self.store.connection.is_disconnected()
+                && self.last_geometry.composer_box.contains(event.x, event.y)
+            {
                 return vec![AppCommand::PasteFromClipboard];
             }
         }

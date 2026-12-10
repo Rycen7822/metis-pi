@@ -46,7 +46,7 @@ pub enum PendingControlOp {
     AuthListProviders(u64),
     AuthListCredentials(u64),
     AuthLoginBegin { provider: String },
-    AuthLoginReply { provider: String },
+    AuthLoginReply { provider: String, login_id: Option<String> },
     TrustGet,
     TrustSet,
     SessionStats,
@@ -332,6 +332,9 @@ pub fn open_model_selector(app: &mut AppState) -> Vec<AppCommand> {
 }
 
 pub fn open_model_selector_with_query(app: &mut AppState, prefill: Option<String>) -> Vec<AppCommand> {
+    if reject_if_disconnected(app) {
+        return Vec::new();
+    }
     let mut initial = Vec::new();
     if let Some(model_id) = app.store.footer_snapshot.model_id.clone() {
         initial.push(ModelChoice {
@@ -398,6 +401,9 @@ pub fn cycle_thinking_level(app: &mut AppState) -> Vec<AppCommand> {
 }
 
 pub fn open_thinking_selector(app: &mut AppState) {
+    if reject_if_disconnected(app) {
+        return;
+    }
     let current = app
         .store
         .footer_snapshot
@@ -413,6 +419,9 @@ pub fn open_thinking_selector(app: &mut AppState) {
 }
 
 pub fn open_scoped_models(app: &mut AppState) -> Vec<AppCommand> {
+    if reject_if_disconnected(app) {
+        return Vec::new();
+    }
     let sel_gen = app
         .modals
         .open_selector(ActiveSelector::ScopedModels(ScopedModelsSelector::new(Vec::new())));
@@ -524,6 +533,9 @@ fn dispatch_resume_switch(
 }
 
 pub fn open_resume_selector(app: &mut AppState) -> Vec<AppCommand> {
+    if reject_if_disconnected(app) {
+        return Vec::new();
+    }
     let mut selector = ResumeSelector::new(Vec::new()).with_capabilities(false, false);
     selector.loading = true;
     let generation = selector.list_gen;
@@ -534,6 +546,9 @@ pub fn open_resume_selector(app: &mut AppState) -> Vec<AppCommand> {
 pub fn open_settings_selector(app: &mut AppState) -> Vec<AppCommand> {
     let items = build_local_settings(app);
     let sel_gen = app.modals.open_selector(ActiveSelector::Settings(SettingsSelector::new(items)));
+    if app.store.connection.is_disconnected() {
+        return Vec::new();
+    }
     send_control_op(
         app,
         "settings",
@@ -552,6 +567,9 @@ pub(crate) fn request_startup_settings_sync(app: &mut AppState) -> Vec<AppComman
 }
 
 pub fn open_login_flow(app: &mut AppState, provider_arg: &str) -> Vec<AppCommand> {
+    if reject_if_disconnected(app) {
+        return Vec::new();
+    }
     if !provider_arg.is_empty() {
         let provider = provider_arg.to_string();
         let _ = app
@@ -584,6 +602,9 @@ pub fn open_login_flow(app: &mut AppState, provider_arg: &str) -> Vec<AppCommand
 }
 
 pub fn open_logout_flow(app: &mut AppState, provider_arg: &str) -> Vec<AppCommand> {
+    if reject_if_disconnected(app) {
+        return Vec::new();
+    }
     if !provider_arg.is_empty() {
         return send_control_op(
             app,
@@ -665,6 +686,9 @@ pub fn open_session_stats(app: &mut AppState) -> Vec<AppCommand> {
     let _ = app
         .modals
         .open_selector(ActiveSelector::SessionStats(SessionStatsModal::new(initial)));
+    if app.store.connection.is_disconnected() {
+        return Vec::new();
+    }
     send_control_op(
         app,
         "stats",
@@ -738,6 +762,19 @@ pub fn run_bash_command(
         app.store.push_notification(
             NotifyLevel::Warning,
             "A bash command is already running (press Esc to abort)",
+        );
+        return Vec::new();
+    }
+    if !crate::panels::fits_control_ipc_frame(
+        Some("bash-0".to_string()),
+        Message::Bash(BashPayload {
+            command: command.clone(),
+            exclude_from_context,
+        }),
+    ) {
+        app.store.push_notification(
+            NotifyLevel::Error,
+            "Bash command exceeds the 1 MiB IPC frame limit",
         );
         return Vec::new();
     }
@@ -921,11 +958,14 @@ fn submit_auth_login_reply(
         app,
         "lreply",
         Message::AuthLoginReply(AuthLoginReplyPayload {
-            login_id,
+            login_id: login_id.clone(),
             value: Some(value),
             cancelled: false,
         }),
-        PendingControlOp::AuthLoginReply { provider },
+        PendingControlOp::AuthLoginReply {
+            provider,
+            login_id: Some(login_id),
+        },
     )
 }
 
@@ -1036,15 +1076,17 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
         ActiveSelector::Settings(s) => match s.handle_key(key) {
             SelectorOutcome::Closed => keep = false,
             SelectorOutcome::Action(SettingsAction::Update { id, value }) => {
-                apply_local_setting(app, &id, &value);
-                cmds.extend(send_control_op(
-                    app,
-                    "setupdate",
-                    Message::SettingsUpdate(SettingsUpdatePayload {
-                        patch: json!({ id: value }),
-                    }),
-                    PendingControlOp::Notice("Setting updated"),
-                ));
+                cmds.extend(apply_local_setting(app, &id, &value));
+                if !app.store.connection.is_disconnected() {
+                    cmds.extend(send_control_op(
+                        app,
+                        "setupdate",
+                        Message::SettingsUpdate(SettingsUpdatePayload {
+                            patch: json!({ id: value }),
+                        }),
+                        PendingControlOp::Notice("Setting updated"),
+                    ));
+                }
             }
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
         },
@@ -1381,17 +1423,24 @@ fn send_thinking_set(app: &mut AppState, level: String, persist: bool) -> Vec<Ap
     cmds
 }
 
+fn reject_if_disconnected(app: &mut AppState) -> bool {
+    if app.store.connection.is_disconnected() {
+        app.store.push_notification(
+            NotifyLevel::Error,
+            "Backend disconnected — control commands unavailable in read-only mode",
+        );
+        return true;
+    }
+    false
+}
+
 pub(super) fn send_control_op(
     app: &mut AppState,
     prefix: &str,
     message: Message,
     op: PendingControlOp,
 ) -> Vec<AppCommand> {
-    if app.store.connection.is_disconnected() {
-        app.store.push_notification(
-            NotifyLevel::Error,
-            "Backend disconnected — control commands unavailable in read-only mode",
-        );
+    if reject_if_disconnected(app) {
         return Vec::new();
     }
     let req_id = app.next_req_id(prefix);
@@ -1400,10 +1449,8 @@ pub(super) fn send_control_op(
 }
 
 fn ensure_searchable_rows_rendered(app: &mut AppState) {
-    if !app.store.doc.entries().is_empty()
-        && app.store.doc.entries().iter().any(|e| e.rendered.is_none())
-    {
-        let width = app.last_geometry.transcript.width.max(40);
+    if !app.store.doc.entries().is_empty() {
+        let width = app.last_geometry.transcript.width.max(8);
         app.store.doc.ensure_all_entries_rendered(
             width,
             &app.theme,
@@ -1549,20 +1596,24 @@ pub(super) fn build_local_settings(app: &AppState) -> Vec<SettingItem> {
     ]
 }
 
-fn apply_local_setting(app: &mut AppState, id: &str, value: &Value) {
+pub(super) fn parse_thinking_display_mode(s: &str) -> ThinkingDisplayMode {
+    match s {
+        "peek" => ThinkingDisplayMode::Peek,
+        "expanded" => ThinkingDisplayMode::Expanded,
+        _ => ThinkingDisplayMode::Hidden,
+    }
+}
+
+fn apply_local_setting(app: &mut AppState, id: &str, value: &Value) -> Vec<AppCommand> {
     match id {
         "ui.toolsExpanded" => {
             if let Some(b) = value.as_bool() {
-                app.store.tools_expanded = b;
+                return app.set_tools_expanded(b);
             }
         }
         "ui.thinkingMode" => {
             if let Some(s) = value.as_str() {
-                app.store.thinking_mode = match s {
-                    "peek" => ThinkingDisplayMode::Peek,
-                    "expanded" => ThinkingDisplayMode::Expanded,
-                    _ => ThinkingDisplayMode::Hidden,
-                };
+                app.set_thinking_mode(parse_thinking_display_mode(s));
             }
         }
         "ui.scrollbar" => {
@@ -1612,11 +1663,12 @@ fn apply_local_setting(app: &mut AppState, id: &str, value: &Value) {
         }
         "hideThinkingBlock" => {
             if let Some(b) = value.as_bool() {
-                app.store.thinking_mode = if b {
+                let mode = if b {
                     ThinkingDisplayMode::Hidden
                 } else {
                     ThinkingDisplayMode::Expanded
                 };
+                app.set_thinking_mode(mode);
             }
         }
         "fullscreenCopyOnSelect" => {
@@ -1639,8 +1691,14 @@ fn apply_local_setting(app: &mut AppState, id: &str, value: &Value) {
                 app.double_escape_action = s.to_string();
             }
         }
+        "theme" => {
+            if let Some(s) = value.as_str() {
+                app.reload_theme_by_name(s);
+            }
+        }
         _ => {}
     }
+    Vec::new()
 }
 
 fn write_debug_dump(app: &AppState, summary: &str) -> std::io::Result<std::path::PathBuf> {

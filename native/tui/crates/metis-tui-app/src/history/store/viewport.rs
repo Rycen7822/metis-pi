@@ -181,13 +181,17 @@ impl DocStore {
 
         let (_, _, _, mut vis_start, mut vis_end) = self.visible_window_snapshot(viewport_height);
 
-        let mut rendered_extra = false;
-        for idx in vis_start..vis_end {
-            if self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode) {
-                rendered_extra = true;
+        let max_passes = count.max(1);
+        for _ in 0..max_passes {
+            let mut rendered_extra = false;
+            for idx in vis_start..vis_end {
+                if self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode) {
+                    rendered_extra = true;
+                }
             }
-        }
-        if rendered_extra {
+            if !rendered_extra {
+                break;
+            }
             (_, _, _, vis_start, vis_end) = self.visible_window_snapshot(viewport_height);
         }
 
@@ -206,19 +210,15 @@ impl DocStore {
             let cache = self.ensure_row_starts();
             let mut visible_images = Vec::new();
             let mut clickable_cards = Vec::new();
-            let mut vp_row_cursor = 0usize;
             for (idx, &r_start) in cache.starts.iter().enumerate().take(vis_end).skip(vis_start) {
                 let Some(rendered) = &self.entries[idx].rendered else {
                     continue;
                 };
-                let first_vp_row = vp_row_cursor;
                 let r_end = r_start + rendered.rows.len();
                 let overlap_start = r_start.max(scroll_top);
                 let overlap_end = r_end.min(view_end);
-                if overlap_end > overlap_start {
-                    vp_row_cursor += overlap_end - overlap_start;
-                }
-                let end_vp_row = vp_row_cursor;
+                let first_vp_row = overlap_start.saturating_sub(scroll_top);
+                let end_vp_row = overlap_end.saturating_sub(scroll_top);
                 if end_vp_row > first_vp_row {
                     match &self.entries[idx].kind {
                         EntryKind::Assistant if !rendered.thinking_runs.is_empty() => {

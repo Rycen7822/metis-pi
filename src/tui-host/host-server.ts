@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { type HistorySessionSource, HistoryViewService } from "./history-view.ts";
@@ -179,7 +180,7 @@ export interface HeadlessSessionAdapter {
 	compact?(customInstructions?: string, signal?: AbortSignal): Promise<unknown>;
 	abortCompaction?(): Promise<void>;
 	abortRetry?(): Promise<void>;
-	runBash?(command: string, excludeFromContext: boolean, signal: AbortSignal): Promise<unknown>;
+	runBash?(command: string, excludeFromContext: boolean, signal: AbortSignal, liveId?: string): Promise<unknown>;
 	abortBash?(): Promise<void>;
 	queryCompletions?(query: CompletionQueryPayload, signal: AbortSignal): Promise<CompletionResultPayload>;
 	handleControlOp?(type: string, payload: unknown, signal: AbortSignal): Promise<unknown>;
@@ -205,6 +206,11 @@ export interface HostBootstrapContext {
 	readonly bridges: MetisBridgeRegistry;
 	requestBootDecision(req: BootDecisionRequest): Promise<BootDecisionOutcome>;
 	sendAuthResult?(loginId: string, ok: boolean, result?: unknown, error?: ProtocolError): void;
+	runSessionTransition?<T>(
+		reason: string,
+		op: () => Promise<T>,
+		options?: { kind?: "replace" | "reload" | "branch_switch" },
+	): Promise<T>;
 }
 
 export interface NativeHostServerOptions {
@@ -274,6 +280,8 @@ export class NativeHostServer {
 	private readonly pendingBootDecisions = new Map<string, PendingBootDecision>();
 	private readonly consumedBootRequestIds = new Set<string>();
 	private switchQueue: Promise<void> = Promise.resolve();
+	private pendingSwitches = 0;
+	private readonly switchContext = new AsyncLocalStorage<boolean>();
 
 	private session: HeadlessSessionAdapter | undefined;
 	private historyView: HistoryViewService | undefined;
@@ -705,6 +713,7 @@ export class NativeHostServer {
 				requestBootDecision: (req) => this.requestBootDecision(req),
 				sendAuthResult: (loginId, ok, result, error) =>
 					this.sendResponse(`auth-done:${loginId}`, ok, result, error),
+				runSessionTransition: (reason, op, opts) => this.runExternalSessionTransition(reason, op, opts),
 			});
 			if (this.disposed) {
 				await session.dispose?.();
@@ -1151,8 +1160,13 @@ export class NativeHostServer {
 				return;
 			}
 			case "turn.prompt": {
+				const onAborted = () => this.emit("control", "turn.ack", { disposition: "error", error: "Cancelled" }, env.id);
+				const active = this.pendingSwitches > 0
+					? await this.awaitSessionAfterSwitches(signal, env.id, onAborted)
+					: this.checkActiveSession(signal, env.id, onAborted);
+				if (!active) return;
 				try {
-					const ack = await session.prompt(env.payload as TurnPromptPayload, signal, env.id);
+					const ack = await active.prompt(env.payload as TurnPromptPayload, signal, env.id);
 					this.emit("control", "turn.ack", ack, env.id);
 				} catch (err) {
 					const error = err instanceof Error ? err.message : String(err);
@@ -1160,24 +1174,39 @@ export class NativeHostServer {
 				}
 				return;
 			}
-			case "turn.steer":
-				await session.steer?.(env.payload as TurnPromptPayload);
+			case "turn.steer": {
+				const active = this.pendingSwitches > 0
+					? await this.awaitSessionAfterSwitches(signal, env.id)
+					: this.checkActiveSession(signal, env.id);
+				if (!active) return;
+				await active.steer?.(env.payload as TurnPromptPayload);
 				this.ackOk(env.id);
 				return;
-			case "turn.follow_up":
-				await session.followUp?.(env.payload as TurnPromptPayload);
+			}
+			case "turn.follow_up": {
+				const active = this.pendingSwitches > 0
+					? await this.awaitSessionAfterSwitches(signal, env.id)
+					: this.checkActiveSession(signal, env.id);
+				if (!active) return;
+				await active.followUp?.(env.payload as TurnPromptPayload);
 				this.ackOk(env.id);
 				return;
+			}
 			case "turn.clear_queue": {
 				const cleared = await session.clearQueue?.();
 				this.ackOk(env.id, cleared ?? { steering: [], followUp: [] });
 				return;
 			}
-			case "turn.compact":
-				await session.compact?.((env.payload as { customInstructions?: string }).customInstructions, signal);
+			case "turn.compact": {
+				const active = this.pendingSwitches > 0
+					? await this.awaitSessionAfterSwitches(signal, env.id)
+					: this.checkActiveSession(signal, env.id);
+				if (!active) return;
+				await active.compact?.((env.payload as { customInstructions?: string }).customInstructions, signal);
 				this.ackOk(env.id);
 				this.scheduleControlledGc();
 				return;
+			}
 			case "turn.abort_compaction":
 				await session.abortCompaction?.();
 				this.ackOk(env.id);
@@ -1187,8 +1216,13 @@ export class NativeHostServer {
 				this.ackOk(env.id);
 				return;
 			case "bash": {
+				const active = this.pendingSwitches > 0
+					? await this.awaitSessionAfterSwitches(signal, env.id)
+					: this.checkActiveSession(signal, env.id);
+				if (!active) return;
 				const p = env.payload as { command: string; excludeFromContext?: boolean };
-				this.ackOk(env.id, await session.runBash?.(p.command, Boolean(p.excludeFromContext), signal));
+				const liveId = env.id ? `bash-${env.id}` : undefined;
+				this.ackOk(env.id, await active.runBash?.(p.command, Boolean(p.excludeFromContext), signal, liveId));
 				return;
 			}
 			case "abort_bash":
@@ -1216,34 +1250,38 @@ export class NativeHostServer {
 			case "session.clone":
 			case "session.import_jsonl":
 			case "session.navigate_tree":
-			case "session.reload": {
+			case "session.reload":
+			case "trust.set": {
 				await this.runSerializedSwitch(async () => {
+					if (this.disposed || this.session !== session) return;
+					if (signal.aborted) {
+						if (env.id) {
+							this.sendResponse(env.id, false, undefined, { code: "CANCELLED", message: "Cancelled" });
+						}
+						return;
+					}
 					const transitionGen = this.uiController.markTransitionStart();
 					const previousSessionId = session.sessionManager.getSessionId();
-					const mayPromptBeforeTransition = env.type === "session.fork" || env.type === "session.import_jsonl";
-					if (!mayPromptBeforeTransition) {
-						this.uiController.cancelAllPending(`session_transition:${env.type}`);
-						await this.bridges.onSessionTransition(`session_transition:${env.type}`);
-					}
 					const result = await session.handleControlOp?.(env.type, env.payload, signal);
-					const cancelled = Boolean(
-						result && typeof result === "object" && (result as { cancelled?: unknown }).cancelled === true,
-					);
-					if (!cancelled && this.session === session) {
-						const currentSessionId = session.sessionManager.getSessionId();
+					if (this.disposed) return;
+					if (!this.isResultFlag(result, "cancelled") && this.session === session) {
 						const replaced =
-							currentSessionId !== previousSessionId ||
-							Boolean(result && typeof result === "object" && (result as { replaced?: unknown }).replaced === true);
-						if (mayPromptBeforeTransition && replaced) {
-							this.uiController.cancelAllPending(`session_transition:${env.type}`);
-							await this.bridges.onSessionTransition(`session_transition:${env.type}`);
-						}
-						if (env.type !== "session.reload" && replaced) {
-							await this.bindSession(session);
-							this.emitSessionReplaced(env.type, previousSessionId);
-							this.uiController.replayTrackedUiSince(transitionGen);
-						} else if (env.type === "session.reload" || env.type === "session.navigate_tree") {
-							this.notifyViewInvalidated(env.type === "session.reload" ? "reload" : "branch_switch");
+							session.sessionManager.getSessionId() !== previousSessionId ||
+							this.isResultFlag(result, "replaced");
+						if (env.type !== "session.reload" && env.type !== "trust.set" && replaced) {
+							await this.finishSessionTransition(session, env.type, previousSessionId, transitionGen, "replace");
+						} else if (
+							env.type === "session.reload" ||
+							env.type === "trust.set" ||
+							env.type === "session.navigate_tree"
+						) {
+							await this.finishSessionTransition(
+								session,
+								env.type,
+								previousSessionId,
+								transitionGen,
+								env.type === "session.navigate_tree" ? "branch_switch" : "reload",
+							);
 						}
 					}
 					this.ackOk(env.id, result);
@@ -1274,8 +1312,84 @@ export class NativeHostServer {
 		}
 	}
 
+	private isResultFlag(result: unknown, key: "cancelled" | "replaced"): boolean {
+		return Boolean(result && typeof result === "object" && (result as Record<string, unknown>)[key] === true);
+	}
+
+	private checkActiveSession(
+		signal: AbortSignal,
+		envId: string | undefined,
+		onAborted?: () => void,
+	): HeadlessSessionAdapter | undefined {
+		const active = this.session;
+		if (!active || this.disposed) return undefined;
+		if (signal.aborted) {
+			if (onAborted) onAborted();
+			else this.ackOk(envId);
+			return undefined;
+		}
+		return active;
+	}
+
+	private async awaitSessionAfterSwitches(
+		signal: AbortSignal,
+		envId: string | undefined,
+		onAborted?: () => void,
+	): Promise<HeadlessSessionAdapter | undefined> {
+		while (this.pendingSwitches > 0) await this.switchQueue;
+		return this.checkActiveSession(signal, envId, onAborted);
+	}
+
+	private async finishSessionTransition(
+		session: HeadlessSessionAdapter,
+		reason: string,
+		previousSessionId: string,
+		transitionGen: number,
+		kind: "replace" | "reload" | "branch_switch",
+	): Promise<void> {
+		if (kind === "reload" || kind === "branch_switch") {
+			this.notifyViewInvalidated(kind);
+			return;
+		}
+		await this.bindSession(session);
+		this.emitSessionReplaced(reason, previousSessionId);
+		this.uiController.replayTrackedUiSince(transitionGen);
+	}
+
+	private async runExternalSessionTransition<T>(
+		reason: string,
+		op: () => Promise<T>,
+		options?: { kind?: "replace" | "reload" | "branch_switch" },
+	): Promise<T> {
+		const kind = options?.kind ?? "replace";
+		let result!: T;
+		const run = async () => {
+			const session = this.session;
+			if (!session || this.disposed) return;
+			const transitionGen = this.uiController.markTransitionStart();
+			const previousSessionId = session.sessionManager.getSessionId();
+			result = await op();
+			if (this.disposed || this.session !== session || this.isResultFlag(result, "cancelled")) return;
+			await this.finishSessionTransition(session, reason, previousSessionId, transitionGen, kind);
+		};
+		if (this.switchContext.getStore() === true) {
+			await run();
+		} else {
+			await this.runSerializedSwitch(run);
+		}
+		return result;
+	}
+
 	private runSerializedSwitch(task: () => Promise<void>): Promise<void> {
-		const next = this.switchQueue.then(task, task);
+		this.pendingSwitches += 1;
+		const wrapped = async () => {
+			try {
+				await this.switchContext.run(true, task);
+			} finally {
+				this.pendingSwitches = Math.max(0, this.pendingSwitches - 1);
+			}
+		};
+		const next = this.switchQueue.then(wrapped, wrapped);
 		this.switchQueue = next.catch(() => {});
 		return next;
 	}
@@ -1307,21 +1421,20 @@ export class NativeHostServer {
 		this.unsubscribeSession = undefined;
 		this.unsubscribeEntryLink = undefined;
 
-		if (this.transport.isConnected) {
-			const env: WireEnvelope = {
+		const shutdownEnvelope: WireEnvelope | undefined = this.transport.isConnected
+			? {
 				v: PROTOCOL_MAJOR,
 				lane: "control",
 				seq: this.nextSeq(),
 				type: "host.shutdown",
 				payload: { reason },
-			};
-			this.transport.sendEnvelope(env);
-		}
+			}
+			: undefined;
 		try {
 			await this.session?.dispose?.();
 		} finally {
 			try {
-				await this.transport.close(reason);
+				await this.transport.close(reason, shutdownEnvelope);
 			} finally {
 				this.releaseNativeHostLease();
 			}

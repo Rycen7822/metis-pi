@@ -1831,3 +1831,111 @@ fn ext_render_custom_tool_card_mcp_fallback_and_ansi_footer_status() {
         "extension status must preserve ANSI SGR color"
     );
 }
+
+#[test]
+fn cutover_widget_contracts_btw_mcp_panel_ctrl_c_and_kitty_shift_yn() {
+    let theme = Theme::metis_default();
+    let dim = theme.fg(metis_tui_render::ThemeToken::Dim);
+    let row = |s: &str| {
+        StyledRow::from_parts(
+            vec![(StyledSpan::new(s, dim), metis_tui_render::CopySpanKind::Literal(s.to_string()))],
+            RowBreakKind::HardNewline,
+        )
+    };
+    let mut btw = BtwPanel::new();
+    btw.push_tagged_row(row("secret thought"), BtwRowKind::Thinking);
+    btw.push_tagged_row(row("tool sum"), BtwRowKind::ToolSummary);
+    btw.push_tagged_row(row("tool detail"), BtwRowKind::ToolDetail);
+    let mut buf = CellBuffer::new(80, 20);
+    btw.render(&mut buf, Rect::new(0, 0, 80, 20), &theme);
+    let collapsed = buf_text(&buf);
+    assert!(!collapsed.contains("secret thought"));
+    assert!(!collapsed.contains("tool detail"));
+    assert_eq!(btw.handle_key(KeyEvent::ctrl('t')), SelectorOutcome::Handled);
+    assert_eq!(btw.handle_key(KeyEvent::ctrl('o')), SelectorOutcome::Handled);
+    buf.clear();
+    btw.render(&mut buf, Rect::new(0, 0, 80, 20), &theme);
+    let expanded = buf_text(&buf);
+    assert!(expanded.contains("secret thought"));
+    assert!(expanded.contains("tool detail"));
+
+    let mut mcp = McpPanel::new(vec![McpServerItem {
+        name: "demo".into(),
+        transport: "http".into(),
+        status: McpServerStatus::AuthRequired,
+        enabled: true,
+        tool_count: 1,
+        resource_count: 0,
+        tools: vec!["ping".into()],
+    }]);
+    assert_eq!(
+        mcp.handle_key(KeyEvent::char('x')),
+        SelectorOutcome::Action(McpAction::Logout { server: "demo".into() })
+    );
+    assert_eq!(
+        mcp.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT)),
+        SelectorOutcome::Action(McpAction::Reload)
+    );
+
+    let u_state: UsagePanelState =
+        serde_json::from_value(json!({ "status": "ready", "view": "graph", "graph": { "series": [] } })).unwrap();
+    let mut usage = UsagePanel::new(u_state);
+    assert_eq!(usage.handle_key(KeyEvent::ctrl('c')), SelectorOutcome::Action(UsageAction::Close));
+    assert_eq!(usage.handle_key(KeyEvent::ctrl('r')), SelectorOutcome::Ignored);
+
+    let c_state: ContextViewState =
+        serde_json::from_value(json!({ "tab": "usage", "usage": { "level": 1, "legend": [] } })).unwrap();
+    let mut ctx = ContextViewPanel::new(c_state);
+    assert_eq!(ctx.handle_key(KeyEvent::ctrl('c')), SelectorOutcome::Action(ContextViewAction::Close));
+    assert_eq!(ctx.handle_key(KeyEvent::ctrl('r')), SelectorOutcome::Ignored);
+
+    let mk = |id: &str, path: &str, ts: u64| ResumeSessionItem {
+        session_id: id.into(),
+        name: None,
+        cwd: "/work".into(),
+        path: path.into(),
+        updated_at_ms: ts,
+        message_count: 1,
+        preview: id.into(),
+        is_local: true,
+        parent_session_path: None,
+    };
+    let mut resume = ResumeSelector::new(vec![mk("cur", "/a", 2), mk("old", "/b", 1)]);
+    resume.current_session_path = Some("/a".into());
+    resume.delete_enabled = true;
+    resume.handle_key(KeyEvent::named(KeyCode::Down));
+    resume.handle_key(KeyEvent::ctrl('d'));
+    assert_eq!(
+        resume.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT)),
+        SelectorOutcome::Action(ResumeSelectorAction::Delete { session_id: "old".into() })
+    );
+
+    let cp_init: CustomProvidersState = serde_json::from_value(json!({
+        "screen": "settings",
+        "title": "Settings",
+        "formMode": true,
+        "actions": [
+            { "id": "save", "label": "Save" },
+            { "id": "delete", "label": "Delete" },
+            { "id": "back", "label": "Back" }
+        ]
+    }))
+    .unwrap();
+    let mut cp = CustomProvidersPanel::new(cp_init);
+    cp.handle_key(KeyEvent::named(KeyCode::Tab));
+    cp.handle_key(KeyEvent::named(KeyCode::Right));
+    cp.handle_key(KeyEvent::named(KeyCode::Right));
+    let cp_err: CustomProvidersState = serde_json::from_value(json!({
+        "screen": "settings",
+        "title": "Settings",
+        "formMode": true,
+        "fieldError": "Provider removed",
+        "actions": [{ "id": "back", "label": "Back" }]
+    }))
+    .unwrap();
+    cp.apply_state(cp_err);
+    assert_eq!(
+        cp.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(CustomProvidersAction::Invoke { action_id: "back".into(), item_value: None })
+    );
+}

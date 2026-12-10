@@ -21,7 +21,7 @@ impl DocStore {
 
     pub fn apply_body_part_for_req(&mut self, req_id: Option<&str>, mut part: BodyPartResultPayload) {
         if let Some(rid) = req_id {
-            if !self.in_flight_body_reqs.is_empty() && !self.in_flight_body_reqs.contains_key(rid) {
+            if !self.in_flight_body_reqs.contains_key(rid) {
                 return;
             }
             self.in_flight_body_reqs.remove(rid);

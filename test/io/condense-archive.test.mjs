@@ -414,3 +414,14 @@ test("archive failure is explicit and incomplete captured prefixes are not repor
   assert.throws(() => indexer.addBatch({ ...batch, toolCalls: [record("unwritten", "not persisted")] }, () => {}), /not persisted/);
   assert.equal((await indexer.getRecord("unwritten")), undefined);
 });
+
+test("ToolCallIndexer syncs SQLite .db session paths via incremental memory sync without failing JSONL verification", async (t) => {
+  const dir = temporaryDirectory(t, "condense-sqlite-path-");
+  const fakeDbPath = join(dir, "session.db");
+  writeFileSync(fakeDbPath, "SQLite format 3\0not-jsonl");
+  const { ctx, indexer } = queryFixture([record("sql-call-1", "SQLITE_OK_BODY", 11)]);
+  t.mock.method(ctx.sessionManager, "getSessionFile", () => fakeDbPath);
+  await indexer.reconstructFromSessionAsync(ctx, () => {});
+  const rec = await indexer.getRecord("sql-call-1@11");
+  assert.equal(rec?.resultText, "SQLITE_OK_BODY");
+});

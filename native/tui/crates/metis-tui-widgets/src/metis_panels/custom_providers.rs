@@ -170,10 +170,10 @@ impl CustomProvidersPanel {
         self.state = next;
         if let Some(err) = field_err {
             self.inline_error = Some(err);
-            return;
+        } else {
+            self.inline_error = None;
+            self.editor = None;
         }
-        self.inline_error = None;
-        self.editor = None;
         if screen_changed {
             self.query.clear();
             self.selected_row = 0;
@@ -182,6 +182,9 @@ impl CustomProvidersPanel {
             self.detail_scroll = 0;
             self.selected_action = 0;
             self.focus = if self.state.form_mode { FocusPane::Details } else { FocusPane::List };
+            if self.inline_error.is_some() {
+                self.editor = None;
+            }
         }
         let vis = self.visible_indices();
         let target = self.state.selected_value.clone().or(prev_val);
@@ -341,11 +344,14 @@ impl CustomProvidersPanel {
         let Some(editor) = &mut self.editor else { return SelectorOutcome::Handled };
         match editor {
             InlineEditor::Text { item_value, field_action, field, .. } => match field.handle_inline_edit_key(key) {
-                InlineEditEvent::Submitted(value) => SelectorOutcome::Action(CustomProvidersAction::EditField {
-                    item_value: item_value.clone(),
-                    field_action: field_action.clone(),
-                    value,
-                }),
+                InlineEditEvent::Submitted(value) => {
+                    field.set_text(value.clone());
+                    SelectorOutcome::Action(CustomProvidersAction::EditField {
+                        item_value: item_value.clone(),
+                        field_action: field_action.clone(),
+                        value,
+                    })
+                }
                 InlineEditEvent::Cancelled => {
                     self.editor = None;
                     self.inline_error = None;
@@ -445,8 +451,11 @@ impl CustomProvidersPanel {
             KeyCode::Left | KeyCode::Up => self.selected_action = wrap_step(self.selected_action, len, -1),
             KeyCode::Right | KeyCode::Down => self.selected_action = wrap_step(self.selected_action, len, 1),
             KeyCode::Enter | KeyCode::Char(' ') => {
-                let act = &self.state.actions[self.selected_action];
-                if !act.disabled { return self.invoke(&act.id.clone()); }
+                if let Some(act) = self.state.actions.get(self.selected_action)
+                    && !act.disabled
+                {
+                    return self.invoke(&act.id.clone());
+                }
             }
             _ => {}
         }

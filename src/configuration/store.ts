@@ -27,8 +27,18 @@ export function parseMetisConfig(text: string, path = METIS_CONFIG_FILE): MetisC
   try { return parse(text.replace(/^\uFEFF/, "")); }
   catch (error) { throw new MetisConfigError(path, `invalid TOML: ${(error as Error).message}`); }
 }
+function resolveBundledAsset(fileName: string): URL {
+  for (const rel of [`../../${fileName}`, `../../../${fileName}`, `../metis-pkg/${fileName}`]) {
+    const url = new URL(rel, import.meta.url);
+    try {
+      statSync(url);
+      return url;
+    } catch {}
+  }
+  return new URL(`../../${fileName}`, import.meta.url);
+}
 let template: string | undefined;
-const bundledTemplate = () => template ??= readFileSync(new URL("../../metis-pi.toml", import.meta.url), "utf8");
+const bundledTemplate = () => template ??= readFileSync(resolveBundledAsset(METIS_CONFIG_FILE), "utf8");
 let defaults: MetisConfig | undefined;
 export function defaultMetisConfig(): MetisConfig {
   defaults ??= parseMetisConfig(bundledTemplate());
@@ -216,7 +226,7 @@ function installGuide(agentDir: string): void {
   try {
     atomicWrite(
       join(agentDir, METIS_CONFIG_GUIDE),
-      readFileSync(new URL("../../metis-pi-config.md", import.meta.url), "utf8"),
+      readFileSync(resolveBundledAsset(METIS_CONFIG_GUIDE), "utf8"),
       true,
     );
   } catch (error) {
@@ -267,6 +277,22 @@ export function updateMetisConfig(agentDir: string, patch: MetisConfig): void {
   });
   // A documentation failure must not report a successfully persisted setting as lost.
   try { installGuide(agentDir); } catch { /* /metis-config init can retry guide installation */ }
+}
+/** Lock-serialized, fail-closed partial patch without requiring a bundled template file. */
+export function patchMetisConfig(agentDir: string, patch: MetisConfig): void {
+  withConfigLock(agentDir, () => {
+    const path = metisConfigPath(agentDir);
+    const raw = readMetisConfigText(agentDir);
+    const base = raw === undefined ? {} : parseMetisConfig(raw, path);
+    const merged = mergeMetisConfig(base, patch);
+    let rendered: string;
+    try {
+      rendered = renderMetisConfig(merged);
+    } catch {
+      rendered = `${stringify(merged)}\n`;
+    }
+    atomicWrite(path, rendered);
+  });
 }
 /** Initialize defaults without importing, rewriting or backing up other files. */
 export function initializeMetisConfig(agentDir: string): { created: boolean; path: string } {

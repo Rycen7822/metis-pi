@@ -38,10 +38,22 @@ function boundThreadForView(items: readonly BtwThreadItem[]): BtwThreadItem[] {
 		if (cached === undefined) {
 			const question = truncateUtf8ForView(src.question, MAX_BTW_VIEW_ITEM_TEXT_BYTES);
 			const answer = truncateUtf8ForView(src.answer, MAX_BTW_VIEW_ITEM_TEXT_BYTES);
+			const thinking = src.thinking ? truncateUtf8ForView(src.thinking, MAX_BTW_VIEW_ITEM_TEXT_BYTES) : undefined;
+			const tools = src.tools?.slice(-16).map((t) => ({
+				name: t.name,
+				...(t.preview ? { preview: truncateUtf8ForView(t.preview, 4096) } : {}),
+				...(t.isError ? { isError: true } : {}),
+			}));
 			const bounded: BtwThreadItem =
-				question === src.question && answer === src.answer
+				question === src.question && answer === src.answer && thinking === src.thinking && !src.tools
 					? src
-					: { ...src, question, answer };
+					: {
+							...src,
+							question,
+							answer,
+							...(thinking ? { thinking } : {}),
+							...(tools && tools.length > 0 ? { tools } : {}),
+						};
 			const itemBytes = Buffer.byteLength(JSON.stringify(bounded), "utf8") + 2;
 			cached = { bounded, itemBytes };
 			clampedBtwCache.set(src, cached);
@@ -54,6 +66,12 @@ function boundThreadForView(items: readonly BtwThreadItem[]): BtwThreadItem[] {
 	return out;
 }
 
+export interface BtwToolRecord {
+	name: string;
+	preview?: string;
+	isError?: boolean;
+}
+
 export interface BtwThreadItem {
 	question: string;
 	answer: string;
@@ -61,6 +79,8 @@ export interface BtwThreadItem {
 	provider: string;
 	model: string;
 	thinkingLevel: string;
+	thinking?: string;
+	tools?: BtwToolRecord[];
 	error?: string;
 }
 
@@ -136,18 +156,23 @@ export interface BtwBridgeBackend {
 	getModelLabel?(): string | undefined;
 }
 
-function extractTextFromContent(content: unknown): string {
-	if (typeof content === "string") return content.trim();
+function extractContentBlocks(content: unknown, kind: "text" | "thinking"): string {
+	if (kind === "text" && typeof content === "string") return content.trim();
 	if (!Array.isArray(content)) return "";
 	const parts: string[] = [];
 	for (const block of content) {
-		if (block && typeof block === "object" && (block as { type?: unknown }).type === "text") {
-			const text = (block as { text?: unknown }).text;
-			if (typeof text === "string" && text.length > 0) parts.push(text);
-		}
+		if (!block || typeof block !== "object") continue;
+		const rec = block as { type?: unknown; text?: unknown; thinking?: unknown };
+		if (rec.type !== kind) continue;
+		const val = kind === "thinking"
+			? (typeof rec.thinking === "string" ? rec.thinking : typeof rec.text === "string" ? rec.text : "")
+			: (typeof rec.text === "string" ? rec.text : "");
+		if (val.length > 0) parts.push(val);
 	}
 	return parts.join("\n").trim();
 }
+const extractTextFromContent = (content: unknown) => extractContentBlocks(content, "text");
+const extractThinkingFromContent = (content: unknown) => extractContentBlocks(content, "thinking");
 
 export class BtwBridge implements MetisBridge {
 	readonly id = BTW_BRIDGE_ID;
@@ -167,6 +192,7 @@ export class BtwBridge implements MetisBridge {
 	private pendingQuestion: string | null = null;
 	private activeSide: { session: BtwSideSession; modelKey: string; unsubscribe: () => void } | null = null;
 	private sideGeneration = 0;
+	private disposed = false;
 	private handoffInFlight = false;
 	private pendingRun: {
 		streamId: string;
@@ -176,6 +202,8 @@ export class BtwBridge implements MetisBridge {
 		messages: Array<{ role?: string; content?: unknown; stopReason?: string; errorMessage?: string }>;
 		turnCount: number;
 		toolResultCount: number;
+		thinkingChunks: string[];
+		tools: BtwToolRecord[];
 	} | null = null;
 	private readonly partOffsets = new DeltaOffsetTracker();
 
@@ -254,10 +282,12 @@ export class BtwBridge implements MetisBridge {
 				: "Write enabled for BTW.";
 		this.syncView();
 		try {
+			if (target === "read" && this.pendingRun !== null) {
+				this.pendingRun.cancelledByAccess = true;
+			}
 			const side = this.activeSide;
 			if (side) {
 				if (target === "read" && (side.session.isStreaming || this.pendingRun !== null)) {
-					if (this.pendingRun) this.pendingRun.cancelledByAccess = true;
 					await side.session.abort();
 				}
 				if (this.activeSide === side) {
@@ -298,6 +328,8 @@ export class BtwBridge implements MetisBridge {
 			messages: [] as Array<{ role?: string; content?: unknown; stopReason?: string; errorMessage?: string }>,
 			turnCount: 0,
 			toolResultCount: 0,
+			thinkingChunks: [] as string[],
+			tools: [] as BtwToolRecord[],
 		};
 		this.pendingRun = run;
 		this.activeStreamId = streamId;
@@ -305,13 +337,13 @@ export class BtwBridge implements MetisBridge {
 		this.draft = "";
 		this.partOffsets.clear();
 
-		const abortRunStart = (statusText: string, notifyText: string): BtwViewState => {
+		const abortRunStart = (statusText: string, notifyText?: string): BtwViewState => {
 			if (this.pendingRun === run) {
 				this.pendingRun = null;
 				this.activeStreamId = null;
 				this.pendingQuestion = null;
 				this.status = statusText;
-				this.host?.notify("error", notifyText);
+				if (notifyText) this.host?.notify("error", notifyText);
 				this.syncView();
 			}
 			return this.getState();
@@ -326,6 +358,8 @@ export class BtwBridge implements MetisBridge {
 		}
 
 		if (this.pendingRun !== run) return this.getState();
+		if (run.cancelledByAccess) return abortRunStart("Read mode. Active BTW request stopped.");
+		if (run.abortedByUser) return abortRunStart("BTW request aborted.");
 		if (!side || !side.session.model) {
 			return abortRunStart("No active model selected.", "No active model selected.");
 		}
@@ -369,6 +403,7 @@ export class BtwBridge implements MetisBridge {
 			if (this.pendingRun === run) {
 				const model = side.session.model;
 				const answer = (assistantMsg ? extractTextFromContent(assistantMsg.content) : "") || failure || "(No text response)";
+				const thinkingText = (assistantMsg ? extractThinkingFromContent(assistantMsg.content) : "") || run.thinkingChunks.join("").trim();
 				if (run.messages.length > 0 || failure) {
 					const item: BtwThreadItem = {
 						question,
@@ -377,6 +412,8 @@ export class BtwBridge implements MetisBridge {
 						provider: model?.provider ?? "unknown",
 						model: model?.id ?? "unknown",
 						thinkingLevel: side.session.thinkingLevel ?? "off",
+						...(thinkingText ? { thinking: thinkingText } : {}),
+						...(run.tools.length > 0 ? { tools: [...run.tools] } : {}),
 						...(failure ? { error: failure } : {}),
 					};
 					this.thread.push(item);
@@ -506,6 +543,7 @@ export class BtwBridge implements MetisBridge {
 	}
 
 	async dispose(reason: string): Promise<void> {
+		this.disposed = true;
 		this.unregisterAction?.();
 		this.unregisterAction = undefined;
 		this.unregisterOp?.();
@@ -543,7 +581,7 @@ export class BtwBridge implements MetisBridge {
 	}
 
 	private async ensureSideSession(): Promise<{ session: BtwSideSession; modelKey: string; unsubscribe: () => void } | null> {
-		if (!this.backend) return null;
+		if (this.disposed || !this.backend) return null;
 		const currentLabel = this.backend.getModelLabel?.();
 		if (
 			this.activeSide &&
@@ -551,14 +589,17 @@ export class BtwBridge implements MetisBridge {
 		) {
 			return this.activeSide;
 		}
+		const expectedGeneration = this.sideGeneration + 1;
 		await this.disposeSideSession();
-		const generation = this.sideGeneration;
+		if (this.disposed || this.sideGeneration !== expectedGeneration || !this.backend) {
+			return null;
+		}
 		const session = await this.backend.createSideSession({
 			getAccess: () => this.access,
 			seedThread: this.thread,
 		});
 		if (!session) return null;
-		if (generation !== this.sideGeneration) {
+		if (this.disposed || this.sideGeneration !== expectedGeneration) {
 			session.dispose();
 			return null;
 		}
@@ -584,6 +625,7 @@ export class BtwBridge implements MetisBridge {
 						: undefined;
 			const delta = event.assistantMessageEvent?.delta;
 			if (delta && blockKind) {
+				if (run && blockKind === "thinking") run.thinkingChunks.push(delta);
 				const liveId = `${streamId}:msg`;
 				const partId = String(event.assistantMessageEvent?.contentIndex ?? 0);
 				const offset = this.partOffsets.nextOffset(liveId, partId, delta);
@@ -623,8 +665,15 @@ export class BtwBridge implements MetisBridge {
 			return;
 		}
 		if (event.type === "tool_execution_end") {
-			if (run) run.toolResultCount += 1;
 			const preview = summarizeBoundedPreview(event.result);
+			if (run) {
+				run.toolResultCount += 1;
+				run.tools.push({
+					name: event.toolName,
+					...(preview.previewText ? { preview: preview.previewText } : {}),
+					...(event.isError ? { isError: true } : {}),
+				});
+			}
 			this.host?.emitToolFinished({
 				runId: streamId,
 				liveId: `${streamId}:${event.toolCallId}`,

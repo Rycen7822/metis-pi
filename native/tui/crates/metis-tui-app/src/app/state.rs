@@ -78,6 +78,9 @@ pub struct AppState {
     pub selection: MouseSelectionState,
     pub kitty_cache: KittyImageCache,
     pub theme: Theme,
+    pub theme_agent_dir: Option<PathBuf>,
+    pub theme_package_root: Option<PathBuf>,
+    pub color_cap: metis_tui_render::ColorCapability,
     pub appearance: AppearanceConfig,
     pub layout_cfg: LayoutConfig,
     pub cwd_display: String,
@@ -114,6 +117,7 @@ pub struct AppState {
     pending_search: Option<PendingSearchQuery>,
     btw_stream_tail: String,
     btw_stream_row_count: usize,
+    btw_stream_is_thinking: bool,
     req_seq: u64,
     front_buf: CellBuffer,
     back_buf: CellBuffer,
@@ -168,6 +172,9 @@ impl AppState {
             selection: MouseSelectionState::default(),
             kitty_cache: KittyImageCache::default(),
             theme: Theme::metis_default(),
+            theme_agent_dir: None,
+            theme_package_root: None,
+            color_cap: metis_tui_render::ColorCapability::TrueColor,
             appearance: AppearanceConfig::default(),
             layout_cfg: LayoutConfig::default(),
             cwd_display,
@@ -203,6 +210,7 @@ impl AppState {
             pending_search: None,
             btw_stream_tail: String::new(),
             btw_stream_row_count: 0,
+            btw_stream_is_thinking: false,
             req_seq: 1,
             front_buf: CellBuffer::new(0, 0),
             back_buf: CellBuffer::new(0, 0),
@@ -252,19 +260,87 @@ impl AppState {
         self.store.footer.show.show_cache = cfg.footer_show_cache;
         self.store.footer.show.show_changes = cfg.footer_show_changes;
         self.store.footer.show.show_speed = cfg.footer_show_speed;
-        self.store.footer.show.show_cost = false;
+        self.store.footer.show.show_cost = cfg.footer_show_cost;
+        self.store.tools_expanded = cfg.tools_expanded;
         self.store.working_indicator.show.elapsed = cfg.working_elapsed;
         self.store.working_indicator.show.thought = cfg.working_thought;
         self.store.working_indicator.show.tool = cfg.working_tool;
         self.store.working_indicator.show.tokens = cfg.working_tokens;
         self.store.working_indicator.show.speed = false;
         self.store.working_indicator.reduced_motion = !cfg.working_animation;
+        self.store.subagent_widget.reduced_motion = !cfg.working_animation;
         self.store.working_indicator.tick_interval =
             Duration::from_millis(cfg.working_animation_interval_ms.max(32));
         self.store.working_indicator.color_cap = color_cap;
+        self.color_cap = color_cap;
         self.store.doc.configure_appearance(&cfg, color_cap);
         self.appearance = cfg;
         self.mark_full_dirty();
+    }
+
+    pub fn set_theme_paths(&mut self, agent_dir: Option<PathBuf>, package_root: Option<PathBuf>) {
+        self.theme_agent_dir = agent_dir;
+        self.theme_package_root = package_root;
+    }
+
+    pub fn reload_theme_by_name(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let loaded = crate::appearance_config::load_theme(
+            Some(trimmed),
+            self.theme_agent_dir.as_deref(),
+            self.theme_package_root.as_deref(),
+        )
+        .downgrade(self.color_cap);
+        self.theme = loaded;
+        self.store.doc.invalidate_all_renders();
+        self.mark_full_dirty();
+    }
+
+    pub fn set_thinking_mode(&mut self, mode: metis_tui_widgets::ThinkingDisplayMode) {
+        use crate::appearance_config::{ThinkingCompletedPolicy, ThinkingStreamingPolicy};
+        use metis_tui_widgets::ThinkingDisplayMode;
+        self.store.thinking_mode = mode;
+        let (stream_cfg, comp_cfg, comp_mode) = match mode {
+            ThinkingDisplayMode::Expanded => (
+                ThinkingStreamingPolicy::Full,
+                ThinkingCompletedPolicy::Full,
+                ThinkingDisplayMode::Expanded,
+            ),
+            ThinkingDisplayMode::Peek => (
+                ThinkingStreamingPolicy::Peek,
+                ThinkingCompletedPolicy::Collapsed,
+                ThinkingDisplayMode::Hidden,
+            ),
+            ThinkingDisplayMode::Hidden => (
+                ThinkingStreamingPolicy::Collapsed,
+                ThinkingCompletedPolicy::Collapsed,
+                ThinkingDisplayMode::Hidden,
+            ),
+        };
+        self.appearance.thinking_streaming = stream_cfg;
+        self.appearance.thinking_completed = comp_cfg;
+        self.store.doc.set_thinking_policies(mode, comp_mode);
+        self.store
+            .doc
+            .set_thinking_explicitly_hidden(mode == ThinkingDisplayMode::Hidden);
+        self.store.doc.clear_thinking_overrides();
+        self.store.doc.invalidate_all_renders();
+        self.mark_full_dirty();
+    }
+
+    pub fn set_tools_expanded(&mut self, expanded: bool) -> Vec<AppCommand> {
+        self.store.tools_expanded = expanded;
+        self.store.doc.clear_local_expanded_overrides();
+        self.store.doc.invalidate_all_renders();
+        self.mark_full_dirty();
+        let mut cmds = self.request_ext_render_entries_cmds(false);
+        if expanded {
+            cmds.extend(self.maybe_expand_truncated_tools_cmds());
+        }
+        cmds
     }
 
     pub fn next_animation_interval(&self) -> Option<Duration> {
@@ -704,7 +780,7 @@ impl AppState {
             self.pending_search = None;
             return Vec::new();
         }
-        let Some(query) = self.composer.detect_completion_query(self.store.session_epoch) else {
+        let Some(query) = self.composer.detect_completion_query(self.store.host_session_epoch) else {
             self.composer.autocomplete = None;
             self.pending_search = None;
             return Vec::new();
@@ -926,7 +1002,7 @@ mod tests {
             }),
         ));
         for chunk in ["Hello ", "world\nLine 2", "\n", "Line 3"] {
-            st.apply_btw_stream_update(Some(chunk.into()), None, false);
+            st.apply_btw_stream_update(Some(chunk.into()), false, None, None, false);
         }
         let rows_after = match &st.modals.overlays[0].panel {
             ActiveMetisPanel::Btw(b) => b.rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>(),
@@ -943,7 +1019,7 @@ mod tests {
                 patch: json!({ "rows": ["Replaced"] }),
             }),
         ));
-        st.apply_btw_stream_update(Some("Fresh\nTail".into()), None, false);
+        st.apply_btw_stream_update(Some("Fresh\nTail".into()), false, None, None, false);
         let rows_replaced = match &st.modals.overlays[0].panel {
             ActiveMetisPanel::Btw(b) => b.rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>(),
             _ => panic!("expected btw overlay"),
@@ -1029,5 +1105,219 @@ mod tests {
         let (buf_sw, ansi_sw) = st.render_ansi(Some(&buf_hw), 80, 24, &emitter);
         assert!(ansi_sw.ends_with(&format!("\x1b[{};{}H\x1b[?25l", cy + 1, cx + 1)));
         assert!(buf_sw.get(cx, cy).unwrap().modifiers.contains(metis_tui_render::Modifiers::REVERSE));
+    }
+
+    #[test]
+    fn cutover_ui_contracts_entry_link_after_settled_thinking_mode_search_and_oversized_replies() {
+        use metis_tui_protocol::{
+            BlockDeltaPayload, DecisionKind, DecisionOpenPayload, Durability, EditorReadTextPayload,
+            EntryLinkPayload, RunSettledPayload,
+        };
+        use metis_tui_widgets::ThinkingDisplayMode;
+
+        let mut st = AppState::new("~/repo".into(), false);
+        st.handle_host_envelope(WireEnvelope::control(
+            None,
+            Some(1),
+            Message::RunSettled(RunSettledPayload {
+                run_id: "r1".into(),
+                aborted: false,
+                will_retry: false,
+                error: None,
+                turn_count: 1,
+                message_count: 1,
+                tool_result_count: 0,
+                stop_reason: Some("stop".into()),
+            }),
+        ));
+        st.handle_host_envelope(WireEnvelope::data(
+            None,
+            Some(2),
+            Message::BlockDelta(BlockDeltaPayload {
+                run_id: "r1".into(),
+                live_id: "r1:msg:2".into(),
+                part_id: "0".into(),
+                block_kind: "text".into(),
+                offset: 0,
+                delta: "late delta".into(),
+            }),
+        ));
+        st.handle_host_envelope(WireEnvelope::data(
+            None,
+            Some(3),
+            Message::EntryLink(EntryLinkPayload {
+                entry_id: "e-persisted-2".into(),
+                parent_id: None,
+                live_id: Some("r1:msg:2".into()),
+                entry_type: "message".into(),
+                durability: Durability::Written,
+                snapshot_leaf_id: Some("e-persisted-2".into()),
+                store_generation: 1,
+            }),
+        ));
+        assert!(st.store.doc.get_entry("e-persisted-2").is_some());
+        assert!(st.store.doc.get_entry("r1:msg:2").is_none());
+
+        st.set_thinking_mode(ThinkingDisplayMode::Peek);
+        assert_eq!(st.store.thinking_mode, ThinkingDisplayMode::Peek);
+        st.set_thinking_mode(ThinkingDisplayMode::Hidden);
+        assert_eq!(st.store.thinking_mode, ThinkingDisplayMode::Hidden);
+
+        st.handle_host_envelope(WireEnvelope::control(
+            None,
+            Some(4),
+            Message::DecisionOpen(DecisionOpenPayload {
+                request_id: "dec-big".into(),
+                kind: DecisionKind::Input,
+                title: "Big".into(),
+                message: None,
+                placeholder: None,
+                prefill: Some("x".repeat(1_200_000)),
+                options: Vec::new(),
+                fields: Vec::new(),
+                deadline_ms: None,
+                blocked_kind: metis_tui_protocol::BlockedKind::Input,
+                cancellable: true,
+            }),
+        ));
+        let dec_cmds = st.handle_key_sequence("\r", KeyContext::default(), Instant::now());
+        assert!(dec_cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(env)
+                if matches!(&env.message, Message::DecisionReply(r) if r.request_id == "dec-big" && r.cancelled)
+        )));
+
+        st.composer.set_text("\"".repeat(600_000));
+        let ed_cmds = st.handle_host_envelope(WireEnvelope::control(
+            None,
+            Some(5),
+            Message::EditorReadText(EditorReadTextPayload {
+                request_id: "ed-big".into(),
+            }),
+        ));
+        assert!(ed_cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(env)
+                if matches!(&env.message, Message::EditorReadTextReply(r) if r.request_id == "ed-big" && !r.text.is_empty())
+                    && metis_tui_protocol::encode_json_line(env, metis_tui_protocol::DEFAULT_MAX_JSON_LINE_BYTES).is_ok()
+        )));
+
+        st.store.doc.register_body_request("bp-stale".into(), "asst-e1".into());
+        st.store.doc.bump_viewport_generation();
+        st.store.doc.apply_body_part_for_req(
+            Some("bp-stale"),
+            metis_tui_protocol::BodyPartResultPayload {
+                entry_id: "asst-e1".into(),
+                block_id: None,
+                byte_offset: 0,
+                total_bytes: 90,
+                text: Some(r#"{"type":"message","message":{"role":"assistant","content":"stale"}}"#.into()),
+                blob_id: None,
+                eof: true,
+                truncated: false,
+            },
+        );
+        assert!(
+            st.store
+                .doc
+                .entries()
+                .iter()
+                .find(|e| e.id == "asst-e1")
+                .and_then(|e| e.hydrated.as_ref())
+                .and_then(|h| h.fetched_body.as_ref())
+                .is_none()
+        );
+
+        let mut vp_doc = crate::history::DocStore::new(1024 * 1024);
+        let big_body = (0..35).map(|i| format!("line-{i}")).collect::<Vec<_>>().join("\n");
+        for i in 0..7 {
+            vp_doc.apply_tool_started(metis_tui_protocol::ToolStartedPayload {
+                run_id: "r-vp".into(),
+                live_id: format!("tc-{i}"),
+                tool_call_id: format!("tc-{i}"),
+                parent_tool_call_id: None,
+                tool_name: "bash".into(),
+                phase: metis_tui_protocol::ToolPhase::Executing,
+                args_summary: Some("echo".into()),
+                rendered_lines: None,
+                rendered_width: None,
+            });
+            vp_doc.apply_tool_finished(metis_tui_protocol::ToolFinishedPayload {
+                run_id: "r-vp".into(),
+                live_id: format!("tc-{i}"),
+                tool_call_id: format!("tc-{i}"),
+                parent_tool_call_id: None,
+                tool_name: "bash".into(),
+                is_error: false,
+                preview_text: big_body.clone(),
+                truncated: false,
+                body_ref: None,
+                duration_ms: None,
+                images: Vec::new(),
+                diff: None,
+                rendered_lines: None,
+                rendered_width: None,
+            });
+        }
+        let vp_theme = Theme::metis_default();
+        vp_doc.ensure_all_entries_rendered(80, &vp_theme, true, ThinkingDisplayMode::Hidden);
+        vp_doc.invalidate_all_renders();
+        let prepared = vp_doc.prepare_viewport(80, 30, &vp_theme, false, ThinkingDisplayMode::Hidden);
+        for idx in prepared.visible_entry_range.clone() {
+            assert!(vp_doc.entries()[idx].rendered.is_some());
+        }
+
+        let mk_ready = |conn: &str| {
+            WireEnvelope::control(
+                None,
+                None,
+                Message::HostReady(metis_tui_protocol::HostReadyPayload {
+                    snapshot: metis_tui_protocol::SnapshotKey {
+                        connection_id: conn.into(),
+                        session_id: "s-hib".into(),
+                        ..sample_snapshot()
+                    },
+                    has_model: true,
+                    needs_login: false,
+                    project_trusted: true,
+                    cwd: None,
+                    diagnostics: Vec::new(),
+                }),
+            )
+        };
+        st.handle_host_envelope(mk_ready("c1"));
+        assert_eq!(st.store.host_session_epoch, 1);
+        let mk_speed = |seq: u64, tps: f64| {
+            WireEnvelope::control(
+                None,
+                None,
+                Message::Status(metis_tui_protocol::StatusPayload {
+                    key: "metis:telemetry".into(),
+                    text: Some(format!(
+                        r#"{{"throughput":{{"seq":{seq},"outputTokens":100,"durationMs":1000,"tokensPerSecond":{tps},"kind":"calibrated"}}}}"#
+                    )),
+                }),
+            )
+        };
+        st.handle_host_envelope(mk_speed(1, 100.0));
+        st.handle_host_envelope(mk_speed(2, 100.0));
+        st.handle_host_envelope(mk_ready("c2"));
+        assert_eq!(st.store.host_session_epoch, 1);
+        assert!(st.store.session_epoch >= 2);
+        st.handle_host_envelope(mk_speed(1, 222.0));
+        assert_eq!(st.store.footer_snapshot.speed.as_ref().map(|s| s.tokens_per_sec), Some(222.0));
+
+        st.store.pending_steering.push("queued".into());
+        st.handle_host_disconnected("peer_closed".into(), String::new());
+        assert!(st.store.pending_steering.is_empty());
+        let disc_cmds = st.handle_key_sequence(
+            "\x1b[83;6u",
+            KeyContext {
+                kitty_active: true,
+                is_windows_terminal: false,
+            },
+            Instant::now(),
+        );
+        assert!(!disc_cmds.iter().any(|c| matches!(c, AppCommand::SendEnvelope(_))));
     }
 }

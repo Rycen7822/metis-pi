@@ -251,8 +251,9 @@ impl UsagePanel {
                     self.filter_field.set_text("");
                     Self::send("set_filter", json!({ "filter": "" }))
                 }
-                InlineEditEvent::Submitted(_) => {
+                InlineEditEvent::Submitted(val) => {
                     self.filtering = false;
+                    self.filter_field.set_text(val);
                     SelectorOutcome::Handled
                 }
                 InlineEditEvent::Continue => {
@@ -265,6 +266,12 @@ impl UsagePanel {
             };
         }
 
+        if key.is_ctrl('c') {
+            return SelectorOutcome::Action(UsageAction::Close);
+        }
+        if key.modifiers.ctrl || key.modifiers.alt {
+            return SelectorOutcome::Ignored;
+        }
         if self.state.status == "loading" {
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => SelectorOutcome::Action(UsageAction::Close),
@@ -274,7 +281,9 @@ impl UsagePanel {
 
         match key.code {
             KeyCode::Esc => {
-                if self.state.view == "table" && !self.filter_field.text().is_empty() {
+                let has_table_filter = !self.filter_field.text().is_empty()
+                    || self.state.table.as_ref().is_some_and(|t| !t.filter.is_empty());
+                if self.state.view == "table" && has_table_filter {
                     self.filter_field.set_text("");
                     return Self::send("set_filter", json!({ "filter": "" }));
                 }

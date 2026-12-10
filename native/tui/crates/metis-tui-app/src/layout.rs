@@ -167,7 +167,7 @@ pub fn render_fullscreen_frame_into(
     let content = Rect::new(content_x, 0, content_w, rows);
 
     let prefix_w: u16 = if cfg.composer_prompt_prefix { 2 } else { 1 };
-    let composer_inner_w = content_w.saturating_sub(prefix_w + 1).max(4);
+    let composer_inner_w = content_w.saturating_sub(prefix_w + 1).max(1);
     let (comp_lines, cursor_row, cursor_col) = ctx.composer.visual_lines_and_cursor_arc(usize::from(composer_inner_w));
     let max_composer_visible = ((usize::from(rows) * 30) / 100)
         .max(5)
@@ -242,7 +242,7 @@ pub fn render_fullscreen_frame_into(
         .min(10);
 
     let autocomplete_menu = if !ctx.modals.has_blocking_modal()
-        && ctx.modals.overlays.is_empty()
+        && !ctx.modals.has_visible_overlay()
         && ctx.modals.search.is_none()
     {
         ctx.composer.autocomplete.as_ref().filter(|m| !m.items.is_empty())
@@ -520,7 +520,7 @@ pub fn render_fullscreen_frame_into(
             cursor_col,
             disconnected: ctx.store.connection.is_disconnected(),
             modal_blocks_focus: ctx.modals.has_blocking_modal()
-                || !ctx.modals.overlays.is_empty()
+                || ctx.modals.has_visible_overlay()
                 || ctx.store.boot_resume_loading,
             surface: cfg.composer_surface,
             prompt_prefix: cfg.composer_prompt_prefix,
@@ -580,7 +580,7 @@ pub fn render_fullscreen_frame_into(
     let kitty_deletions = apply_viewport_kitty_images(buf, transcript, &view, &overlay_rects, ctx.kitty_cache);
     let shimmer_eligible = working_rect_drawn.is_some()
         && !ctx.modals.has_blocking_modal()
-        && ctx.modals.overlays.is_empty()
+        && !ctx.modals.has_visible_overlay()
         && ctx.modals.selector.is_none()
         && ctx.modals.search.is_none()
         && ctx.composer.autocomplete.is_none()
@@ -694,7 +694,7 @@ fn paint_jump_or_banner_pill(buf: &mut CellBuffer, transcript: Rect, ctx: &Frame
         && transcript.height >= 1
         && transcript.width >= 12
         && !ctx.modals.has_blocking_modal()
-        && ctx.modals.overlays.is_empty()
+        && !ctx.modals.has_visible_overlay()
         && ctx.modals.selector.is_none()
     {
         let pill_text = truncate_to_width(&format!(" {banner} "), usize::from(transcript.width));
@@ -754,7 +754,7 @@ fn paint_active_overlays(
         overlay_rects.push(bar);
     }
 
-    if let Some(overlay) = ctx.modals.overlays.last_mut() {
+    if let Some(overlay) = ctx.modals.top_visible_overlay_mut() {
         overlay_rects.push(paint_metis_overlay(buf, content, overlay, theme));
     }
     if let Some(selector) = &mut ctx.modals.selector {

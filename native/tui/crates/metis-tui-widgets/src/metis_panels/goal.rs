@@ -279,6 +279,7 @@ impl GoalPopup {
             return SelectorOutcome::Handled;
         }
         let buttons = self.buttons();
+        self.selected_button = self.selected_button.min(buttons.len().saturating_sub(1));
         if key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Left => {
@@ -394,6 +395,7 @@ impl GoalPopup {
             }
             GoalInputMode::View => {
                 let buttons = self.buttons();
+                self.selected_button = self.selected_button.min(buttons.len().saturating_sub(1));
                 let owned: Vec<(String, metis_tui_render::Style, GoalButton)> = buttons
                     .iter()
                     .enumerate()

@@ -40,8 +40,10 @@ pub struct AppearanceConfig {
     pub footer_show_cache: bool,
     pub footer_show_changes: bool,
     pub footer_show_speed: bool,
+    pub footer_show_cost: bool,
     pub footer_location_expanded: bool,
     pub footer_prune_expanded: bool,
+    pub tools_expanded: bool,
     pub thinking_streaming: ThinkingStreamingPolicy,
     pub thinking_completed: ThinkingCompletedPolicy,
     pub thinking_rail: bool,
@@ -79,8 +81,10 @@ impl Default for AppearanceConfig {
             footer_show_cache: true,
             footer_show_changes: true,
             footer_show_speed: true,
+            footer_show_cost: false,
             footer_location_expanded: false,
             footer_prune_expanded: false,
+            tools_expanded: false,
             thinking_streaming: ThinkingStreamingPolicy::Peek,
             thinking_completed: ThinkingCompletedPolicy::Collapsed,
             thinking_rail: true,
@@ -226,6 +230,16 @@ impl AppearanceConfig {
             ("appearance.footer", "showSpeed") => {
                 if let Some(b) = parse_bool(val) {
                     self.footer_show_speed = b;
+                }
+            }
+            ("appearance.footer", "showCost") => {
+                if let Some(b) = parse_bool(val) {
+                    self.footer_show_cost = b;
+                }
+            }
+            ("appearance.ui", "toolsExpanded") => {
+                if let Some(b) = parse_bool(val) {
+                    self.tools_expanded = b;
                 }
             }
             ("appearance.footer", "locationExpanded") => {
@@ -430,6 +444,9 @@ pub fn load_theme(
     if let Some(t) = try_load_theme_from_dirs(&name, agent_dir, package_root) {
         return t;
     }
+    if name.eq_ignore_ascii_case("light") {
+        return Theme::light_default();
+    }
     Theme::metis_default()
 }
 
@@ -470,6 +487,16 @@ fn try_load_theme_from_dirs(name: &str, agent_dir: Option<&Path>, package_root: 
     }
     if let Some(root) = package_root {
         candidates.push(root.join("themes").join(&file_name));
+        candidates.push(
+            root.join("node_modules")
+                .join("@earendil-works")
+                .join("pi-coding-agent")
+                .join("dist")
+                .join("modes")
+                .join("interactive")
+                .join("theme")
+                .join(&file_name),
+        );
     }
     for cand in candidates {
         if let Ok(theme) = Theme::from_json_file(&cand) {

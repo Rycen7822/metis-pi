@@ -22,6 +22,13 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
     if !response.ok {
         app.store.doc.fail_body_request(&response.request_id);
         app.restore_pending_prompt_on_error(&response.request_id);
+        if let Some(PendingControlOp::AuthLoginReply {
+            login_id: Some(lid),
+            ..
+        }) = &op
+        {
+            app.pending_ops.remove(&format!("auth-done:{lid}"));
+        }
         let is_cancelled = response
             .error
             .as_ref()
@@ -186,7 +193,10 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                 && matches!(app.modals.selector, Some(ActiveSelector::Settings(_)))
             {
                 let mut items = build_local_settings(app);
-                items.extend(parse_host_settings(&result));
+                let mut local_ids = std::collections::HashSet::new();
+                collect_setting_ids(&items, &mut local_ids);
+                local_ids.insert("fullscreenScrollbar".to_string());
+                items.extend(parse_host_settings(&result, &local_ids));
                 if let Some(ActiveSelector::Settings(existing)) = &mut app.modals.selector {
                     existing.root = items;
                     existing.selected = existing.selected.min(existing.root.len().saturating_sub(1));
@@ -221,10 +231,10 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
             }
         }
         PendingControlOp::AuthLoginBegin { provider } => {
-            apply_auth_step_response(app, &provider, &result);
+            cmds.extend(apply_auth_step_response(app, &provider, None, &result));
         }
-        PendingControlOp::AuthLoginReply { provider } => {
-            apply_auth_step_response(app, &provider, &result);
+        PendingControlOp::AuthLoginReply { provider, login_id } => {
+            cmds.extend(apply_auth_step_response(app, &provider, login_id.as_deref(), &result));
         }
         PendingControlOp::TrustGet => {
             let trusted = bool_field(&result, &["trusted"]).unwrap_or(false);
@@ -673,12 +683,37 @@ fn parse_resume_sessions(v: &Value, current_cwd: &str) -> Vec<ResumeSessionItem>
         .collect()
 }
 
-fn parse_host_settings(v: &Value) -> Vec<SettingItem> {
+fn collect_setting_ids(items: &[SettingItem], out: &mut std::collections::HashSet<String>) {
+    for item in items {
+        out.insert(item.id.clone());
+        if let SettingKind::Submenu(children) = &item.kind {
+            collect_setting_ids(children, out);
+        }
+    }
+}
+
+fn parse_host_settings(v: &Value, skip_ids: &std::collections::HashSet<String>) -> Vec<SettingItem> {
     let Some(obj) = v.as_object() else {
         return Vec::new();
     };
+    let theme_options: Vec<String> = v
+        .get("availableThemes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| vec!["metis-pi".into(), "dark".into(), "light".into()]);
     let mut out = Vec::new();
     for (k, val) in obj {
+        if skip_ids.contains(k.as_str()) {
+            continue;
+        }
         let kind = if let Some(b) = val.as_bool() {
             SettingKind::Bool(b)
         } else if let Some(i) = val.as_i64() {
@@ -692,7 +727,7 @@ fn parse_host_settings(v: &Value) -> Vec<SettingItem> {
             let mut options: Vec<String> = match k.as_str() {
                 "doubleEscapeAction" => vec!["tree".into(), "fork".into(), "none".into()],
                 "steeringMode" | "followUpMode" => vec!["one-at-a-time".into(), "all".into()],
-                "theme" => vec!["dark".into(), "light".into()],
+                "theme" => theme_options.clone(),
                 _ => vec![s.to_string()],
             };
             let index = if let Some(pos) = options.iter().position(|o| o == s) {
@@ -731,24 +766,28 @@ fn parse_credentials(v: &Value) -> Vec<CredentialChoice> {
         .collect()
 }
 
-fn apply_auth_step_response(app: &mut AppState, provider: &str, v: &Value) {
-    let login_id = str_field(v, &["loginId", "login_id"]);
+fn clear_auth_login_state(app: &mut AppState, login_id: Option<&str>) {
+    if let Some(lid) = login_id {
+        app.pending_ops.remove(&format!("auth-done:{lid}"));
+    }
+    if matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
+        app.modals.selector = None;
+    }
+}
+
+fn apply_auth_step_response(
+    app: &mut AppState,
+    provider: &str,
+    fallback_login_id: Option<&str>,
+    v: &Value,
+) -> Vec<AppCommand> {
+    let login_id = str_field(v, &["loginId", "login_id"]).or_else(|| fallback_login_id.map(ToString::to_string));
     if bool_field(v, &["cancelled"]) == Some(true) {
-        if let Some(lid) = &login_id {
-            app.pending_ops.remove(&format!("auth-done:{lid}"));
-        }
-        if matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
-            app.modals.selector = None;
-        }
-        return;
+        clear_auth_login_state(app, login_id.as_deref());
+        return Vec::new();
     }
     if bool_field(v, &["done"]) == Some(true) {
-        if let Some(lid) = &login_id {
-            app.pending_ops.remove(&format!("auth-done:{lid}"));
-        }
-        if matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
-            app.modals.selector = None;
-        }
+        clear_auth_login_state(app, login_id.as_deref());
         if let crate::store::ConnectionState::Ready {
             has_model,
             needs_login,
@@ -765,30 +804,39 @@ fn apply_auth_step_response(app: &mut AppState, provider: &str, v: &Value) {
         }
         app.store
             .push_notification(NotifyLevel::Info, format!("Logged in to {provider}"));
-        return;
+        return Vec::new();
     }
     if let Some(modal) = parse_auth_login_modal(provider, v) {
         if !matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
-            return;
+            if let Some(lid) = modal.login_id() {
+                app.pending_ops.remove(&format!("auth-done:{lid}"));
+                return vec![AppCommand::control(
+                    None,
+                    Message::AuthLoginCancel(metis_tui_protocol::AuthLoginCancelPayload {
+                        login_id: lid.to_string(),
+                    }),
+                )];
+            }
+            return Vec::new();
         }
         if let Some(lid) = modal.login_id() {
             app.pending_ops.insert(
                 format!("auth-done:{lid}"),
                 PendingControlOp::AuthLoginReply {
                     provider: provider.to_string(),
+                    login_id: Some(lid.to_string()),
                 },
             );
         }
         app.modals.selector = Some(ActiveSelector::AuthLogin(modal));
     } else {
-        if matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
-            app.modals.selector = None;
-        }
+        clear_auth_login_state(app, login_id.as_deref());
         app.store.push_notification(
             NotifyLevel::Error,
             format!("Login flow for {provider} did not return a valid session"),
         );
     }
+    Vec::new()
 }
 
 fn parse_auth_login_modal(provider: &str, v: &Value) -> Option<AuthLoginModal> {
@@ -901,19 +949,42 @@ fn apply_host_display_settings(app: &mut AppState, result: &Value) {
     if let Some(show_images) = settings.get("showImages").and_then(Value::as_bool) {
         app.store.doc.set_show_images(show_images);
     }
-    if let Some(hide_thinking) = settings.get("hideThinkingBlock").and_then(Value::as_bool) {
-        app.store.thinking_mode = if hide_thinking {
+    if let Some(mode_str) = settings.get("ui.thinkingMode").and_then(Value::as_str) {
+        app.set_thinking_mode(super::parse_thinking_display_mode(mode_str));
+    } else if let Some(hide_thinking) = settings.get("hideThinkingBlock").and_then(Value::as_bool) {
+        let mode = if hide_thinking {
             metis_tui_widgets::ThinkingDisplayMode::Hidden
         } else {
-            match app.appearance.thinking_completed {
-                crate::appearance_config::ThinkingCompletedPolicy::Full => {
+            match (app.appearance.thinking_streaming, app.appearance.thinking_completed) {
+                (_, crate::appearance_config::ThinkingCompletedPolicy::Full)
+                | (crate::appearance_config::ThinkingStreamingPolicy::Full, _) => {
                     metis_tui_widgets::ThinkingDisplayMode::Expanded
                 }
-                crate::appearance_config::ThinkingCompletedPolicy::Collapsed => {
-                    metis_tui_widgets::ThinkingDisplayMode::Hidden
+                (crate::appearance_config::ThinkingStreamingPolicy::Peek, _) => {
+                    metis_tui_widgets::ThinkingDisplayMode::Peek
                 }
+                _ => metis_tui_widgets::ThinkingDisplayMode::Hidden,
             }
         };
+        app.set_thinking_mode(mode);
+    }
+    if let Some(tools_exp) = settings.get("ui.toolsExpanded").and_then(Value::as_bool) {
+        app.store.tools_expanded = tools_exp;
+    }
+    if let Some(reduced) = settings.get("ui.reducedMotion").and_then(Value::as_bool) {
+        app.store.working_indicator.reduced_motion = reduced;
+        app.store.subagent_widget.reduced_motion = reduced;
+    }
+    for (key, slot) in [
+        ("footer.details", &mut app.store.footer.show.details),
+        ("footer.showCache", &mut app.store.footer.show.show_cache),
+        ("footer.showChanges", &mut app.store.footer.show.show_changes),
+        ("footer.showSpeed", &mut app.store.footer.show.show_speed),
+        ("footer.showCost", &mut app.store.footer.show.show_cost),
+    ] {
+        if let Some(v) = settings.get(key).and_then(Value::as_bool) {
+            *slot = v;
+        }
     }
     if let Some(copy_sel) = settings.get("fullscreenCopyOnSelect").and_then(Value::as_bool) {
         app.copy_on_select = copy_sel;
@@ -939,6 +1010,12 @@ fn apply_host_display_settings(app: &mut AppState, result: &Value) {
     }
     if let Some(editor) = settings.get("externalEditor").and_then(Value::as_str) {
         app.external_editor = (!editor.trim().is_empty()).then(|| editor.to_string());
+    }
+    if let Some(theme_name) = settings.get("theme").and_then(Value::as_str) {
+        let trimmed = theme_name.trim();
+        if !trimmed.is_empty() && trimmed != app.theme.name {
+            app.reload_theme_by_name(trimmed);
+        }
     }
     if let Some(levels) = result.get("availableThinkingLevels").and_then(Value::as_array) {
         let parsed: Vec<String> = levels

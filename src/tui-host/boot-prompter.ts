@@ -110,6 +110,14 @@ function encodeBootResumeMeta(s: PiSessionInfoLike, resolvedCwd: string): string
 	return JSON.stringify(payload);
 }
 
+function normalizeBootTitle(raw: string): string {
+	return raw
+		.replace(/\s*\r?\n\s*/g, " ")
+		.replace(/([?!])(?=\S)/g, "$1 ")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
 export function createBootPrompter(
 	ctx: HostBootstrapContext,
 	listSessions?: PiSessionLister,
@@ -127,7 +135,7 @@ export function createBootPrompter(
 						const reply = await ctx.requestBootDecision({
 							kind: "trust",
 							cwd,
-							title,
+							title: normalizeBootTitle(title),
 							blockedKind: "permission",
 							options: options.map((label, idx) => ({ id: String(idx), label })),
 						});
@@ -138,7 +146,7 @@ export function createBootPrompter(
 						const reply = await ctx.requestBootDecision({
 							kind: "trust",
 							cwd,
-							title,
+							title: normalizeBootTitle(title),
 							message,
 							blockedKind: "permission",
 							options: [

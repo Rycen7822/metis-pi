@@ -620,18 +620,22 @@ impl QuestionnaireModal {
         let Some(hit) = hit_test(&self.hits, event.x, event.y).copied() else {
             return QuestionnaireOutcome::Ignored;
         };
+        let close_notes = |q: &mut Self| {
+            if q.notes_visible {
+                q.commit_notes_draft();
+                q.notes_visible = false;
+            }
+        };
         match hit {
             ModalHit::ToggleCollapse => self.toggle_collapsed(),
             ModalHit::Tab(t) => {
-                if self.notes_visible {
-                    self.commit_notes_draft();
-                    self.notes_visible = false;
-                }
+                close_notes(self);
                 self.save_inline_draft_and_persist();
                 self.switch_tab(t);
                 QuestionnaireOutcome::Handled
             }
             ModalHit::Row(idx) => {
+                close_notes(self);
                 let rows = self.rows_for_tab(self.current_tab);
                 if idx < rows.len() {
                     self.option_index = idx;
@@ -650,6 +654,7 @@ impl QuestionnaireModal {
                 QuestionnaireOutcome::Handled
             }
             ModalHit::SubmitChoice(choice) => {
+                close_notes(self);
                 self.submit_choice_index = choice;
                 self.closed = true;
                 QuestionnaireOutcome::Done(self.build_result(choice != 0, false))

@@ -394,6 +394,7 @@ async fn real_rust_to_node_tui_host_full_lifecycle_trust_1050_history_stream_abo
     );
 
     let snap = app.store.doc.snapshot().cloned().expect("snapshot key");
+    app.store.doc.register_body_request("part-1".into(), "e-cold-huge".into());
     ipc.send_control(
         Some("part-1".into()),
         Message::BodyPart(BodyPartRequestPayload {

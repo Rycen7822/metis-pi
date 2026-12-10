@@ -1043,7 +1043,9 @@ impl Composer {
             return;
         };
         self.push_undo_snapshot();
-        self.delete_selection();
+        if let Some(range) = self.selection_range() {
+            self.remove_byte_range_in_place(range.start, range.end);
+        }
         self.selection_anchor = None;
         self.coalesce_kind = EditCoalesceKind::None;
         self.history_cursor = None;
@@ -1066,7 +1068,12 @@ impl Composer {
         let LastAction::Yank { start, end, ring_index: _ } = self.last_action else {
             return false;
         };
-        if self.kill_ring.len() <= 1 || end > self.buffer.len() || start > end {
+        if self.kill_ring.len() <= 1
+            || end > self.buffer.len()
+            || start > end
+            || !self.buffer.is_char_boundary(start)
+            || !self.buffer.is_char_boundary(end)
+        {
             return false;
         }
         if let Some(front) = self.kill_ring.pop_front() {
@@ -1175,6 +1182,7 @@ impl Composer {
         self.buffer = entry.text.clone();
         self.cursor = 0;
         self.selection_anchor = None;
+        self.last_action = LastAction::Other;
         self.attached_images = entry.images.clone();
         self.pastes.clear();
         self.preferred_col = None;
@@ -1209,6 +1217,7 @@ impl Composer {
         }
         self.preferred_col = None;
         self.selection_anchor = None;
+        self.last_action = LastAction::Other;
         self.autocomplete = None;
         self.bump_rev();
         true
@@ -1862,24 +1871,24 @@ impl Composer {
             return pos.saturating_sub(1);
         }
         let slice = &self.buffer[line_start..pos];
-        let mut iter = slice.char_indices().rev().peekable();
-        while let Some(&(_, ch)) = iter.peek() {
-            if !ch.is_whitespace() {
+        let mut iter = slice.grapheme_indices(true).rev().peekable();
+        while let Some(&(_, g)) = iter.peek() {
+            if grapheme_word_class(g) != WordClass::Whitespace {
                 break;
             }
             iter.next();
         }
-        let Some((last_idx, first_ch)) = iter.peek().copied() else {
+        let Some((last_idx, first_g)) = iter.peek().copied() else {
             return line_start;
         };
-        let target_cls = char_word_class(first_ch);
+        let target_cls = grapheme_word_class(first_g);
         let mut start = line_start + last_idx;
         if target_cls == WordClass::Cjk {
             return start;
         }
         iter.next();
-        while let Some(&(idx, ch)) = iter.peek() {
-            if char_word_class(ch) != target_cls {
+        while let Some(&(idx, g)) = iter.peek() {
+            if grapheme_word_class(g) != target_cls {
                 break;
             }
             start = line_start + idx;
@@ -1899,23 +1908,23 @@ impl Composer {
             return (pos + 1).min(self.buffer.len());
         }
         let slice = &self.buffer[pos..line_end];
-        let mut iter = slice.char_indices().peekable();
-        while let Some(&(_, ch)) = iter.peek() {
-            if !ch.is_whitespace() {
+        let mut iter = slice.grapheme_indices(true).peekable();
+        while let Some(&(_, g)) = iter.peek() {
+            if grapheme_word_class(g) != WordClass::Whitespace {
                 break;
             }
             iter.next();
         }
-        let Some((first_off, first_ch)) = iter.peek().copied() else {
+        let Some((first_off, first_g)) = iter.peek().copied() else {
             return line_end;
         };
-        let target_cls = char_word_class(first_ch);
+        let target_cls = grapheme_word_class(first_g);
         iter.next();
         if target_cls == WordClass::Cjk {
-            return pos + first_off + first_ch.len_utf8();
+            return pos + first_off + first_g.len();
         }
-        while let Some(&(off, ch)) = iter.peek() {
-            if char_word_class(ch) != target_cls {
+        while let Some(&(off, g)) = iter.peek() {
+            if grapheme_word_class(g) != target_cls {
                 return pos + off;
             }
             iter.next();
@@ -1944,7 +1953,10 @@ pub(crate) fn is_cjk_char(ch: char) -> bool {
     )
 }
 
-fn char_word_class(ch: char) -> WordClass {
+fn grapheme_word_class(g: &str) -> WordClass {
+    let Some(ch) = g.chars().next() else {
+        return WordClass::Whitespace;
+    };
     if ch.is_whitespace() {
         WordClass::Whitespace
     } else if is_cjk_char(ch) {
@@ -2315,5 +2327,22 @@ mod tests {
         let (lines_after, _, _) = c.visual_lines_and_cursor_arc(10);
         assert!(!Arc::ptr_eq(&lines_w10, &lines_after));
         assert!(lines_after.iter().any(|l| l.contains("中文")));
+    }
+
+    #[test]
+    fn history_nav_clears_yank_state_and_yank_pop_checks_utf8_boundaries() {
+        let mut c = Composer::new();
+        c.record_history("中文历史记录");
+        c.set_text("alpha".into());
+        c.kill_to_line_start();
+        c.set_text("beta".into());
+        c.kill_to_line_start();
+        c.set_text("a".into());
+        c.yank();
+        assert!(c.history_prev());
+        assert!(!c.yank_pop());
+        assert_eq!(c.text(), "中文历史记录");
+        assert!(c.history_next());
+        assert!(!c.yank_pop());
     }
 }

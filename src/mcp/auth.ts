@@ -90,6 +90,16 @@ export class McpCredentials {
       return { value, write: take };
     });
   }
+  async clear(): Promise<boolean> {
+    return this.locked(states => {
+      const hadKey = Object.prototype.hasOwnProperty.call(states, this.key);
+      const hadUrl = Object.prototype.hasOwnProperty.call(states, this.url);
+      if (!hadKey && !hadUrl) return { value: false, write: false };
+      delete states[this.key];
+      delete states[this.url];
+      return { value: true, write: true };
+    });
+  }
   async refresh<T>(fn: (store: McpOAuthStateStore, state: McpOAuthState | undefined) => Promise<T>): Promise<T> {
     mkdirSync(this.agentDir, { recursive: true, mode: 0o700 });
     const hash = createHash("sha256").update(this.key).digest("hex").slice(0, 16);
