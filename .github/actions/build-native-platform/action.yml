@@ -1,0 +1,121 @@
+name: Build native platform package
+description: Restore or build platform native binaries with binary and Cargo caches, verify assets, and upload artifact.
+inputs:
+  platform:
+    required: true
+  pkg:
+    required: true
+  mode:
+    required: false
+    default: ci-fast
+  retention-days:
+    required: false
+    default: '1'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Cache built Linux native binaries
+      id: bin-cache-linux
+      if: inputs.mode == 'ci-fast' && inputs.platform == 'linux'
+      uses: actions/cache@v4
+      with:
+        path: |
+          packages/metis-native-linux-x64/bin
+          packages/metis-native-linux-x64/manifest.json
+          packages/metis-native-linux-x64/THIRD_PARTY_NOTICES.txt
+        key: >-
+          native-bin-ci-fast-v1-linux-x64-rust1.94.0-zig0.16.0-${{ hashFiles(
+          'native/**', 'src/neural-search/engine/**', 'src/local-embedding/**',
+          'src/pi-session-recall/native/**', 'src/pi-session-recall/assets/models/fleet-reranker-19m/manifest.json',
+          'scripts/build-native-package.mjs', 'scripts/build-session-recall.mjs',
+          'scripts/verify-native-assets.mjs', 'scripts/lib/native-*.mjs',
+          'packages/metis-native-linux-x64/package.json') }}
+    - name: Cache built Windows native binaries
+      id: bin-cache-win32
+      if: inputs.mode == 'ci-fast' && inputs.platform == 'win32'
+      uses: actions/cache@v4
+      with:
+        path: |
+          packages/metis-native-win32-x64/bin
+          packages/metis-native-win32-x64/manifest.json
+        key: >-
+          native-bin-ci-fast-v1-win32-x64-rust1.94.0-zig0.16.0-${{ hashFiles(
+          'native/**', 'src/neural-search/engine/**',
+          'scripts/build-native-package.mjs', 'scripts/verify-native-assets.mjs',
+          'scripts/lib/native-*.mjs', 'packages/metis-native-win32-x64/package.json') }}
+    - id: plan
+      shell: bash
+      run: |
+        if [ "${{ steps.bin-cache-linux.outputs.cache-hit }}" = "true" ] || [ "${{ steps.bin-cache-win32.outputs.cache-hit }}" = "true" ]; then
+          echo "build=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "build=true" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Exclude build directories from Windows Defender
+      if: steps.plan.outputs.build == 'true' && inputs.platform == 'win32'
+      shell: pwsh
+      run: |
+        try {
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo"
+        } catch {
+          Write-Host "Skipping Defender exclusion: $_"
+        }
+    - uses: dtolnay/rust-toolchain@stable
+      if: steps.plan.outputs.build == 'true'
+      with:
+        toolchain: '1.94.0'
+        targets: ${{ inputs.platform == 'linux' && 'x86_64-unknown-linux-musl' || '' }}
+    - uses: mlugg/setup-zig@v2
+      if: steps.plan.outputs.build == 'true'
+      with:
+        version: '0.16.0'
+    - name: Install musl-tools on Linux
+      if: steps.plan.outputs.build == 'true' && inputs.platform == 'linux'
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+    - name: Cache Cargo registry and target artifacts
+      if: steps.plan.outputs.build == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          .work/cargo-target
+        key: >-
+          cargo-target-${{ inputs.mode }}-v1-${{ inputs.platform }}-x64-rust1.94.0-zig0.16.0-${{ hashFiles(
+          'native/**/Cargo.lock', 'src/neural-search/engine/Cargo.lock',
+          'src/pi-session-recall/native/Cargo.lock') }}
+        restore-keys: |
+          cargo-target-${{ inputs.mode }}-v1-${{ inputs.platform }}-x64-rust1.94.0-zig0.16.0-
+    - name: Build host platform binaries
+      if: steps.plan.outputs.build == 'true'
+      shell: bash
+      env:
+        CARGO_TARGET_DIR: ${{ github.workspace }}/.work/cargo-target
+      run: |
+        if [ "${{ inputs.mode }}" = "ci-fast" ]; then
+          export CARGO_PROFILE_RELEASE_LTO=false
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+        fi
+        npm run build:native -- --platform "${{ inputs.platform }}" --with-search
+    - name: Restore executable permissions on Linux native binaries
+      if: inputs.platform == 'linux'
+      shell: bash
+      run: chmod +x packages/metis-native-linux-x64/bin/*
+    - name: Verify host native assets
+      shell: bash
+      run: npm run verify:native-assets
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.pkg }}
+        path: |
+          packages/${{ inputs.pkg }}/bin/
+          packages/${{ inputs.pkg }}/manifest.json
+          packages/${{ inputs.pkg }}/THIRD_PARTY_NOTICES.txt
+        include-hidden-files: true
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}

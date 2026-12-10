@@ -27,36 +27,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: ./.github/actions/build-native-platform
         with:
-          node-version: '22'
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.94.0'
-          targets: ${{ matrix.platform == 'linux' && 'x86_64-unknown-linux-musl' || '' }}
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: '0.16.0'
-      - name: Install musl-tools on Linux
-        if: matrix.platform == 'linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-all-crates: true
-      - name: Build and verify native package payload
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/.work/cargo-target
-        run: npm run build:native -- --platform ${{ matrix.platform }} --with-search && npm run verify:native-assets
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.pkg }}
-          path: |
-            packages/${{ matrix.pkg }}/bin/
-            packages/${{ matrix.pkg }}/manifest.json
-            packages/${{ matrix.pkg }}/THIRD_PARTY_NOTICES.txt
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 3
+          platform: ${{ matrix.platform }}
+          pkg: ${{ matrix.pkg }}
+          mode: release
+          retention-days: '3'
 
   publish:
     name: Publish platform packages and @rycen7822/metis-pi

@@ -60,68 +60,41 @@ jobs:
           appendFileSync(process.env.GITHUB_OUTPUT, `run=${!duplicate}\n`);
           console.log(duplicate ? 'Matching mergeable PR covers this push; skipping duplicate tests.' : 'Full push validation required.');
           NODE
-  build-native:
-    name: Build native binaries · ${{ matrix.os }}
+  build-native-linux:
+    name: Build native binaries · ubuntu-24.04
     needs: admission
     if: ${{ always() && !cancelled() && needs.admission.outputs.run != 'false' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, platform: linux, pkg: metis-native-linux-x64 }
-          - { os: windows-latest, platform: win32, pkg: metis-native-win32-x64 }
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: ./.github/actions/build-native-platform
         with:
-          node-version: '22'
-      - uses: dtolnay/rust-toolchain@stable
+          platform: linux
+          pkg: metis-native-linux-x64
+          mode: ci-fast
+          retention-days: '1'
+  build-native-win32:
+    name: Build native binaries · windows-latest
+    needs: admission
+    if: ${{ always() && !cancelled() && needs.admission.outputs.run != 'false' }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-native-platform
         with:
-          toolchain: '1.94.0'
-          targets: ${{ matrix.platform == 'linux' && 'x86_64-unknown-linux-musl' || '' }}
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: '0.16.0'
-      - name: Install musl-tools on Linux
-        if: matrix.platform == 'linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            native/core -> .work/cargo-target
-            native/storage -> .work/cargo-target
-            native/tools -> .work/cargo-target
-            native/tui -> .work/cargo-target
-            native/services/crates/metis-helper -> .work/cargo-target
-            native/services/crates/metis-subagent-bridge -> .work/cargo-target
-            native/services/crates/metis-web-worker -> .work/cargo-target
-            native/services/crates/metis-search-daemon -> .work/cargo-target
-            src/pi-session-recall/native -> .work/cargo-target
-          cache-all-crates: true
-      - name: Build and verify host platform binaries
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/.work/cargo-target
-        run: npm run build:native -- --platform ${{ matrix.platform }} --with-search && npm run verify:native-assets
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.pkg }}
-          path: |
-            packages/${{ matrix.pkg }}/bin/
-            packages/${{ matrix.pkg }}/manifest.json
-            packages/${{ matrix.pkg }}/THIRD_PARTY_NOTICES.txt
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 1
-  validation:
-    name: Pi SDK validation · ${{ matrix.os }} · ${{ matrix.lane.name }}
-    needs: [admission, build-native]
+          platform: win32
+          pkg: metis-native-win32-x64
+          mode: ci-fast
+          retention-days: '1'
+  validation-linux:
+    name: Pi SDK validation · ubuntu-latest · ${{ matrix.lane.name }}
+    needs: [admission, build-native-linux]
     if: ${{ always() && !cancelled() && needs.admission.outputs.run != 'false' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
         lane:
           - { name: Checks }
           - { name: Root 1, suite: all, shard: '1/2' }
@@ -130,117 +103,68 @@ jobs:
           - { name: Web 2, suite: web-access, shard: '2/2' }
           - { name: Python 1, python_args: 'test/subagents/test_runtime.py' }
           - { name: Python 2, python_args: 'test/subagents --ignore=test/subagents/test_runtime.py', offline_sdk: true }
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       NODE_COMPILE_CACHE: ${{ github.workspace }}/.work/node-compile-cache
     steps:
       - uses: actions/checkout@v4
-      - name: Download built host native binaries
-        uses: actions/download-artifact@v4
+      - uses: ./.github/actions/run-validation-lane
         with:
-          name: ${{ runner.os == 'Linux' && 'metis-native-linux-x64' || 'metis-native-win32-x64' }}
-          path: packages/${{ runner.os == 'Linux' && 'metis-native-linux-x64' || 'metis-native-win32-x64' }}
-      - name: Restore executable permissions on Linux native binaries
-        if: runner.os == 'Linux'
-        run: chmod +x packages/metis-native-linux-x64/bin/*
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-      - uses: oven-sh/setup-bun@v2
-        if: matrix.lane.name == 'Root 1'
-        with:
-          bun-version: '1.4.0'
-      - uses: actions/setup-python@v5
-        if: matrix.lane.suite != 'web-access'
-        with:
-          python-version: '3.11'
-      - uses: astral-sh/setup-uv@v6
-        if: matrix.lane.python_args
-      - run: uv pip install --system --python python -r test/subagents/requirements.txt
-        if: matrix.lane.python_args
-      - run: npm ci --ignore-scripts --bin-links=false --no-audit --no-fund
-      - name: Prepare the shipped SDK without changing a managed Pi installation
-        run: npm run prepare:pi-sdk
-      - run: npm run prepare:subagents
-        if: matrix.lane.suite != 'web-access'
-      - run: npm run build:plugins
-        if: "!matrix.lane.python_args"
-      - run: npm run build:tui-host && npm run build:extensions
-        if: matrix.lane.suite != 'web-access' && !matrix.lane.python_args
-      - name: Cache TypeScript build info
-        if: matrix.lane.name == 'Checks'
-        uses: actions/cache@v4
-        with:
-          path: .work/tsc
-          key: >-
-            ${{ runner.os }}-${{ runner.arch }}-tsc7-${{ hashFiles('package-lock.json', 'src/pi-sdk/distribution.json',
-            'tsconfig.json', 'config/typescript/*.json', 'src/pi-*/tsconfig.json') }}-${{ github.sha }}
-          restore-keys: >-
-            ${{ runner.os }}-${{ runner.arch }}-tsc7-${{ hashFiles('package-lock.json', 'src/pi-sdk/distribution.json',
-            'tsconfig.json', 'config/typescript/*.json', 'src/pi-*/tsconfig.json') }}-
-      - name: Verify selected host packages
-        if: matrix.lane.name == 'Checks'
-        shell: bash
-        run: |
-          node --input-type=module <<'NODE'
-          import assert from 'node:assert/strict';
-          import { readFileSync } from 'node:fs';
-          import { sdkRuntimePackages, sdkVersion } from './src/pi-sdk/artifact.mjs';
-          for (const name of sdkRuntimePackages) {
-            const manifest = JSON.parse(readFileSync(`node_modules/@earendil-works/pi-${name}/package.json`, 'utf8'));
-            assert.equal(manifest.version, sdkVersion, name);
-          }
-          NODE
-      - name: Check types, lint, and native assets
-        if: matrix.lane.name == 'Checks'
-        run: >-
-          npm run lint:tests && npm run lint:comments && npm run lint:types &&
-          npm run lint:repo && npm run verify:native-assets && npm run check && npm run check:test
-      - name: Run ${{ matrix.lane.name }} tests
-        if: matrix.lane.shard
-        run: node scripts/test.mjs ${{ matrix.lane.suite }} --test-shard=${{ matrix.lane.shard }}
-      - name: Run ${{ matrix.lane.name }} tests
-        if: matrix.lane.python_args
-        run: >-
-          node scripts/python.mjs -m pytest -q ${{ matrix.lane.python_args }}
-          -n 4 --dist=worksteal -o cache_dir=.work/test-cache/subagents
-      - name: Exercise the managed subagent SDK with an offline provider
-        if: matrix.lane.offline_sdk
-        env:
-          SUBAGENT_PI_LIVE_PI: '1'
-        run: >-
-          node scripts/python.mjs -m pytest -q test/subagents/test_transport.py
-          -k "sdk_default_and_reader_complete_tool_roundtrip or sdk_stop_releases_write_directory
-          or native_respawn_keeps_private_session_storage or native_respawn_rejects_missing_and_foreign_session_files"
-          -o cache_dir=.work/test-cache/subagents-sdk
-      - name: Ensure tmux is available
-        if: runner.os == 'Linux' && matrix.lane.name == 'Checks'
-        run: |
-          if ! command -v tmux >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq tmux
-          fi
-          tmux -V
-      - run: npm run test:pty
-        if: runner.os == 'Linux' && matrix.lane.name == 'Checks'
-        env:
-          PI_BIN: ${{ github.workspace }}/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js
-  test:
-    name: Pi SDK · ${{ matrix.os }}
-    needs: [admission, validation]
+          lane-name: ${{ matrix.lane.name }}
+          suite: ${{ matrix.lane.suite || '' }}
+          shard: ${{ matrix.lane.shard || '' }}
+          python-args: ${{ matrix.lane.python_args || '' }}
+          offline-sdk: ${{ matrix.lane.offline_sdk && 'true' || 'false' }}
+  validation-win32:
+    name: Pi SDK validation · windows-latest · ${{ matrix.lane.name }}
+    needs: [admission, build-native-win32]
     if: ${{ always() && !cancelled() && needs.admission.outputs.run != 'false' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        lane:
+          - { name: Checks }
+          - { name: Root 1, suite: all, shard: '1/2' }
+          - { name: Root 2, suite: all, shard: '2/2' }
+          - { name: Web 1, suite: web-access, shard: '1/2' }
+          - { name: Web 2, suite: web-access, shard: '2/2' }
+          - { name: Python 1, python_args: 'test/subagents/test_runtime.py' }
+          - { name: Python 2, python_args: 'test/subagents --ignore=test/subagents/test_runtime.py', offline_sdk: true }
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      NODE_COMPILE_CACHE: ${{ github.workspace }}/.work/node-compile-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/run-validation-lane
+        with:
+          lane-name: ${{ matrix.lane.name }}
+          suite: ${{ matrix.lane.suite || '' }}
+          shard: ${{ matrix.lane.shard || '' }}
+          python-args: ${{ matrix.lane.python_args || '' }}
+          offline-sdk: ${{ matrix.lane.offline_sdk && 'true' || 'false' }}
+  test-linux:
+    name: Pi SDK · ubuntu-latest
+    needs: [admission, validation-linux]
+    if: ${{ always() && !cancelled() && needs.admission.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Require all validation lanes to pass
+      - name: Require all Linux validation lanes to pass
         env:
-          VALIDATION: ${{ needs.validation.result }}
+          VALIDATION: ${{ needs.validation-linux.result }}
+        run: test "$VALIDATION" = success
+  test-win32:
+    name: Pi SDK · windows-latest
+    needs: [admission, validation-win32]
+    if: ${{ always() && !cancelled() && needs.admission.outputs.run != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require all Windows validation lanes to pass
+        env:
+          VALIDATION: ${{ needs.validation-win32.result }}
         run: test "$VALIDATION" = success
   neural-engine:
     name: Owned Rust search · Linux x64

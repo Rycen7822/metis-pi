@@ -99,7 +99,10 @@ function build(directory) {
   assert.ok(linux, `Build Recall on Linux x64 with glibc ${minimumGlibc}`);
   const rust = command("rustc", ["--version"]).trim();
   assert.match(rust, /^rustc 1\.94\.0 /, "Use Rust 1.94.0, matching the packaged standard-library notices");
-  const target = resolve(root, process.env.CARGO_TARGET_DIR ?? ".work/session-recall-build");
+  const target = resolve(
+    root,
+    process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, "recall-linux-x64") : ".work/session-recall-build",
+  );
   const cargoHome = resolve(process.env.CARGO_HOME ?? join(homedir(), ".cargo"));
   const sysroot = command("rustc", ["--print", "sysroot"]).trim();
   const mappings = [`${resolve(root)}=/metis-recall`, `${target}=/metis-target`, `${cargoHome}=/cargo`, `${sysroot}=/rustc`];

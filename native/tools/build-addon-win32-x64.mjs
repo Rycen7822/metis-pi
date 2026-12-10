@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import { runNativeAssetTarget, windowsPeAbi, wslCargoOverride } from "../../scripts/lib/native-build.mjs";
 
 const crateDir = "native/services/crates/metis-helper";
@@ -23,7 +22,7 @@ runNativeAssetTarget({
     "scripts/lib/native-assets.mjs", "scripts/lib/native-build.mjs",
     "native/tools/build-addon-linux-x64.mjs", "native/tools/build-addon-win32-x64.mjs",
   ],
-  targetDirectory: join(process.env.CARGO_TARGET_DIR ?? ".work/native-addon-win-build", "win32-x64"),
+  targetDirectory: process.env.CARGO_TARGET_DIR ?? ".work/native-addon-win-build/win32-x64",
   cargoInvocations: [{
     directory: crateDir,
     args: [

@@ -45,7 +45,9 @@ runNativeAssetTarget({
     "scripts/lib/native-assets.mjs", "scripts/lib/native-build.mjs",
     "native/tools/build-linux-x64.mjs", "native/tools/build-win32-x64.mjs",
   ],
-  targetDirectory: join(process.env.CARGO_TARGET_DIR ?? ".work/native-tools-win-build", "owned-rust1.94.0-win-x64"),
+  targetDirectory: process.platform === "win32" && process.env.CARGO_TARGET_DIR
+    ? process.env.CARGO_TARGET_DIR
+    : join(process.env.CARGO_TARGET_DIR ?? ".work/native-tools-win-build", "owned-rust1.94.0-win-x64"),
   cargoInvocations: crates.map(({ directory, bins }) => ({
     directory,
     args: [

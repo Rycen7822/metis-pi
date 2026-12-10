@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import { runNativeAssetTarget, windowsPeAbi, wslCargoOverride } from "../../scripts/lib/native-build.mjs";
 
 const crateDir = "native/services/crates/metis-subagent-bridge";
@@ -17,7 +16,7 @@ runNativeAssetTarget({
     "scripts/lib/native-assets.mjs", "scripts/lib/native-build.mjs",
     "native/tools/build-subagent-linux-x64.mjs", "native/tools/build-subagent-win32-x64.mjs",
   ],
-  targetDirectory: join(process.env.CARGO_TARGET_DIR ?? ".work/native-subagent-win-build", "win32-x64"),
+  targetDirectory: process.env.CARGO_TARGET_DIR ?? ".work/native-subagent-win-build/win32-x64",
   cargoInvocations: [{
     directory: crateDir,
     args: [
