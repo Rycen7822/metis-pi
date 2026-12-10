@@ -106,6 +106,12 @@ jobs:
       - name: Pack GitHub Release tarballs and SHA256SUMS
         run: |
           mkdir -p .work/release-assets
+          VERSION=$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')
+          tar -czf ".work/release-assets/rycen7822-metis-bundles-${VERSION}.tgz" \
+            src/tui-host/dist \
+            src/extensions-bundle/dist \
+            src/pi-web-access/dist \
+            src/subagents/backend/tools.json
           npm pack --ignore-scripts --pack-destination .work/release-assets ./packages/metis-native-linux-x64
           npm pack --ignore-scripts --pack-destination .work/release-assets ./packages/metis-native-win32-x64
           cp package.json package.json.release-bak

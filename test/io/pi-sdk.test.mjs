@@ -197,9 +197,9 @@ test("package postinstall keeps only the immediate Metis rollback and leaves oth
   await run(process.platform === "win32" ? process.env.ComSpec || "cmd.exe" : "npm",
     process.platform === "win32" ? ["/d", "/s", "/c", command] : ["run", "postinstall", "--ignore-scripts"], {
       cwd: h.pkg, timeout: 30_000, windowsHide: true,
-      // Semantic setup is separately tested; its supported external override prevents downloads here.
+      // Release hydration and semantic setup are separately tested; external overrides prevent downloads here.
       env: { ...process.env, ...windowsEnv, PI_MANAGED_INSTALL_ROOT: h.managedRoot, METIS_SEMANTIC_RUNTIME_DIR: h.dir,
-        PI_CODING_AGENT_DIR: path.dirname(h.managedRoot) },
+        METIS_SKIP_RELEASE_HYDRATE: "1", PI_CODING_AGENT_DIR: path.dirname(h.managedRoot) },
     });
   assert.notEqual(await h.active(), previous);
   assert.ok((await readFile(path.join(path.dirname(h.managedRoot), "cache/metis-model-prices.refresh"), "utf8")).length > 0);
