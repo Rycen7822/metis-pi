@@ -572,7 +572,7 @@ fn large_session_sampled_prefix_resumes_and_skips_non_visible_payloads() {
 }
 
 #[test]
-fn tool_call_summary_and_command_are_indexed_with_equal_weight_and_legacy_fallback() {
+fn tool_call_summary_and_command_are_indexed_denoised_and_weighted_with_legacy_fallback() {
     let f = Fixture::new();
     let modern = json!({
         "type": "message",
@@ -587,7 +587,7 @@ fn tool_call_summary_and_command_are_indexed_with_equal_weight_and_legacy_fallba
                     "name": "bash",
                     "arguments": {
                         "toolSummary": "Recover deleted journal extents",
-                        "command": "debugfs -R logdump /dev/sdd"
+                        "command": "cd /workspace/noisy_prefix && debugfs -R logdump /dev/sdd 2>&1 | head -20"
                     }
                 },
                 {
@@ -624,14 +624,44 @@ fn tool_call_summary_and_command_are_indexed_with_equal_weight_and_legacy_fallba
         }
     })
     .to_string();
-    f.write("tools.jsonl", "/project", &[modern, legacy]);
+    let summary_vs_cmd = json!({
+        "type": "message",
+        "id": "a3",
+        "parentId": "a2",
+        "timestamp": "2026-01-01T00:00:03Z",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "toolCall",
+                    "name": "bash",
+                    "arguments": {
+                        "toolSummary": "Verify fluxcapacitor calibration",
+                        "command": "pytest tests/calibration.py"
+                    }
+                },
+                {
+                    "type": "toolCall",
+                    "name": "bash",
+                    "arguments": {
+                        "toolSummary": "Run smoke checks",
+                        "command": "fluxcapacitor --check"
+                    }
+                }
+            ]
+        }
+    })
+    .to_string();
+    f.write("tools.jsonl", "/project", &[modern, legacy, summary_vs_cmd]);
 
     let mut index = f.index();
     assert!(index.refresh(|| Ok(())).unwrap().gaps.is_empty());
 
     let by_summary = hits(&index, "Recover deleted journal extents", Scope::All);
     assert_eq!(by_summary.len(), 1);
-    assert!(by_summary[0].text.contains("debugfs -R logdump"));
+    assert!(by_summary[0].text.contains("debugfs -R logdump /dev/sdd"));
+    assert!(!by_summary[0].text.contains("noisy_prefix"));
+    assert!(!by_summary[0].text.contains("2>&1"));
 
     let by_command = hits(&index, "debugfs logdump", Scope::All);
     assert_eq!(by_command.len(), 1);
@@ -639,9 +669,15 @@ fn tool_call_summary_and_command_are_indexed_with_equal_weight_and_legacy_fallba
 
     let by_group = hits(&index, "Inspect Cargo opt level", Scope::All);
     assert_eq!(by_group.len(), 1);
-    assert!(by_group[0].text.contains("CARGO_PROFILE_RELEASE_OPT_LEVEL"));
+    assert!(by_group[0].text.contains("bash: echo CARGO_PROFILE_RELEASE_OPT_LEVEL"));
+    assert!(!by_group[0].text.contains("async (s)"));
 
     let by_legacy = hits(&index, "legacy_unique_flag", Scope::All);
     assert_eq!(by_legacy.len(), 1);
     assert!(by_legacy[0].text.contains("legacy_unique_flag --alpha-beta"));
+
+    let weighted = hits(&index, "fluxcapacitor", Scope::All);
+    assert_eq!(weighted.len(), 2);
+    assert!(weighted[0].text.contains("Verify fluxcapacitor calibration"));
+    assert!(weighted[0].bm25 > weighted[1].bm25);
 }

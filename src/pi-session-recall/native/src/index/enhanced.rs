@@ -1,7 +1,7 @@
 //! Exact three-lane candidates, original anchors, and post-score publication.
 use super::{
-    CANDIDATE_BY_ID, IN_SCOPE, Index, LANE_LIMIT, Lane, LaneItem, Scope, resolve_scope,
-    scan_lexical, similarity, terms,
+    CANDIDATE_BY_ID, IN_SCOPE, Index, LANE_LIMIT, Lane, LaneItem, Scope, TOOL_CHUNK_PRIOR,
+    resolve_scope, scan_lexical, similarity, terms,
 };
 use crate::{
     Result,
@@ -211,22 +211,27 @@ impl Index {
             let wide_lanes = [&lex_views.1, &bekko_views.1, &blink_views.1];
             let mut components = BTreeMap::new();
             let mut vector = tx.prepare_cached(
-                "SELECT v.payload,b.payload FROM vectors v JOIN blink_v1 b ON b.chunk=v.chunk WHERE v.chunk=?1",
+                "SELECT v.payload,b.payload,c.is_tool FROM vectors v
+                 JOIN blink_v1 b ON b.chunk=v.chunk JOIN chunks c ON c.id=v.chunk WHERE v.chunk=?1",
             )?;
             let ids = wide_lanes
                 .iter()
                 .flat_map(|lane| lane.iter().copied())
                 .collect::<BTreeSet<_>>();
             for id in ids {
-                let (b, c) = vector.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let (b, c, is_tool): ([u8; 260], [u8; 512], i64) =
+                    vector.query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
                 let lexical = lex_scores.get(&id).copied().unwrap_or(0.0);
                 components.insert(
                     id,
-                    [
-                        lexical,
-                        similarity(&b, &bekko)?,
-                        blink::similarity(&c, &blink_query)?,
-                    ],
+                    (
+                        [
+                            lexical,
+                            similarity(&b, &bekko)?,
+                            blink::similarity(&c, &blink_query)?,
+                        ],
+                        is_tool != 0,
+                    ),
                 );
             }
             let reference = shortlist(narrow_lanes, &components, 16);
@@ -330,7 +335,7 @@ impl PairedLane {
 
 fn shortlist(
     lanes: [&Vec<i64>; 3],
-    components: &BTreeMap<i64, [f64; 3]>,
+    components: &BTreeMap<i64, ([f64; 3], bool)>,
     limit: usize,
 ) -> Vec<i64> {
     let all = lanes
@@ -339,7 +344,7 @@ fn shortlist(
         .collect::<BTreeSet<_>>();
     let ranges: [(f64, f64); 3] = std::array::from_fn(|lane| {
         all.iter()
-            .map(|id| components[id][lane])
+            .map(|id| components[id].0[lane])
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), score| {
                 (lo.min(score), hi.max(score))
             })
@@ -347,8 +352,8 @@ fn shortlist(
     let mut order = all
         .into_iter()
         .map(|id| {
-            let scores = components[&id];
-            let fused = (0..3)
+            let (scores, is_tool) = components[&id];
+            let base = (0..3)
                 .map(|i| {
                     let (lo, hi) = ranges[i];
                     if lo < hi {
@@ -358,6 +363,7 @@ fn shortlist(
                     }
                 })
                 .sum::<f64>();
+            let fused = if is_tool { base * TOOL_CHUNK_PRIOR } else { base };
             (id, scores[0], fused)
         })
         .collect::<Vec<_>>();

@@ -1,0 +1,34 @@
+{
+  "schema": "metis-pi/session-recall-tool-summary-annotations-v1",
+  "annotator": {
+    "provider_initial": "custom.opendesign",
+    "provider_resumed": "opencode-go",
+    "model": "deepseek-v4.1-flash",
+    "thinking": "high",
+    "max_concurrency": 4
+  },
+  "suites": [
+    "codememo",
+    "dev-audit"
+  ],
+  "files": {
+    "bash": {
+      "path": "data/annotations-bash.jsonl.gz",
+      "sessions": 517,
+      "items": 20026,
+      "groups": 0,
+      "bytes_gz": 711891,
+      "bytes_raw": 2044350,
+      "sha256_gz": "7cab5ad79f58be1f31833e548143f49bfe9550e45d2cbf285f9815fd6061047c"
+    },
+    "codemode": {
+      "path": "data/annotations-codemode.jsonl.gz",
+      "sessions": 535,
+      "items": 3480,
+      "groups": 10349,
+      "bytes_gz": 1232021,
+      "bytes_raw": 3529440,
+      "sha256_gz": "01657acdae90f15d817be70e033e5494e7f0382fdfa6220e5480e9a52c053b54"
+    }
+  }
+}

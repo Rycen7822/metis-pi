@@ -52,6 +52,7 @@ CREATE TABLE chunks (
     block INTEGER NOT NULL,
     text_start INTEGER NOT NULL,
     text_end INTEGER NOT NULL,
+    is_tool INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (source, entry) REFERENCES entries(source, id) ON DELETE CASCADE
 ) STRICT;
 
@@ -82,7 +83,7 @@ CREATE TABLE graph_poll (
 ) STRICT;
 
 CREATE VIRTUAL TABLE chunks_fts USING fts5(
-    terms, command_terms, content='', contentless_delete=1, tokenize='unicode61 tokenchars _'
+    prose_terms, summary_terms, command_terms, content='', contentless_delete=1, tokenize='unicode61 tokenchars _'
 );
 
 CREATE TRIGGER delete_chunk AFTER DELETE ON chunks BEGIN

@@ -20,8 +20,11 @@ use std::{
 
 pub(super) const LANE_LIMIT: usize = 200;
 const PER_SESSION_LANE: usize = 8;
+const SINGLE_SESSION_LANE: usize = 32;
 const MAX_SESSIONS: usize = 10;
 const PER_SESSION_HITS: usize = 3;
+const SINGLE_SESSION_HITS: usize = 10;
+pub(self) const TOOL_CHUNK_PRIOR: f64 = 0.80;
 const CANDIDATE_BY_ID: &str =
     "SELECT c.id, s.path, s.session_id, s.cwd, e.id, e.parent, c.role, 0.0,
             s.device, s.inode, e.byte_offset, e.byte_len, e.terminated,
@@ -102,33 +105,42 @@ impl Index {
         let expression = terms::query(query);
         let tx = self.db.unchecked_transaction()?;
         let filter = resolve_scope(&tx, scope, &mut check)?;
+        let sources_in_scope: i64 = tx.query_row(
+            "SELECT count(*) FROM sources s WHERE (?1 IS NULL OR s.cwd=?1) AND (?2 IS NULL OR s.id=?2)",
+            params![filter.0, filter.1],
+            |row| row.get(0),
+        )?;
+        let single_session =
+            matches!(&scope, Scope::Session(_) | Scope::Branch { .. }) || sources_in_scope <= 1;
+        let lane_cap = if single_session { SINGLE_SESSION_LANE } else { PER_SESSION_LANE };
+        let hits_cap = if single_session { SINGLE_SESSION_HITS } else { PER_SESSION_HITS };
         let graph = if let Some(policy) = policy.filter(|_| whole_root) {
-            graph_lane(&tx, &self.cache_path, policy, &query_vec, &mut check)?
+            graph_lane(&tx, &self.cache_path, policy, &query_vec, lane_cap, &mut check)?
         } else {
             None
         };
         let (dense, engine) = match graph {
             Some((mut lane, covered)) => {
-                let delta = exact_lane(&tx, &filter, &query_vec, Some(&covered), &mut check)?;
+                let delta = exact_lane(&tx, &filter, &query_vec, Some(&covered), lane_cap, &mut check)?;
                 for item in delta.items {
                     lane.offer(item);
                 }
                 (lane, "hnsw")
             }
             None => (
-                exact_lane(&tx, &filter, &query_vec, None, &mut check)?,
+                exact_lane(&tx, &filter, &query_vec, None, lane_cap, &mut check)?,
                 "exact",
             ),
         };
         let blink_hits = match blink_query.as_ref() {
-            Some(bq) => blink_lane(&tx, &filter, bq, &mut check)?,
+            Some(bq) => blink_lane(&tx, &filter, bq, lane_cap, &mut check)?,
             None => None,
         };
         let mut dense_ids: BTreeSet<_> = dense.items.iter().map(|item| item.id).collect();
         if let Some(ref lane) = blink_hits {
             dense_ids.extend(lane.items.iter().map(|item| item.id));
         }
-        let mut lexical = Lane::default();
+        let mut lexical = Lane::new(lane_cap);
         let lex_scores = scan_lexical(
             &tx,
             &filter,
@@ -146,7 +158,9 @@ impl Index {
             .map(|item| item.id)
             .chain(dense_ids)
             .collect();
-        let mut vector = tx.prepare_cached("SELECT payload FROM vectors WHERE chunk=?1")?;
+        let mut vector = tx.prepare_cached(
+            "SELECT v.payload, c.is_tool FROM vectors v JOIN chunks c ON c.id=v.chunk WHERE v.chunk=?1",
+        )?;
         let use_blink = blink_hits.is_some();
         let mut blink_vec = if use_blink {
             Some(tx.prepare_cached("SELECT payload FROM blink_v1 WHERE chunk=?1")?)
@@ -156,7 +170,8 @@ impl Index {
         let mut scores = Vec::with_capacity(ids.len());
         for id in ids {
             check()?;
-            let raw: [u8; DOCUMENT_BYTES] = vector.query_row([id], |row| row.get(0))?;
+            let (raw, is_tool): ([u8; DOCUMENT_BYTES], i64) =
+                vector.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
             let bm25 = lex_scores.get(&id).copied().unwrap_or(0.0);
             let blink_score = match (blink_query.as_ref(), blink_vec.as_mut()) {
                 (Some(bq), Some(stmt)) => {
@@ -171,11 +186,12 @@ impl Index {
                 bm25,
                 semantic: similarity(&raw, &query_vec)?,
                 blink: blink_score,
+                is_tool: is_tool != 0,
                 fused: 0.0,
             });
         }
         fuse(&mut scores, use_blink);
-        let mut result = self.read_results(&tx, scores, filter.2.is_some(), &mut check)?;
+        let mut result = self.read_results(&tx, scores, filter.2.is_some(), hits_cap, &mut check)?;
         result.engine = engine;
         result.semantic_candidates = dense.items.iter().rev().map(|item| item.id).collect();
         Ok(result)
@@ -186,6 +202,7 @@ impl Index {
         db: &Connection,
         scores: Vec<Score>,
         branch: bool,
+        hits_cap: usize,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<HybridResult> {
         let mut lookup = db.prepare_cached(CANDIDATE_BY_ID)?;
@@ -204,7 +221,7 @@ impl Index {
             let existing: Option<usize> = sessions.get(&path).copied();
             if let Some(at) = existing {
                 let hits = &result.sessions[at].hits;
-                if hits.len() == PER_SESSION_HITS
+                if hits.len() == hits_cap
                     || hits
                         .iter()
                         .any(|hit| hit.evidence.entry_id == candidate.hit.entry_id)
@@ -251,9 +268,9 @@ pub(self) fn scan_lexical(
         return Ok(scores);
     }
     let mut select = db.prepare(&format!(
-        "SELECT c.id,c.source,-bm25(chunks_fts, 1.0, 1.0) FROM chunks_fts
+        "SELECT c.id,c.source,-bm25(chunks_fts, 1.0, 0.70, 0.30) FROM chunks_fts
          JOIN chunks c ON c.id=chunks_fts.rowid JOIN sources s ON s.id=c.source
-         WHERE {IN_SCOPE} AND chunks_fts MATCH ?4 ORDER BY bm25(chunks_fts, 1.0, 1.0),c.id",
+         WHERE {IN_SCOPE} AND chunks_fts MATCH ?4 ORDER BY bm25(chunks_fts, 1.0, 0.70, 0.30),c.id",
     ))?;
     let mut rows = select.query(params![project, source, ancestors, expression])?;
     let mut collecting = true;
@@ -288,6 +305,7 @@ fn exact_lane(
     (project, source, ancestors): &Filter<'_>,
     query: &[f32; EMBEDDING_DIMENSION],
     covered: Option<&str>,
+    lane_cap: usize,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Lane> {
     let mut select = db.prepare(&format!(
@@ -299,7 +317,7 @@ fn exact_lane(
          WHERE {IN_SCOPE} AND (coverage.through IS NULL OR v.chunk>coverage.through)",
     ))?;
     let mut rows = select.query(params![project, source, ancestors, covered])?;
-    let mut lane = Lane::default();
+    let mut lane = Lane::new(lane_cap);
     while let Some(row) = rows.next()? {
         check()?;
         lane.offer(LaneItem {
@@ -316,6 +334,7 @@ fn graph_lane(
     cache: &std::path::Path,
     policy: GraphPolicy,
     query: &[f32; EMBEDDING_DIMENSION],
+    lane_cap: usize,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Option<(Lane, String)>> {
     let Some(graph::GraphCandidates { ids, covered }) =
@@ -326,7 +345,7 @@ fn graph_lane(
     let mut lookup = db.prepare_cached(
         "SELECT c.source,v.payload FROM vectors v JOIN chunks c ON c.id=v.chunk WHERE v.chunk=?1",
     )?;
-    let mut lane = Lane::default();
+    let mut lane = Lane::new(lane_cap);
     for id in ids {
         check()?;
         let Some((source, raw)) = lookup
@@ -351,6 +370,7 @@ fn blink_lane(
     db: &Connection,
     (project, source, ancestors): &Filter<'_>,
     query: &metis_blink::Vector,
+    lane_cap: usize,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Option<Lane>> {
     let has_table: bool = db.query_row(
@@ -367,7 +387,7 @@ fn blink_lane(
          LEFT JOIN blink_v1 b ON b.chunk=v.chunk WHERE {IN_SCOPE}",
     ))?;
     let mut rows = select.query(params![project, source, ancestors])?;
-    let mut lane = Lane::default();
+    let mut lane = Lane::new(lane_cap);
     while let Some(row) = rows.next()? {
         check()?;
         let Some(raw) = row.get::<_, Option<[u8; metis_blink::DOCUMENT_BYTES]>>(2)? else {
@@ -470,6 +490,7 @@ struct Score {
     bm25: f64,
     semantic: f64,
     blink: f64,
+    is_tool: bool,
     fused: f64,
 }
 
@@ -498,9 +519,14 @@ fn fuse(scores: &mut [Score], with_blink: bool) {
         (0.25, 0.75, 0.0)
     };
     for row in scores.iter_mut() {
-        row.fused = w_lex * relative(row.bm25, bm25)
+        let base = w_lex * relative(row.bm25, bm25)
             + w_bekko * relative(row.semantic, semantic)
             + w_blink * relative(row.blink, blink);
+        row.fused = if row.is_tool {
+            base * TOOL_CHUNK_PRIOR
+        } else {
+            base
+        };
     }
     scores.sort_unstable_by(|a, b| {
         b.fused
@@ -521,6 +547,7 @@ mod tests {
             bm25,
             semantic,
             blink,
+            is_tool: false,
             fused: 0.0,
         };
         let mut scores = [
@@ -549,5 +576,18 @@ mod tests {
         let mut scores = [score(2, 0.0, 0.0, 0.0), score(1, 0.0, 0.0, 0.0)];
         fuse(&mut scores, false);
         assert_eq!(scores.map(|s| (s.id, s.fused)), [(1, 0.0), (2, 0.0)]);
+    }
+
+    #[test]
+    fn tool_chunk_prior_prevents_equal_match_tool_chunk_from_outranking_prose() {
+        let mut scores = [
+            Score { id: 1, bm25: 5.0, semantic: 0.8, blink: 0.0, is_tool: true, fused: 0.0 },
+            Score { id: 2, bm25: 5.0, semantic: 0.8, blink: 0.0, is_tool: false, fused: 0.0 },
+            Score { id: 3, bm25: 0.0, semantic: 0.1, blink: 0.0, is_tool: false, fused: 0.0 },
+        ];
+        fuse(&mut scores, false);
+        assert_eq!(scores[0].id, 2);
+        assert_eq!(scores[1].id, 1);
+        assert!((scores[1].fused - scores[0].fused * TOOL_CHUNK_PRIOR).abs() < 1e-12);
     }
 }

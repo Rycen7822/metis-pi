@@ -593,12 +593,12 @@ impl Record {
         &self,
         mut emit: impl FnMut(Role, FragmentAnchor, &str) -> Result<()>,
     ) -> Result<()> {
-        self.visit_indexed_fragments(|role, anchor, text, _, _| emit(role, anchor, text))
+        self.visit_indexed_fragments(|role, anchor, _, text, _, _| emit(role, anchor, text))
     }
 
     pub fn visit_indexed_fragments(
         &self,
-        mut emit: impl FnMut(Role, FragmentAnchor, &str, &str, &str) -> Result<()>,
+        mut emit: impl FnMut(Role, FragmentAnchor, bool, &str, &str, &str) -> Result<()>,
     ) -> Result<()> {
         if let Some(visible) = &self.visible {
             for block in &visible.blocks {
@@ -609,7 +609,7 @@ impl Record {
                             block: block.index,
                             text_bytes: 0..block.text.len(),
                         };
-                        emit(visible.role, anchor, &block.text, summary_text, command_text)?;
+                        emit(visible.role, anchor, true, &block.text, summary_text, command_text)?;
                     }
                     continue;
                 }
@@ -620,7 +620,7 @@ impl Record {
                         block: block.index,
                         text_bytes,
                     };
-                    emit(visible.role, anchor, fragment, fragment, "")
+                    emit(visible.role, anchor, false, fragment, fragment, "")
                 })?;
             }
         }
@@ -969,44 +969,152 @@ fn collapse_single_line(text: &str, max_chars: usize) -> String {
     clamp_chars(&collapsed, max_chars)
 }
 
+fn parse_quoted_str(after: &str, max_len: usize) -> Option<String> {
+    let quote = after.chars().next().filter(|&c| matches!(c, '"' | '\'' | '`'))?;
+    let mut buf = String::new();
+    let mut esc = false;
+    for ch in after[quote.len_utf8()..].chars() {
+        if esc {
+            buf.push(ch);
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == quote {
+            return (!buf.is_empty()).then_some(buf);
+        } else if buf.len() < max_len {
+            buf.push(ch);
+        }
+    }
+    None
+}
+
 fn extract_codemode_group_summaries(code: &str) -> Vec<String> {
     let mut out = Vec::new();
     let needle = "toolSummary(";
     let mut rest = code;
     while let Some(pos) = rest.find(needle) {
         rest = &rest[pos + needle.len()..];
-        let trimmed = rest.trim_start();
-        let Some(quote) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') else {
+        let Some(raw) = parse_quoted_str(rest.trim_start(), 240) else {
             continue;
         };
-        let mut chars = trimmed[quote.len_utf8()..].chars();
-        let mut buf = String::new();
-        let mut escaped = false;
-        let mut closed = false;
-        for ch in chars.by_ref() {
-            if escaped {
-                buf.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == quote {
-                closed = true;
+        let label = collapse_single_line(&raw, 160);
+        if !label.is_empty() && !out.contains(&label) {
+            out.push(label);
+            if out.len() >= 16 {
                 break;
-            } else if buf.len() < 240 {
-                buf.push(ch);
-            }
-        }
-        if closed {
-            let label = collapse_single_line(&buf, 160);
-            if !label.is_empty() && !out.contains(&label) {
-                out.push(label);
-                if out.len() >= 16 {
-                    break;
-                }
             }
         }
     }
     out
+}
+
+fn denoise_shell_command(cmd: &str) -> String {
+    let before_heredoc = match cmd.find("<<") {
+        Some(pos) => &cmd[..pos],
+        None => cmd,
+    };
+    let mut s = before_heredoc.trim();
+    if let Some(rest) = s.strip_prefix("cd ") {
+        if let Some(pos) = rest.find("&&") {
+            s = rest[pos + 2..].trim();
+        } else if let Some(pos) = rest.find(';') {
+            s = rest[pos + 1..].trim();
+        }
+    }
+    let mut kept = Vec::new();
+    for tok in s.split_whitespace() {
+        if matches!(
+            tok,
+            "2>&1" | "1>&2" | ">/dev/null" | "2>/dev/null" | "&>/dev/null" | "1>/dev/null"
+        ) {
+            continue;
+        }
+        if matches!(tok, "head" | "tail") && kept.last() == Some(&"|") {
+            kept.pop();
+            break;
+        }
+        if tok.len() >= 48 && !tok.contains('/') && !tok.contains('.') {
+            continue;
+        }
+        kept.push(tok);
+    }
+    clamp_chars(&kept.join(" "), 320)
+}
+
+fn find_next_codemode_call(rest: &str) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for prefix in ["await s.", "await tools.", "await api."] {
+        if let Some(pos) = rest.find(prefix)
+            && best.is_none_or(|(bpos, _)| pos < bpos)
+        {
+            best = Some((pos, prefix.len()));
+        }
+    }
+    best
+}
+
+fn extract_js_string_after_key(slice: &str, key: &str) -> Option<String> {
+    for pat in [format!("\"{key}\":"), format!("'{key}':"), format!("{key}:")] {
+        let Some(pos) = slice.find(pat.as_str()) else {
+            continue;
+        };
+        if pat.starts_with(key)
+            && pos > 0
+            && (slice.as_bytes()[pos - 1].is_ascii_alphanumeric() || slice.as_bytes()[pos - 1] == b'_')
+        {
+            continue;
+        }
+        if let Some(val) = parse_quoted_str(slice[pos + pat.len()..].trim_start(), 160) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn distill_codemode_code(code: &str) -> String {
+    const KEYS: [&str; 7] = ["command", "cmd", "path", "file_path", "pattern", "query", "target"];
+    let mut parts = Vec::new();
+    let mut rest = code;
+    while let Some((pos, plen)) = find_next_codemode_call(rest) {
+        rest = &rest[pos + plen..];
+        let name_end = rest.find('(').unwrap_or(0);
+        if name_end == 0 || name_end > 40 {
+            continue;
+        }
+        let tool = rest[..name_end].trim();
+        rest = &rest[name_end + 1..];
+        let call_slice = match rest.find("});") {
+            Some(end) => {
+                let slice = &rest[..end + 1];
+                rest = &rest[end + 3..];
+                slice
+            }
+            None => &rest[..rest.floor_char_boundary(rest.len().min(300))],
+        };
+        let mut arg_val = String::new();
+        for key in KEYS {
+            if let Some(raw) = extract_js_string_after_key(call_slice, key) {
+                arg_val = if matches!(tool, "bash" | "execute_bash") {
+                    denoise_shell_command(&raw)
+                } else {
+                    collapse_single_line(&raw, 120)
+                };
+                break;
+            }
+        }
+        let item = if arg_val.is_empty() {
+            tool.to_owned()
+        } else {
+            format!("{tool}: {arg_val}")
+        };
+        if !parts.contains(&item) {
+            parts.push(item);
+            if parts.len() >= 12 {
+                break;
+            }
+        }
+    }
+    clamp_chars(&parts.join("; "), 420)
 }
 
 fn decode_tool_call_block(index: usize, block: Block<'_>) -> Option<VisibleBlock> {
@@ -1049,7 +1157,16 @@ fn decode_tool_call_block(index: usize, block: Block<'_>) -> Option<VisibleBlock
 
     let summary_text = summary_parts.join("; ");
     let command_text = if let Some(cmd) = command_raw {
-        clamp_chars(cmd, 512)
+        if is_codemode {
+            let distilled = distill_codemode_code(cmd);
+            if distilled.is_empty() {
+                clamp_chars(cmd, 320)
+            } else {
+                distilled
+            }
+        } else {
+            denoise_shell_command(cmd)
+        }
     } else if !summary_text.is_empty() {
         let fallback_keys = ["command", "cmd", "path", "file_path", "pattern", "query", "url", "action", "target"];
         fallback_keys

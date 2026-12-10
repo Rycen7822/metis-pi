@@ -381,7 +381,9 @@ struct Prepared {
 struct PreparedChunk {
     role: Role,
     anchor: FragmentAnchor,
-    terms: String,
+    is_tool: bool,
+    prose_terms: String,
+    summary_terms: String,
     command_terms: String,
     vector: Option<[u8; DOCUMENT_BYTES]>,
 }
@@ -393,7 +395,7 @@ impl Prepared {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Self> {
         let mut chunks = Vec::new();
-        record.visit_indexed_fragments(|role, anchor, text, summary_text, command_text| {
+        record.visit_indexed_fragments(|role, anchor, is_tool, text, summary_text, command_text| {
             check()?;
             let vector = match encoder {
                 Some(encoder) => {
@@ -401,11 +403,18 @@ impl Prepared {
                 }
                 None => None,
             };
+            let (prose_terms, summary_terms, command_terms) = if is_tool {
+                (String::new(), terms::index(summary_text), terms::index(command_text))
+            } else {
+                (terms::index(summary_text), String::new(), String::new())
+            };
             chunks.push(PreparedChunk {
                 role,
                 anchor,
-                terms: terms::index(summary_text),
-                command_terms: terms::index(command_text),
+                is_tool,
+                prose_terms,
+                summary_terms,
+                command_terms,
                 vector,
             });
             Ok(())
@@ -445,16 +454,19 @@ impl Prepared {
                 self.anchor.digest.as_slice(),
             ])?;
         let mut insert_chunk = tx.prepare_cached(
-            "INSERT INTO chunks(source,entry,role,block,text_start,text_end) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO chunks(source,entry,role,block,text_start,text_end,is_tool) VALUES(?,?,?,?,?,?,?)",
         )?;
-        let mut insert_terms = tx
-            .prepare_cached("INSERT INTO chunks_fts(rowid,terms,command_terms) VALUES(?,?,?)")?;
+        let mut insert_terms = tx.prepare_cached(
+            "INSERT INTO chunks_fts(rowid,prose_terms,summary_terms,command_terms) VALUES(?,?,?,?)",
+        )?;
         let mut insert_vector =
             tx.prepare_cached("INSERT INTO vectors(chunk,payload,indexed_at,day) VALUES(?,?,?,?)")?;
         for PreparedChunk {
             role,
             anchor,
-            terms,
+            is_tool,
+            prose_terms,
+            summary_terms,
             command_terms,
             vector,
         } in self.chunks
@@ -471,9 +483,10 @@ impl Prepared {
                 anchor.block,
                 anchor.text_bytes.start,
                 anchor.text_bytes.end,
+                i64::from(is_tool),
             ])?;
             let id = tx.last_insert_rowid();
-            insert_terms.execute(params![id, terms, command_terms])?;
+            insert_terms.execute(params![id, prose_terms, summary_terms, command_terms])?;
             if let Some(vector) = vector {
                 insert_vector.execute(params![id, vector.as_slice(), indexed_at, day])?;
             }
