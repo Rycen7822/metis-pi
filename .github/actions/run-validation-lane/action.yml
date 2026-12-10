@@ -9,6 +9,9 @@ inputs:
   shard:
     required: false
     default: ''
+  extra-args:
+    required: false
+    default: ''
   python-args:
     required: false
     default: ''
@@ -18,13 +21,23 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Exclude workspace from Windows Defender
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        try {
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}"
+        } catch {
+          Write-Host "Skipping Defender exclusion: $_"
+        }
     - name: Download built host native binaries
+      if: inputs.suite != 'ask'
       uses: actions/download-artifact@v4
       with:
         name: ${{ runner.os == 'Linux' && 'metis-native-linux-x64' || 'metis-native-win32-x64' }}
         path: packages/${{ runner.os == 'Linux' && 'metis-native-linux-x64' || 'metis-native-win32-x64' }}
     - name: Restore executable permissions on Linux native binaries
-      if: runner.os == 'Linux'
+      if: runner.os == 'Linux' && inputs.suite != 'ask'
       shell: bash
       run: chmod +x packages/metis-native-linux-x64/bin/*
     - uses: actions/setup-node@v4
@@ -32,11 +45,11 @@ runs:
         node-version: '22'
         cache: npm
     - uses: oven-sh/setup-bun@v2
-      if: inputs.lane-name == 'Root 1'
+      if: inputs.suite == 'ask'
       with:
         bun-version: '1.4.0'
     - uses: actions/setup-python@v5
-      if: inputs.suite != 'web-access'
+      if: inputs.suite != 'web-access' && inputs.suite != 'ask'
       with:
         python-version: '3.11'
     - uses: astral-sh/setup-uv@v6
@@ -49,13 +62,13 @@ runs:
     - name: Prepare the shipped SDK without changing a managed Pi installation
       shell: bash
       run: npm run prepare:pi-sdk
-    - if: inputs.suite != 'web-access'
+    - if: inputs.suite != 'web-access' && inputs.suite != 'ask'
       shell: bash
       run: npm run prepare:subagents
-    - if: inputs.python-args == ''
+    - if: inputs.python-args == '' && inputs.suite != 'ask'
       shell: bash
       run: npm run build:plugins
-    - if: inputs.suite != 'web-access' && inputs.python-args == ''
+    - if: inputs.suite != 'web-access' && inputs.suite != 'ask' && inputs.python-args == ''
       shell: bash
       run: npm run build:tui-host && npm run build:extensions
     - name: Cache TypeScript build info
@@ -91,7 +104,11 @@ runs:
     - name: Run ${{ inputs.lane-name }} tests
       if: inputs.shard != ''
       shell: bash
-      run: node scripts/test.mjs ${{ inputs.suite }} --test-shard=${{ inputs.shard }}
+      run: node scripts/test.mjs ${{ inputs.suite }} --test-shard=${{ inputs.shard }} ${{ inputs.extra-args }}
+    - name: Run ${{ inputs.lane-name }} tests
+      if: inputs.suite == 'ask'
+      shell: bash
+      run: node scripts/test.mjs ask
     - name: Run ${{ inputs.lane-name }} tests
       if: inputs.python-args != '' && runner.os != 'Windows'
       shell: bash

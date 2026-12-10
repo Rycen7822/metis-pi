@@ -7,7 +7,9 @@ import bunAskFiles from "../config/bun/ask-files.json" with { type: "json" };
 
 const project = new URL("../", import.meta.url);
 const webRoot = new URL("src/pi-web-access/", project);
-const [suite, shard, ...extra] = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const skipAsk = rawArgs.includes("--skip-ask");
+const [suite, shard, ...extra] = rawArgs.filter((arg) => arg !== "--skip-ask");
 const webAccess = suite === "web-access";
 const root = webAccess ? new URL("test/", webRoot) : new URL("test/", project);
 const files = (dir, pattern, prefix = "") => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -84,7 +86,7 @@ process.exitCode = run(
     "--test", ...(shard ? [shard] : []), ...selected.map((file) => join(fileURLToPath(root), file))],
   webAccess ? fileURLToPath(webRoot) : undefined,
 );
-const runAsk = suite === "ask" || (suite === "all" && (!shard || shard.startsWith("--test-shard=1/")));
+const runAsk = !skipAsk && (suite === "ask" || (suite === "all" && (!shard || shard.startsWith("--test-shard=1/"))));
 if (process.exitCode === 0 && runAsk) process.exitCode = runAskTests();
 const formalJar = process.env.TLA2TOOLS_JAR ?? fileURLToPath(new URL(".work/tla2tools.jar", project));
 const runFormal = suite === "all" && !shard && Boolean(formalJar) && existsSync(formalJar);

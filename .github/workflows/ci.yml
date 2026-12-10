@@ -97,8 +97,9 @@ jobs:
       matrix:
         lane:
           - { name: Checks }
-          - { name: Root 1, suite: all, shard: '1/2' }
-          - { name: Root 2, suite: all, shard: '2/2' }
+          - { name: Root 1, suite: all, shard: '1/2', extra_args: '--skip-ask' }
+          - { name: Root 2, suite: all, shard: '2/2', extra_args: '--skip-ask' }
+          - { name: Ask, suite: ask }
           - { name: Web 1, suite: web-access, shard: '1/2' }
           - { name: Web 2, suite: web-access, shard: '2/2' }
           - { name: Python 1, python_args: 'test/subagents/test_runtime.py' }
@@ -114,6 +115,7 @@ jobs:
           lane-name: ${{ matrix.lane.name }}
           suite: ${{ matrix.lane.suite || '' }}
           shard: ${{ matrix.lane.shard || '' }}
+          extra-args: ${{ matrix.lane.extra_args || '' }}
           python-args: ${{ matrix.lane.python_args || '' }}
           offline-sdk: ${{ matrix.lane.offline_sdk && 'true' || 'false' }}
   validation-win32:
@@ -125,8 +127,9 @@ jobs:
       matrix:
         lane:
           - { name: Checks }
-          - { name: Root 1, suite: all, shard: '1/2' }
-          - { name: Root 2, suite: all, shard: '2/2' }
+          - { name: Root 1, suite: all, shard: '1/2', extra_args: '--skip-ask' }
+          - { name: Root 2, suite: all, shard: '2/2', extra_args: '--skip-ask' }
+          - { name: Ask, suite: ask }
           - { name: Web 1, suite: web-access, shard: '1/2' }
           - { name: Web 2, suite: web-access, shard: '2/2' }
           - { name: Python 1, python_args: 'test/subagents/test_runtime.py' }
@@ -142,6 +145,7 @@ jobs:
           lane-name: ${{ matrix.lane.name }}
           suite: ${{ matrix.lane.suite || '' }}
           shard: ${{ matrix.lane.shard || '' }}
+          extra-args: ${{ matrix.lane.extra_args || '' }}
           python-args: ${{ matrix.lane.python_args || '' }}
           offline-sdk: ${{ matrix.lane.offline_sdk && 'true' || 'false' }}
   test-linux:

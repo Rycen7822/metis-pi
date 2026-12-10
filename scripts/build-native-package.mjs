@@ -9,11 +9,23 @@ import {
 const args = process.argv.slice(2);
 const platIdx = args.indexOf("--platform");
 const platform = platIdx >= 0 ? args[platIdx + 1] : process.platform;
+const groupsIdx = args.indexOf("--groups");
+const groupsArg = groupsIdx >= 0 ? args[groupsIdx + 1] : undefined;
 const withSearch = args.includes("--with-search");
 const skipSearch = args.includes("--skip-search");
 if (!["linux", "win32"].includes(platform)) {
   throw new Error(`Unsupported platform "${platform}"; expected linux or win32.`);
 }
+const allGroups = platform === "linux" ? ["core", "tui", "recall", "search"] : ["core", "tui", "search"];
+const requestedGroups = (() => {
+  if (groupsArg === undefined) return new Set(allGroups);
+  const parsed = groupsArg.split(",").map(s => s.trim()).filter(Boolean);
+  if (parsed.length === 1 && parsed[0] === "none") return new Set();
+  for (const g of parsed) {
+    if (!allGroups.includes(g)) throw new Error(`Unsupported build group "${g}"; expected ${allGroups.join(", ")} or none.`);
+  }
+  return new Set(parsed);
+})();
 const target = platform === "win32" ? "x86_64-pc-windows-msvc" : "x86_64-unknown-linux-musl";
 const pkgDir = join(ROOT, `packages/metis-native-${platform}-x64`);
 const binDir = join(pkgDir, "bin");
@@ -72,31 +84,42 @@ function buildStandaloneCrate({
   if (platform === "linux") chmodSync(dest, 0o755);
 }
 
+const scriptGroup = script => (
+  script === "scripts/build-session-recall.mjs"
+    ? "recall"
+    : script.startsWith("native/tui/") ? "tui" : "core"
+);
+
 for (const script of nativeBuilderScripts(platform)) {
+  if (!requestedGroups.has(scriptGroup(script))) continue;
   runNodeScript(script, script === "scripts/build-session-recall.mjs" ? [] : ["build"]);
 }
 
-buildStandaloneCrate({
-  crateDir: "native/services/crates/metis-web-worker",
-  binStem: "metis_web_worker",
-  extraStageDirs: ["native/core"],
-});
-
-if (!skipSearch && (withSearch || hasZig())) {
+if (requestedGroups.has("core")) {
   buildStandaloneCrate({
-    crateDir: "native/services/crates/metis-search-daemon",
-    binStem: "metis_search_daemon",
-    targetOverride: platform === "linux" ? "x86_64-unknown-linux-gnu" : undefined,
-    rustFlags: platform === "linux" ? ["-Ctarget-cpu=x86-64"] : STATIC_RUST_FLAGS,
-    extraStageDirs: ["native/core", "src/neural-search/engine"],
+    crateDir: "native/services/crates/metis-web-worker",
+    binStem: "metis_web_worker",
+    extraStageDirs: ["native/core"],
   });
-} else {
-  const staleSearchExe = join(binDir, platform === "win32" ? "metis_search_daemon.exe" : "metis_search_daemon");
-  if (existsSync(staleSearchExe)) {
-    rmSync(staleSearchExe, { force: true });
-  }
-  if (!skipSearch) {
-    console.log("Skipping metis_search_daemon (zig not found; pass --with-search after installing zig).");
+}
+
+if (requestedGroups.has("search")) {
+  if (!skipSearch && (withSearch || hasZig())) {
+    buildStandaloneCrate({
+      crateDir: "native/services/crates/metis-search-daemon",
+      binStem: "metis_search_daemon",
+      targetOverride: platform === "linux" ? "x86_64-unknown-linux-gnu" : undefined,
+      rustFlags: platform === "linux" ? ["-Ctarget-cpu=x86-64"] : STATIC_RUST_FLAGS,
+      extraStageDirs: ["native/core", "src/neural-search/engine"],
+    });
+  } else {
+    const staleSearchExe = join(binDir, platform === "win32" ? "metis_search_daemon.exe" : "metis_search_daemon");
+    if (existsSync(staleSearchExe)) {
+      rmSync(staleSearchExe, { force: true });
+    }
+    if (!skipSearch) {
+      console.log("Skipping metis_search_daemon (zig not found; pass --with-search after installing zig).");
+    }
   }
 }
 
