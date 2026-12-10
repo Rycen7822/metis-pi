@@ -8,6 +8,7 @@ import concurrent.futures
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -148,6 +149,93 @@ def parse_enhanced_hits(evidence: str) -> list[tuple[str, str]]:
     return [(m.group(1).strip(), m.group(2).strip()) for m in ENHANCED_HDR_RE.finditer(evidence)]
 
 
+def _is_han(ch: str) -> bool:
+    cp = ord(ch)
+    return 0x3400 <= cp <= 0x4DBF or 0x4E00 <= cp <= 0x9FFF or 0xF900 <= cp <= 0xFAFF or 0x20000 <= cp <= 0x323AF
+
+
+def _fts_query(text: str) -> str:
+    tokens: list[str] = []
+    start, cls = 0, 0
+    for i in range(len(text) + 1):
+        new_cls = 0 if i == len(text) else (1 if _is_han(text[i]) else (2 if text[i].isalnum() or text[i] == "_" else 0))
+        if new_cls == cls:
+            continue
+        run = text[start:i]
+        if cls == 1:
+            if len(run) == 1:
+                tokens.append(run)
+            for j in range(len(run) - 1):
+                tokens.append(run[j : j + 2])
+        elif cls == 2:
+            prev, sub_start = "_", 0
+            for j, ch in enumerate(run):
+                camel = prev.islower() and ch.isupper()
+                if ch == "_" or camel:
+                    if sub_start < j:
+                        tokens.append(run[sub_start:j].lower())
+                    sub_start = j if camel else j + 1
+                prev = ch
+            if sub_start != 0 and sub_start < len(run):
+                tokens.append(run[sub_start:].lower())
+            if any(c.isalnum() for c in run):
+                tokens.append(run.lower())
+        start, cls = i, new_cls
+    return " OR ".join(f'"{t}"' for t in sorted(set(tokens)))
+
+
+def _find_index_sqlite(cache_base: Path) -> Path:
+    dbs = sorted(cache_base.glob("v*/index.sqlite3"), reverse=True)
+    if not dbs:
+        raise FileNotFoundError(f"No index.sqlite3 found under {cache_base}")
+    return dbs[0]
+
+
+def run_pure_bm25(
+    cache_base: Path,
+    query: str,
+    weights: tuple[float, float, float],
+    hits_cap: int,
+    lane_cap: int,
+) -> dict[str, Any]:
+    expr = _fts_query(query)
+    if not expr:
+        return {"results": {"sessions": []}}
+    w0, w1, w2 = weights
+    con = sqlite3.connect(f"file:{_find_index_sqlite(cache_base)}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            f"SELECT c.id, s.session_id, c.entry, -bm25(chunks_fts, {w0:.4f}, {w1:.4f}, {w2:.4f}) AS sc "
+            f"FROM chunks_fts JOIN chunks c ON c.id=chunks_fts.rowid JOIN sources s ON s.id=c.source "
+            f"WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts, {w0:.4f}, {w1:.4f}, {w2:.4f}), c.id",
+            (expr,),
+        )
+        sessions: dict[str, list[dict[str, Any]]] = {}
+        seen_entries: dict[str, set[str]] = {}
+        lane_counts: dict[str, int] = {}
+        total_lane = 0
+        for _, sid, eid, sc in rows:
+            if lane_counts.get(sid, 0) >= lane_cap:
+                continue
+            lane_counts[sid] = lane_counts.get(sid, 0) + 1
+            total_lane += 1
+            if sid not in sessions:
+                if len(sessions) >= 10:
+                    if total_lane >= 200:
+                        break
+                    continue
+                sessions[sid] = []
+                seen_entries[sid] = set()
+            if len(sessions[sid]) < hits_cap and eid not in seen_entries[sid]:
+                seen_entries[sid].add(eid)
+                sessions[sid].append({"entryId": eid, "score": float(sc)})
+            if total_lane >= 200:
+                break
+        return {"results": {"sessions": [{"sessionId": sid, "hits": hs} for sid, hs in sessions.items()]}}
+    finally:
+        con.close()
+
+
 def eval_codememo(
     worker_bin: Path,
     snapshots_dir: Path,
@@ -159,8 +247,10 @@ def eval_codememo(
     scope_name: str,
     arm: str,
     workers: int,
-    use_reranker: bool,
+    mode: str,
+    bm25_cfg: tuple[tuple[float, float, float], int, int],
 ) -> dict[str, Any]:
+    use_reranker = mode == "enhanced"
     projects = (
         ["project_01_cli_tool"]
         if scope_name == "pilot"
@@ -186,9 +276,12 @@ def eval_codememo(
 
     def _run_one(item: tuple[str, dict[str, Any], Path, Path]) -> dict[str, Any]:
         proj, q, proj_root, cache_base = item
-        resp = run_search(
-            worker_bin, proj_root, cache_base, bekko_dir, blink_dir, reranker_dir, q["question"], use_reranker
-        )
+        if mode == "bm25":
+            resp = run_pure_bm25(cache_base, q["question"], *bm25_cfg)
+        else:
+            resp = run_search(
+                worker_bin, proj_root, cache_base, bekko_dir, blink_dir, reranker_dir, q["question"], use_reranker
+            )
         gold_turns = {(ev["session_id"], int(ev["turn_index"])) for ev in q["evidence"]}
         gold_sessions = {ev["session_id"] for ev in q["evidence"]}
 
@@ -280,8 +373,10 @@ def eval_dev_audit(
     scope_name: str,
     arm: str,
     workers: int,
-    use_reranker: bool,
+    mode: str,
+    bm25_cfg: tuple[tuple[float, float, float], int, int],
 ) -> dict[str, Any]:
+    use_reranker = mode == "enhanced"
     qs = [json.loads(l) for l in queries_path.open(encoding="utf-8") if '"dev-audit"' in l]
     qs.sort(key=lambda q: q["selection_order"])
     ev_by_qid: dict[str, list[dict[str, Any]]] = {}
@@ -341,9 +436,12 @@ def eval_dev_audit(
 
     def _run_one(item: tuple[dict[str, Any], Path, Path]) -> dict[str, Any]:
         q, root_dir, sess_file = item
-        resp = run_search(
-            worker_bin, root_dir, roots_seen[root_dir], bekko_dir, blink_dir, reranker_dir, q["query"], use_reranker
-        )
+        if mode == "bm25":
+            resp = run_pure_bm25(roots_seen[root_dir], q["query"], *bm25_cfg)
+        else:
+            resp = run_search(
+                worker_bin, root_dir, roots_seen[root_dir], bekko_dir, blink_dir, reranker_dir, q["query"], use_reranker
+            )
         sm, mm = single_maps[sess_file], multi_maps[sess_file]
         ranked_entries: list[tuple[str, float]] = []
         enh_used = False
@@ -399,7 +497,10 @@ def eval_dev_audit(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate 4-arm recall ablation with metis_session_recall.")
     parser.add_argument("--scope", choices=["pilot", "full"], default="full")
-    parser.add_argument("--mode", choices=["hybrid", "enhanced", "both"], default="both")
+    parser.add_argument("--mode", choices=["bm25", "hybrid", "enhanced", "both", "all"], default="both")
+    parser.add_argument("--bm25-weights", default="1.0,0.5,0.5", help="FTS5 prose,summary,command weights for --mode bm25")
+    parser.add_argument("--bm25-hits", type=int, default=3, help="Per-session hit cap for --mode bm25")
+    parser.add_argument("--bm25-lane", type=int, default=8, help="Per-session lane cap for --mode bm25")
     parser.add_argument("--arms", default=",".join(ARMS))
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--work-dir", default=str(DEFAULT_WORK_DIR))
@@ -414,9 +515,15 @@ def main() -> None:
 
     if not args.bekko_dir:
         raise SystemExit("Missing --bekko-dir (or BEKKO_DIR env var)")
-    modes = ["hybrid", "enhanced"] if args.mode == "both" else [args.mode]
+    mode_map = {"both": ["hybrid", "enhanced"], "all": ["bm25", "hybrid", "enhanced"]}
+    modes = mode_map.get(args.mode, [args.mode])
     if "enhanced" in modes and not args.blink_dir:
         raise SystemExit("Missing --blink-dir (or BLINK_DIR env var) required for enhanced mode")
+
+    w_parts = [float(x) for x in args.bm25_weights.split(",")]
+    if len(w_parts) != 3:
+        raise SystemExit("--bm25-weights must be 3 comma-separated floats (prose,summary,command)")
+    bm25_cfg = ((w_parts[0], w_parts[1], w_parts[2]), args.bm25_hits, args.bm25_lane)
 
     work_dir = Path(args.work_dir).resolve()
     snapshots_dir = work_dir / "snapshots"
@@ -431,7 +538,6 @@ def main() -> None:
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
 
     for mode in modes:
-        use_reranker = mode == "enhanced"
         t0 = time.time()
         summary: dict[str, Any] = {"scope": args.scope, "mode": mode, "codememo": {}, "dev_audit": {}}
         print(f"\n========== mode={mode} scope={args.scope} ==========", flush=True)
@@ -439,7 +545,7 @@ def main() -> None:
             if args.codememo_dir:
                 cm = eval_codememo(
                     worker_bin, snapshots_dir, cache_root, Path(args.codememo_dir).resolve(),
-                    bekko_dir, blink_dir, reranker_dir, args.scope, arm, args.workers, use_reranker,
+                    bekko_dir, blink_dir, reranker_dir, args.scope, arm, args.workers, mode, bm25_cfg,
                 )
                 summary["codememo"][arm] = cm
                 ov = cm["overall"]
@@ -453,7 +559,7 @@ def main() -> None:
                 da = eval_dev_audit(
                     worker_bin, snapshots_dir, cache_root,
                     Path(args.dev_audit_queries).resolve(), Path(args.dev_audit_evidence).resolve(),
-                    bekko_dir, blink_dir, reranker_dir, args.scope, arm, args.workers, use_reranker,
+                    bekko_dir, blink_dir, reranker_dir, args.scope, arm, args.workers, mode, bm25_cfg,
                 )
                 summary["dev_audit"][arm] = da
                 dov = da["overall"]

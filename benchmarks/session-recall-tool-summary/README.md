@@ -14,6 +14,7 @@ benchmarks/session-recall-tool-summary/
 │   └── manifest.json                  # SHA-256 checksums, counts, schema, annotator metadata
 ├── results/
 │   ├── baseline-phase1-hybrid.json    # Phase 1 baseline (2-col FTS5 1.0:1.0)
+│   ├── exp-pure-bm25.json             # Pure BM25 ablation (0.5:0.5 & 1.0:1.0, zero vectors/reranker/denoise)
 │   ├── exp-hybrid-sweep.json          # 11-config Hybrid causal ablation
 │   ├── exp-hybrid-finetune.json       # 4-config Hybrid fine-tune
 │   └── exp-enhanced-verify.json       # 3-config Fleet-Reranker-19M end-to-end verification
@@ -69,11 +70,12 @@ Generates 4 arms under `.work/session-recall-tool-summary/snapshots/full/`:
 3. `summary_plus_command` — prose + Mode A `toolSummary` + raw commands
 4. `codemode_grouped` — prose + Mode B synthesized `codemode` scripts (`toolSummary` + inner `await toolSummary(...)` phase groups)
 
-### Step 4 — Run the 4-arm Recall ablation (`Hybrid` + `Enhanced`)
+### Step 4 — Run the 4-arm Recall ablation (`BM25` / `Hybrid` / `Enhanced`)
 ```bash
 python3 benchmarks/session-recall-tool-summary/scripts/run_recall_ablation.py \
   --scope full \
-  --mode both \
+  --mode all \
+  --bm25-weights 1.0,0.5,0.5 \
   --workers 4 \
   --codememo-dir "$CODEMEMO_DIR" \
   --dev-audit-queries "$DEV_AUDIT_QUERIES" \
@@ -81,6 +83,7 @@ python3 benchmarks/session-recall-tool-summary/scripts/run_recall_ablation.py \
   --bekko-dir "$BEKKO_DIR" \
   --blink-dir "$BLINK_DIR"
 ```
+*(Pass `--mode bm25` to run pure lexical BM25 only, `--mode hybrid` for Bekko+FTS5, or `--mode enhanced` for full Fleet-Reranker-19M.)*
 
 ---
 
@@ -121,6 +124,15 @@ Production engine settings validated by this benchmark and shipped in `src/pi-se
 | `commands_only` | 0.6993 | **0.9085** | **0.5033** | **0.5425** | 0.4265 | **0.2039** | 0.2039 |
 | `summary_plus_command` | 0.6928 | 0.9020 | **0.5033** | 0.5294 | 0.4150 | 0.1928 | 0.1928 |
 | `codemode_grouped` | **0.7190** | 0.9020 | **0.5033** | 0.5229 | **0.4303** | 0.1680 | **0.4573** |
+
+### Pure BM25 Control (`prose=1.0, summary=0.5, command=0.5`, zero vectors / reranker / denoise / `tool_prior`, `hits=3 / lane=8`)
+
+| Arm | CodeMemo `s@1` | CodeMemo `s@3` | CodeMemo `t@5` | CodeMemo `t@10` | CodeMemo `t@all` | CodeMemo `m_cov` | `dev-audit` `a@3` | `dev-audit` `m_a@3` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `baseline_text_only` | 0.5948 | **0.8954** | **0.4118** | **0.4967** | **0.5229** | 0.4182 | 0.1543 | 0.1543 |
+| `commands_only` | 0.5752 | 0.8758 | 0.3987 | 0.4706 | 0.5098 | 0.4106 | 0.1928 | 0.1928 |
+| `summary_plus_command` | 0.5817 | 0.8562 | 0.3987 | 0.4641 | 0.4967 | 0.4008 | **0.1983** | 0.1983 |
+| `codemode_grouped` | **0.6078** | 0.8693 | **0.4118** | **0.4967** | 0.5163 (`m=0.5229`) | **0.4225** | 0.1212 | **0.3719** |
 
 ### Hybrid (`PER_SESSION_HITS=3 / LANE=8` multi-session; `SINGLE_SESSION_HITS=10 / LANE=32` single-session)
 
