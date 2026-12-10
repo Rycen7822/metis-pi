@@ -6267,3 +6267,104 @@ fn ts_parity_waves_1_through_5_core_interactions() {
         "Esc on collapsed questionnaire must emit cancelled DecisionReply: {q_esc:?}"
     );
 }
+
+#[test]
+fn compaction_invalidation_renders_context_compacted_divider_at_transcript_bottom() {
+    let mut app = ready_app();
+    let mut snap = sample_snapshot();
+    snap.branch_view_epoch = 2;
+    snap.snapshot_leaf_id = Some("cmp-1".into());
+    let inv_cmds = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(3),
+        Message::ViewInvalidated(metis_tui_protocol::ViewInvalidatedPayload {
+            snapshot: snap.clone(),
+            reason: metis_tui_protocol::InvalidationReason::Compaction,
+        }),
+    ));
+    let open_req_id = inv_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::HistoryOpen(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("compaction ViewInvalidated must request HistoryOpen");
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        Some(open_req_id),
+        Some(4),
+        Message::HistoryPage(metis_tui_protocol::HistoryPagePayload {
+            snapshot: snap,
+            items: vec![
+                metis_tui_protocol::HistoryItem {
+                    entry_id: "u-kept".into(),
+                    parent_id: None,
+                    entry_type: "message".into(),
+                    role: Some("user".into()),
+                    timestamp: "2026-12-10T00:00:01Z".into(),
+                    custom_type: None,
+                    tool_call_id: None,
+                    parent_tool_call_id: None,
+                    group_key: None,
+                    preview_text: Some("kept prompt".into()),
+                    body: Some(json!({
+                        "type": "message",
+                        "id": "u-kept",
+                        "message": { "role": "user", "content": "kept prompt" }
+                    })),
+                    body_ref: None,
+                    truncated: false,
+                    oversized: false,
+                    raw_bytes: 80,
+                },
+                metis_tui_protocol::HistoryItem {
+                    entry_id: "cmp-1".into(),
+                    parent_id: Some("u-kept".into()),
+                    entry_type: "compaction".into(),
+                    role: None,
+                    timestamp: "2026-12-10T00:00:02Z".into(),
+                    custom_type: None,
+                    tool_call_id: None,
+                    parent_tool_call_id: None,
+                    group_key: None,
+                    preview_text: Some("compacted summary".into()),
+                    body: Some(json!({
+                        "type": "compaction",
+                        "id": "cmp-1",
+                        "firstKeptEntryId": "u-kept",
+                        "summary": "compacted summary",
+                        "tokensBefore": 120000
+                    })),
+                    body_ref: None,
+                    truncated: false,
+                    oversized: false,
+                    raw_bytes: 120,
+                },
+            ],
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 4,
+            active_run_ids: Vec::new(),
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: app.store.doc.viewport_generation(),
+        }),
+    ));
+
+    let frame = app.render_frame(80, 24);
+    let tx_w = usize::from(frame.geometry.transcript.width);
+    let lines: Vec<String> = app.last_transcript_rows.iter().map(|r| r.plain_text()).collect();
+    let expected = format!("<Context compacted>{}", "─".repeat(tx_w - "<Context compacted>".len()));
+    let user_row = lines.iter().position(|l| l.contains("kept prompt")).expect("kept prompt visible");
+    let cmp_row = lines
+        .iter()
+        .position(|l| l == &expected)
+        .unwrap_or_else(|| panic!("full-width compaction divider ({expected:?}) missing in:\n{}", lines.join("\n")));
+    assert!(
+        cmp_row > user_row,
+        "compaction divider must appear below kept messages:\n{}",
+        lines.join("\n")
+    );
+}

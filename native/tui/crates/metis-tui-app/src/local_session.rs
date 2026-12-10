@@ -8,7 +8,8 @@ use std::time::Duration;
 use metis_session_idx::{
     NO_IDX, OVERSIZED_LINE_BYTES, Record64, SessionCatalog, SessionCatalogEntry, SessionIndex,
     TreeWindowItem, build_index, cache_path_for_session, catalog_cache_path,
-    default_session_dir_for_cwd as idx_default_session_dir, format::ETYPE_CUSTOM,
+    default_session_dir_for_cwd as idx_default_session_dir,
+    format::{ETYPE_COMPACTION, ETYPE_CUSTOM},
     is_chat_visible_record, list_all_sessions, list_local_sessions, local_uncached_bytes,
     session_cwd_matches, trim_incomplete_utf8_tail,
 };
@@ -45,6 +46,34 @@ const MAX_INLINE_ENTRY_BYTES: usize = 64 * 1024;
 const MAX_PREVIEW_CHARS: usize = 2048;
 const MAX_HEADER_PROBE_BYTES: usize = 16 * 1024;
 const MAX_STARTUP_BOOKKEEPING_STEPS: usize = 16;
+
+fn reorder_leading_compaction_chronological<T>(
+    items: &mut [T],
+    is_compaction: impl Fn(&T) -> bool,
+    key: impl Fn(&T) -> u64,
+) {
+    let Some(first) = items.first() else {
+        return;
+    };
+    if !is_compaction(first) {
+        return;
+    }
+    let comp_key = key(first);
+    let kept_count = items[1..].iter().take_while(|item| key(item) < comp_key).count();
+    if kept_count > 0 {
+        items[..=kept_count].rotate_left(1);
+    }
+}
+
+fn select_idx_chat_sequence(idx: &SessionIndex, leaf_idx: u32) -> io::Result<Vec<(u32, Record64)>> {
+    let mut seq = idx.select_compaction_aware_fast(leaf_idx)?;
+    reorder_leading_compaction_chronological(
+        &mut seq,
+        |(_, rec)| rec.entry_type == ETYPE_COMPACTION,
+        |(idx, _)| u64::from(*idx),
+    );
+    Ok(seq)
+}
 
 fn is_startup_bookkeeping_extension(path: &Path, wanted_leaf: &str, host_leaf: &str) -> bool {
     if wanted_leaf == host_leaf {
@@ -1168,6 +1197,11 @@ impl LocalSessionReader {
                     .map_err(io::Error::other)?;
             }
             if !branch.is_empty() || store.max_seq == 0 {
+                reorder_leading_compaction_chronological(
+                    &mut branch,
+                    |r| r.type_code == SS_ETYPE_COMPACTION || (r.flags & SS_FLAG_IS_COMPACTION) != 0,
+                    |r| r.seq as u64,
+                );
                 self.cached_sqlite_sequence = Some(branch);
             }
         }
@@ -1191,9 +1225,8 @@ impl LocalSessionReader {
             let row = &seq_rows[pos];
             let maybe_visible_custom =
                 row.type_code == SS_ETYPE_CUSTOM && row.raw_len <= 4096;
-            let is_branch_compaction = pos == 0
-                && (row.type_code == SS_ETYPE_COMPACTION
-                    || (row.flags & SS_FLAG_IS_COMPACTION) != 0);
+            let is_branch_compaction = row.type_code == SS_ETYPE_COMPACTION
+                || (row.flags & SS_FLAG_IS_COMPACTION) != 0;
             let is_chrome_meta = chrome.is_some()
                 && matches!(
                     row.type_code,
@@ -1281,7 +1314,7 @@ impl LocalSessionReader {
         } else {
             None
         };
-        let sequence = idx.select_compaction_aware_fast(leaf_idx)?;
+        let sequence = select_idx_chat_sequence(&idx, leaf_idx)?;
 
         let mut reader = Self {
             path: path.clone(),
@@ -1531,7 +1564,7 @@ impl LocalSessionReader {
                 Some(id) => idx.lookup_id(id)?.unwrap_or(idx.header().leaf_idx),
                 None => idx.header().leaf_idx,
             };
-            self.cached_sequence = Some(idx.select_compaction_aware_fast(target_leaf)?);
+            self.cached_sequence = Some(select_idx_chat_sequence(idx, target_leaf)?);
         }
         let seq = self.cached_sequence.as_deref().unwrap_or(&[]);
         if seq.is_empty() {
@@ -1551,7 +1584,7 @@ impl LocalSessionReader {
             let pos = cursor as usize;
             let (_, rec) = seq[pos];
             let maybe_visible_custom = rec.entry_type == ETYPE_CUSTOM && rec.line_len <= 4096;
-            if !is_chat_visible_record(&rec, pos) && !maybe_visible_custom {
+            if !is_chat_visible_record(&rec, pos) && rec.entry_type != ETYPE_COMPACTION && !maybe_visible_custom {
                 skipped_hidden = skipped_hidden.saturating_add(1);
                 cursor -= 1;
                 continue;
@@ -2904,6 +2937,53 @@ mod tests {
             resolve_session_file_by_id("fork-db", &dir_args, &dir, &env),
             Some(db_path.clone())
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_and_idx_chat_pages_place_compaction_chronologically_after_kept_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "metis-compaction-order-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let env = MapEnv(HashMap::from([("PI_CODING_AGENT_DIR".into(), dir.display().to_string())]));
+        let lines = [
+            r#"{"type":"session","version":3,"id":"s-cmp","timestamp":"2026-12-01T00:00:00Z","cwd":"/tmp"}"#,
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-01T00:00:01Z","message":{"role":"user","content":"old"}}"#,
+            r#"{"type":"message","id":"u2","parentId":"u1","timestamp":"2026-12-01T00:00:02Z","message":{"role":"user","content":"kept-user"}}"#,
+            concat!(
+                r#"{"type":"message","id":"a2","parentId":"u2","timestamp":"2026-12-01T00:00:03Z","#,
+                r#""message":{"role":"assistant","content":[{"type":"text","text":"kept-reply"}]}}"#,
+            ),
+            concat!(
+                r#"{"type":"compaction","id":"c1","parentId":"a2","timestamp":"2026-12-01T00:00:04Z","#,
+                r#""firstKeptEntryId":"u2","summary":"summary","tokensBefore":12000}"#,
+            ),
+        ];
+
+        let db_path = dir.join("2026-12-01_s-cmp.db");
+        let mut store = SessionStore::create_new(&db_path, metis_session_store::SyncMode::Normal).unwrap();
+        for line in lines {
+            store.append_raw_line(line.as_bytes()).unwrap();
+        }
+        drop(store);
+        let sqlite_boot = LocalSessionReader::open(db_path, &[], &env).unwrap();
+        let sqlite_ids: Vec<&str> = sqlite_boot.initial_page.items.iter().map(|i| i.entry_id.as_str()).collect();
+        assert_eq!(sqlite_ids, vec!["u2", "a2", "c1"]);
+
+        let jsonl_path = dir.join("2026-12-01_s-cmp.jsonl");
+        fs::write(&jsonl_path, format!("{}\n", lines.join("\n"))).unwrap();
+        let idx_path = idx_cache_path_for(&jsonl_path, &[], &env).unwrap();
+        build_index(&jsonl_path, &idx_path, 1).unwrap();
+        let idx_boot = LocalSessionReader::open(jsonl_path, &[], &env).unwrap();
+        let idx_ids: Vec<&str> = idx_boot.initial_page.items.iter().map(|i| i.entry_id.as_str()).collect();
+        assert_eq!(idx_ids, vec!["u2", "a2", "c1"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -16,8 +16,8 @@ use metis_tui_widgets::{
 use serde_json::Value;
 
 use super::{
-    ContentBlock, DocEntry, EntryImage, EntryKind, RenderedImagePlacement, ThinkingRunRenderMeta,
-    ToolCardData,
+    ContentBlock, DocEntry, EntryImage, EntryKind, HydratedBody, RenderedImagePlacement,
+    ThinkingRunRenderMeta, ToolCardData,
 };
 
 const OUTPUT_PAD: usize = 1;
@@ -321,6 +321,61 @@ fn render_markdown_padded(
     out
 }
 
+fn render_compaction_divider(width: usize, theme: &Theme) -> StyledRow {
+    const PREFIX: &str = "<Context compacted>";
+    let text = if width <= PREFIX.len() {
+        PREFIX[..width].to_string()
+    } else {
+        format!("{PREFIX}{}", "─".repeat(width - PREFIX.len()))
+    };
+    StyledRow::decoration(
+        vec![StyledSpan::new(text, theme.fg(ThemeToken::Dim))],
+        RowBreakKind::HardNewline,
+    )
+}
+
+fn push_expanded_compaction_details(rows: &mut Vec<StyledRow>, body: &HydratedBody, width: usize, theme: &Theme) {
+    let tokens_before = body
+        .custom_payload
+        .as_ref()
+        .and_then(|v| v.get("tokensBefore"))
+        .and_then(Value::as_u64);
+    let summary_title = match tokens_before {
+        Some(tok) => format!("Compacted · estimated context: {} tokens", format_with_commas(tok)),
+        None => "Compacted summary".to_string(),
+    };
+    rows.push(StyledRow::from_parts(
+        vec![(
+            StyledSpan::new(format!(" {summary_title}"), theme.fg(ThemeToken::Muted)),
+            CopySpanKind::Literal(summary_title),
+        )],
+        RowBreakKind::HardNewline,
+    ));
+    if let Some(usage) = body
+        .custom_payload
+        .as_ref()
+        .and_then(|v| v.get("usage").or_else(|| v.get("details").and_then(|d| d.get("usage"))))
+    {
+        let total_in = usage.get("input").and_then(Value::as_u64).unwrap_or(0)
+            + usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0)
+            + usage.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+        if total_in > 0 {
+            let sub = format!(" Summary request input (provider-reported): {} tokens", format_with_commas(total_in));
+            rows.push(StyledRow::from_parts(
+                vec![(
+                    StyledSpan::new(sub.clone(), theme.fg(ThemeToken::Dim)),
+                    CopySpanKind::Literal(sub.trim().to_string()),
+                )],
+                RowBreakKind::HardNewline,
+            ));
+        }
+    }
+    let text = join_text_blocks(&body.blocks);
+    if !text.is_empty() {
+        rows.extend(render_markdown_padded(&text, width, theme, &MarkdownOptions::default(), &NoopMarkdownHooks, OUTPUT_PAD, None));
+    }
+}
+
 pub(super) fn render_doc_entry(
     entry: &DocEntry,
     ctx: &EntryRenderCtx<'_>,
@@ -359,11 +414,20 @@ pub(super) fn render_doc_entry(
     }
 
     let Some(body) = &entry.hydrated else {
-        let label = format!("⋯ [{} dehydrated, {} bytes]", entry.id, entry.raw_bytes);
-        rows.push(StyledRow::decoration(
-            vec![StyledSpan::new(label, theme.fg(ThemeToken::Dim))],
-            RowBreakKind::BlockBoundary,
-        ));
+        let is_compaction = entry.kind == EntryKind::Compaction;
+        if is_compaction {
+            rows.push(render_compaction_divider(width, theme));
+        }
+        if !is_compaction || ctx.effective_expanded {
+            let label = format!("⋯ [{} dehydrated, {} bytes]", entry.id, entry.raw_bytes);
+            rows.push(StyledRow::decoration(
+                vec![StyledSpan::new(label, theme.fg(ThemeToken::Dim))],
+                if is_compaction { RowBreakKind::HardNewline } else { RowBreakKind::BlockBoundary },
+            ));
+        }
+        if is_compaction {
+            rows.push(StyledRow::empty_logical(RowBreakKind::BlockBoundary));
+        }
         return (rows, images, thinking_runs);
     };
 
@@ -593,37 +657,28 @@ pub(super) fn render_doc_entry(
                 rows.extend(view_card.render_rows(width, theme));
             }
         }
-        EntryKind::Compaction | EntryKind::BranchSummary => {
-            let is_compaction = entry.kind == EntryKind::Compaction;
-            let tag = if is_compaction { "[compaction]" } else { "[branch]" };
-            let tokens_before = body
-                .custom_payload
-                .as_ref()
-                .and_then(|v| v.get("tokensBefore"))
-                .and_then(Value::as_u64);
+        EntryKind::Compaction => {
+            rows.push(render_compaction_divider(width, theme));
+            if effective_expanded {
+                push_expanded_compaction_details(&mut rows, body, width, theme);
+            }
+        }
+        EntryKind::BranchSummary => {
             let custom_bg = {
                 let c = theme.color(ThemeToken::CustomMessageBg);
                 (c != Color::Default).then_some(c)
             };
-            let summary_title = if is_compaction {
-                match tokens_before {
-                    Some(tok) => format!("Compacted · estimated context: {} tokens", format_with_commas(tok)),
-                    None => "Compacted summary".to_string(),
-                }
-            } else {
-                "Branch summary".to_string()
-            };
+            let summary_title = "Branch summary".to_string();
             let summary_line = if effective_expanded {
                 summary_title.clone()
             } else {
                 format!("{summary_title} (Ctrl+O to expand)")
             };
-            let mut card_rows = Vec::new();
-            card_rows.push(StyledRow::from_parts(
+            let mut card_rows = vec![StyledRow::from_parts(
                 vec![
                     (
-                        StyledSpan::new(format!(" {tag} "), theme.fg(ThemeToken::CustomMessageLabel).bold()),
-                        CopySpanKind::Literal(format!("{tag} ")),
+                        StyledSpan::new(" [branch] ", theme.fg(ThemeToken::CustomMessageLabel).bold()),
+                        CopySpanKind::Literal("[branch] ".into()),
                     ),
                     (
                         StyledSpan::new(summary_line, theme.fg(ThemeToken::Muted)),
@@ -631,30 +686,7 @@ pub(super) fn render_doc_entry(
                     ),
                 ],
                 RowBreakKind::HardNewline,
-            ));
-            if is_compaction
-                && let Some(usage) = body
-                    .custom_payload
-                    .as_ref()
-                    .and_then(|v| v.get("usage").or_else(|| v.get("details").and_then(|d| d.get("usage"))))
-            {
-                let total_in = usage.get("input").and_then(Value::as_u64).unwrap_or(0)
-                    + usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0)
-                    + usage.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
-                if total_in > 0 {
-                    let sub = format!(
-                        " Summary request input (provider-reported): {} tokens",
-                        format_with_commas(total_in)
-                    );
-                    card_rows.push(StyledRow::from_parts(
-                        vec![(
-                            StyledSpan::new(sub.clone(), theme.fg(ThemeToken::Dim)),
-                            CopySpanKind::Literal(sub.trim().to_string()),
-                        )],
-                        RowBreakKind::HardNewline,
-                    ));
-                }
-            }
+            )];
             if effective_expanded {
                 let text = join_text_blocks(&body.blocks);
                 if !text.is_empty() {

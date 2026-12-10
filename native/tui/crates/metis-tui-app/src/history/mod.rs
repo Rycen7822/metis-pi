@@ -1240,13 +1240,20 @@ mod tests {
         );
         let vp = store.build_viewport(120, 80, &theme, false, ThinkingDisplayMode::Hidden);
         let joined = vp.rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+        let expected_divider = format!("<Context compacted>{}", "─".repeat(120 - "<Context compacted>".len()));
         assert_eq!(joined.matches("Thought").count(), 1, "consecutive thinking blocks must coalesce:\n{joined}");
         assert!(joined.contains("Ended after 54m 49s"), "float elapsedMs must format:\n{joined}");
         assert!(joined.contains("thought for 22m 50s"), "float thinkingMs must format:\n{joined}");
         assert!(joined.contains("legacy status unverified"), "v1 failed outcome:\n{joined}");
-        assert!(joined.contains("Compacted · estimated context: 400,224 tokens"), "{joined}");
-        assert!(joined.contains("Summary request input (provider-reported): 123,456 tokens"), "{joined}");
+        assert!(joined.contains(&expected_divider), "collapsed compaction must render full-width divider:\n{joined}");
+        assert!(!joined.contains("Compacted · estimated context:"), "collapsed compaction must stay divider-only:\n{joined}");
         assert!(joined.contains("[pruner] Turn 3 summary (2 tools)"), "{joined}");
+
+        let vp_exp = store.build_viewport(120, 80, &theme, true, ThinkingDisplayMode::Hidden);
+        let joined_exp = vp_exp.rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+        assert!(joined_exp.contains(&expected_divider), "expanded compaction must keep divider header:\n{joined_exp}");
+        assert!(joined_exp.contains("Compacted · estimated context: 400,224 tokens"), "{joined_exp}");
+        assert!(joined_exp.contains("Summary request input (provider-reported): 123,456 tokens"), "{joined_exp}");
 
         let w_entry = store.get_entry("e-write").expect("write entry");
         assert!(

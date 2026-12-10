@@ -778,7 +778,15 @@ test("history-view enforces K invalidation, tail-first doubly-bounded paging, hi
 		? view.before({ snapshot: p1.snapshot, cursor: p3.olderCursor, maxItems: 4, maxBytes: 128 * 1024 })
 		: { items: [] };
 	const olderIds = [...p4.items, ...p3.items].map((it) => it.entryId);
-	assert.deepEqual(olderIds, ["c1", "m2"]);
+	assert.deepEqual(olderIds, ["m2", "c1"]);
+	let mp = view.open({ viewKind: "model_projection", maxItems: 20, maxBytes: 128 * 1024, viewportGeneration: 2 });
+	const mpIds = [...mp.items.map((it) => it.entryId)];
+	while (mp.hasMoreOlder && mp.olderCursor) {
+		mp = view.before({ snapshot: mp.snapshot, cursor: mp.olderCursor, maxItems: 20, maxBytes: 128 * 1024 });
+		mpIds.unshift(...mp.items.map((it) => it.entryId));
+	}
+	assert.equal(mpIds[0], "c1");
+	assert.equal(mpIds[1], "m2");
 
 	sm.branchTo("m2");
 	const stalePage = view.before({ snapshot: p1.snapshot, cursor: p1.olderCursor, maxItems: 2, maxBytes: 128 * 1024 });

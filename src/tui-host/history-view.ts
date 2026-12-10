@@ -102,6 +102,7 @@ function decodeCursor(token: string): EncodedCursor | undefined {
  */
 export function selectCompactionAwareBranch(
 	branch: readonly HistoryEntryMetadata[],
+	options?: { chronological?: boolean },
 ): HistoryEntryMetadata[] {
 	let compactionIdx = -1;
 	for (let i = branch.length - 1; i >= 0; i--) {
@@ -112,7 +113,8 @@ export function selectCompactionAwareBranch(
 	}
 	if (compactionIdx < 0) return [...branch];
 	const compaction = branch[compactionIdx]!;
-	const out: HistoryEntryMetadata[] = [compaction];
+	const chronological = options?.chronological === true;
+	const out: HistoryEntryMetadata[] = chronological ? [] : [compaction];
 	let firstKeptIdx = -1;
 	for (let i = compactionIdx - 1; i >= 0; i--) {
 		if (branch[i]!.id === compaction.firstKeptEntryId) {
@@ -128,6 +130,9 @@ export function selectCompactionAwareBranch(
 			}
 		}
 	}
+	if (chronological) {
+		out.push(compaction);
+	}
 	for (let i = compactionIdx + 1; i < branch.length; i++) {
 		out.push(branch[i]!);
 	}
@@ -136,14 +141,13 @@ export function selectCompactionAwareBranch(
 
 export function isChatVisibleMetadata(
 	meta: HistoryEntryMetadata,
-	index: number,
+	_index: number,
 	isVisibleCustomType: (customType: string) => boolean,
 ): boolean {
 	switch (meta.type) {
 		case "message":
 			return meta.message?.role !== "system";
 		case "compaction":
-			return index === 0;
 		case "branch_summary":
 			return true;
 		case "custom_message":
@@ -536,7 +540,7 @@ export class HistoryViewService {
 		} else {
 			const win = this.source.getActiveWindowBranch?.(snapshotLeafId ?? undefined);
 			const branch = win ? win.path : this.source.getBranchMetadata(snapshotLeafId);
-			result = selectCompactionAwareBranch(branch);
+			result = selectCompactionAwareBranch(branch, { chronological: viewKind === "chat" });
 		}
 		if (this.projectedCache.size >= 4) {
 			const oldest = this.projectedCache.keys().next().value;
