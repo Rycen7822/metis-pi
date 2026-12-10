@@ -1261,6 +1261,7 @@ export class NativeHostServer {
 						return;
 					}
 					const transitionGen = this.uiController.markTransitionStart();
+					const bridgeTransitionsBefore = this.bridges.transitionCount;
 					const previousSessionId = session.sessionManager.getSessionId();
 					const result = await session.handleControlOp?.(env.type, env.payload, signal);
 					if (this.disposed) return;
@@ -1269,7 +1270,14 @@ export class NativeHostServer {
 							session.sessionManager.getSessionId() !== previousSessionId ||
 							this.isResultFlag(result, "replaced");
 						if (env.type !== "session.reload" && env.type !== "trust.set" && replaced) {
-							await this.finishSessionTransition(session, env.type, previousSessionId, transitionGen, "replace");
+							await this.finishSessionTransition(
+								session,
+								env.type,
+								previousSessionId,
+								transitionGen,
+								bridgeTransitionsBefore,
+								"replace",
+							);
 						} else if (
 							env.type === "session.reload" ||
 							env.type === "trust.set" ||
@@ -1280,6 +1288,7 @@ export class NativeHostServer {
 								env.type,
 								previousSessionId,
 								transitionGen,
+								bridgeTransitionsBefore,
 								env.type === "session.navigate_tree" ? "branch_switch" : "reload",
 							);
 						}
@@ -1345,9 +1354,20 @@ export class NativeHostServer {
 		reason: string,
 		previousSessionId: string,
 		transitionGen: number,
+		bridgeTransitionsBefore: number,
 		kind: "replace" | "reload" | "branch_switch",
 	): Promise<void> {
-		if (kind === "reload" || kind === "branch_switch") {
+		if (kind === "branch_switch") {
+			this.notifyViewInvalidated(kind);
+			return;
+		}
+		if (this.bridges.transitionCount === bridgeTransitionsBefore) {
+			const tr = `session_transition:${reason}`;
+			this.uiController.cancelAllPending(tr);
+			await this.bridges.onSessionTransition(tr);
+			if (kind === "reload") this.uiController.clearTrackedUiBefore(transitionGen);
+		}
+		if (kind === "reload") {
 			this.notifyViewInvalidated(kind);
 			return;
 		}
@@ -1367,10 +1387,11 @@ export class NativeHostServer {
 			const session = this.session;
 			if (!session || this.disposed) return;
 			const transitionGen = this.uiController.markTransitionStart();
+			const bridgeTransitionsBefore = this.bridges.transitionCount;
 			const previousSessionId = session.sessionManager.getSessionId();
 			result = await op();
 			if (this.disposed || this.session !== session || this.isResultFlag(result, "cancelled")) return;
-			await this.finishSessionTransition(session, reason, previousSessionId, transitionGen, kind);
+			await this.finishSessionTransition(session, reason, previousSessionId, transitionGen, bridgeTransitionsBefore, kind);
 		};
 		if (this.switchContext.getStore() === true) {
 			await run();

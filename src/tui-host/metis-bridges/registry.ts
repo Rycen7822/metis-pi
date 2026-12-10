@@ -50,6 +50,7 @@ export class MetisBridgeRegistry {
 	private readonly actionHandlers = new Map<string, BridgeActionHandler>();
 	private readonly cancellableOps = new Map<string, CancellableOpHandler>();
 	private readonly completionProviders = new Map<string, CompletionSourceProvider>();
+	private sessionTransitions = 0;
 	readonly host: MetisBridgeHost;
 
 	constructor(options: MetisBridgeRegistryOptions) {
@@ -161,7 +162,12 @@ export class MetisBridgeRegistry {
 		return emptyCompletionResult(query);
 	}
 
+	get transitionCount(): number {
+		return this.sessionTransitions;
+	}
+
 	async onSessionTransition(reason: string): Promise<void> {
+		this.sessionTransitions += 1;
 		for (const [opId, handler] of [...this.cancellableOps.entries()]) {
 			this.cancellableOps.delete(opId);
 			try {
