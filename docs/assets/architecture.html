@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Metis-Pi v1.0.0 — System Architecture</title>
+<title>Metis-Pi v1.1.0 — System Architecture</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -23,7 +23,7 @@
 </style>
 </head>
 <body>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1008" width="1600" height="1008" role="img" aria-label="Metis-Pi v1.0.0 System Architecture — Prime Intellect Precision Dark">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1008" width="1600" height="1008" role="img" aria-label="Metis-Pi v1.1.0 System Architecture — Prime Intellect Precision Dark">
   <defs>
     <!-- Pure neutral 12x12 dot-matrix backdrop (exact R=G=B, zero color cast) -->
     <pattern id="pi-bg-dots" width="12" height="12" patternUnits="userSpaceOnUse">
@@ -59,6 +59,11 @@
       <stop offset="0%" stop-color="#1c1c1c" />
       <stop offset="32%" stop-color="#282828" />
       <stop offset="100%" stop-color="#1a1a1a" />
+    </linearGradient>
+    <linearGradient id="g-cyl-wal" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1a221a" />
+      <stop offset="32%" stop-color="#222e22" />
+      <stop offset="100%" stop-color="#182018" />
     </linearGradient>
     <linearGradient id="g-sdk-wash" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#252130" />
@@ -115,7 +120,7 @@
 
   <!-- ==================== HEADER (Prime Two-Tone Title + Sharp 0px Legend) ==================== -->
   <g>
-    <text x="126" y="42" class="t-sans" font-size="22" font-weight="700" fill="#f4f4f4" letter-spacing="-0.03em">Metis-Pi v1.0.0 <tspan font-weight="400" fill="#888888">— System Architecture</tspan></text>
+    <text x="126" y="42" class="t-sans" font-size="22" font-weight="700" fill="#f4f4f4" letter-spacing="-0.03em">Metis-Pi v1.1.0 <tspan font-weight="400" fill="#888888">— System Architecture</tspan></text>
     <text x="126" y="61" class="t-mono" font-size="10.4" font-weight="400" fill="#8c8c8c">POLYGLOT OS PROCESS BOUNDARIES · PATCHED PI 1.9.0 · RUST + TYPESCRIPT + PYTHON · LINUX &amp; WIN X64</text>
 
     <!-- Sharp 0px borderless Prime legend -->
@@ -168,8 +173,8 @@
     <rect x="154" y="111" width="6" height="6" fill="#ff6b4a" />
     <text x="167" y="117.6" class="t-mono" font-size="10.8" font-weight="700" fill="#f4f4f4">Process: metis  [RS]</text>
 
-    <rect x="812" y="104" width="346" height="20" fill="#181818" />
-    <text x="1150" y="117.4" text-anchor="end" class="t-mono" font-size="10.4" font-weight="400" fill="#999999">7-Crate Acyclic DAG · Zero-Node Boot · OS Supervisor</text>
+    <rect x="764" y="104" width="394" height="20" fill="#181818" />
+    <text x="1150" y="117.4" text-anchor="end" class="t-mono" font-size="10.4" font-weight="400" fill="#999999">6 TUI + Core + Storage Crates · Zero-Node Boot · OS Supervisor</text>
 
     <!-- 4 Crisp 0px Pure-Neutral Cards (#1f1f1f) -->
     <rect x="149" y="140" width="236" height="66" fill="#1f1f1f" stroke="#363636" stroke-width="1.1" />
@@ -192,8 +197,8 @@
     <text x="775" y="167" text-anchor="middle" class="t-sans" font-size="14" font-weight="700" fill="#ffffff" letter-spacing="-0.015em">App &amp; /hibernate</text>
     <text x="775" y="189" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="700" fill="#ff7a5c">0 MiB Node RAM · 32M LRU</text>
 
-    <text x="1029" y="167" text-anchor="middle" class="t-mono" font-size="13.4" font-weight="700" fill="#f4f4f4">metis-session-idx</text>
-    <text x="1029" y="189" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="400" fill="#9e9e9e">.v1.idx · MTSC · ~3.6 ms -r</text>
+    <text x="1029" y="167" text-anchor="middle" class="t-mono" font-size="13.4" font-weight="700" fill="#f4f4f4">native/storage</text>
+    <text x="1029" y="189" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="400" fill="#9e9e9e">SQLite WAL · .v1.idx · ~3.6 ms -r</text>
   </g>
 
   <!-- Right OS Process Boundary: pi (Classic Node.js) -->
@@ -231,7 +236,7 @@
     <text x="608" y="278" text-anchor="end" class="t-mono" font-size="10.8" font-weight="700" fill="#ff7a5c">Data Lane · 512 KiB (0x00 Binary)</text>
 
     <text x="688" y="260" text-anchor="start" class="t-sans" font-size="12" font-weight="700" fill="#f4f4f4" letter-spacing="-0.01em">Dual-Lane Multiplexed IPC</text>
-    <text x="688" y="278" text-anchor="start" class="t-mono" font-size="10.8" font-weight="400" fill="#999999">UDS (SO_PEERCRED) / Win Pipe + stdin Lease</text>
+    <text x="688" y="278" text-anchor="start" class="t-mono" font-size="10.8" font-weight="400" fill="#999999">metis-ipc (native/core) · UDS / Win Pipe + Lease</text>
   </g>
 
   <g>
@@ -268,7 +273,7 @@
     <rect x="196" y="336" width="356" height="64" fill="#1f1f1f" stroke="#363636" stroke-width="1.1" />
     <line x1="210" y1="336.5" x2="538" y2="336.5" stroke="url(#g-card-spec)" stroke-width="1" />
     <text x="374" y="362" text-anchor="middle" class="t-sans" font-size="14" font-weight="700" fill="#f4f4f4" letter-spacing="-0.015em">Headless Host</text>
-    <text x="374" y="384" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="400" fill="#9e9e9e">13 Native Bridges · ExtRenderHost</text>
+    <text x="374" y="384" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="400" fill="#9e9e9e">11 Bridges · ExtRenderHost · Cold /login</text>
 
     <line x1="557" y1="368" x2="635" y2="368" stroke="#e5e5e5" stroke-width="1.35" marker-start="url(#arr-ink)" marker-end="url(#arr-ink)" />
 
@@ -281,16 +286,16 @@
     <rect x="652" y="341" width="54" height="6" fill="url(#pi-ticks-active)" />
     <rect x="706" y="341" width="18" height="6" fill="url(#pi-ticks-idle)" />
     <rect x="950" y="325" width="86" height="18" fill="#b49aff" />
-    <text x="993" y="337.2" text-anchor="middle" class="t-mono" font-size="10.2" font-weight="700" fill="#121212">37 Patches</text>
+    <text x="993" y="337.2" text-anchor="middle" class="t-mono" font-size="10.2" font-weight="700" fill="#121212">36 Patches</text>
     <text x="844" y="364" text-anchor="middle" class="t-sans" font-size="15" font-weight="700" fill="#ffffff" letter-spacing="-0.02em">Patched Pi 1.9.0 SDK</text>
-    <text x="844" y="386" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="700" fill="#cfbaff">./headless · Hot-Tail .v1.idx · OAuth Continuity</text>
+    <text x="844" y="386" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="700" fill="#cfbaff">./headless · SQLite .db + .v1.idx · Patch 0045</text>
 
     <line x1="1053" y1="368" x2="1131" y2="368" stroke="#e5e5e5" stroke-width="1.35" marker-start="url(#arr-ink)" marker-end="url(#arr-ink)" />
 
     <rect x="1136" y="336" width="356" height="64" fill="#1f1f1f" stroke="#363636" stroke-width="1.1" />
     <line x1="1150" y1="336.5" x2="1478" y2="336.5" stroke="url(#g-card-spec)" stroke-width="1" />
     <text x="1314" y="362" text-anchor="middle" class="t-sans" font-size="14" font-weight="700" fill="#f4f4f4" letter-spacing="-0.015em">QuickJS Codemode</text>
-    <text x="1314" y="384" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="400" fill="#9e9e9e">128 In-Flight · 8 Exec · 32 MiB Window</text>
+    <text x="1314" y="384" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="400" fill="#9e9e9e">128 In-Flight · 8 Exec · Native api()</text>
   </g>
 
   <!-- Tier 2 Lower Sub-Row -->
@@ -333,7 +338,7 @@
     <rect x="1504" y="425" width="22" height="15" fill="#1c1615" stroke="#75392d" stroke-width="0.9" />
     <text x="1515" y="435.8" text-anchor="middle" class="t-mono" font-size="9.2" font-weight="700" fill="#ff7a5c">RS</text>
     <text x="1394" y="446" text-anchor="middle" class="t-mono" font-size="13.4" font-weight="700" fill="#ffffff">metis_native.node</text>
-    <text x="1394" y="467" text-anchor="middle" class="t-mono" font-size="10.6" font-weight="700" fill="#ff947d">In-Process cdylib · BPE · AST · Diff</text>
+    <text x="1394" y="467" text-anchor="middle" class="t-mono" font-size="10.6" font-weight="700" fill="#ff947d">SQLite Store · BPE · AST · Diff</text>
   </g>
 
   <!-- ==================== CONNECTOR BAND 2 -> 3 ==================== -->
@@ -345,8 +350,8 @@
 
     <line x1="844" y1="509" x2="844" y2="564" stroke="#999999" stroke-width="1.35" stroke-dasharray="4.5 3.5" marker-end="url(#arr-gray)" />
     <rect x="841.5" y="503.5" width="5" height="5" fill="#121212" stroke="#999999" stroke-width="1.2" />
-    <rect x="854" y="525" width="140" height="20" fill="#1c1c1c" stroke="#363636" stroke-width="1" />
-    <text x="924" y="538.4" text-anchor="middle" class="t-mono" font-size="10.2" font-weight="700" fill="#cccccc">Stdio / UDS NDJSON</text>
+    <rect x="854" y="525" width="166" height="20" fill="#1c1c1c" stroke="#363636" stroke-width="1" />
+    <text x="937" y="538.4" text-anchor="middle" class="t-mono" font-size="10.2" font-weight="700" fill="#cccccc">metis-ipc · UDS / Pipe</text>
 
     <line x1="1332" y1="509" x2="1332" y2="564" stroke="#999999" stroke-width="1.35" stroke-dasharray="4.5 3.5" marker-end="url(#arr-gray)" />
     <rect x="1329.5" y="503.5" width="5" height="5" fill="#121212" stroke="#999999" stroke-width="1.2" />
@@ -439,7 +444,7 @@
     <rect x="1024" y="690" width="21" height="15" fill="#161616" stroke="#3a3a3a" stroke-width="0.9" />
     <text x="1034.5" y="700.8" text-anchor="middle" class="t-mono" font-size="9.2" font-weight="700" fill="#cccccc">RS</text>
     <text x="844" y="709" text-anchor="middle" class="t-mono" font-size="13.2" font-weight="700" fill="#f4f4f4">metis_serve_ipc &amp; metis_condense</text>
-    <text x="844" y="731" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="400" fill="#9e9e9e">Shared Git / BPE / Blob · Session Index</text>
+    <text x="844" y="731" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="400" fill="#9e9e9e">Shared Git / BPE / Blob · Condense Idx</text>
 
     <rect x="1001" y="772" width="44" height="15" fill="#161616" stroke="#3a3a3a" stroke-width="0.9" />
     <text x="1023" y="782.8" text-anchor="middle" class="t-mono" font-size="9.2" font-weight="700" fill="#cccccc">RS+TS</text>
@@ -467,7 +472,7 @@
     <rect x="1512" y="608" width="21" height="15" fill="#161616" stroke="#3a3a3a" stroke-width="0.9" />
     <text x="1522.5" y="618.8" text-anchor="middle" class="t-mono" font-size="9.2" font-weight="700" fill="#cccccc">RS</text>
     <text x="1332" y="624" text-anchor="middle" class="t-mono" font-size="13.2" font-weight="700" fill="#f4f4f4">metis_subagent_bridge</text>
-    <text x="1332" y="644" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="400" fill="#9e9e9e">pi-host (UDS) · worker-guard</text>
+    <text x="1332" y="644" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="400" fill="#9e9e9e">pi-host (UDS/Pipe) · worker-guard</text>
 
     <line x1="1332" y1="656" x2="1332" y2="682" stroke="#7ee86e" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-grn)" />
     <rect x="1340" y="661" width="72" height="16" fill="#181818" />
@@ -523,23 +528,23 @@
     <use href="#anc-wht" x="830" y="894" />
     <text x="478" y="911" text-anchor="middle" class="t-sans" font-size="11.6" font-weight="700" fill="#f4f4f4">Local Persistence</text>
 
-    <path d="M 144 925.5 L 144 959.5 A 77 5.5 0 0 0 298 959.5 L 298 925.5 Z" fill="url(#g-cyl)" stroke="#4a4a4a" stroke-width="1.1" />
-    <ellipse cx="221" cy="925.5" rx="77" ry="5.5" fill="#292929" stroke="#4a4a4a" stroke-width="1.1" />
-    <text x="221" y="950" text-anchor="middle" class="t-mono" font-size="11.2" font-weight="700" fill="#f4f4f4">.v1.idx / MTSC</text>
+    <path d="M 142 925.5 L 142 959.5 A 82 5.5 0 0 0 306 959.5 L 306 925.5 Z" fill="url(#g-cyl-wal)" stroke="#457845" stroke-width="1.15" />
+    <ellipse cx="224" cy="925.5" rx="82" ry="5.5" fill="#233123" stroke="#457845" stroke-width="1.15" />
+    <text x="224" y="950" text-anchor="middle" class="t-mono" font-size="11.0" font-weight="700" fill="#b8f5b0">SQLite WAL · Zstd</text>
 
-    <path d="M 314 925.5 L 314 959.5 A 75 5.5 0 0 0 464 959.5 L 464 925.5 Z" fill="url(#g-cyl)" stroke="#4a4a4a" stroke-width="1.1" />
-    <ellipse cx="389" cy="925.5" rx="75" ry="5.5" fill="#292929" stroke="#4a4a4a" stroke-width="1.1" />
-    <text x="389" y="950" text-anchor="middle" class="t-mono" font-size="11.2" font-weight="700" fill="#f4f4f4">JSONL + Blobs</text>
+    <path d="M 320 925.5 L 320 959.5 A 77 5.5 0 0 0 474 959.5 L 474 925.5 Z" fill="url(#g-cyl)" stroke="#4a4a4a" stroke-width="1.1" />
+    <ellipse cx="397" cy="925.5" rx="77" ry="5.5" fill="#292929" stroke="#4a4a4a" stroke-width="1.1" />
+    <text x="397" y="950" text-anchor="middle" class="t-mono" font-size="11.0" font-weight="700" fill="#f4f4f4">JSONL · .v1.idx</text>
 
-    <path d="M 480 921 L 609 921 L 620 932 L 620 965 L 480 965 Z" fill="#1f1f1f" stroke="#4a4a4a" stroke-width="1.1" />
-    <path d="M 609 921 L 609 932 L 620 932" fill="#303030" stroke="#4a4a4a" stroke-width="1" stroke-linejoin="round" />
-    <line x1="491" y1="930" x2="526" y2="930" stroke="#8c8c8c" stroke-opacity="0.55" stroke-width="1.3" />
-    <line x1="491" y1="934.5" x2="514" y2="934.5" stroke="#8c8c8c" stroke-opacity="0.38" stroke-width="1.1" />
-    <text x="549" y="951" text-anchor="middle" class="t-mono" font-size="11.2" font-weight="700" fill="#f4f4f4">metis-pi.toml</text>
+    <path d="M 488 921 L 607 921 L 618 932 L 618 965 L 488 965 Z" fill="#1f1f1f" stroke="#4a4a4a" stroke-width="1.1" />
+    <path d="M 607 921 L 607 932 L 618 932" fill="#303030" stroke="#4a4a4a" stroke-width="1" stroke-linejoin="round" />
+    <line x1="499" y1="930" x2="534" y2="930" stroke="#8c8c8c" stroke-opacity="0.55" stroke-width="1.3" />
+    <line x1="499" y1="934.5" x2="522" y2="934.5" stroke="#8c8c8c" stroke-opacity="0.38" stroke-width="1.1" />
+    <text x="553" y="951" text-anchor="middle" class="t-mono" font-size="11.0" font-weight="700" fill="#f4f4f4">metis-pi.toml</text>
 
-    <path d="M 636 925.5 L 636 959.5 A 88 5.5 0 0 0 812 959.5 L 812 925.5 Z" fill="url(#g-cyl)" stroke="#4a4a4a" stroke-width="1.1" />
-    <ellipse cx="724" cy="925.5" rx="88" ry="5.5" fill="#292929" stroke="#4a4a4a" stroke-width="1.1" />
-    <text x="724" y="950" text-anchor="middle" class="t-mono" font-size="10.4" font-weight="700" fill="#f4f4f4">LMDB · SQLite · format09</text>
+    <path d="M 632 925.5 L 632 959.5 A 91 5.5 0 0 0 814 959.5 L 814 925.5 Z" fill="url(#g-cyl)" stroke="#4a4a4a" stroke-width="1.1" />
+    <ellipse cx="723" cy="925.5" rx="91" ry="5.5" fill="#292929" stroke="#4a4a4a" stroke-width="1.1" />
+    <text x="723" y="950" text-anchor="middle" class="t-mono" font-size="10.4" font-weight="700" fill="#f4f4f4">LMDB · FTS5 · format09</text>
   </g>
 
   <!-- Right Container: External Systems -->
@@ -567,7 +572,7 @@
 
   <!-- ==================== FAR-LEFT ZERO-NODE RUST BYPASS BUS (KEPT SIGNAL RED) ==================== -->
   <g>
-    <path d="M 126 173 L 58 173 L 58 945 L 140 945"
+    <path d="M 126 173 L 58 173 L 58 945 L 138 945"
           fill="none" stroke="#ff6b4a" stroke-width="1.9" stroke-dasharray="3.5 3.5" marker-end="url(#arr-red)" />
     <path d="M 58 630 L 144 630"
           fill="none" stroke="#ff6b4a" stroke-width="1.9" stroke-dasharray="3.5 3.5" marker-end="url(#arr-red)" />
@@ -585,12 +590,12 @@
     <rect x="63" y="605" width="60" height="17" fill="#121212" />
     <text x="93" y="617.2" text-anchor="middle" class="t-mono" font-size="10.2" font-weight="700" fill="#ff7a5c">@ Search</text>
 
-    <text x="86" y="964" text-anchor="middle" class="t-mono" font-size="10.2" font-weight="700" fill="#ff7a5c">mmap / pread</text>
+    <text x="86" y="964" text-anchor="middle" class="t-mono" font-size="10.2" font-weight="700" fill="#ff7a5c">WAL / mmap</text>
   </g>
 
   <!-- ==================== FIGURE CAPTION ==================== -->
   <text x="844" y="997" text-anchor="middle" class="t-sans" font-size="11.2" font-style="italic" fill="#8c8c8c">
-    Figure 1: Polyglot OS process boundaries, dual-lane IPC, headless Pi 1.9.0 core, shared local SIMD inference, and detached subagents (Linux/Win x64 · 32 TLA+ models).
+    Figure 1: Metis-Pi v1.1.0 — Polyglot OS process boundaries, dual-lane IPC, headless Pi 1.9.0 core (36 patches), Rust SQLite/MTSC storage, local SIMD ML, and detached subagents (Linux/Win x64 · 32 TLA+ models).
   </text>
 </svg>
 </body>

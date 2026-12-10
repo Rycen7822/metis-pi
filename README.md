@@ -4,7 +4,7 @@
 
 A full-featured, high-performance coding agent built for long-horizon engineering — based on Pi. **Metis 1.1.0 targets Pi 1.9.0 only**; Node.js **22.19.0+** is required.
 
-![Metis-Pi v1.0.0 System Architecture](docs/assets/architecture.png)
+![Metis-Pi v1.1.0 System Architecture](docs/assets/architecture.png)
 
 ## Installation
 
