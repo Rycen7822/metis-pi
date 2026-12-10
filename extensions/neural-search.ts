@@ -99,9 +99,9 @@ export default function neuralSearch(pi: ExtensionAPI): void {
     const unified = pi.getAllTools().some(tool => isToolSearch(tool) && tool.sourceInfo.path === OWNED_TOOL_SEARCH_ENTRY);
     const hint = unified
       ? "If neural_search is already active, call it directly without repeating tool_search; " +
-        "otherwise load it once via tool_search action=describe, name=neural_search."
+        "otherwise load it once via tool_search action=describe, name=neural_search (or api('neural_search') in codemode)."
       : "If neural_search is already active, call it directly; " +
-        "otherwise load it once with tool_search (or describeTool('neural_search') in codemode).";
+        "otherwise load it once with tool_search (or api('neural_search') in codemode).";
     event.systemPromptOptions.sections.metis_neural_search = ready
       ? `${name}: ${description} ${hint} Only call neural_search action=describe when an action's parameters are not yet in context.`
       : `${name}: ${description} Enable tool_search to discover it before direct calls.`;

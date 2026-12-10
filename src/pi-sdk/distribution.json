@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "piVersion": "1.8.0",
-  "upstreamCommit": "867444aa64f64a5dd69efe74a620530fa5fd37ea",
+  "piVersion": "1.9.0",
+  "upstreamCommit": "1a6ac0bd5f435e21e35f1f9314ac24765664820d",
   "patches": [
     {
       "file": "0000-physical-workspace-bundling.patch",
@@ -28,10 +28,6 @@
       "sha256": "66446ecefb2d515bac8851049c190c94aa5211c21ff192411add6f5f6ec26b6a"
     },
     {
-      "file": "0008-prefer-callable-tool-discovery.patch",
-      "sha256": "5c7ee00847174799ec0c583c57692e2860ddb3e4d5ac8cbd95bfef483acad0ba"
-    },
-    {
       "file": "0009-share-embedded-transcript-primitives.patch",
       "sha256": "e488cc8a209dc4171ec574f5e15f8ab402dd633ee88e5e75fdd2bebb9ad2239b"
     },
@@ -41,11 +37,11 @@
     },
     {
       "file": "0011-bound-codemode-execution.patch",
-      "sha256": "d99fbee5c98c061fd5c7eef602e3deeca003740bfe2df1b4c864ea2c48bfd9b0"
+      "sha256": "5912b68c32234b89003886c373f2e324054a53d70c16261f04133a858725418f"
     },
     {
       "file": "0012-add-programmatic-read-pages.patch",
-      "sha256": "d4de1b4dc15ab7681f8959e5326a1fe621e2bde815710509aa525e10b3b724b5"
+      "sha256": "40429c9742b65317f865664270dc47d5746e289844d76820ce90bdc708e99073"
     },
     {
       "file": "0013-refresh-metis-catalog-from-cli.patch",
@@ -61,11 +57,7 @@
     },
     {
       "file": "0016-load-codemode-store-by-metadata.patch",
-      "sha256": "f67db5258629a3cce443fb85a955c18f2e6cb4cf7e9bdc7aba4694a6e3521a8d"
-    },
-    {
-      "file": "0017-unify-codemode-discovery.patch",
-      "sha256": "c771484442d48d7f99576c5c9f2aa741e088f85532e5be0662bb9bd65e7e316c"
+      "sha256": "27057921773d510e4b6037d99fd0ecd73f1e4ee6f0887ac2f2fb2c9f3bc3ca51"
     },
     {
       "file": "0018-observe-prepared-provider-requests.patch",
@@ -77,7 +69,7 @@
     },
     {
       "file": "0020-stabilize-tool-declarations.patch",
-      "sha256": "c7c886dc25e1e4696d9f71213c69b7ab4cb15f8d6fcd001dd13a593f36ac9d25"
+      "sha256": "41a6c45d709a01d41820769d91891b257d331e7d77767b0c0fc5059de7b90b01"
     },
     {
       "file": "0021-avoid-buffering-completion-events.patch",
@@ -129,7 +121,7 @@
     },
     {
       "file": "0039-native-ui-extension-mode.patch",
-      "sha256": "60fecba7114b9d1a2b685adf24255328e6b425116e4651b0c4e21e23cebfd554"
+      "sha256": "953fce60085e1efb9d3e3316154b7a3c4630f7b357461515ff092216aef80cea"
     },
     {
       "file": "0040-optimize-session-store-and-branch-cache.patch",
@@ -149,18 +141,18 @@
     },
     {
       "file": "0044-cold-model-catalog-and-lazy-deps.patch",
-      "sha256": "d422d528bfde0484c49dd19b403e0b2283cee5facd016822068676f8846c47c7"
+      "sha256": "4f97bf4fcce5a05329355f1a4833f1c888704cad9076e96053d37ee653509299"
     },
     {
       "file": "0045-sqlite-session-store.patch",
       "sha256": "bd529ff65db5207ac052eb1c59d7f24e49a60eeb6b5aa2efa63f20f0b0d1e07b"
     }
   ],
-  "patchSet": "5438180fb3f2e361200d0912efaa06c3ede255291bba710f34f96c0561d26d18",
+  "patchSet": "3979f02f077270ffd3f0fcdf4bfa2376ee407285a5bb4e8f27e0a987b6eba0c7",
   "archive": {
-    "file": "pi-1.8.0.tgz",
-    "sha256": "200fe8b26e38a8ad3795f61d45fad00b2b00fc3d43494c40a46f3cc7c5923c58",
-    "bytes": 7720506,
-    "unpackedBytes": 33589762
+    "file": "pi-1.9.0.tgz",
+    "sha256": "114c5856248fccec76ac4401f732857529a3dcaf9355ec6b140b8e3a888ada00",
+    "bytes": 7807496,
+    "unpackedBytes": 33967421
   }
 }

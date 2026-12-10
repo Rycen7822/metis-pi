@@ -30,7 +30,7 @@ npm run prepare:subagents
 
 ### Pi SDK
 
-补丁源码与上游基线见 [SDK 补丁说明](../sdk-patches/pi-1.8.0/README.md)：
+补丁源码与上游基线见 [SDK 补丁说明](../sdk-patches/pi-1.9.0/README.md)：
 
 ```bash
 npm run build:pi-sdk -- "$SDK"

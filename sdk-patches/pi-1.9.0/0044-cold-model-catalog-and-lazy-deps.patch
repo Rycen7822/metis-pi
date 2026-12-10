@@ -1,8 +1,8 @@
 diff --git a/packages/ai/src/compat.ts b/packages/ai/src/compat.ts
-index e41ff08..1a6043e 100644
+index 5b0c184..5eae5c6 100644
 --- a/packages/ai/src/compat.ts
 +++ b/packages/ai/src/compat.ts
-@@ -39,8 +39,20 @@ import { openAICompletionsApi } from "./api/openai-completions.lazy.ts";
+@@ -41,8 +41,20 @@ import { openAICompletionsApi } from "./api/openai-completions.lazy.ts";
  import { openAIResponsesApi } from "./api/openai-responses.lazy.ts";
  import { piMessagesApi } from "./api/pi-messages.lazy.ts";
  import { getEnvApiKey } from "./env-api-keys.ts";
@@ -25,7 +25,7 @@ index e41ff08..1a6043e 100644
  
  export type { BuiltinProvider } from "./providers/all.ts";
  
-@@ -62,13 +74,13 @@ import type {
+@@ -64,13 +76,13 @@ import type {
  import { normalizeContext } from "./utils/transcript.ts";
  
  /** @deprecated Static catalog read. Use `getBuiltinModel` from "@earendil-works/pi-ai/providers/all" or `Models.getModel()`. */
@@ -42,7 +42,7 @@ index e41ff08..1a6043e 100644
  
  export type ApiStreamFunction = (
  	model: Model<Api>,
-@@ -214,7 +226,11 @@ export function resetApiProviders(): void {
+@@ -217,7 +229,11 @@ export function resetApiProviders(): void {
  
  registerBuiltInApiProviders();
  
@@ -55,7 +55,7 @@ index e41ff08..1a6043e 100644
  const AMBIENT_AUTH_MARKER = "<authenticated>";
  
  function hasExplicitApiKey(apiKey: string | undefined): apiKey is string {
-@@ -237,7 +253,15 @@ function hasResolvedCloudflareAuth(options: StreamOptions | undefined): boolean
+@@ -240,7 +256,15 @@ function hasResolvedCloudflareAuth(options: StreamOptions | undefined): boolean
  
  function getBuiltinProviderForModel(model: Model<Api>) {
  	if (getApiProvider(model.api) !== builtinApiProviderInstances.get(model.api)) return undefined;
@@ -72,7 +72,7 @@ index e41ff08..1a6043e 100644
  	return provider?.getModels().some((candidate) => candidate.api === model.api) ? provider : undefined;
  }
  
-@@ -258,7 +282,7 @@ export function stream<TApi extends Api>(
+@@ -261,7 +285,7 @@ export function stream<TApi extends Api>(
  	const builtinProvider = getBuiltinProviderForModel(model);
  	if (builtinProvider) {
  		if (model.provider.startsWith("cloudflare-") && !hasResolvedCloudflareAuth(options)) {
@@ -81,7 +81,7 @@ index e41ff08..1a6043e 100644
  		}
  		return builtinProvider.stream(model, transcript, withEnvApiKey(model, options) as ApiStreamOptions<TApi>);
  	}
-@@ -284,7 +308,7 @@ export function streamSimple<TApi extends Api>(
+@@ -287,7 +311,7 @@ export function streamSimple<TApi extends Api>(
  	const builtinProvider = getBuiltinProviderForModel(model);
  	if (builtinProvider) {
  		if (model.provider.startsWith("cloudflare-") && !hasResolvedCloudflareAuth(options)) {
@@ -139,10 +139,10 @@ index f9a003e..2ced8eb 100644
  }
 diff --git a/packages/ai/src/providers/lazy-catalog.ts b/packages/ai/src/providers/lazy-catalog.ts
 new file mode 100644
-index 0000000..2f89182
+index 0000000..1e17b20
 --- /dev/null
 +++ b/packages/ai/src/providers/lazy-catalog.ts
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,399 @@
 +import { findEnvKeys, getEnvApiKey } from "../env-api-keys.ts";
 +import {
 +	flattenChatModelCatalog,
@@ -181,6 +181,11 @@ index 0000000..2f89182
 +export interface BuiltinProviderMeta {
 +	file: string;
 +	exportName: string;
++	requiresClient?: true;
++}
++
++export interface LoadBuiltinProviderOptions {
++	googleAiUltraClient?: unknown;
 +}
 +
 +const PROVIDER_ENTRIES: ReadonlyArray<readonly [string, BuiltinProviderMeta]> = [
@@ -196,6 +201,7 @@ index 0000000..2f89182
 +	["fireworks", { file: "fireworks", exportName: "fireworksProvider" }],
 +	["github-copilot", { file: "github-copilot", exportName: "githubCopilotProvider" }],
 +	["google", { file: "google", exportName: "googleProvider" }],
++	["google-ai-ultra", { file: "google-ai-ultra", exportName: "googleAiUltraProvider", requiresClient: true }],
 +	["google-vertex", { file: "google-vertex", exportName: "googleVertexProvider" }],
 +	["groq", { file: "groq", exportName: "groqProvider" }],
 +	["huggingface", { file: "huggingface", exportName: "huggingfaceProvider" }],
@@ -376,29 +382,59 @@ index 0000000..2f89182
 +	}
 +}
 +
-+export async function loadBuiltinProvider(providerId: string): Promise<Provider | undefined> {
++function invokeProviderFactory(
++	providerId: string,
++	meta: BuiltinProviderMeta,
++	mod: Record<string, unknown> | undefined,
++	options?: LoadBuiltinProviderOptions,
++): Provider | undefined {
++	const factory = mod?.[meta.exportName];
++	if (typeof factory !== "function") return undefined;
++	if (meta.requiresClient) {
++		if (providerId === "google-ai-ultra" && options?.googleAiUltraClient !== undefined) {
++			return (factory as (client: unknown) => Provider)(options.googleAiUltraClient);
++		}
++		return undefined;
++	}
++	return (factory as () => Provider)();
++}
++
++export async function loadBuiltinProvider(
++	providerId: string,
++	options?: LoadBuiltinProviderOptions,
++): Promise<Provider | undefined> {
 +	const meta = BUILTIN_PROVIDER_INDEX.get(providerId);
 +	if (!meta) return undefined;
++	if (meta.requiresClient && (providerId !== "google-ai-ultra" || options?.googleAiUltraClient === undefined)) {
++		return undefined;
++	}
 +	const mod = await loadProviderModule(providerId);
-+	const factory = mod?.[meta.exportName];
-+	return typeof factory === "function" ? (factory as () => Provider)() : undefined;
++	return invokeProviderFactory(providerId, meta, mod, options);
 +}
 +
-+export function loadBuiltinProviderSync(providerId: string): Provider | undefined {
++export function loadBuiltinProviderSync(
++	providerId: string,
++	options?: LoadBuiltinProviderOptions,
++): Provider | undefined {
 +	const meta = BUILTIN_PROVIDER_INDEX.get(providerId);
 +	if (!meta) return undefined;
++	if (meta.requiresClient && (providerId !== "google-ai-ultra" || options?.googleAiUltraClient === undefined)) {
++		return undefined;
++	}
 +	const mod = loadProviderModuleSync(providerId);
-+	const factory = mod?.[meta.exportName];
-+	return typeof factory === "function" ? (factory as () => Provider)() : undefined;
++	return invokeProviderFactory(providerId, meta, mod, options);
 +}
 +
-+export async function loadBuiltinProvidersByIds(ids: Iterable<string>): Promise<Provider[]> {
-+	const loaded = await Promise.all([...ids].map((id) => loadBuiltinProvider(id)));
++export async function loadBuiltinProvidersByIds(
++	ids: Iterable<string>,
++	options?: LoadBuiltinProviderOptions,
++): Promise<Provider[]> {
++	const loaded = await Promise.all([...ids].map((id) => loadBuiltinProvider(id, options)));
 +	return loaded.filter((provider): provider is Provider => provider !== undefined);
 +}
 +
-+export async function loadAllBuiltinProviders(): Promise<Provider[]> {
-+	return loadBuiltinProvidersByIds(BUILTIN_PROVIDER_INDEX.keys());
++export async function loadAllBuiltinProviders(options?: LoadBuiltinProviderOptions): Promise<Provider[]> {
++	return loadBuiltinProvidersByIds(BUILTIN_PROVIDER_INDEX.keys(), options);
 +}
 +
 +export async function loadOpenRouterPersonalizer(): Promise<
@@ -507,7 +543,7 @@ index 0000000..2f89182
 +	return Object.values(getClassifierMapSync(providerId));
 +}
 diff --git a/packages/coding-agent/src/cli/auth-login.ts b/packages/coding-agent/src/cli/auth-login.ts
-index d0729be..3b368a7 100644
+index 3a36f16..551fd9e 100644
 --- a/packages/coding-agent/src/cli/auth-login.ts
 +++ b/packages/coding-agent/src/cli/auth-login.ts
 @@ -43,6 +43,7 @@ export async function runAuthLogin(args: string[], options: AuthLoginOptions): P
@@ -531,7 +567,7 @@ index 59a2014..21dd6a3 100644
  	// Providers registered by extensions are not loaded here, so their stored credentials match by id alone.
  	const credential = stored.find((candidate) => candidate.providerId === (provider?.id ?? providerRef));
 diff --git a/packages/coding-agent/src/cli/list-models.ts b/packages/coding-agent/src/cli/list-models.ts
-index 06caf67..a7da4be 100644
+index e7cba3e..48d59fe 100644
 --- a/packages/coding-agent/src/cli/list-models.ts
 +++ b/packages/coding-agent/src/cli/list-models.ts
 @@ -30,6 +30,7 @@ export async function listModels(
@@ -580,10 +616,10 @@ index 0d1bdad..14e251a 100644
  import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode } from "../../config.ts";
  import { canonicalizePath, isPathWithin, pathsEqual, resolvePath } from "../../utils/paths.ts";
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index 8c106fb..b458f4f 100644
+index d38f5ad..fb62e5d 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
-@@ -2171,6 +2171,11 @@ export type InlineExtension =
+@@ -2123,6 +2123,11 @@ export type InlineExtension =
  			 * tools, commands, flags, and event handlers.
  			 */
  			replaceable?: boolean;
@@ -736,7 +772,7 @@ index 7b810b3..59b2905 100644
 +	}
  }
 diff --git a/packages/coding-agent/src/core/mcp-servers.ts b/packages/coding-agent/src/core/mcp-servers.ts
-index 88e436b..a056a68 100644
+index f1b8d0d..404b787 100644
 --- a/packages/coding-agent/src/core/mcp-servers.ts
 +++ b/packages/coding-agent/src/core/mcp-servers.ts
 @@ -7,9 +7,48 @@
@@ -811,7 +847,7 @@ index ebdcfd9..46db68a 100644
 +	}
  }
 diff --git a/packages/coding-agent/src/core/model-runtime.ts b/packages/coding-agent/src/core/model-runtime.ts
-index b56f1a0..4dfad0e 100644
+index dda3333..4d0c637 100644
 --- a/packages/coding-agent/src/core/model-runtime.ts
 +++ b/packages/coding-agent/src/core/model-runtime.ts
 @@ -57,8 +57,7 @@ import {
@@ -824,15 +860,15 @@ index b56f1a0..4dfad0e 100644
  import {
  	assertChatModel,
  	assertClassifierInputSupported,
-@@ -70,6 +69,7 @@ import {
- import { getAgentDir } from "../config.ts";
+@@ -71,6 +70,7 @@ import { getAgentDir } from "../config.ts";
  import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
  import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
+ import { PI_GOOGLE_AI_ULTRA_CLIENT } from "./client-identity.ts";
 +import { isNativeHostExtensionMode } from "./extensions/loader.ts";
  import { ModelConfig } from "./model-config.ts";
  import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
  import {
-@@ -123,6 +123,13 @@ export interface CreateModelRuntimeOptions {
+@@ -124,6 +124,13 @@ export interface CreateModelRuntimeOptions {
  	signal?: AbortSignal;
  	/** Skip initial catalog and availability refresh. Static models remain available. */
  	refreshOnCreate?: boolean;
@@ -846,7 +882,7 @@ index b56f1a0..4dfad0e 100644
  }
  
  export interface ModelRuntimeAuthOverrides extends AuthOperationOptions {
-@@ -174,7 +181,7 @@ function mergeHeaders(
+@@ -175,7 +182,7 @@ function mergeHeaders(
  export class ModelRuntime implements Models {
  	private readonly models: MutableModels;
  	private readonly credentials: RuntimeCredentials;
@@ -855,7 +891,7 @@ index b56f1a0..4dfad0e 100644
  	private readonly builtins = new Map<string, Provider>();
  	private readonly nativeExtensionProviders = new Map<string, Provider>();
  	private readonly extensionProviders = new Map<string, ProviderConfigInput>();
-@@ -183,6 +190,11 @@ export class ModelRuntime implements Models {
+@@ -184,6 +191,11 @@ export class ModelRuntime implements Models {
  	private readonly compositionErrors = new Map<string, string>();
  	private readonly modelsPath: string | undefined;
  	private readonly modelNetworkEnabled: boolean;
@@ -867,7 +903,7 @@ index b56f1a0..4dfad0e 100644
  	private config: ModelConfig;
  	private snapshot: ModelRuntimeSnapshot = {
  		all: [],
-@@ -204,17 +216,58 @@ export class ModelRuntime implements Models {
+@@ -205,17 +217,58 @@ export class ModelRuntime implements Models {
  		modelsStore: ModelsStore,
  		providers: readonly Provider[],
  		modelNetworkEnabled: boolean,
@@ -926,12 +962,15 @@ index b56f1a0..4dfad0e 100644
  	static async create(options: CreateModelRuntimeOptions = {}): Promise<ModelRuntime> {
  		const credentials = new RuntimeCredentials(options.credentials ?? DefaultAuthStorage.create(options.authPath));
  		const modelsPath =
-@@ -225,20 +278,39 @@ export class ModelRuntime implements Models {
+@@ -226,23 +279,42 @@ export class ModelRuntime implements Models {
  			(modelsPath
  				? new FileModelsStore(options.modelsStorePath ?? join(dirname(modelsPath), "models-store.json"))
  				: new InMemoryCodingAgentModelsStore());
 -		const builtinModelDataGeneratedAt = builtinProviderCatalog.getBuiltinModelDataGeneratedAt();
--		const providers = builtinProviderCatalog.builtinProviders().map((provider) => {
+-		const providers = [
+-			...builtinProviderCatalog.builtinProviders(),
+-			builtinProviderCatalog.googleAiUltraProvider(PI_GOOGLE_AI_ULTRA_CLIENT),
+-		].map((provider) => {
 -			if (provider.id === "radius") return provider;
 -			// OpenRouter narrows the catalog to the models, limits and prices of the user's key.
 -			if (provider.id === "openrouter") {
@@ -948,6 +987,9 @@ index b56f1a0..4dfad0e 100644
 +			process.env.PI_EAGER_MODEL_CATALOG === "1"
 +				? false
 +				: (options.coldCatalog ?? (options.warmProviders !== undefined ? true : isNativeHostExtensionMode()));
++		const catalogLoadOptions: lazyCatalog.LoadBuiltinProviderOptions = {
++			googleAiUltraClient: PI_GOOGLE_AI_ULTRA_CLIENT,
++		};
 +
 +		let rawProviders: Provider[];
 +		let allBuiltinsLoaded: boolean;
@@ -960,10 +1002,10 @@ index b56f1a0..4dfad0e 100644
 +				...(options.warmProviders ?? []),
 +			]);
 +			const activeBuiltinIds = [...warmIds].filter((id) => lazyCatalog.isBuiltinProviderId(id));
-+			rawProviders = await lazyCatalog.loadBuiltinProvidersByIds(activeBuiltinIds);
++			rawProviders = await lazyCatalog.loadBuiltinProvidersByIds(activeBuiltinIds, catalogLoadOptions);
 +			allBuiltinsLoaded = activeBuiltinIds.length >= lazyCatalog.BUILTIN_PROVIDER_INDEX.size;
 +		} else {
-+			rawProviders = await lazyCatalog.loadAllBuiltinProviders();
++			rawProviders = await lazyCatalog.loadAllBuiltinProviders(catalogLoadOptions);
 +			allBuiltinsLoaded = true;
 +		}
 +		const providers = await Promise.all(
@@ -979,7 +1021,7 @@ index b56f1a0..4dfad0e 100644
  		const runtime = new ModelRuntime(
  			credentials,
  			config,
-@@ -246,6 +318,11 @@ export class ModelRuntime implements Models {
+@@ -250,6 +322,11 @@ export class ModelRuntime implements Models {
  			modelsStore,
  			providers,
  			process.env.PI_OFFLINE === undefined,
@@ -991,7 +1033,7 @@ index b56f1a0..4dfad0e 100644
  		);
  		runtime.configureRadiusProviders();
  		runtime.rebuildProviders();
-@@ -274,9 +351,11 @@ export class ModelRuntime implements Models {
+@@ -278,9 +355,11 @@ export class ModelRuntime implements Models {
  		for (const providerId of this.config.getProviderIds()) {
  			const config = this.config.getProvider(providerId);
  			if (config?.oauth !== "radius" || !config.baseUrl) continue;
@@ -1004,7 +1046,7 @@ index b56f1a0..4dfad0e 100644
  					id: providerId,
  					name: config.name ?? providerId,
  					gateway: config.baseUrl.replace(/\/v1\/?$/u, ""),
-@@ -285,6 +364,60 @@ export class ModelRuntime implements Models {
+@@ -289,6 +368,66 @@ export class ModelRuntime implements Models {
  		}
  	}
  
@@ -1015,7 +1057,9 @@ index b56f1a0..4dfad0e 100644
 +	private ensureBuiltinProviderSync(providerId: string): Provider | undefined {
 +		if (this.defaultBuiltins.has(providerId)) return this.builtins.get(providerId);
 +		if (!lazyCatalog.isBuiltinProviderId(providerId)) return undefined;
-+		const raw = lazyCatalog.loadBuiltinProviderSync(providerId);
++		const raw = lazyCatalog.loadBuiltinProviderSync(providerId, {
++			googleAiUltraClient: PI_GOOGLE_AI_ULTRA_CLIENT,
++		});
 +		if (!raw) return undefined;
 +		const wrapped = this.wrapBuiltinProviderSync(raw);
 +		this.defaultBuiltins.set(wrapped.id, wrapped);
@@ -1028,7 +1072,9 @@ index b56f1a0..4dfad0e 100644
 +	async ensureBuiltinProvider(providerId: string): Promise<Provider | undefined> {
 +		if (this.defaultBuiltins.has(providerId)) return this.builtins.get(providerId);
 +		if (!lazyCatalog.isBuiltinProviderId(providerId)) return undefined;
-+		const raw = await lazyCatalog.loadBuiltinProvider(providerId);
++		const raw = await lazyCatalog.loadBuiltinProvider(providerId, {
++			googleAiUltraClient: PI_GOOGLE_AI_ULTRA_CLIENT,
++		});
 +		if (!raw) return undefined;
 +		const wrapped = await ModelRuntime.wrapBuiltinProviderAsync(
 +			raw,
@@ -1046,7 +1092,9 @@ index b56f1a0..4dfad0e 100644
 +		if (this.allBuiltinsLoaded) return;
 +		const missing = lazyCatalog.getBuiltinProviderIds().filter((id) => !this.defaultBuiltins.has(id));
 +		if (missing.length > 0) {
-+			const raws = await lazyCatalog.loadBuiltinProvidersByIds(missing);
++			const raws = await lazyCatalog.loadBuiltinProvidersByIds(missing, {
++				googleAiUltraClient: PI_GOOGLE_AI_ULTRA_CLIENT,
++			});
 +			const wrapped = await Promise.all(
 +				raws.map((provider) =>
 +					ModelRuntime.wrapBuiltinProviderAsync(provider, this.catalogBaseUrl, this.builtinModelDataGeneratedAt),
@@ -1065,7 +1113,7 @@ index b56f1a0..4dfad0e 100644
  	private providerIds(): Set<string> {
  		return new Set([
  			...this.builtins.keys(),
-@@ -444,18 +577,32 @@ export class ModelRuntime implements Models {
+@@ -448,18 +587,32 @@ export class ModelRuntime implements Models {
  	}
  
  	getProvider(providerId: string): Provider | undefined {
@@ -1099,7 +1147,7 @@ index b56f1a0..4dfad0e 100644
  		return this.models.getModelsOfType(type, providerId);
  	}
  
-@@ -464,10 +611,16 @@ export class ModelRuntime implements Models {
+@@ -468,10 +621,16 @@ export class ModelRuntime implements Models {
  		providerId: string,
  		modelId: string,
  	): ModelTypeMap[TType] | undefined {
@@ -1116,7 +1164,7 @@ index b56f1a0..4dfad0e 100644
  		return this.models.getAllModels(providerId);
  	}
  
-@@ -484,11 +637,17 @@ export class ModelRuntime implements Models {
+@@ -488,11 +647,17 @@ export class ModelRuntime implements Models {
  	}
  
  	async checkAuth(providerId: string, options?: AuthOperationOptions): Promise<AuthCheck | undefined> {
@@ -1134,7 +1182,7 @@ index b56f1a0..4dfad0e 100644
  			const errorSeq = ++this.availabilityErrorSeq;
  			try {
  				const available = await this.models.getAvailable(providerId, options);
-@@ -559,6 +718,14 @@ export class ModelRuntime implements Models {
+@@ -563,6 +728,14 @@ export class ModelRuntime implements Models {
  		providerOrModel: string | AnyModel,
  		overrides: ModelRuntimeAuthOverrides = {},
  	): Promise<AuthResult | undefined> {
@@ -1149,7 +1197,7 @@ index b56f1a0..4dfad0e 100644
  		if (typeof providerOrModel === "string") return this.models.getAuth(providerOrModel, overrides);
  		const resolution = await this.models.getAuth(providerOrModel, overrides);
  		if (!resolution) return undefined;
-@@ -622,6 +789,9 @@ export class ModelRuntime implements Models {
+@@ -626,6 +799,9 @@ export class ModelRuntime implements Models {
  	setRuntimeApiKey(providerId: string, apiKey: string, options: AuthOperationOptions = {}): Promise<void> {
  		const signal = operationSignal(options.signal);
  		return this.enqueueCredentialOperation(providerId, signal, async () => {
@@ -1159,7 +1207,7 @@ index b56f1a0..4dfad0e 100644
  			this.credentials.setRuntimeApiKey(providerId, apiKey);
  			await this.synchronizeCredentialState(
  				providerId,
-@@ -635,6 +805,9 @@ export class ModelRuntime implements Models {
+@@ -639,6 +815,9 @@ export class ModelRuntime implements Models {
  	removeRuntimeApiKey(providerId: string, options: AuthOperationOptions = {}): Promise<void> {
  		const signal = operationSignal(options.signal);
  		return this.enqueueCredentialOperation(providerId, signal, async () => {
@@ -1169,7 +1217,7 @@ index b56f1a0..4dfad0e 100644
  			this.credentials.removeRuntimeApiKey(providerId);
  			await this.synchronizeCredentialState(providerId, "removeRuntimeApiKey", undefined, signal);
  		});
-@@ -680,7 +853,11 @@ export class ModelRuntime implements Models {
+@@ -684,7 +863,11 @@ export class ModelRuntime implements Models {
  		model: TModel;
  		options: Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>;
  	}> {
@@ -1182,7 +1230,7 @@ index b56f1a0..4dfad0e 100644
  		if (!provider) throw new ModelsError("provider", `Unknown provider: ${model.provider}`);
  		const resolution = await this.getAuth(model, {
  			apiKey: options?.apiKey,
-@@ -873,6 +1050,9 @@ export class ModelRuntime implements Models {
+@@ -877,6 +1060,9 @@ export class ModelRuntime implements Models {
  	): Promise<Credential> {
  		const signal = operationSignal(interaction.signal);
  		return this.enqueueCredentialOperation(providerId, signal, async () => {
@@ -1192,7 +1240,7 @@ index b56f1a0..4dfad0e 100644
  			const credential = await this.models.login(providerId, type, { ...interaction, signal }, options);
  			await this.synchronizeCredentialState(providerId, "login", credential, signal);
  			return credential;
-@@ -882,6 +1062,9 @@ export class ModelRuntime implements Models {
+@@ -886,6 +1072,9 @@ export class ModelRuntime implements Models {
  	logout(providerId: string, options: AuthOperationOptions = {}): Promise<void> {
  		const signal = operationSignal(options.signal);
  		return this.enqueueCredentialOperation(providerId, signal, async () => {
@@ -1202,7 +1250,7 @@ index b56f1a0..4dfad0e 100644
  			await this.models.logout(providerId, { signal });
  			await this.synchronizeCredentialState(providerId, "logout", undefined, signal);
  		});
-@@ -889,6 +1072,30 @@ export class ModelRuntime implements Models {
+@@ -893,6 +1082,30 @@ export class ModelRuntime implements Models {
  
  	async refresh(options: ModelsRefreshOptions = {}): Promise<ModelsRefreshResult> {
  		this.config = await ModelConfig.load(this.modelsPath);
@@ -1233,7 +1281,7 @@ index b56f1a0..4dfad0e 100644
  		this.configureRadiusProviders();
  		if (options.providers) {
  			for (const providerId of new Set(options.providers)) this.recomposeProvider(providerId);
-@@ -969,6 +1176,9 @@ export class ModelRuntime implements Models {
+@@ -973,6 +1186,9 @@ export class ModelRuntime implements Models {
  	}
  
  	registerProvider(providerId: string, config: ProviderConfigInput): void {
@@ -1243,7 +1291,7 @@ index b56f1a0..4dfad0e 100644
  		// Validate the incoming registration on its own, like the legacy registry:
  		// a broken re-registration must throw without touching the stored config.
  		validateExtensionProvider(providerId, this.builtins.get(providerId), this.config.getProvider(providerId), config);
-@@ -1078,6 +1288,9 @@ export class ModelRuntime implements Models {
+@@ -1082,6 +1298,9 @@ export class ModelRuntime implements Models {
  
  	/** A catalog chat model that is not virtual. */
  	getPhysicalModel(providerId: string, modelId: string): Model<Api> | undefined {
@@ -1254,7 +1302,7 @@ index b56f1a0..4dfad0e 100644
  		return model && !isVirtualModel(model) ? model : undefined;
  	}
 diff --git a/packages/coding-agent/src/core/package-manager.ts b/packages/coding-agent/src/core/package-manager.ts
-index 8543d01..96ebe2f 100644
+index 57efd4a..d988a74 100644
 --- a/packages/coding-agent/src/core/package-manager.ts
 +++ b/packages/coding-agent/src/core/package-manager.ts
 @@ -33,11 +33,19 @@ function getEnv(): NodeJS.ProcessEnv {
@@ -1292,7 +1340,7 @@ index 8543d01..96ebe2f 100644
  }
  
  export interface PathMetadata {
-@@ -1341,7 +1349,7 @@ export class DefaultPackageManager implements PackageManager {
+@@ -1344,7 +1352,7 @@ export class DefaultPackageManager implements PackageManager {
  
  		try {
  			const targetVersion = await this.getLatestNpmVersion(source.version ? source.spec : source.name, source.range);
@@ -1301,7 +1349,7 @@ index 8543d01..96ebe2f 100644
  		} catch {
  			// Preserve existing update behavior when version lookup fails.
  			return { shouldUpdate: true, installedVersion };
-@@ -1717,7 +1725,7 @@ export class DefaultPackageManager implements PackageManager {
+@@ -1720,7 +1728,7 @@ export class DefaultPackageManager implements PackageManager {
  		if (!installedVersion) {
  			return false;
  		}
@@ -1310,7 +1358,7 @@ index 8543d01..96ebe2f 100644
  	}
  
  	private async npmHasAvailableUpdate(source: NpmSource, installedPath: string): Promise<boolean> {
-@@ -1732,7 +1740,7 @@ export class DefaultPackageManager implements PackageManager {
+@@ -1735,7 +1743,7 @@ export class DefaultPackageManager implements PackageManager {
  
  		try {
  			const targetVersion = await this.getLatestNpmVersion(source.version ? source.spec : source.name, source.range);
@@ -1319,7 +1367,7 @@ index 8543d01..96ebe2f 100644
  		} catch {
  			return false;
  		}
-@@ -1765,7 +1773,8 @@ export class DefaultPackageManager implements PackageManager {
+@@ -1768,7 +1776,8 @@ export class DefaultPackageManager implements PackageManager {
  		}
  		if (Array.isArray(parsed)) {
  			const versions = parsed.filter((value): value is string => typeof value === "string" && value.length > 0);
@@ -1683,10 +1731,10 @@ index a09a3d0..d7fa432 100644
  export function isNewerPackageVersion(candidateVersion: string, currentVersion: string): boolean {
 diff --git a/packages/coding-agent/test/cold-catalog-lazy-deps.test.ts b/packages/coding-agent/test/cold-catalog-lazy-deps.test.ts
 new file mode 100644
-index 0000000..abb5992
+index 0000000..e9a2253
 --- /dev/null
 +++ b/packages/coding-agent/test/cold-catalog-lazy-deps.test.ts
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,104 @@
 +import { afterEach, beforeEach, describe, expect, it } from "vitest";
 +import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 +import { getImageModel, getImageModels, getImageProviders, getModel, getModels, getProviders } from "@earendil-works/pi-ai/compat";
@@ -1727,16 +1775,21 @@ index 0000000..abb5992
 +		const initialProviderCount = runtime.getProviders().length;
 +		expect(initialProviderCount).toBeLessThan(43);
 +
-+		// Hydrate one specific builtin provider on demand
++		// Hydrate one specific builtin provider on demand (including client-configured google-ai-ultra)
 +		const openai = await runtime.ensureBuiltinProvider("openai");
 +		expect(openai?.id).toBe("openai");
 +		expect(runtime.getModels("openai").length).toBeGreaterThan(0);
++
++		const ultra = await runtime.ensureBuiltinProvider("google-ai-ultra");
++		expect(ultra?.id).toBe("google-ai-ultra");
++		expect(ultra?.auth.oauth?.loginLabel).toContain("Google");
++		expect(runtime.getModels("google-ai-ultra").length).toBeGreaterThan(0);
 +
 +		// Hydrate full catalog via ModelRegistry facade
 +		const registry = new ModelRegistry(runtime);
 +		await registry.ensureAllBuiltinsLoaded();
 +		expect(registry.isAllBuiltinsLoaded()).toBe(true);
-+		expect(runtime.getProviders().length).toBeGreaterThanOrEqual(43);
++		expect(runtime.getProviders().length).toBeGreaterThanOrEqual(44);
 +		expect(registry.getAll().length).toBeGreaterThan(100);
 +	});
 +
@@ -1771,8 +1824,8 @@ index 0000000..abb5992
 +		expect(diffRes.diff).toContain("+2 B");
 +		expect(generateUnifiedPatch("f.txt", "a\n", "b\n")).toContain("-a");
 +
-+		expect(comparePackageVersions("1.8.0", "1.7.9")).toBe(1);
-+		expect(comparePackageVersions("1.8.0", "1.8.0")).toBe(0);
++		expect(comparePackageVersions("1.9.0", "1.8.0")).toBe(1);
++		expect(comparePackageVersions("1.9.0", "1.9.0")).toBe(0);
 +
 +		const mcpValid = validateMcpServerConfig("demo", { command: "echo", args: ["hi"] });
 +		expect(typeof mcpValid).toBe("object");
@@ -1787,7 +1840,7 @@ index 0000000..abb5992
 +	});
 +});
 diff --git a/scripts/build-coding-agent-bundle.mjs b/scripts/build-coding-agent-bundle.mjs
-index 3371766..f16d9c0 100644
+index 4fe8d7d..1713b42 100644
 --- a/scripts/build-coding-agent-bundle.mjs
 +++ b/scripts/build-coding-agent-bundle.mjs
 @@ -150,13 +150,19 @@ function validateExternalImports(metafiles) {
@@ -1824,7 +1877,7 @@ index 3371766..f16d9c0 100644
  	throw new Error("Bedrock and OAuth lazy loaders were emitted into different directories");
  }
  
-@@ -324,6 +330,13 @@ for (const inputPath of Object.keys(headlessRuntimeMeta.inputs)) {
+@@ -325,6 +331,13 @@ for (const inputPath of Object.keys(headlessRuntimeMeta.inputs)) {
  	if (norm.includes("packages/tui/") || norm.includes("modes/interactive/")) {
  		throw new Error(`Headless bundle statically included forbidden UI module: ${norm}`);
  	}

@@ -10,6 +10,7 @@ pub struct KeybindingsConfig {
     windows_keybindings: bool,
     native_win32: bool,
     darwin: bool,
+    load_error: Option<String>,
 }
 
 impl Default for KeybindingsConfig {
@@ -40,6 +41,7 @@ impl KeybindingsConfig {
             windows_keybindings,
             native_win32,
             darwin,
+            load_error: None,
         }
     }
 
@@ -56,18 +58,40 @@ impl KeybindingsConfig {
         }
     }
 
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
     pub fn apply_file(&mut self, path: &Path) {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            self.apply_json_str(&raw);
+        self.load_error = None;
+        match std::fs::read_to_string(path) {
+            Ok(raw) => self.apply_json_str_with_source(&raw, Some(path)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                self.load_error = Some(format!("Invalid keybindings file {}: {err}", path.display()));
+            }
         }
     }
 
     pub fn apply_json_str(&mut self, raw: &str) {
+        self.apply_json_str_with_source(raw, None);
+    }
+
+    fn apply_json_str_with_source(&mut self, raw: &str, path: Option<&Path>) {
+        self.load_error = None;
         let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
-            return;
-        };
-        self.apply_json_object(&map);
+        let source = path
+            .map(|p| format!("Invalid keybindings file {}", p.display()))
+            .unwrap_or_else(|| "Invalid keybindings file".to_string());
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Object(map)) => self.apply_json_object(&map),
+            Ok(_) => {
+                self.load_error = Some(format!("{source}: expected a JSON object"));
+            }
+            Err(err) => {
+                self.load_error = Some(format!("{source}: {err}"));
+            }
+        }
     }
 
     pub fn apply_json_object(&mut self, map: &serde_json::Map<String, Value>) {
@@ -468,5 +492,17 @@ mod tests {
         }"#;
         let kb = KeybindingsConfig::from_json_str(raw, false, false, false);
         assert_eq!(kb.keys_for("app.thinking.cycle"), &["alt+y".to_string()]);
+        assert_eq!(kb.load_error(), None);
+    }
+
+    #[test]
+    fn invalid_keybindings_json_records_load_error_and_keeps_defaults() {
+        let bad = KeybindingsConfig::from_json_str("{ not valid", false, false, false);
+        assert!(bad.load_error().is_some_and(|m| m.contains("Invalid keybindings file")));
+        assert_eq!(bad.keys_for("app.interrupt"), &["escape".to_string()]);
+
+        let non_obj = KeybindingsConfig::from_json_str("[]", false, false, false);
+        assert!(non_obj.load_error().is_some_and(|m| m.contains("expected a JSON object")));
+        assert_eq!(non_obj.keys_for("app.interrupt"), &["escape".to_string()]);
     }
 }

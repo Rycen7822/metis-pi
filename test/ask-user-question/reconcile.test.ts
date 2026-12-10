@@ -22,7 +22,7 @@ describe("Metis deferred availability", () => {
     const { pi, captured, turn } = setup();
     expect(captured.tools.get("ask_user_question")?.exposure).toBe("deferred");
     expect(pi.getActiveTools()).toEqual(["read", "codemode"]);
-    expect(turn().systemPromptOptions.sections.metis_questions).toContain("describeTool");
+    expect(turn().systemPromptOptions.sections.metis_questions).toContain("api('ask_user_question')");
     turn();
     expect(pi.getActiveTools()).not.toContain("ask_user_question");
   });
@@ -69,7 +69,7 @@ describe("Metis deferred availability", () => {
 
     writeFileSync(configPath, "[askUserQuestion]\nenabled = true\n");
     pi.setActiveTools(["read", "codemode"]);
-    expect(turn().systemPromptOptions.sections.metis_questions).toContain("describeTool");
+    expect(turn().systemPromptOptions.sections.metis_questions).toContain("api('ask_user_question')");
     pi.setActiveTools(["read"]);
     turn();
     expect(ctx.ui.notify).toHaveBeenCalledTimes(3);

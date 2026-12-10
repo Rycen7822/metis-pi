@@ -1,6 +1,6 @@
 node_modules/
 *.tgz
-!/assets/pi-sdk/pi-1.7.0.tgz
+!/assets/pi-sdk/pi-1.9.0.tgz
 .DS_Store
 coverage/
 *.log

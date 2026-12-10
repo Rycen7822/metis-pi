@@ -1,8 +1,8 @@
 diff --git a/packages/codemode/src/index.ts b/packages/codemode/src/index.ts
-index 3eedea1..a4b9520 100644
+index f9eecbe..3944651 100644
 --- a/packages/codemode/src/index.ts
 +++ b/packages/codemode/src/index.ts
-@@ -43,6 +43,7 @@ export {
+@@ -44,6 +44,7 @@ export {
  } from "./source.ts";
  export type {
  	CodemodeCall,
@@ -311,10 +311,10 @@ index 06199e9..0d48854 100644
  		});
  		this.running.add(execution);
 diff --git a/packages/codemode/src/runtime/prelude-source.ts b/packages/codemode/src/runtime/prelude-source.ts
-index 0c82364..c15e710 100644
+index 8710288..4347d8d 100644
 --- a/packages/codemode/src/runtime/prelude-source.ts
 +++ b/packages/codemode/src/runtime/prelude-source.ts
-@@ -45,7 +45,7 @@ export const MAX_OUTPUT_ITEMS = 100_000;
+@@ -48,7 +48,7 @@ export const MAX_OUTPUT_ITEMS = 100_000;
  const IMAGE_HELPER_EXPECTS =
  	'image expects a non-empty image URL string, an object with image_url, or an image block { type: "image", data, mimeType }';
  
@@ -323,7 +323,7 @@ index 0c82364..c15e710 100644
  	"use strict";
  
  	// Freeze every object reachable from the built-in globals, plus the intrinsics that are only
-@@ -144,6 +144,8 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -147,6 +147,8 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  	const TypeErrorCtor = TypeError;
  	const RangeErrorCtor = RangeError;
  	const pending = new Map();
@@ -332,7 +332,7 @@ index 0c82364..c15e710 100644
  	let nextId = 1;
  	let finished = false;
  	// Thrown by exit() to unwind the script after it already reported success.
-@@ -206,8 +208,15 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -219,8 +221,15 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  					reject(error);
  					return;
  				}
@@ -349,7 +349,7 @@ index 0c82364..c15e710 100644
  				bridge(kind, id, name, json);
  			});
  	}
-@@ -462,6 +471,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -515,6 +524,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  			const entry = pending.get(id);
  			if (!entry) return;
  			pending.delete(id);
@@ -468,7 +468,7 @@ index e69cd29..eb3c64c 100644
  	timeoutMs?: number;
  	/**
 diff --git a/packages/codemode/test/sandbox.test.ts b/packages/codemode/test/sandbox.test.ts
-index 4d9c6e8..1a02b71 100644
+index 3deced2..5247887 100644
 --- a/packages/codemode/test/sandbox.test.ts
 +++ b/packages/codemode/test/sandbox.test.ts
 @@ -3,7 +3,7 @@ import vm from "node:vm";
@@ -753,7 +753,7 @@ index 4d9c6e8..1a02b71 100644
  		it("returns the script's return value after a JSON round trip", async () => {
  			const sandbox = createSandbox();
 diff --git a/packages/coding-agent/docs/codemode.md b/packages/coding-agent/docs/codemode.md
-index 170512f..f3c597e 100644
+index 45ea6ed..e7dd884 100644
 --- a/packages/coding-agent/docs/codemode.md
 +++ b/packages/coding-agent/docs/codemode.md
 @@ -15,7 +15,7 @@ A script may start with an options line. It must be the first line; an options l
@@ -765,9 +765,9 @@ index 170512f..f3c597e 100644
  
  ## Globals
  
-@@ -54,6 +54,14 @@ Bindings are fixed at script start: a newly registered tool is callable in the n
+@@ -64,6 +64,14 @@ Signatures show the first sentence of a description, marked `…` when there is
  
- While `codemode` is active, `codemode.mode` in [settings](settings.md#tools) decides how the other tools are presented. With `on` (default) declared tools stay declared, and their descriptions say how to call them from scripts. With `only` they are hidden from the model and listed in the `codemode` description instead, so the model calls them through scripts. Tool declarations in the `codemode` description, `describeTool()`, and `ALL_TOOLS` carry the tools' prompt guidelines, since the system prompt rules only cover declared tools.
+ While `codemode` is active, `codemode.mode` in [settings](settings.md#tools) decides how the other tools are presented. With `on` (default) declared tools stay declared, and the descriptions of those that resolve to a value say how scripts call them and what the call resolves to; tools that resolve to their text say nothing, as text is the default. With `only` they are hidden from the model and listed in the `codemode` section instead, so the model calls them through scripts. Tool declarations in the `codemode` section, `api()`, `describeTool()`, and `ALL_TOOLS` carry the tools' prompt guidelines, since the system prompt rules only cover declared tools.
  
 +## Bounded workflows
 +
@@ -780,7 +780,7 @@ index 170512f..f3c597e 100644
  ## Store values
  
  `store(key, value)` keeps a JSON value under a string key for later `codemode` calls; storing `undefined` deletes the key. `load(key)` returns the value, or `undefined`. Writes are kept only when the script succeeds: each successful script that stores values appends a `codemode-store` custom entry to the session, so resumed sessions keep the values and each branch sees only the values written on its path.
-@@ -242,3 +250,16 @@ for (const block of result.output) {
+@@ -252,3 +260,16 @@ for (const block of result.output) {
  - At most two codemode workers may be alive across all sessions in one pi process; `PI_CODEMODE_MAX_WORKERS` changes the limit. A cancelled worker occupies its slot until it exits. At capacity, new scripts wait for a free worker in arrival order. A script that gets no worker within 60 seconds, or before its `timeout_ms`, fails without running.
  - A script that waits on a promise that can never settle (no tool call pending) fails immediately, since there are no timers.
  - Scripts cannot start other `codemode` scripts.
@@ -873,18 +873,18 @@ index 0000000..9fc16ff
 +	}
 +}
 diff --git a/packages/coding-agent/src/extensions/codemode/execute.ts b/packages/coding-agent/src/extensions/codemode/execute.ts
-index 7a6fb76..3984119 100644
+index 274ef8d..0f233ab 100644
 --- a/packages/coding-agent/src/extensions/codemode/execute.ts
 +++ b/packages/coding-agent/src/extensions/codemode/execute.ts
-@@ -32,6 +32,7 @@ import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
+@@ -31,6 +31,7 @@ import type { SessionEntry } from "../../core/session-manager.ts";
+ import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
  import { combineUsage } from "../../core/usage-totals.ts";
  import { writeOutputFile } from "../../utils/output-files.ts";
- import { Bm25Ranker, createToolSearchDocument, DEFAULT_TOOL_SEARCH_LIMIT } from "../tool-search/tool.ts";
 +import { CodemodeCallTracker } from "./call-tracker.ts";
  import {
  	CODEMODE_DOCS_PATH,
  	CODEMODE_STORE_ENTRY_TYPE,
-@@ -58,6 +59,13 @@ const MAX_CONCURRENT_MODEL_CALLS = 4;
+@@ -56,6 +57,13 @@ const MAX_CONCURRENT_MODEL_CALLS = 4;
  const CODEMODE_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
  // Shared across calls and sessions. Allow one replacement while a cancelled worker is still exiting.
  const DEFAULT_MAX_CODEMODE_WORKERS = 2;
@@ -898,7 +898,7 @@ index 7a6fb76..3984119 100644
  
  /** `PI_CODEMODE_MAX_WORKERS` if it is a positive integer. Read per call so SDK hosts can set it at runtime. */
  function maxCodemodeWorkers(): number {
-@@ -298,17 +306,34 @@ interface ModelCallResult {
+@@ -296,17 +304,34 @@ interface ModelCallResult {
  }
  
  /** Runs at most `limit` calls at once, in call order. */
@@ -939,7 +939,7 @@ index 7a6fb76..3984119 100644
  		}
  	};
  }
-@@ -534,7 +559,9 @@ export async function executeCodemode(
+@@ -532,7 +557,9 @@ export async function executeCodemode(
  ): Promise<AgentToolResult<CodemodeToolDetails>> {
  	const startedAt = performance.now();
  	const { code, options: sourceOptions } = parseCodemodeSource(input.code);
@@ -950,7 +950,7 @@ index 7a6fb76..3984119 100644
  	// Usage of the script's `models.*` calls. Nested tool calls report theirs through the session.
  	let modelUsage: Usage | undefined;
  	// Images returned by `models.generateImages()`, to notice a script that never shows them.
-@@ -546,10 +573,8 @@ export async function executeCodemode(
+@@ -544,10 +571,8 @@ export async function executeCodemode(
  		modelUsage = modelUsage ? combineUsage(modelUsage, usage) : usage;
  	};
  
@@ -961,8 +961,8 @@ index 7a6fb76..3984119 100644
 +	tracker.publish();
  
  	const callable = ctx ? getCodemodeCallableTools(ctx.tools) : [];
- 	// A callable tool_search replaces searchTools(), so scripts get one way to find tools.
-@@ -568,23 +593,34 @@ export async function executeCodemode(
+ 	// ALL_TOOLS entries carry the declaration.
+@@ -564,23 +589,34 @@ export async function executeCodemode(
  				name: tool.name,
  				args: previewArgs(args),
  				status: "running",
@@ -1011,7 +1011,7 @@ index 7a6fb76..3984119 100644
  		},
  	}));
  
-@@ -607,7 +643,7 @@ export async function executeCodemode(
+@@ -603,7 +639,7 @@ export async function executeCodemode(
  				{ type: "text", text: `Script failed\nWall time ${waited} seconds\nOutput:\n` },
  				{ type: "text", text: `Script error:\n${error}\n\nThe script did not start.` },
  			],
@@ -1020,7 +1020,7 @@ index 7a6fb76..3984119 100644
  			isError: true,
  		};
  	}
-@@ -627,8 +663,7 @@ export async function executeCodemode(
+@@ -623,8 +659,7 @@ export async function executeCodemode(
  							ctx.modelRegistry,
  							toolCallId,
  							ctx.sessionManager.getSessionId(),
@@ -1030,7 +1030,7 @@ index 7a6fb76..3984119 100644
  							addModelUsage,
  							addGeneratedImages,
  						)
-@@ -646,18 +681,15 @@ export async function executeCodemode(
+@@ -642,18 +677,15 @@ export async function executeCodemode(
  			},
  		});
  		const store = ctx ? readCodemodeStore(ctx.sessionManager.getBranch()) : {};
@@ -1051,7 +1051,7 @@ index 7a6fb76..3984119 100644
  
  	const scriptOutput = [...result.output];
  	if (result.ok) {
-@@ -670,6 +702,16 @@ export async function executeCodemode(
+@@ -666,6 +698,16 @@ export async function executeCodemode(
  	}
  	const items = formatOutput(scriptOutput);
  	if (!result.ok) items.push({ type: "text", text: `Script error:\n${formatError(result, calls)}` });
@@ -1068,7 +1068,7 @@ index 7a6fb76..3984119 100644
  	if (generatedImages > 0 && !items.some((item) => item.type === "image")) {
  		items.push({
  			type: "text",
-@@ -686,7 +728,6 @@ export async function executeCodemode(
+@@ -682,7 +724,6 @@ export async function executeCodemode(
  	const output = joinAdjacentText(await saveImages(truncated.items));
  	const wallTime = ((performance.now() - startedAt) / 1000).toFixed(1);
  	const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${wallTime} seconds\nOutput:\n`;
@@ -1076,7 +1076,7 @@ index 7a6fb76..3984119 100644
  	if (truncated.fullOutputPath) details.fullOutputPath = truncated.fullOutputPath;
  	return {
  		content: [{ type: "text", text: header }, ...output],
-@@ -791,8 +832,7 @@ function createModelGlobals(
+@@ -728,8 +769,7 @@ function createModelGlobals(
  	models: CodemodeModelRuntime,
  	toolCallId: string,
  	sessionId: string | undefined,
@@ -1086,7 +1086,7 @@ index 7a6fb76..3984119 100644
  	addUsage: (usage: Usage) => void,
  	addGeneratedImages: (count: number) => void,
  ): CodemodeTool[] {
-@@ -809,6 +849,7 @@ function createModelGlobals(
+@@ -746,6 +786,7 @@ function createModelGlobals(
  		[model, context]: unknown[],
  		checkContext: (context: unknown) => TContext,
  		run: (resolved: ModelTypeMap[TType], context: TContext) => Promise<TResult>,
@@ -1094,7 +1094,7 @@ index 7a6fb76..3984119 100644
  	): Promise<TResult> => {
  		const listHint = `List the ${type} models you can use with models.getAvailableOfType("${type}").`;
  		const given = model as ScriptValue;
-@@ -844,19 +885,32 @@ function createModelGlobals(
+@@ -781,19 +822,32 @@ function createModelGlobals(
  			args: `${resolved.provider}/${resolved.id}`,
  			status: "running",
  		};
@@ -1138,7 +1138,7 @@ index 7a6fb76..3984119 100644
  	};
  	const implementations: Record<string, CodemodeTool["execute"]> = {
  		"models.getModelsOfType": (args) => {
-@@ -879,8 +933,13 @@ function createModelGlobals(
+@@ -816,8 +870,13 @@ function createModelGlobals(
  			return model === undefined ? undefined : toModelInfo(model);
  		},
  		"models.classify": (args, { signal }) =>
@@ -1154,7 +1154,7 @@ index 7a6fb76..3984119 100644
  			),
  		"models.generateImages": (args, { signal }) => {
  			const [, , rawOptions] = args as unknown[];
-@@ -895,9 +954,10 @@ function createModelGlobals(
+@@ -832,9 +891,10 @@ function createModelGlobals(
  						signal,
  						...(sessionId ? { sessionId } : {}),
  					});
@@ -1220,10 +1220,10 @@ index 660803e..abefafc 100644
  			}
  			component.addChild(new Spacer(1));
 diff --git a/packages/coding-agent/src/extensions/codemode/tool.ts b/packages/coding-agent/src/extensions/codemode/tool.ts
-index bf9ef10..2da6a0c 100644
+index f857beb..9e1f915 100644
 --- a/packages/coding-agent/src/extensions/codemode/tool.ts
 +++ b/packages/coding-agent/src/extensions/codemode/tool.ts
-@@ -88,7 +88,7 @@ export const codemodeSchema = Type.Object({
+@@ -94,7 +94,7 @@ export const codemodeSchema = Type.Object({
  
  export type CodemodeToolInput = Static<typeof codemodeSchema>;
  
@@ -1232,7 +1232,7 @@ index bf9ef10..2da6a0c 100644
  
  export interface CodemodeNestedCall {
  	/** Tool call id of the nested call, `<codemode call id>/<n>`. */
-@@ -97,6 +97,10 @@ export interface CodemodeNestedCall {
+@@ -103,6 +103,10 @@ export interface CodemodeNestedCall {
  	/** Compact JSON of the arguments, truncated for display. */
  	args: string;
  	status: CodemodeNestedCallStatus;
@@ -1243,7 +1243,7 @@ index bf9ef10..2da6a0c 100644
  	durationMs?: number;
  	/** Error text, truncated for display. */
  	error?: string;
-@@ -106,6 +110,17 @@ export interface CodemodeNestedCall {
+@@ -112,6 +116,17 @@ export interface CodemodeNestedCall {
  
  export interface CodemodeToolDetails {
  	calls: CodemodeNestedCall[];
@@ -1261,22 +1261,27 @@ index bf9ef10..2da6a0c 100644
  	/** Temp file with the full text output, when the output was truncated. */
  	fullOutputPath?: string;
  }
-@@ -121,7 +136,12 @@ export const codemodeToolSystemPromptContribution = {
+@@ -126,12 +141,16 @@ export const codemodeToolSystemPromptContribution = {
+ /** The reference for scripts: globals, tool results, `store()`, the `models` API, and limits. */
  export const CODEMODE_DOCS_PATH = join(getDocsPath(), "codemode.md");
  
- const DESCRIPTION_INTRO = `Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level \`await\` and \`return\` work. No Node, file system, network, or timers.
--- \`await tools.<name>({ ...args })\` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.
-+- \`await tools.<name>({ ...args })\` returns a string or declared object, and rejects on failure.
-+  Object-returning tools can resolve with error fields; check them. Script cancellation requests abort, not rollback.
-+  Unfinished external results remain unknown; do not blindly retry side effects.
-+- Batch large fan-outs: at most 128 requests are pending and 8 execute at once. Admission rejects before dispatch; cumulative calls are not capped.
-+- In-flight inputs use at most 8 Mi JSON characters; one result uses at most 16 Mi. Request smaller pages when rejected.
-+- Live call previews retain 256 rows with total/failure/unfinished counts; an omitted preview is not a successful or rolled-back operation.
- - Optional first line: \`// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}\``;
++/** Concise admission and cancellation bounds; full details live in {@link CODEMODE_DOCS_PATH}. */
++const LIMITS_NOTE =
++	"Limits: at most 128 pending calls (8 concurrent), 8 Mi JSON chars of in-flight inputs, and 16 Mi per result; abort does not roll back and unfinished external results remain unknown.";
++
+ /** The fixed part of the description; the details live in {@link CODEMODE_DOCS_PATH}. */
+ function describeScripts(models: boolean): string {
+ 	const reference = `When a script does not work as described: ${CODEMODE_DOCS_PATH}.`;
+ 	return models
+-		? `${CODEMODE_DESCRIPTION}\n\`models\`: classifiers and image generation, described in the same file. ${reference}`
+-		: `${CODEMODE_DESCRIPTION}\n${reference}`;
++		? `${CODEMODE_DESCRIPTION}\n${LIMITS_NOTE}\n\`models\`: classifiers and image generation, described in the same file. ${reference}`
++		: `${CODEMODE_DESCRIPTION}\n${LIMITS_NOTE}\n${reference}`;
+ }
  
- /** One line per global. The details live in {@link CODEMODE_DOCS_PATH}. */
+ /**
 diff --git a/packages/coding-agent/test/suite/agent-session-codemode.test.ts b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
-index 38296ff..1be7e16 100644
+index 40154ac..2ee8f6f 100644
 --- a/packages/coding-agent/test/suite/agent-session-codemode.test.ts
 +++ b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
 @@ -15,7 +15,7 @@ import {
@@ -1288,52 +1293,7 @@ index 38296ff..1be7e16 100644
  import type { ExtensionAPI } from "../../src/core/extensions/types.ts";
  import type { CustomEntry } from "../../src/core/session-manager.ts";
  import {
-@@ -187,6 +187,44 @@ describe("AgentSession codemode tool", () => {
- 		expect(description("echo")).toBe("Echo text back.\n\nSecond paragraph.");
- 	});
- 
-+	// Metis #71
-+	it("uses native discovery until tool_search is callable", async () => {
-+		const harness = await setup([
-+			(pi) => {
-+				pi.registerTool({
-+					name: "tool_search",
-+					label: "Search",
-+					description: "Fixture discovery gateway",
-+					parameters: Type.Object({ query: Type.String() }),
-+					execute: async (_id, { query }) => ({
-+						content: [{ type: "text", text: `gateway: ${query}` }],
-+						details: {},
-+					}),
-+				});
-+			},
-+		]);
-+		const code = `
-+			if ("tool_search" in tools) {
-+				return [typeof searchTools, await tools.tool_search({ query: "echo" })];
-+			}
-+			return [typeof searchTools, (await searchTools("echo"))[0]?.name];
-+		`;
-+		const run = async (active: string[]) => {
-+			harness.session.setActiveToolsByName(active);
-+			harness.setResponses([
-+				fauxAssistantMessage([fauxToolCall("codemode", { code })], { stopReason: "toolUse" }),
-+				fauxAssistantMessage("done"),
-+			]);
-+			await harness.session.prompt("discover");
-+			const result = codemodeResult(harness);
-+			expect(result.isError).toBe(false);
-+			return JSON.parse(resultText(result));
-+		};
-+
-+		expect(await run(["codemode", "echo"])).toEqual(["function", "echo"]);
-+		expect(await run(["codemode", "echo", "tool_search"])).toEqual(["undefined", "gateway: echo"]);
-+	});
-+
- 	// #11501
- 	it("summarizes union and multi-line output types instead of inlining them", async () => {
- 		const outputTool = (name: string, outputSchema: AgentTool["outputSchema"]): AgentTool => ({
-@@ -335,6 +373,100 @@ describe("AgentSession codemode tool", () => {
+@@ -401,6 +401,100 @@ describe("AgentSession codemode tool", () => {
  		expect(toolResults).toHaveLength(1);
  	});
  
@@ -1434,7 +1394,7 @@ index 38296ff..1be7e16 100644
  	it("routes nested calls through extension hooks", async () => {
  		const harness = await setup([
  			(pi) => {
-@@ -783,23 +915,25 @@ describe("codemode models", () => {
+@@ -849,23 +943,25 @@ describe("codemode models", () => {
  		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
  	};
  
@@ -1466,7 +1426,7 @@ index 38296ff..1be7e16 100644
  		const harness = await createHarness({
  			initialActiveToolNames: ["codemode"],
  			extensionFactories: [createCodemodeExtension()],
-@@ -819,6 +953,8 @@ describe("codemode models", () => {
+@@ -885,6 +981,8 @@ describe("codemode models", () => {
  							baseUrl: model.baseUrl,
  							apiKey: options?.apiKey,
  							sessionId: options?.sessionId,
@@ -1475,7 +1435,7 @@ index 38296ff..1be7e16 100644
  							input: context.input,
  							aspectRatio: options?.aspectRatio,
  							size: options?.size,
-@@ -845,15 +981,17 @@ describe("codemode models", () => {
+@@ -911,15 +1009,17 @@ describe("codemode models", () => {
  					classify: async (model, context, options): Promise<ClassifierResult> => {
  						active++;
  						maxActive = Math.max(maxActive, active);
@@ -1495,7 +1455,7 @@ index 38296ff..1be7e16 100644
  						if (text === "explode") {
  							return {
  								api: model.api,
-@@ -906,6 +1044,75 @@ describe("codemode models", () => {
+@@ -972,6 +1072,75 @@ describe("codemode models", () => {
  		expect(plain?.description).not.toContain("`models`");
  	});
  
@@ -1571,7 +1531,7 @@ index 38296ff..1be7e16 100644
  	it("lists models and classifies with catalog auth, ignoring script-supplied fields", async () => {
  		const { harness, observed, maxActive } = await setup();
  		const result = await run(
-@@ -1043,7 +1250,7 @@ describe("codemode models", () => {
+@@ -1109,7 +1278,7 @@ describe("codemode models", () => {
  	});
  
  	it("reports provider errors as results and invalid arguments as exceptions", async () => {
@@ -1580,7 +1540,7 @@ index 38296ff..1be7e16 100644
  		const result = await run(
  			harness,
  			`
-@@ -1055,8 +1262,12 @@ describe("codemode models", () => {
+@@ -1121,8 +1290,12 @@ describe("codemode models", () => {
  				questions: ${questions},
  			});
  			const attempt = async (fn) => { try { await fn(); return "ok"; } catch (error) { return error.message; } };
@@ -1593,7 +1553,7 @@ index 38296ff..1be7e16 100644
  				textOnly: [textOnly.stopReason, textOnly.errorMessage],
  				badClassifierImage: await attempt(() =>
  					models.classify(model, { state: {}, images: [{ data: "aW1hZ2U=" }], questions: ${questions} }),
-@@ -1173,6 +1384,9 @@ describe("codemode models", () => {
+@@ -1239,6 +1412,9 @@ describe("codemode models", () => {
  		expect(value.badSize).toContain("models.generateImages() options.size must be a non-empty string, got a number.");
  		expect(value.apiKeyOption).toContain("models.generateImages() does not accept options.apiKey.");
  		expect(value.snakeCaseOption).toContain("models.generateImages() does not accept options.aspect_ratio.");

@@ -1,5 +1,5 @@
 diff --git a/packages/coding-agent/package.json b/packages/coding-agent/package.json
-index 78fda0b03..d6780e193 100644
+index cb3276f..d8b3240 100644
 --- a/packages/coding-agent/package.json
 +++ b/packages/coding-agent/package.json
 @@ -16,6 +16,14 @@
@@ -18,7 +18,7 @@ index 78fda0b03..d6780e193 100644
  			"import": "./dist/bundle/rpc-entry.js"
  		}
 diff --git a/packages/coding-agent/src/cli/project-trust.ts b/packages/coding-agent/src/cli/project-trust.ts
-index 8bd887ef7..e5a4c9809 100644
+index 8bd887e..e5a4c98 100644
 --- a/packages/coding-agent/src/cli/project-trust.ts
 +++ b/packages/coding-agent/src/cli/project-trust.ts
 @@ -12,7 +12,7 @@ export function createProjectTrustContext(options: {
@@ -31,7 +31,7 @@ index 8bd887ef7..e5a4c9809 100644
  		ui: {
  			select: async (title, selectOptions, opts) => {
 diff --git a/packages/coding-agent/src/cli/runtime-bootstrap.ts b/packages/coding-agent/src/cli/runtime-bootstrap.ts
-index 137153a03..3da683d8c 100644
+index 137153a..3da683d 100644
 --- a/packages/coding-agent/src/cli/runtime-bootstrap.ts
 +++ b/packages/coding-agent/src/cli/runtime-bootstrap.ts
 @@ -23,12 +23,11 @@ import {
@@ -152,7 +152,7 @@ index 137153a03..3da683d8c 100644
  }
  
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 9a7e01139..9a3866e21 100644
+index ebdb38b..92a6c71 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -57,7 +57,6 @@ import {
@@ -380,7 +380,7 @@ index 9a7e01139..9a3866e21 100644
  			cwd: this.sessionManager.getCwd(),
  		});
 diff --git a/packages/coding-agent/src/core/extensions/index.ts b/packages/coding-agent/src/core/extensions/index.ts
-index 840ed991e..5b4cbb350 100644
+index 840ed99..5b4cbb3 100644
 --- a/packages/coding-agent/src/core/extensions/index.ts
 +++ b/packages/coding-agent/src/core/extensions/index.ts
 @@ -7,8 +7,10 @@ export type { SourceInfo } from "../source-info.ts";
@@ -412,7 +412,7 @@ index 840ed991e..5b4cbb350 100644
  	ExtensionRuntime,
  	ExtensionShortcut,
 diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
-index 97d7fe8a9..908dfa967 100644
+index 97d7fe8..908dfa9 100644
 --- a/packages/coding-agent/src/core/extensions/loader.ts
 +++ b/packages/coding-agent/src/core/extensions/loader.ts
 @@ -64,17 +64,37 @@ function getVirtualModules(): Promise<Record<string, unknown>> {
@@ -547,7 +547,7 @@ index 97d7fe8a9..908dfa967 100644
  	return factory;
  }
 diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
-index 96e388b25..41dd06b4d 100644
+index 96e388b..41dd06b 100644
 --- a/packages/coding-agent/src/core/extensions/runner.ts
 +++ b/packages/coding-agent/src/core/extensions/runner.ts
 @@ -11,7 +11,7 @@ import {
@@ -626,7 +626,7 @@ index 96e388b25..41dd06b4d 100644
  				runner.assertActive();
  				return runner.hasUI();
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index afabbb531..b04f890af 100644
+index bfd3466..f14e782 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
 @@ -263,6 +263,9 @@ export interface ExtensionUIContext {
@@ -663,7 +663,7 @@ index afabbb531..b04f890af 100644
  	cwd: string;
 diff --git a/packages/coding-agent/src/core/keybindings-migration.ts b/packages/coding-agent/src/core/keybindings-migration.ts
 new file mode 100644
-index 000000000..e8638dd72
+index 0000000..e8638dd
 --- /dev/null
 +++ b/packages/coding-agent/src/core/keybindings-migration.ts
 @@ -0,0 +1,207 @@
@@ -875,7 +875,7 @@ index 000000000..e8638dd72
 +	return { config: orderKeybindingsConfig(config, canonicalOrder), migrated };
 +}
 diff --git a/packages/coding-agent/src/core/keybindings.ts b/packages/coding-agent/src/core/keybindings.ts
-index 35ef82f9c..94dd916be 100644
+index cbe13eb..73ca3a6 100644
 --- a/packages/coding-agent/src/core/keybindings.ts
 +++ b/packages/coding-agent/src/core/keybindings.ts
 @@ -13,6 +13,7 @@ import { getAgentDir } from "../config.ts";
@@ -1000,9 +1000,9 @@ index 35ef82f9c..94dd916be 100644
 +	return migrateKeybindingsConfigBase(rawConfig, Object.keys(KEYBINDINGS));
  }
  
- function loadRawConfig(path: string): Record<string, unknown> | undefined {
+ interface RawConfigLoadResult {
 diff --git a/packages/coding-agent/src/core/resource-loader.ts b/packages/coding-agent/src/core/resource-loader.ts
-index 632ceeee1..5bb1d4d29 100644
+index 632ceee..5bb1d4d 100644
 --- a/packages/coding-agent/src/core/resource-loader.ts
 +++ b/packages/coding-agent/src/core/resource-loader.ts
 @@ -1,10 +1,33 @@
@@ -1079,7 +1079,7 @@ index 632ceeee1..5bb1d4d29 100644
  			const message = error instanceof Error ? error.message : "failed to load theme";
  			diagnostics.push({ type: "warning", message, path: filePath });
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index 882bb9d03..e268052a4 100644
+index 882bb9d..e268052 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -73,6 +73,7 @@ export interface SessionEntryAppendedEvent {
@@ -1129,7 +1129,7 @@ index 882bb9d03..e268052a4 100644
  	}
  
 diff --git a/packages/coding-agent/src/core/tools/bash.ts b/packages/coding-agent/src/core/tools/bash.ts
-index 2c4b56f45..2d9e67afc 100644
+index 2c4b56f..2d9e67a 100644
 --- a/packages/coding-agent/src/core/tools/bash.ts
 +++ b/packages/coding-agent/src/core/tools/bash.ts
 @@ -14,11 +14,13 @@ import {
@@ -1158,7 +1158,7 @@ index 2c4b56f45..2d9e67afc 100644
  
 diff --git a/packages/coding-agent/src/core/tools/builtin-renderers.ts b/packages/coding-agent/src/core/tools/builtin-renderers.ts
 new file mode 100644
-index 000000000..312345edc
+index 0000000..312345e
 --- /dev/null
 +++ b/packages/coding-agent/src/core/tools/builtin-renderers.ts
 @@ -0,0 +1,24 @@
@@ -1187,7 +1187,7 @@ index 000000000..312345edc
 +	return registered;
 +}
 diff --git a/packages/coding-agent/src/core/tools/edit.ts b/packages/coding-agent/src/core/tools/edit.ts
-index 1223ebc1c..de6310af3 100644
+index 1223ebc..de6310a 100644
 --- a/packages/coding-agent/src/core/tools/edit.ts
 +++ b/packages/coding-agent/src/core/tools/edit.ts
 @@ -12,7 +12,8 @@ import {
@@ -1210,7 +1210,7 @@ index 1223ebc1c..de6310af3 100644
  }
  
 diff --git a/packages/coding-agent/src/core/tools/find.ts b/packages/coding-agent/src/core/tools/find.ts
-index 57b71993d..e76375d10 100644
+index 57b7199..e76375d 100644
 --- a/packages/coding-agent/src/core/tools/find.ts
 +++ b/packages/coding-agent/src/core/tools/find.ts
 @@ -6,7 +6,7 @@ import { type Static, Type } from "typebox";
@@ -1231,7 +1231,7 @@ index 57b71993d..e76375d10 100644
  }
  
 diff --git a/packages/coding-agent/src/core/tools/grep.ts b/packages/coding-agent/src/core/tools/grep.ts
-index defc63b1e..714454090 100644
+index defc63b..7144540 100644
 --- a/packages/coding-agent/src/core/tools/grep.ts
 +++ b/packages/coding-agent/src/core/tools/grep.ts
 @@ -6,7 +6,7 @@ import { type Static, Type } from "typebox";
@@ -1252,7 +1252,7 @@ index defc63b1e..714454090 100644
  }
  
 diff --git a/packages/coding-agent/src/core/tools/ls.ts b/packages/coding-agent/src/core/tools/ls.ts
-index a06a50820..aa5fabdb3 100644
+index a06a508..aa5fabd 100644
 --- a/packages/coding-agent/src/core/tools/ls.ts
 +++ b/packages/coding-agent/src/core/tools/ls.ts
 @@ -3,7 +3,7 @@ import nodePath from "path";
@@ -1274,7 +1274,7 @@ index a06a50820..aa5fabdb3 100644
  
 diff --git a/packages/coding-agent/src/core/tools/read-line-range.ts b/packages/coding-agent/src/core/tools/read-line-range.ts
 new file mode 100644
-index 000000000..9c2709de6
+index 0000000..9c2709d
 --- /dev/null
 +++ b/packages/coding-agent/src/core/tools/read-line-range.ts
 @@ -0,0 +1,17 @@
@@ -1296,7 +1296,7 @@ index 000000000..9c2709de6
 +	return `:${start}${end ? `-${end}` : ""}`;
 +}
 diff --git a/packages/coding-agent/src/core/tools/read.ts b/packages/coding-agent/src/core/tools/read.ts
-index 01135bb89..aa0558f76 100644
+index 01135bb..aa0558f 100644
 --- a/packages/coding-agent/src/core/tools/read.ts
 +++ b/packages/coding-agent/src/core/tools/read.ts
 @@ -7,7 +7,7 @@ import { processImage } from "../../utils/image-process.ts";
@@ -1319,7 +1319,7 @@ index 01135bb89..aa0558f76 100644
  
 diff --git a/packages/coding-agent/src/core/tools/register-renderers.ts b/packages/coding-agent/src/core/tools/register-renderers.ts
 new file mode 100644
-index 000000000..b6e9ac633
+index 0000000..b6e9ac6
 --- /dev/null
 +++ b/packages/coding-agent/src/core/tools/register-renderers.ts
 @@ -0,0 +1,20 @@
@@ -1344,7 +1344,7 @@ index 000000000..b6e9ac633
 +	codemode: codemodeRenderers,
 +});
 diff --git a/packages/coding-agent/src/core/tools/render-utils.ts b/packages/coding-agent/src/core/tools/render-utils.ts
-index 1bde70bc3..418deb4c7 100644
+index 1bde70b..418deb4 100644
 --- a/packages/coding-agent/src/core/tools/render-utils.ts
 +++ b/packages/coding-agent/src/core/tools/render-utils.ts
 @@ -24,23 +24,7 @@ export function str(value: unknown): string | null {
@@ -1373,7 +1373,7 @@ index 1bde70bc3..418deb4c7 100644
  export function replaceTabs(text: string): string {
  	return text.replace(/\t/g, "   ");
 diff --git a/packages/coding-agent/src/core/tools/write.ts b/packages/coding-agent/src/core/tools/write.ts
-index 9e6b296dc..1dabaf421 100644
+index 9e6b296..1dabaf4 100644
 --- a/packages/coding-agent/src/core/tools/write.ts
 +++ b/packages/coding-agent/src/core/tools/write.ts
 @@ -4,7 +4,7 @@ import { type Static, Type } from "typebox";
@@ -1395,10 +1395,10 @@ index 9e6b296dc..1dabaf421 100644
  }
  
 diff --git a/packages/coding-agent/src/extensions/codemode/tool.ts b/packages/coding-agent/src/extensions/codemode/tool.ts
-index ae8f771ed..1a0a82e22 100644
+index 1b01056..f4af0e8 100644
 --- a/packages/coding-agent/src/extensions/codemode/tool.ts
 +++ b/packages/coding-agent/src/extensions/codemode/tool.ts
-@@ -37,9 +37,9 @@ import type { ToolDefinition, ToolLoadout, ToolLoadoutChanges, ToolNamespace } f
+@@ -39,9 +39,9 @@ import type {
  import type { ModelRegistry } from "../../core/model-registry.ts";
  import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
  import type { CodemodeMode } from "../../core/settings-manager.ts";
@@ -1409,7 +1409,7 @@ index ae8f771ed..1a0a82e22 100644
  
  export const CODEMODE_TOOL_NAME = "codemode";
  
-@@ -497,7 +497,7 @@ export function createCodemodeToolDefinition(
+@@ -282,7 +282,7 @@ export function createCodemodeToolDefinition(
  		// The sandbox (worker, QuickJS wasm) loads on the first call, not at startup.
  		execute: async (toolCallId, params, signal, onUpdate, ctx) =>
  			(await loadCodemodeExecutor()).executeCodemode(toolCallId, params, signal, onUpdate, ctx, options),
@@ -1419,19 +1419,19 @@ index ae8f771ed..1a0a82e22 100644
  }
  
 diff --git a/packages/coding-agent/src/extensions/llama/index.ts b/packages/coding-agent/src/extensions/llama/index.ts
-index 1e3b9ce91..e252e2eed 100644
+index 43af466..86a12b8 100644
 --- a/packages/coding-agent/src/extensions/llama/index.ts
 +++ b/packages/coding-agent/src/extensions/llama/index.ts
-@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionCommandContext } from "../../core/extension
- import { formatBytes, LlamaClient, type LlamaModelInfo, normalizeLlamaServerUrl } from "./client.ts";
+@@ -3,7 +3,7 @@ import { formatBytes, LlamaClient, type LlamaModelInfo, normalizeLlamaServerUrl
  import { findHuggingFaceToken, HuggingFaceClient } from "./huggingface.ts";
+ import { llamaModelIsLoaded } from "./model-kind.ts";
  import { createLlamaProvider, LLAMA_PROVIDER_ID } from "./provider.ts";
 -import { type LlamaUi, runWithProgress, showLlamaUi } from "./ui.ts";
 +import type { LlamaUi } from "./ui.ts";
  
- function modelIsLoaded(model: LlamaModelInfo): boolean {
- 	return model.status.value === "loaded" || model.status.value === "sleeping";
-@@ -92,6 +92,7 @@ export default function llamaExtension(pi: ExtensionAPI): void {
+ function isConnectionError(error: unknown): boolean {
+ 	if (!(error instanceof Error)) return false;
+@@ -89,6 +89,7 @@ export default function llamaExtension(pi: ExtensionAPI): void {
  		}
  
  		try {
@@ -1439,7 +1439,7 @@ index 1e3b9ce91..e252e2eed 100644
  			const result = await runWithProgress(ui, {
  				title: "Loading model",
  				model: target.id,
-@@ -166,6 +167,7 @@ export default function llamaExtension(pi: ExtensionAPI): void {
+@@ -163,6 +164,7 @@ export default function llamaExtension(pi: ExtensionAPI): void {
  			if (!quantization) return;
  		}
  		const model = quantization ? `${details.id}:${quantization}` : details.id;
@@ -1447,7 +1447,7 @@ index 1e3b9ce91..e252e2eed 100644
  		const result = await runWithProgress(ui, {
  			title: "Downloading model",
  			model,
-@@ -189,6 +191,7 @@ export default function llamaExtension(pi: ExtensionAPI): void {
+@@ -186,6 +188,7 @@ export default function llamaExtension(pi: ExtensionAPI): void {
  			}
  			const client = await configuredClient(ctx);
  			if (!client) return;
@@ -1456,21 +1456,21 @@ index 1e3b9ce91..e252e2eed 100644
  				const readCatalog = async (): Promise<LlamaModelInfo[] | undefined> => {
  					while (true) {
 diff --git a/packages/coding-agent/src/extensions/mcp/index.ts b/packages/coding-agent/src/extensions/mcp/index.ts
-index d3ef248b4..df76eef44 100644
+index 05be5cb..54d913b 100644
 --- a/packages/coding-agent/src/extensions/mcp/index.ts
 +++ b/packages/coding-agent/src/extensions/mcp/index.ts
-@@ -62,8 +62,8 @@ import {
+@@ -68,8 +68,8 @@ import {
  import { loadMcpRuntime } from "./runtime.lazy.ts";
  import type * as McpRuntime from "./runtime.ts";
  import type { McpServerConnection, McpServerLog, McpTransportFactory } from "./runtime.ts";
--import { createMcpToolDefinition, createMcpToolRenderers, type McpToolDetails } from "./tools.ts";
+-import { createMcpToolDefinition, createMcpToolRenderers, type McpToolDetails, toToolExposure } from "./tools.ts";
 -import { type McpMenu, type McpUi, showMcpManager } from "./ui.ts";
-+import { createMcpToolDefinition, type McpToolDetails } from "./tools.ts";
++import { createMcpToolDefinition, type McpToolDetails, toToolExposure } from "./tools.ts";
 +import type { McpMenu, McpUi } from "./ui.ts";
  
  export type { McpTransportFactory } from "./runtime.ts";
  
-@@ -376,10 +376,17 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
+@@ -396,10 +396,17 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
  		/** Last definition registered under each tool name, to re-register withdrawn tools as hidden. */
  		const definitions = new Map<string, ToolDefinition<TSchema, McpToolDetails>>();
  
@@ -1489,7 +1489,7 @@ index d3ef248b4..df76eef44 100644
  		});
  
  		const registerTools = (connection: McpServerConnection) => {
-@@ -1082,6 +1089,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
+@@ -1116,6 +1123,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
  			const { signal } = session;
  			let failure: string | undefined;
  			if (ctx.mode === "tui") {
@@ -1497,7 +1497,7 @@ index d3ef248b4..df76eef44 100644
  				await showMcpManager(ctx, async (ui) => {
  					failure = await signInWithUi(ui, server);
  				});
-@@ -1281,8 +1289,10 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
+@@ -1329,8 +1337,10 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
  			handler: async (args, ctx) => {
  				const [action, name, ...extra] = args.trim().split(/\s+/).filter(Boolean);
  				if (action === undefined) {
@@ -1512,7 +1512,7 @@ index d3ef248b4..df76eef44 100644
  					}
 diff --git a/packages/coding-agent/src/extensions/mcp/tool-renderers.ts b/packages/coding-agent/src/extensions/mcp/tool-renderers.ts
 new file mode 100644
-index 000000000..78e2228e5
+index 0000000..78e2228
 --- /dev/null
 +++ b/packages/coding-agent/src/extensions/mcp/tool-renderers.ts
 @@ -0,0 +1,53 @@
@@ -1570,7 +1570,7 @@ index 000000000..78e2228e5
 +	};
 +}
 diff --git a/packages/coding-agent/src/extensions/mcp/tools.ts b/packages/coding-agent/src/extensions/mcp/tools.ts
-index d25eea45f..9b7f12148 100644
+index 1b8452d..de53870 100644
 --- a/packages/coding-agent/src/extensions/mcp/tools.ts
 +++ b/packages/coding-agent/src/extensions/mcp/tools.ts
 @@ -22,19 +22,14 @@ import {
@@ -1593,7 +1593,7 @@ index d25eea45f..9b7f12148 100644
  import { writeOutputFile } from "../../utils/output-files.ts";
  import type { McpExposure } from "./config.ts";
  
-@@ -46,8 +41,6 @@ export function toToolExposure(exposure: McpExposure): ToolExposure {
+@@ -47,8 +42,6 @@ export function toToolExposure(exposure: McpExposure): ToolExposure {
  	return exposure === "codemode" ? "deferred" : exposure;
  }
  
@@ -1602,15 +1602,15 @@ index d25eea45f..9b7f12148 100644
  /** Tool that reads the resources named by resource links. */
  export { READ_MCP_RESOURCE_TOOL };
  
-@@ -144,7 +137,6 @@ export function createMcpToolDefinition(options: {
- 		exposure: toToolExposure(options.exposure),
+@@ -145,7 +138,6 @@ export function createMcpToolDefinition(options: {
+ 		exposure: options.exposure,
  		namespace: options.namespace,
  		...(annotations ? { annotations } : {}),
 -		...createMcpToolRenderers(label),
  		async execute(_toolCallId, params, signal, onUpdate) {
  			const client = await options.getClient();
  			const result = await client.callTool(tool.name, (params ?? {}) as Record<string, unknown>, {
-@@ -160,43 +152,3 @@ export function createMcpToolDefinition(options: {
+@@ -161,43 +153,3 @@ export function createMcpToolDefinition(options: {
  		},
  	};
  }
@@ -1656,7 +1656,7 @@ index d25eea45f..9b7f12148 100644
 -}
 diff --git a/packages/coding-agent/src/headless.ts b/packages/coding-agent/src/headless.ts
 new file mode 100644
-index 000000000..d360a78a4
+index 0000000..d360a78
 --- /dev/null
 +++ b/packages/coding-agent/src/headless.ts
 @@ -0,0 +1,460 @@
@@ -2121,7 +2121,7 @@ index 000000000..d360a78a4
 +export { detectSupportedImageMimeTypeFromFile } from "./utils/mime.ts";
 +export { getPowerShellConfig, getShellConfig, SHELL_COMMAND_ENV_VAR, type ShellConfig } from "./utils/shell.ts";
 diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
-index e698a1ff5..adc88a47d 100644
+index e698a1f..adc88a4 100644
 --- a/packages/coding-agent/src/index.ts
 +++ b/packages/coding-agent/src/index.ts
 @@ -1,3 +1,4 @@
@@ -2130,7 +2130,7 @@ index e698a1ff5..adc88a47d 100644
  
  export { type Args, parseArgs } from "./cli/args.ts";
 diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
-index b19227539..eca0827fd 100644
+index b192275..eca0827 100644
 --- a/packages/coding-agent/src/main.ts
 +++ b/packages/coding-agent/src/main.ts
 @@ -7,6 +7,7 @@
@@ -2142,7 +2142,7 @@ index b19227539..eca0827fd 100644
  import { applyAgentDirArg } from "./cli/agent-dir-arg.ts";
  import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/args.ts";
 diff --git a/packages/coding-agent/src/migrations.ts b/packages/coding-agent/src/migrations.ts
-index 3f02ba659..19c3b202f 100644
+index 3f02ba6..19c3b20 100644
 --- a/packages/coding-agent/src/migrations.ts
 +++ b/packages/coding-agent/src/migrations.ts
 @@ -6,7 +6,7 @@ import chalk from "chalk";
@@ -2155,7 +2155,7 @@ index 3f02ba659..19c3b202f 100644
  
  const MIGRATION_GUIDE_URL =
 diff --git a/packages/coding-agent/src/modes/interactive/theme/theme.ts b/packages/coding-agent/src/modes/interactive/theme/theme.ts
-index 54be87fb8..99bc44cc6 100644
+index 54be87f..99bc44c 100644
 --- a/packages/coding-agent/src/modes/interactive/theme/theme.ts
 +++ b/packages/coding-agent/src/modes/interactive/theme/theme.ts
 @@ -24,6 +24,7 @@ import {
@@ -2175,7 +2175,7 @@ index 54be87fb8..99bc44cc6 100644
  
  let currentThemeName: string | undefined;
 diff --git a/packages/coding-agent/src/modes/native-host/index.ts b/packages/coding-agent/src/modes/native-host/index.ts
-index 664a669e4..e07da475e 100644
+index 664a669..e07da47 100644
 --- a/packages/coding-agent/src/modes/native-host/index.ts
 +++ b/packages/coding-agent/src/modes/native-host/index.ts
 @@ -11,6 +11,7 @@ import {
@@ -2195,7 +2195,7 @@ index 664a669e4..e07da475e 100644
  	if (agentDirArg.kind === "error") {
  		throw new Error(agentDirArg.message);
 diff --git a/packages/coding-agent/src/utils/image-convert.ts b/packages/coding-agent/src/utils/image-convert.ts
-index 6a7c77d05..527d0ab6e 100644
+index 6a7c77d..527d0ab 100644
 --- a/packages/coding-agent/src/utils/image-convert.ts
 +++ b/packages/coding-agent/src/utils/image-convert.ts
 @@ -1,4 +1,4 @@

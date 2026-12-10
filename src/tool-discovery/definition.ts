@@ -4,6 +4,7 @@ import type {
   renderToolSignature as RenderToolSignature,
   resolveSchemaRef as ResolveSchemaRef,
 } from "@earendil-works/pi-codemode/declarations";
+import type { isMcpInputSchemaDeclarable as IsMcpInputSchemaDeclarable } from "@earendil-works/pi-mcp";
 import { Type, type Static } from "typebox";
 import { loadHostPackageSync } from "../lazy-extension.ts";
 import { safeText, toolBullet } from "../presentation/terminal-text.ts";
@@ -20,6 +21,18 @@ const loadCodemodeDecl = () =>
   ));
 const renderToolSignature: typeof RenderToolSignature = (...args) => loadCodemodeDecl().renderToolSignature(...args);
 const resolveSchemaRef: typeof ResolveSchemaRef = (...args) => loadCodemodeDecl().resolveSchemaRef(...args);
+let cachedMcpCheck: { isMcpInputSchemaDeclarable?: typeof IsMcpInputSchemaDeclarable } | undefined;
+const isSchemaDeclarable = (schema: unknown): boolean => {
+  try {
+    const fn = (cachedMcpCheck ??= loadHostPackageSync<{ isMcpInputSchemaDeclarable?: typeof IsMcpInputSchemaDeclarable }>(
+      import.meta.url,
+      "@earendil-works/pi-mcp",
+    )).isMcpInputSchemaDeclarable;
+    return fn ? fn(schema) : true;
+  } catch {
+    return true;
+  }
+};
 import {
   DEFAULT_TOOL_SEARCH_LIMIT, TOOL_SEARCH_NAME, describeToolText, isCallable, isLoadable, isVisible,
   rankTools, scriptName,
@@ -104,7 +117,8 @@ function discoveryResult(tools: SessionTools, input: Static<typeof parameters>, 
     if (!tool) return { action, name: term, matches: [], activated: [],
       message: `No visible tool named "${term}". Use the exact raw name returned by search.` };
     const activated: string[] = [];
-    if (isLoadable(tool) && !active.has(tool.name)) {
+    const declarable = isSchemaDeclarable(tool.parameters);
+    if (isLoadable(tool) && declarable && !active.has(tool.name)) {
       tools.setActiveTools([...active, tool.name]);
       active = new Set(tools.getActiveTools());
       if (active.has(tool.name)) activated.push(tool.name);
@@ -116,7 +130,15 @@ function discoveryResult(tools: SessionTools, input: Static<typeof parameters>, 
       inputSchema: resolveSchemaRef("#", tool.parameters),
       outputSchema: resolveSchemaRef("#", tool.outputSchema) ?? { type: "string" } });
     if (tool.promptGuidelines?.length) entry.promptGuidelines = [...tool.promptGuidelines];
-    return { action, name: term, matches: [entry], activated };
+    return {
+      action,
+      name: term,
+      matches: [entry],
+      activated,
+      ...(!declarable
+        ? { message: `${tool.name} has parameter names providers reject and is only callable from codemode scripts.` }
+        : {}),
+    };
   }
   if (input.query !== undefined && (typeof input.query !== "string" || !input.query.trim()))
     throw new Error("query must be a non-empty string when provided");
@@ -168,16 +190,15 @@ export function createToolSearchDefinition(
     name: TOOL_SEARCH_NAME,
     label: TOOL_SEARCH_NAME,
     description: "Search visible tools by query or list a namespace without activating anything. Use action=describe with an exact " +
-      "raw name for its parameters, Codemode signature, and activation if eligible. Loaded tools stay searchable.",
+      "raw name for its parameters, Codemode signature, and direct-call activation if eligible. Loaded tools stay searchable.",
     promptSnippet: "Search and describe tools, including already loaded ones",
     promptGuidelines: [
       "For direct calls, use tool_search action=describe on the chosen exact name, then call the activated tool.",
-      "Inside codemode use tools.tool_search(args) with the same arguments and results. " +
-        "Use the reported scriptName when it differs from the raw name.",
+      "Inside codemode scripts, look up tools and namespaces with await api(...) instead of tool_search.",
     ],
     parameters,
     outputSchema,
-    exposure: "codemode",
+    exposure: "model-only",
     renderShell: "self",
     reachesTools: () => "all",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

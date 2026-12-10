@@ -42,7 +42,11 @@ import type {
 	HostBootstrapContext,
 	SessionAppendNotification,
 } from "./host-server.ts";
-import { loadEffectivePiKeybindings, normalizeKeyId } from "./keybindings-config.ts";
+import {
+	loadEffectivePiKeybindings,
+	loadEffectivePiKeybindingsWithDiagnostic,
+	normalizeKeyId,
+} from "./keybindings-config.ts";
 import { type NativeHostCliArgs, parseNativeHostArgs, startNativeHost } from "./launch.ts";
 import type { NativeExtensionUIContext } from "./native-ui-context.ts";
 import type {
@@ -567,6 +571,8 @@ export function adaptRuntimeToAdapter(
 	const reloadSession = async (target: PiAgentSessionLike) => {
 		const gen = options.uiController?.markTransitionStart();
 		await target.reload?.({ beforeSessionStart: () => clearUiForReload(gen) });
+		const reloadedKeybindings = loadEffectivePiKeybindingsWithDiagnostic(options.agentDir);
+		if (reloadedKeybindings.error) boundUiContext?.notify(reloadedKeybindings.error, "warning");
 	};
 	const reloadAndInvalidate = async (target: PiAgentSessionLike) => {
 		lastScopedSnapshot = undefined;
@@ -648,6 +654,12 @@ export function adaptRuntimeToAdapter(
 		await (streamingBehavior === "steer" ? sess.steer : sess.followUp)?.(req.text, images);
 	};
 
+	const initialKeybindings = loadEffectivePiKeybindingsWithDiagnostic(options.agentDir);
+	const initialDiagnostics: DiagnosticItem[] =
+		initialKeybindings.error && !startupDiagnostics.some((d) => d.message === initialKeybindings.error)
+			? [...startupDiagnostics, { level: "warning", message: initialKeybindings.error }]
+			: startupDiagnostics;
+
 	return {
 		sessionManager: adaptSessionManager(() => currentSession().sessionManager, resolveLiveId),
 		get hasModel() {
@@ -656,7 +668,7 @@ export function adaptRuntimeToAdapter(
 		get projectTrusted() {
 			return Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true);
 		},
-		diagnostics: startupDiagnostics,
+		diagnostics: initialDiagnostics,
 		subscribe(listener: (event: HeadlessSessionEvent) => void) {
 			listeners.add(listener);
 			let lastAssistantStopReason: string | undefined;
@@ -1387,7 +1399,7 @@ export function adaptRuntimeToAdapter(
 					return { path: session.exportToJsonl(outPath) };
 				}
 				case "shortcuts.list": {
-					const effectiveKeybindings = loadEffectivePiKeybindings();
+					const effectiveKeybindings = loadEffectivePiKeybindings(options.agentDir);
 					const shortcuts = readExtensionShortcuts(session, effectiveKeybindings).map(({ key, description }) => ({
 						key,
 						description,
@@ -1397,7 +1409,7 @@ export function adaptRuntimeToAdapter(
 				case "shortcut.invoke": {
 					const rawKey = typeof params.key === "string" ? normalizeKeyId(params.key) : "";
 					if (!rawKey) return { handled: false };
-					const effectiveKeybindings = loadEffectivePiKeybindings();
+					const effectiveKeybindings = loadEffectivePiKeybindings(options.agentDir);
 					const match = readExtensionShortcuts(session, effectiveKeybindings).find(
 						(entry) => normalizeKeyId(entry.key) === rawKey,
 					);
@@ -1424,7 +1436,7 @@ export function adaptRuntimeToAdapter(
 				}
 				case "settings.get": {
 					const settings = readHostSettings(runtime.services.settingsManager, options.agentDir);
-					const effectiveKeybindings = loadEffectivePiKeybindings();
+					const effectiveKeybindings = loadEffectivePiKeybindings(options.agentDir);
 					const extensionShortcuts = readExtensionShortcuts(session, effectiveKeybindings).map(
 						({ key, description }) => ({ key, description }),
 					);

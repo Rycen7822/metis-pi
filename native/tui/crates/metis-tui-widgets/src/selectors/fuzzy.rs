@@ -418,11 +418,37 @@ pub fn fuzzy_filter_indices_into<T>(
     fuzzy_filter_indices_with_scratch(items, query, &mut scratch, |item, buf| write_text(item, buf))
 }
 
+pub fn fuzzy_filter_indices_into_with_penalty<T>(
+    items: &[T],
+    query: &str,
+    mut write_text: impl FnMut(&T, &mut String),
+    mut get_penalty: impl FnMut(&T) -> f64,
+) -> Vec<usize> {
+    let mut scratch = FuzzyScratch::default();
+    fuzzy_filter_indices_with_scratch_and_penalty(
+        items,
+        query,
+        &mut scratch,
+        |item, buf| write_text(item, buf),
+        |item| get_penalty(item),
+    )
+}
+
 pub fn fuzzy_filter_indices_with_scratch<T>(
     items: &[T],
     query: &str,
     scratch: &mut FuzzyScratch,
     mut write_text: impl FnMut(&T, &mut String),
+) -> Vec<usize> {
+    fuzzy_filter_indices_with_scratch_and_penalty(items, query, scratch, |item, buf| write_text(item, buf), |_| 0.0)
+}
+
+pub fn fuzzy_filter_indices_with_scratch_and_penalty<T>(
+    items: &[T],
+    query: &str,
+    scratch: &mut FuzzyScratch,
+    mut write_text: impl FnMut(&T, &mut String),
+    mut get_penalty: impl FnMut(&T) -> f64,
 ) -> Vec<usize> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -480,7 +506,7 @@ pub fn fuzzy_filter_indices_with_scratch<T>(
             }
         }
         if all_ok {
-            scored.push((idx, total));
+            scored.push((idx, total + get_penalty(item)));
         }
     }
     scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));

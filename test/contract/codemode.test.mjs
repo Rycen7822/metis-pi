@@ -35,7 +35,8 @@ function setup(t, overrides = {}, lifecycle = false, sources = {}, options = {})
   const Host = options.host ?? isolatedToolHost(options.ui), store = new CodemodeViewStore();
   let codemode;
   createCodemodeExtension()({ registerTool: (tool) => { codemode = tool; },
-    getAllTools: () => Object.values(definitions), appendEntry() {} });
+    on() {}, getAllTools: () => Object.values(definitions), getActiveTools: () => [],
+    getSettings: () => ({}), appendEntry() {} });
   const originalExecute = codemode.execute;
   const definitions = { codemode, read: createReadToolDefinition(process.cwd()), bash: createBashToolDefinition(process.cwd()), ...overrides };
   const prototype = {};
@@ -89,6 +90,7 @@ test("native helper execution records actual actions, preserves output and repla
   const script = [
     'const namespace = ["fix", "tures"].join(""); const describe = describeTool;',
     'if (false) await describeTool("UNEXECUTED");',
+    'text(await api("read"));',
     'text(await describeNamespace(namespace));',
     'text(await Promise.all([describe("read"), searchTools("read file", {limit:2})]));',
   ].join("\n");
@@ -104,12 +106,12 @@ test("native helper execution records actual actions, preserves output and repla
   assert.deepEqual(result.content.slice(1), native.content.slice(1), "only the wall-time header may differ");
   assert.deepEqual(result.details.calls, [], "helpers are not fake native child events");
   assert.deepEqual(result.details.codemodeActions.calls.map(action => [action.name, action.arguments, action.status]), [
-    ["describeNamespace", ["fixtures"], "ok"], ["describeTool", ["read"], "ok"],
+    ["api", ["read"], "ok"], ["describeNamespace", ["fixtures"], "ok"], ["describeTool", ["read"], "ok"],
     ["searchTools", ["read file", "limit=2"], "ok"],
   ]);
   assert.ok(updates.some(update => update.details.codemodeActions?.calls.some(action => action.status === "running")));
   row.updateResult(result, false);
-  assert.match(plain(row), /Describe namespace fixtures[\s\S]*Describe tool read[\s\S]*Search tools read file limit=2/);
+  assert.match(plain(row), /Lookup API read[\s\S]*Describe namespace fixtures[\s\S]*Describe tool read[\s\S]*Search tools read file limit=2/);
   assert.doesNotMatch(plain(row), /UNEXECUTED|const namespace|Promise\.all|Script output|Nested results unavailable/);
   clickRow(row, "Describe tool read");
   assert.match(plain(row), /Describe tool read\n  └ Status: ok/);

@@ -1208,7 +1208,7 @@ test("loading src/tui-host/entry.ts in a fresh Node process loads ZERO @earendil
 	assert.deepEqual(parsed.bad, []);
 });
 
-test("cli host adapter models.list, models.refresh, and model.set use Pi 1.8.0 ModelRuntime methods", async () => {
+test("cli host adapter models.list, models.refresh, and model.set use Pi 1.9.0 ModelRuntime methods", async () => {
 	const catalog = [
 		{
 			provider: "openai",
@@ -4386,4 +4386,122 @@ test("cutover host contracts: fail-closed metis-pi.toml, live-leaf /tree, auth l
 	invWidgetHost.refreshTheme("light", true);
 	assert.equal(widgetInvalidates, 1, "refreshTheme must invalidate width-caching component widgets");
 	invWidgetHost.dispose();
+});
+
+test("cli host supports Pi 1.9.0 model label/rank, auth labels, cold login catalog, and invalid keybindings warnings", async (t) => {
+	const tmpAgentDir = mkdtempSync(path.join(os.tmpdir(), "metis-pi19-host-"));
+	t.after(() => rmSync(tmpAgentDir, { recursive: true, force: true }));
+	const kbPath = path.join(tmpAgentDir, "keybindings.json");
+	writeFileSync(kbPath, "{ invalid json");
+
+	const catalog = [
+		{ provider: "llama", id: "alpha-mini", name: "Alpha Mini", label: "2.4 GB · local", rank: 1 },
+		{ provider: "llama", id: "alpha-preset", name: "Alpha Preset", label: "8.1 GB · fast", rank: 0 },
+	];
+	let builtinsLoaded = 0;
+	let loadedProviders = false;
+	const notifications = [];
+	const modelRuntime = {
+		async ensureAllBuiltinsLoaded() {
+			builtinsLoaded += 1;
+			loadedProviders = true;
+		},
+		getProviders() {
+			if (!loadedProviders) return [];
+			return [
+				{
+					id: "openai-codex",
+					name: "OpenAI Codex",
+					auth: {
+						oauth: {
+							name: "ChatGPT",
+							loginLabel: "Sign in with ChatGPT",
+							signedInLabel: "Signed in with ChatGPT",
+						},
+					},
+				},
+			];
+		},
+		getProvider(id) {
+			return this.getProviders().find((p) => p.id === id);
+		},
+		hasConfiguredAuth: () => false,
+		getAvailable: async () => catalog,
+		getAvailableSnapshot: () => catalog,
+		async login(_providerId, _type, interaction) {
+			await interaction.prompt({ type: "manual_code", message: "Paste code:" });
+			return { type: "oauth" };
+		},
+	};
+	const sm = new FakeSessionManager("sess-pi19");
+	const runtime = {
+		session: {
+			sessionManager: sm,
+			model: catalog[1],
+			subscribe: () => () => {},
+			bindExtensions: async () => {},
+			prompt: async () => {},
+			abort: async () => {},
+			reload: async () => {},
+		},
+		services: { settingsManager: { isProjectTrusted: () => true }, modelRuntime },
+		dispose: async () => {},
+	};
+
+	const adapter = adaptRuntimeToAdapter(runtime, [], { agentDir: tmpAgentDir });
+	assert.equal(adapter.diagnostics.length, 1);
+	assert.equal(adapter.diagnostics[0].level, "warning");
+	assert.match(adapter.diagnostics[0].message, /Invalid keybindings file/);
+
+	await adapter.bindExtensions(
+		{ notify: (message, level) => notifications.push({ message, level }) },
+		"native-ui",
+	);
+
+	const listed = await adapter.handleControlOp("models.list", {});
+	assert.equal(listed.models[0].label, "2.4 GB · local");
+	assert.equal(listed.models[0].rank, 1);
+	assert.equal(listed.models[1].label, "8.1 GB · fast");
+	assert.equal(listed.models[1].rank, 0);
+
+	const scoped = await adapter.handleControlOp("scoped_models.get", {});
+	assert.equal(scoped.models[0].label, "2.4 GB · local");
+	assert.equal(scoped.models[0].rank, 1);
+
+	const modelComp = await adapter.queryCompletions(
+		{ trigger: "argument", lineText: "/model alpha", cursor: 12, draftRev: 1, coordUnit: "utf16" },
+		new AbortController().signal,
+	);
+	assert.equal(modelComp.items[0].value, "llama/alpha-preset");
+	assert.equal(modelComp.items[0].description, "llama · 8.1 GB · fast");
+	const labelComp = await adapter.queryCompletions(
+		{ trigger: "argument", lineText: "/model local", cursor: 12, draftRev: 2, coordUnit: "utf16" },
+		new AbortController().signal,
+	);
+	assert.deepEqual(
+		labelComp.items.map((item) => item.value),
+		["llama/alpha-mini"],
+	);
+
+	const providersRes = await adapter.handleControlOp("auth.list_providers", {});
+	assert.ok(builtinsLoaded >= 1);
+	assert.equal(providersRes.providers.length, 1);
+	assert.equal(providersRes.providers[0].loginLabel, "Sign in with ChatGPT");
+	assert.equal(providersRes.providers[0].signedInLabel, "Signed in with ChatGPT");
+
+	const loginStart = await adapter.handleControlOp("auth.login_begin", { provider: "openai-codex" });
+	assert.equal(loginStart.done, false);
+	const loginDone = await adapter.handleControlOp("auth.login_reply", {
+		loginId: loginStart.loginId,
+		value: "code-123",
+		cancelled: false,
+	});
+	assert.equal(loginDone.done, true);
+	assert.equal(loginDone.status, "Signed in with ChatGPT");
+
+	writeFileSync(kbPath, "[]");
+	await adapter.handleControlOp("session.reload", {});
+	assert.equal(notifications.length, 1);
+	assert.equal(notifications[0].level, "warning");
+	assert.match(notifications[0].message, /expected a JSON object/);
 });

@@ -258,10 +258,30 @@ impl SettingsSelector {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthProviderChoice {
+    pub id: String,
+    pub display_label: String,
+    pub login_label: Option<String>,
+    pub signed_in_label: Option<String>,
+}
+
+impl AuthProviderChoice {
+    pub fn from_id(id: impl Into<String>) -> Self {
+        let id = id.into();
+        Self {
+            display_label: id.clone(),
+            id,
+            login_label: None,
+            signed_in_label: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum AuthLoginPhase {
     PickProvider {
-        providers: Vec<String>,
+        providers: Vec<AuthProviderChoice>,
         selected: usize,
     },
     ApiKey {
@@ -307,6 +327,10 @@ pub struct AuthLoginModal {
 
 impl AuthLoginModal {
     pub fn pick_provider(providers: Vec<String>) -> Self {
+        Self::pick_provider_choices(providers.into_iter().map(AuthProviderChoice::from_id).collect())
+    }
+
+    pub fn pick_provider_choices(providers: Vec<AuthProviderChoice>) -> Self {
         Self {
             phase: AuthLoginPhase::PickProvider {
                 providers,
@@ -452,9 +476,9 @@ impl AuthLoginModal {
                         return SelectorOutcome::Handled;
                     }
                     KeyCode::Enter if key.modifiers.is_empty() => {
-                        if let Some(provider) = providers.get(*selected).cloned() {
+                        if let Some(choice) = providers.get(*selected) {
                             return SelectorOutcome::Action(AuthLoginAction::SelectProvider {
-                                provider,
+                                provider: choice.id.clone(),
                             });
                         }
                     }
@@ -541,7 +565,11 @@ impl AuthLoginModal {
                 for (row, idx) in (start..providers.len()).take(visible).enumerate() {
                     let is_sel = idx == *selected;
                     let prefix = if is_sel { "> " } else { "  " };
-                    let line = format!("{prefix}{}", providers[idx]);
+                    let choice = &providers[idx];
+                    let line = match choice.login_label.as_deref().filter(|s| !s.is_empty()) {
+                        Some(label) => format!("{prefix}{} — {label}", choice.id),
+                        None => format!("{prefix}{}", choice.display_label),
+                    };
                     paint_clipped(
                         buf,
                         inner.x,

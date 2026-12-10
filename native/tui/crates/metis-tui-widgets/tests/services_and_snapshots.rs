@@ -342,7 +342,7 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
         wi.render(&mut buf, area, &theme);
 
         let hdr = CodexHeader {
-            pi_version: "1.8.0".into(),
+            pi_version: "1.9.0".into(),
             metis_version: "0.9.0".into(),
             cwd: "/home/dev/proj".into(),
             ..Default::default()
@@ -365,6 +365,8 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
             provider: "anthropic".into(),
             model_id: "claude-opus-4".into(),
             display_name: "Opus".into(),
+            label: None,
+            rank: 0,
             context_window: Some(200_000),
             input_cost_per_m: Some(15.0),
             output_cost_per_m: Some(75.0),
@@ -377,6 +379,8 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
         ScopedModelsSelector::new(vec![ScopedModelEntry {
             provider: "openai".into(),
             model_id: "o4-mini".into(),
+            label: None,
+            rank: 0,
             enabled: true,
         }])
         .render(&mut buf, area, &theme);

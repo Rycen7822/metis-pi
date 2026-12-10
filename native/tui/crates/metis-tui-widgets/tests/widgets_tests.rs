@@ -91,7 +91,7 @@ fn working_indicator_shimmer_ticks_reduced_motion_and_zero_idle_timers() {
 fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     let theme = Theme::metis_default();
     let header = CodexHeader {
-        pi_version: "1.8.0".into(),
+        pi_version: "1.9.0".into(),
         metis_version: "0.9.0".into(),
         session_name: Some("rust-tui".into()),
         model_id: Some("claude-sonnet-4".into()),
@@ -108,7 +108,7 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     };
     let hrows = header.render_rows(120, &theme);
     assert_eq!(hrows.len(), 2);
-    assert_eq!(hrows[0].plain_text(), "Pi 1.8.0 · metis-pi 0.9.0");
+    assert_eq!(hrows[0].plain_text(), "Pi 1.9.0 · metis-pi 0.9.0");
     assert_eq!(hrows[1].plain_text(), "claude-sonnet-4 · /home/alice/repo");
 
     let mut tracker = OutputSpeedTracker::default();
@@ -430,6 +430,8 @@ fn pi_selectors_state_transitions_and_host_actions() {
             provider: "anthropic".into(),
             model_id: "claude-opus-4".into(),
             display_name: "Claude Opus 4".into(),
+            label: None,
+            rank: 0,
             context_window: Some(200_000),
             input_cost_per_m: Some(15.0),
             output_cost_per_m: Some(75.0),
@@ -440,6 +442,8 @@ fn pi_selectors_state_transitions_and_host_actions() {
             provider: "openai".into(),
             model_id: "gpt-4o".into(),
             display_name: "GPT-4o".into(),
+            label: None,
+            rank: 0,
             context_window: Some(128_000),
             input_cost_per_m: Some(2.5),
             output_cost_per_m: Some(10.0),
@@ -471,9 +475,27 @@ fn pi_selectors_state_transitions_and_host_actions() {
     );
 
     let mut sm = ScopedModelsSelector::new(vec![
-        ScopedModelEntry { provider: "anthropic".into(), model_id: "sonnet".into(), enabled: true },
-        ScopedModelEntry { provider: "anthropic".into(), model_id: "opus".into(), enabled: false },
-        ScopedModelEntry { provider: "openai".into(), model_id: "o4-mini".into(), enabled: false },
+        ScopedModelEntry {
+            provider: "anthropic".into(),
+            model_id: "sonnet".into(),
+            label: None,
+            rank: 0,
+            enabled: true,
+        },
+        ScopedModelEntry {
+            provider: "anthropic".into(),
+            model_id: "opus".into(),
+            label: None,
+            rank: 0,
+            enabled: false,
+        },
+        ScopedModelEntry {
+            provider: "openai".into(),
+            model_id: "o4-mini".into(),
+            label: None,
+            rank: 0,
+            enabled: false,
+        },
     ]);
     sm.handle_key(KeyEvent::ctrl('p'));
     assert_eq!(sm.enabled_models(), vec!["anthropic/sonnet", "anthropic/opus"]);
@@ -1456,6 +1478,8 @@ fn perf_24_batch_paste_helpers_match_char_by_char_input() {
             provider: "anthropic".into(),
             model_id: "claude-opus-4".into(),
             display_name: "Opus".into(),
+            label: None,
+            rank: 0,
             context_window: None,
             input_cost_per_m: None,
             output_cost_per_m: None,
@@ -1466,6 +1490,8 @@ fn perf_24_batch_paste_helpers_match_char_by_char_input() {
             provider: "openai".into(),
             model_id: "gpt-4o".into(),
             display_name: "GPT-4o".into(),
+            label: None,
+            rank: 0,
             context_window: None,
             input_cost_per_m: None,
             output_cost_per_m: None,
@@ -1593,6 +1619,8 @@ fn parity_batch1_model_scope_scoped_enter_tree_search_and_ctrl_c() {
                 provider: "openai".into(),
                 model_id: "gpt-6.2".into(),
                 display_name: "GPT 6.2".into(),
+                label: None,
+                rank: 0,
                 context_window: None,
                 input_cost_per_m: None,
                 output_cost_per_m: None,
@@ -1603,6 +1631,8 @@ fn parity_batch1_model_scope_scoped_enter_tree_search_and_ctrl_c() {
                 provider: "anthropic".into(),
                 model_id: "claude-opus".into(),
                 display_name: "Opus".into(),
+                label: None,
+                rank: 0,
                 context_window: None,
                 input_cost_per_m: None,
                 output_cost_per_m: None,
@@ -1621,8 +1651,8 @@ fn parity_batch1_model_scope_scoped_enter_tree_search_and_ctrl_c() {
     assert_eq!(ms.handle_key(KeyEvent::ctrl('c')), SelectorOutcome::Closed);
 
     let mut sm = ScopedModelsSelector::new(vec![
-        ScopedModelEntry { provider: "openai".into(), model_id: "a".into(), enabled: false },
-        ScopedModelEntry { provider: "openai".into(), model_id: "b".into(), enabled: false },
+        ScopedModelEntry { provider: "openai".into(), model_id: "a".into(), label: None, rank: 0, enabled: false },
+        ScopedModelEntry { provider: "openai".into(), model_id: "b".into(), label: None, rank: 0, enabled: false },
     ]);
     assert_eq!(sm.handle_key(KeyEvent::named(KeyCode::Enter)), SelectorOutcome::Handled);
     assert_eq!(sm.enabled_models(), vec!["openai/a"]);
@@ -1937,5 +1967,63 @@ fn cutover_widget_contracts_btw_mcp_panel_ctrl_c_and_kitty_shift_yn() {
     assert_eq!(
         cp.handle_key(KeyEvent::named(KeyCode::Enter)),
         SelectorOutcome::Action(CustomProvidersAction::Invoke { action_id: "back".into(), item_value: None })
+    );
+}
+
+#[test]
+fn pi_19_model_label_rank_and_auth_login_label() {
+    let theme = Theme::metis_default();
+    let mut ms = ModelSelector::new(vec![
+        ModelChoice {
+            provider: "llama".into(),
+            model_id: "alpha-mini".into(),
+            display_name: "Alpha Mini".into(),
+            label: Some("2.4 GB · local".into()),
+            rank: 1,
+            context_window: None,
+            input_cost_per_m: None,
+            output_cost_per_m: None,
+            is_subscription: false,
+            is_current: false,
+        },
+        ModelChoice {
+            provider: "llama".into(),
+            model_id: "alpha-preset".into(),
+            display_name: "Alpha Preset".into(),
+            label: Some("8.1 GB · fast".into()),
+            rank: 0,
+            context_window: None,
+            input_cost_per_m: None,
+            output_cost_per_m: None,
+            is_subscription: false,
+            is_current: false,
+        },
+    ]);
+    ms.set_query("alpha");
+    assert_eq!(ms.selected_choice().map(|m| m.model_id.as_str()), Some("alpha-preset"));
+    ms.set_query("local");
+    assert_eq!(ms.filtered_len(), 1);
+    assert_eq!(ms.selected_choice().map(|m| m.model_id.as_str()), Some("alpha-mini"));
+
+    let mut buf = CellBuffer::new(96, 20);
+    ms.render(&mut buf, Rect::new(0, 0, 96, 20), &theme);
+    let rendered = buf_text(&buf);
+    assert!(rendered.contains("alpha-mini · 2.4 GB · local"), "{rendered}");
+
+    let mut auth = AuthLoginModal::pick_provider_choices(vec![AuthProviderChoice {
+        id: "openai-codex".into(),
+        display_label: "OpenAI Codex".into(),
+        login_label: Some("Sign in with ChatGPT".into()),
+        signed_in_label: Some("Signed in with ChatGPT".into()),
+    }]);
+    let mut auth_buf = CellBuffer::new(96, 16);
+    auth.render(&mut auth_buf, Rect::new(0, 0, 96, 16), &theme);
+    let auth_text = buf_text(&auth_buf);
+    assert!(auth_text.contains("openai-codex — Sign in with ChatGPT"), "{auth_text}");
+    assert_eq!(
+        auth.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(AuthLoginAction::SelectProvider {
+            provider: "openai-codex".into(),
+        })
     );
 }

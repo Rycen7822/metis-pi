@@ -186,7 +186,7 @@ impl AppStore {
             working: WorkingState::default(),
             working_indicator: WorkingIndicator::new(),
             header: CodexHeader {
-                pi_version: "1.8.0".to_string(),
+                pi_version: "1.9.0".to_string(),
                 metis_version: env!("CARGO_PKG_VERSION").to_string(),
                 ..CodexHeader::default()
             },
@@ -1523,7 +1523,7 @@ mod tests {
     #[test]
     fn appearance_telemetry_parses_waiting_for_input_variants_without_leaking_status() {
         let mut store = AppStore::default();
-        assert_eq!(store.header.metis_version, "1.0.0");
+        assert_eq!(store.header.metis_version, "1.1.0");
         for (phase_str, expected) in [
             ("waiting-for-input", ActivityPhase::WaitingForInput),
             ("waiting_for_input", ActivityPhase::WaitingForInput),

@@ -20,7 +20,7 @@ export interface PiProviderLike {
 	readonly name: string;
 	readonly auth?: {
 		readonly apiKey?: { readonly name?: string; login?: unknown };
-		readonly oauth?: { readonly name?: string };
+		readonly oauth?: { readonly name?: string; readonly loginLabel?: string; readonly signedInLabel?: string };
 	};
 }
 
@@ -30,6 +30,7 @@ export interface PiCredentialInfoLike {
 }
 
 export interface PiAuthRuntimeLike {
+	ensureAllBuiltinsLoaded?(): Promise<void>;
 	getProviders?(): readonly PiProviderLike[];
 	getProvider?(providerId: string): PiProviderLike | undefined;
 	hasConfiguredAuth?(providerId: string): boolean;
@@ -125,22 +126,27 @@ export class NativeAuthController {
 		this.deps = deps;
 	}
 
-	listProviders(): {
+	async listProviders(): Promise<{
 		providers: Array<{
 			id: string;
 			provider: string;
 			name: string;
+			loginLabel?: string;
+			signedInLabel?: string;
 			hasOAuth: boolean;
 			hasApiKey: boolean;
 			configured: boolean;
 		}>;
-	} {
+	}> {
 		const runtime = this.deps.getModelRuntime();
+		await runtime?.ensureAllBuiltinsLoaded?.();
 		const all = runtime?.getProviders?.() ?? [];
 		const providers = all.filter(isInteractiveProvider).map((p) => ({
 			id: p.id,
 			provider: p.id,
 			name: p.name,
+			...(p.auth?.oauth?.loginLabel ? { loginLabel: p.auth.oauth.loginLabel } : {}),
+			...(p.auth?.oauth?.signedInLabel ? { signedInLabel: p.auth.oauth.signedInLabel } : {}),
 			hasOAuth: Boolean(p.auth?.oauth),
 			hasApiKey: typeof p.auth?.apiKey?.login === "function",
 			configured: Boolean(runtime?.hasConfiguredAuth?.(p.id)),
@@ -171,6 +177,7 @@ export class NativeAuthController {
 	async loginBegin(providerArg: string): Promise<AuthStepResult> {
 		const runtime = this.deps.getModelRuntime();
 		if (!runtime?.login) throw new Error("Interactive login is unavailable in this runtime");
+		await runtime.ensureAllBuiltinsLoaded?.();
 		const provider = this.findProvider(runtime, providerArg);
 		if (!provider) throw new Error(`Unknown provider: ${providerArg}`);
 
@@ -183,7 +190,7 @@ export class NativeAuthController {
 		let authType: "api_key" | "oauth" = hasApiKey ? "api_key" : "oauth";
 		const ui = this.deps.getUiContext();
 		if (hasOAuth && hasApiKey && ui) {
-			const oauthLabel = provider.auth?.oauth?.name || "OAuth";
+			const oauthLabel = provider.auth?.oauth?.loginLabel || provider.auth?.oauth?.name || "OAuth";
 			const apiKeyLabel = provider.auth?.apiKey?.name || "API key";
 			const picked = await ui.select(`Log in to ${provider.name}`, [oauthLabel, apiKeyLabel]);
 			if (!picked) return { done: true, cancelled: true, provider: provider.id };
@@ -296,10 +303,15 @@ export class NativeAuthController {
 				}
 				const model = await this.deps.onAuthenticated?.(provider.id);
 				if (abortController.signal.aborted) return;
+				const signedInMessage =
+					authType === "oauth"
+						? (provider.auth?.oauth?.signedInLabel ?? `Logged in to ${provider.name}`)
+						: `Saved API key for ${provider.name}`;
 				const finalStep: AuthStepResult = {
 					done: true,
 					loginId,
 					provider: provider.id,
+					status: signedInMessage,
 					...(model ? { model } : {}),
 				};
 				if (tx.waiter) {
@@ -307,7 +319,7 @@ export class NativeAuthController {
 				} else if (this.deps.onAsyncFinish) {
 					this.deps.onAsyncFinish(loginId, true, finalStep);
 				} else {
-					ui?.notify(`Logged in to ${provider.name}`, "info");
+					ui?.notify(signedInMessage, "info");
 				}
 			})
 			.catch((error: unknown) => {

@@ -1,6 +1,6 @@
 # 结构化提问
 
-`ask_user_question` 在交互会话中显示问卷。需要开启全局 `[askUserQuestion].enabled`。通过 [`tool_search`](tool-discovery.md) 的 `describe` 查看参数并激活。Codemode 内使用同样的参数调用 `tools.tool_search`。
+`ask_user_question` 在交互会话中显示问卷。需要开启全局 `[askUserQuestion].enabled`。直接调用时通过 [`tool_search`](tool-discovery.md) 的 `describe` 查看参数并激活；Codemode 脚本内通过 `api("ask_user_question")` 查看签名后调用 `tools.ask_user_question(args)`。
 
 ## 等待模式
 

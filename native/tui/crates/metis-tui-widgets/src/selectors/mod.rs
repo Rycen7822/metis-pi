@@ -9,7 +9,8 @@ pub use crate::tool_cards::BashExecutionCard;
 pub use crate::ui::SelectorOutcome;
 pub use fuzzy::{
     FuzzyMatch, FuzzyScratch, fuzzy_filter, fuzzy_filter_indices, fuzzy_filter_indices_into,
-    fuzzy_filter_indices_with_scratch, fuzzy_match, fuzzy_match_with_scratch,
+    fuzzy_filter_indices_into_with_penalty, fuzzy_filter_indices_with_scratch,
+    fuzzy_filter_indices_with_scratch_and_penalty, fuzzy_match, fuzzy_match_with_scratch,
 };
 pub use info::{
     CacheWasteBreakdown, HotkeyEntry, HotkeysModal, ModelCostBreakdown, SessionStatsData, SessionStatsModal,
@@ -27,6 +28,6 @@ pub use session::{
     TreeFilterMode, TreeNode, TreeSelector, TreeSelectorAction,
 };
 pub use settings_auth::{
-    AuthLoginAction, AuthLoginModal, AuthLoginPhase, CredentialChoice, LogoutAction,
-    LogoutSelector, SettingItem, SettingKind, SettingsAction, SettingsSelector,
+    AuthLoginAction, AuthLoginModal, AuthLoginPhase, AuthProviderChoice, CredentialChoice,
+    LogoutAction, LogoutSelector, SettingItem, SettingKind, SettingsAction, SettingsSelector,
 };

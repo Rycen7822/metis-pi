@@ -150,6 +150,8 @@ export interface PiModelLike {
 	provider: string;
 	id: string;
 	name?: string;
+	label?: string;
+	rank?: number;
 	contextWindow?: number;
 	reasoning?: boolean;
 	cost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };

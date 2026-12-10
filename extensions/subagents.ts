@@ -59,9 +59,9 @@ const namespace = {
   description: "Create, observe, message, answer and interrupt persistent Pi subagents in this parent session.",
 };
 const searchGuidance = "If a subagents_<operation> tool is already active, call it directly (or tools.subagents_<operation>(args) in codemode) " +
-  "without repeating tool_search. Only use tool_search with namespace=subagents or action=describe for inactive tools. ";
+  "without repeating tool_search. Use tool_search with namespace=subagents or action=describe for direct calls, or api('subagents') in codemode. ";
 const lookupGuidance = "In codemode, if a subagents_<operation> tool is already active, call tools.subagents_<operation>(args) directly; " +
-  "otherwise discover it once with describeNamespace('subagents') or describeTool(name). ";
+  "otherwise inspect it once with api('subagents') or api(name). ";
 const guidance = "Use the subagent-delegation skill before spawning or assigning work. " +
   "Check result.isError and preserve IDs, request_id, errors, questions and not_consumed inputs in output. " +
   "Partial script success is not rolled back; do not blindly rerun mutations.";

@@ -2,6 +2,7 @@ import { asRecord } from "../../presentation/tool-names.ts";
 
 /** Runtime helpers without native tool/model lifecycle rows. */
 export const CODEMODE_HELPERS = {
+  api: "Lookup API",
   describeNamespace: "Describe namespace",
   describeTool: "Describe tool",
   searchTools: "Search tools",

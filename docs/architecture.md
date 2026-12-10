@@ -5,7 +5,7 @@ Metis 以 Pi 扩展包运行，支持两种前端入口：
 - **Classic Pi**：`pi` 加载 `extensions/*.ts`（打包产物由 `scripts/build-extensions.mjs` 生成到 `src/extensions-bundle/` 下的 `dist/`），由 `src/appearance/` 与 `src/presentation/` 适配 Pi 原生 TUI。
 - **Native Rust TUI**：`metis`（`src/pi-sdk/metis-launcher.mjs` 启动 `native/tui/crates/metis-tui-app` 预编译二进制）通过本地协议托管无头 Node 宿主（`scripts/build-tui-host.mjs` 构建自 `src/tui-host/`）；宿主严禁导入 `@earendil-works/pi-tui` 或 `modes/interactive`（构建与协议测试强制拦截）。
 
-Pi 负责模型、认证、会话、工具权限与 Codemode；缺少扩展接口的宿主集成由随包 [Pi SDK 补丁](../sdk-patches/pi-1.8.0/README.md) 与 `src/pi-sdk/` 提供。
+Pi 负责模型、认证、会话、工具权限与 Codemode；缺少扩展接口的宿主集成由随包 [Pi SDK 补丁](../sdk-patches/pi-1.9.0/README.md) 与 `src/pi-sdk/` 提供。
 
 ## 模块边界
 

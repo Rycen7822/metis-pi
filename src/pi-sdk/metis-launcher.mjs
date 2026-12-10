@@ -9,7 +9,7 @@ import { digest } from "./artifact.mjs";
 import { resolveNativeBinary, resolveNativeManifestPath } from "../native-bin/resolve.mjs";
 
 export const METIS_LAUNCHER_MARKER = "metis-managed-launcher-v1";
-export const metisVersion = "1.0.0";
+export const metisVersion = "1.1.0";
 export const formatMetisVersion = (piVersion) => `metis ${metisVersion} (pi ${piVersion})`;
 const MAX_LAUNCHER_BYTES = 4096;
 

@@ -5,9 +5,9 @@ use metis_tui_protocol::{
     TreeChildrenResultPayload,
 };
 use metis_tui_widgets::{
-    AuthLoginModal, CredentialChoice, LogoutSelector, ModelChoice, ModelSelector, ResumeScope,
-    ResumeSessionItem, ScopedModelEntry, ScopedModelsSelector, SettingItem, SettingKind,
-    TreeNode, TreeSelector,
+    AuthLoginModal, AuthProviderChoice, CredentialChoice, LogoutSelector, ModelChoice,
+    ModelSelector, ResumeScope, ResumeSessionItem, ScopedModelEntry, ScopedModelsSelector,
+    SettingItem, SettingKind, TreeNode, TreeSelector,
 };
 use serde_json::{Value, json};
 
@@ -209,7 +209,7 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
             {
                 return cmds;
             }
-            let providers = parse_string_list(&result, &["providers", "items"]);
+            let providers = parse_auth_providers(&result);
             if providers.is_empty() {
                 app.modals.close_selector();
                 app.store.push_notification(
@@ -218,7 +218,7 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                 );
             } else {
                 app.modals.selector = Some(ActiveSelector::AuthLogin(
-                    AuthLoginModal::pick_provider(providers),
+                    AuthLoginModal::pick_provider_choices(providers),
                 ));
             }
         }
@@ -355,6 +355,11 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
         }
         PendingControlOp::SessionReload => {
             app.keybindings.reload();
+            if let Some(err) = app.keybindings.load_error().map(str::to_string)
+                && !app.store.notifications.iter().any(|n| n.message == err)
+            {
+                app.store.push_notification(NotifyLevel::Warning, err);
+            }
             if bool_field(&result, &["cancelled"]) != Some(true) {
                 app.store.push_notification(NotifyLevel::Info, "Session reloaded");
             }
@@ -589,6 +594,28 @@ fn parse_string_list(v: &Value, keys: &[&str]) -> Vec<String> {
         .collect()
 }
 
+fn parse_auth_providers(v: &Value) -> Vec<AuthProviderChoice> {
+    let Some(items) = array_field(v, &["providers", "items"]) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            if let Some(id) = item.as_str() {
+                return Some(AuthProviderChoice::from_id(id));
+            }
+            let id = str_field(item, &["id", "provider", "name"])?;
+            let display_label = str_field(item, &["name"]).unwrap_or_else(|| id.clone());
+            Some(AuthProviderChoice {
+                id,
+                display_label,
+                login_label: str_field(item, &["loginLabel", "login_label"]),
+                signed_in_label: str_field(item, &["signedInLabel", "signed_in_label"]),
+            })
+        })
+        .collect()
+}
+
 fn parse_model_choices(v: &Value, current_model: Option<&str>) -> Vec<ModelChoice> {
     let Some(items) = array_field(v, &["models", "items"]) else {
         return Vec::new();
@@ -606,6 +633,8 @@ fn parse_model_choices(v: &Value, current_model: Option<&str>) -> Vec<ModelChoic
                 provider,
                 model_id,
                 display_name,
+                label: str_field(item, &["label"]),
+                rank: i32_field(item, &["rank"]).unwrap_or(0),
                 context_window: u64_field(item, &["contextWindow", "context_window"]),
                 input_cost_per_m: f64_field(item, &["inputCostPerM", "input_cost_per_m"]),
                 output_cost_per_m: f64_field(item, &["outputCostPerM", "output_cost_per_m"]),
@@ -642,6 +671,8 @@ fn parse_scoped_models(v: &Value) -> Vec<ScopedModelEntry> {
                 return Some(ScopedModelEntry {
                     provider: prov.to_string(),
                     model_id: mid.to_string(),
+                    label: None,
+                    rank: 0,
                     enabled: true,
                 });
             }
@@ -651,6 +682,8 @@ fn parse_scoped_models(v: &Value) -> Vec<ScopedModelEntry> {
             Some(ScopedModelEntry {
                 provider,
                 model_id,
+                label: str_field(item, &["label"]),
+                rank: i32_field(item, &["rank"]).unwrap_or(0),
                 enabled,
             })
         })
@@ -802,8 +835,9 @@ fn apply_auth_step_response(
         if v.get("model").is_some() {
             apply_model_response(app, v);
         }
-        app.store
-            .push_notification(NotifyLevel::Info, format!("Logged in to {provider}"));
+        let status = str_field(v, &["status", "signedInLabel", "signed_in_label"])
+            .unwrap_or_else(|| format!("Logged in to {provider}"));
+        app.store.push_notification(NotifyLevel::Info, status);
         return Vec::new();
     }
     if let Some(modal) = parse_auth_login_modal(provider, v) {
