@@ -48,6 +48,9 @@ jobs:
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
       - uses: actions/download-artifact@v4
         with:
           name: metis-native-linux-x64
@@ -59,23 +62,45 @@ jobs:
       - name: Restore Linux executable permissions
         run: chmod +x packages/metis-native-linux-x64/bin/*
       - run: npm ci --ignore-scripts --bin-links=false --no-audit --no-fund
-      - name: Verify release package parity and build bundles
+      - name: Prepare patched Pi SDK, verify parity, and build bundles
         run: >-
-          npm run verify:pi-sdk && npm run verify:native-assets &&
+          npm run prepare:pi-sdk && npm run verify:pi-sdk && npm run verify:native-assets &&
           npm run build:tui-host && npm run build:web-access &&
           npm run prepare:subagents && npm run build:extensions
-      - name: Pack or publish packages in dependency order
+      - name: Pack GitHub Release tarballs and SHA256SUMS
+        run: |
+          mkdir -p .work/release-assets
+          npm pack --ignore-scripts --pack-destination .work/release-assets ./packages/metis-native-linux-x64
+          npm pack --ignore-scripts --pack-destination .work/release-assets ./packages/metis-native-win32-x64
+          cp package.json package.json.release-bak
+          trap 'mv -f package.json.release-bak package.json' EXIT
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.files = [...(pkg.files ?? [])];
+            for (const dir of ["packages/metis-native-linux-x64", "packages/metis-native-win32-x64"]) {
+              const sub = JSON.parse(fs.readFileSync(`${dir}/package.json`, "utf8"));
+              pkg.files.push(`${dir}/package.json`);
+              for (const entry of sub.files ?? []) {
+                pkg.files.push(entry.startsWith("!") ? `!${dir}/${entry.slice(1)}` : `${dir}/${entry}`);
+              }
+            }
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+          npm pack --ignore-scripts --pack-destination .work/release-assets .
+          (cd .work/release-assets && LC_ALL=C sha256sum rycen7822-*.tgz > SHA256SUMS && cat SHA256SUMS)
+      - name: Upload GitHub Release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: .work/release-assets/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish packages to npm when NPM_TOKEN is configured
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
         run: |
-          for dir in ./packages/metis-native-linux-x64 ./packages/metis-native-win32-x64; do
-            if [ "$DRY_RUN" = "true" ]; then
-              npm pack --dry-run --ignore-scripts "$dir"
-            else
-              npm publish --provenance --access public --ignore-scripts "$dir"
-            fi
-          done
           cp package.json package.json.release-bak
           trap 'mv -f package.json.release-bak package.json' EXIT
           node -e '
@@ -84,8 +109,13 @@ jobs:
             pkg.optionalDependencies = { ...(pkg.optionalDependencies ?? {}), ...(pkg.metisNativePackages ?? {}) };
             fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
           '
-          if [ "$DRY_RUN" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ] || [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "Skipping npm publish (DRY_RUN=${DRY_RUN}, NPM_TOKEN configured=$([ -n "$NODE_AUTH_TOKEN" ] && echo yes || echo no))."
+            npm pack --dry-run --ignore-scripts ./packages/metis-native-linux-x64
+            npm pack --dry-run --ignore-scripts ./packages/metis-native-win32-x64
             npm pack --dry-run --ignore-scripts .
           else
+            npm publish --provenance --access public --ignore-scripts ./packages/metis-native-linux-x64
+            npm publish --provenance --access public --ignore-scripts ./packages/metis-native-win32-x64
             npm publish --provenance --access public --ignore-scripts .
           fi
