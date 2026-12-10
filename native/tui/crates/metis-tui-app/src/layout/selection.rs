@@ -35,6 +35,7 @@ pub struct MouseSelectionState {
     pub active_range: Option<SelectionRange>,
     last_click: Option<(Instant, u16, usize, u8)>,
     last_composer_click: Option<(Instant, u16, u16, u8)>,
+    last_auth_click: Option<(Instant, u16, u16, u8)>,
 }
 
 impl MouseSelectionState {
@@ -101,16 +102,11 @@ impl MouseSelectionState {
     }
 
     pub fn next_composer_click_count(&mut self, x: u16, y: u16, now: Instant) -> u8 {
-        let count = match self.last_composer_click {
-            Some((at, lx, ly, prev))
-                if now.duration_since(at) <= MULTI_CLICK_WINDOW && lx == x && ly == y =>
-            {
-                (prev % 3) + 1
-            }
-            _ => 1,
-        };
-        self.last_composer_click = Some((now, x, y, count));
-        count
+        next_point_click_count(&mut self.last_composer_click, x, y, 0, now)
+    }
+
+    pub fn next_auth_click_count(&mut self, x: u16, y: u16, now: Instant) -> u8 {
+        next_point_click_count(&mut self.last_auth_click, x, y, 2, now)
     }
 
     pub fn has_selection(&self) -> bool {
@@ -238,6 +234,25 @@ impl MouseSelectionState {
         };
         SelectionExtractor::extract(rows, local_range)
     }
+}
+
+fn next_point_click_count(
+    slot: &mut Option<(Instant, u16, u16, u8)>,
+    x: u16,
+    y: u16,
+    max_dx: u16,
+    now: Instant,
+) -> u8 {
+    let count = match *slot {
+        Some((at, lx, ly, prev))
+            if now.duration_since(at) <= MULTI_CLICK_WINDOW && lx.abs_diff(x) <= max_dx && ly == y =>
+        {
+            (prev % 3) + 1
+        }
+        _ => 1,
+    };
+    *slot = Some((now, x, y, count));
+    count
 }
 
 fn union_selection_ranges(a_span: SelectionRange, cur_span: SelectionRange) -> SelectionRange {

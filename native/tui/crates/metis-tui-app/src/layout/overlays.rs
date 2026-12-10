@@ -375,10 +375,7 @@ pub(super) fn paint_selector(
             s.render(buf, content, theme);
             s.modal_rect(content)
         }
-        ActiveSelector::AuthLogin(a) => {
-            a.render(buf, content, theme);
-            a.modal_rect(content)
-        }
+        ActiveSelector::AuthLogin(_) => Rect::default(),
         ActiveSelector::Logout(l) => {
             l.render(buf, content, theme);
             l.modal_rect(content)

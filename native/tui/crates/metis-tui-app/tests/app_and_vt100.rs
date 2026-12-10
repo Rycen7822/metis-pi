@@ -4625,19 +4625,133 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
     oauth_app.modals.open_selector(ActiveSelector::AuthLogin(
         metis_tui_widgets::AuthLoginModal::oauth("openai-codex", "lid-1", long_oauth_url.clone(), "Open URL:"),
     ));
-    let (oauth_buf, _) = oauth_app.render_ansi(None, 100, 24, &emitter);
-    let oauth_text: String = (0..24)
-        .map(|y| (0..100).map(|x| oauth_buf.get(x, y).map_or(" ", |c| c.grapheme.as_str())).collect::<String>())
+    let (oauth_buf, oauth_ansi) = oauth_app.render_ansi(None, 100, 24, &emitter);
+    let auth_rect = oauth_app.last_geometry.auth_login;
+    let comp_rect = oauth_app.last_geometry.composer_box;
+    assert!(!auth_rect.is_empty(), "OAuth login panel must occupy inline dock rect");
+    assert!(
+        auth_rect.y >= comp_rect.bottom(),
+        "OAuth login panel must render inline below composer_box: auth={auth_rect:?} composer={comp_rect:?}"
+    );
+    let oauth_text: String = (auth_rect.y..auth_rect.bottom())
+        .map(|y| {
+            (auth_rect.x..auth_rect.right())
+                .map(|x| oauth_buf.get(x, y).map_or(" ", |c| c.grapheme.as_str()))
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
         oauth_text.contains("TAIL_CHALLENGE_END"),
-        "OAuth login modal must wrap and display the complete authorization URL; rendered=\n{oauth_text}"
+        "OAuth login panel must wrap and display the complete authorization URL; rendered=\n{oauth_text}"
     );
+    assert!(
+        !oauth_text.contains('│') && !oauth_text.contains('╭') && !oauth_text.contains('╰'),
+        "Inline OAuth login panel must not render a boxed popup; rendered=\n{oauth_text}"
+    );
+    let osc8_open = format!("\x1b]8;;{long_oauth_url}\x1b\\");
+    assert!(
+        oauth_ansi.matches(&osc8_open).count() >= 3,
+        "Every wrapped OAuth URL line and click hint must emit full-URL OSC 8 hyperlink"
+    );
+
+    let url_rows: Vec<u16> = (auth_rect.y..auth_rect.bottom())
+        .filter(|&y| {
+            let line: String = (auth_rect.x..auth_rect.right())
+                .map(|x| oauth_buf.get(x, y).map_or(" ", |c| c.grapheme.as_str()))
+                .collect();
+            line.contains("https://auth.example.com") || line.contains("TAIL_CHALLENGE_END")
+        })
+        .collect();
+    assert!(url_rows.len() >= 2, "Long OAuth URL must wrap across multiple rows: {url_rows:?}");
+    let url_first_y = url_rows[0];
+    let url_last_y = *url_rows.last().unwrap();
+    for &uy in &url_rows {
+        let cell = oauth_buf.get(auth_rect.x + 2, uy).expect("url cell");
+        assert_eq!(
+            oauth_buf.hyperlinks().get(cell.hyperlink_id),
+            Some(long_oauth_url.as_str()),
+            "Wrapped URL row {uy} must link to the complete OAuth URL"
+        );
+    }
+
+    let mut wheel = WheelScrollAccelerator::default();
+    let click_row2_press = MouseEvent {
+        action: MouseAction::Press,
+        button: MouseButton::Left,
+        x: auth_rect.x + 4,
+        y: url_last_y,
+        modifiers: MouseModifiers::default(),
+        raw_button: 0,
+    };
+    let click_row2_release = MouseEvent { action: MouseAction::Release, ..click_row2_press };
+    let _ = oauth_app.handle_mouse(click_row2_press, &mut wheel, now);
+    let open_cmds = oauth_app.handle_mouse(click_row2_release, &mut wheel, now);
+    assert_eq!(
+        open_cmds,
+        vec![AppCommand::OpenUrl(long_oauth_url.clone())],
+        "Clicking second wrapped URL row must open the complete OAuth URL"
+    );
+
+    let drag_start = MouseEvent {
+        action: MouseAction::Press,
+        button: MouseButton::Left,
+        x: auth_rect.x + 1,
+        y: url_first_y,
+        modifiers: MouseModifiers::default(),
+        raw_button: 0,
+    };
+    let drag_end = MouseEvent {
+        action: MouseAction::Drag,
+        button: MouseButton::Left,
+        x: auth_rect.right().saturating_sub(1),
+        y: url_last_y,
+        modifiers: MouseModifiers::default(),
+        raw_button: 0,
+    };
+    let drag_release = MouseEvent { action: MouseAction::Release, ..drag_end };
+    let _ = oauth_app.handle_mouse(drag_start, &mut wheel, now + Duration::from_secs(1));
+    let _ = oauth_app.handle_mouse(drag_end, &mut wheel, now + Duration::from_secs(1));
+    let drag_cmds = oauth_app.handle_mouse(drag_release, &mut wheel, now + Duration::from_secs(1));
+    assert!(
+        drag_cmds.iter().any(|c| matches!(c, AppCommand::CopyToClipboard(u) if u == &long_oauth_url)),
+        "Dragging across wrapped OAuth URL lines must copy the exact unbroken URL: {drag_cmds:?}"
+    );
+
+    let dbl_t = now + Duration::from_secs(2);
+    let _ = oauth_app.handle_mouse(click_row2_press, &mut wheel, dbl_t);
+    let _ = oauth_app.handle_mouse(click_row2_release, &mut wheel, dbl_t + Duration::from_millis(20));
+    let dbl_cmds = oauth_app.handle_mouse(click_row2_press, &mut wheel, dbl_t + Duration::from_millis(80));
+    let _ = oauth_app.handle_mouse(click_row2_release, &mut wheel, dbl_t + Duration::from_millis(100));
+    assert!(
+        dbl_cmds.iter().any(|c| matches!(c, AppCommand::CopyToClipboard(u) if u == &long_oauth_url)),
+        "Double-clicking any wrapped OAuth URL row must select and copy the complete URL: {dbl_cmds:?}"
+    );
+
+    oauth_app.copy_on_select = false;
+    let ctrlc_t = now + Duration::from_secs(3);
+    let _ = oauth_app.handle_mouse(drag_start, &mut wheel, ctrlc_t);
+    let _ = oauth_app.handle_mouse(drag_end, &mut wheel, ctrlc_t);
+    let _ = oauth_app.handle_mouse(drag_release, &mut wheel, ctrlc_t);
+    let ctrlc_copy = oauth_app.handle_key_sequence("\x03", ctx, ctrlc_t + Duration::from_millis(50));
+    assert!(
+        ctrlc_copy.iter().any(|c| matches!(c, AppCommand::CopyToClipboard(u) if u == &long_oauth_url)),
+        "Ctrl+C with active OAuth URL selection must copy selection without cancelling login: {ctrlc_copy:?}"
+    );
+    assert!(
+        matches!(oauth_app.modals.selector, Some(ActiveSelector::AuthLogin(_))),
+        "Ctrl+C copy must keep OAuth login open"
+    );
+
     let copy_cmds = oauth_app.handle_key_sequence("\x19", ctx, now);
     assert!(
         copy_cmds.iter().any(|c| matches!(c, AppCommand::CopyToClipboard(u) if u == &long_oauth_url)),
-        "Ctrl+Y in OAuth modal must copy the complete authorization URL"
+        "Ctrl+Y in OAuth panel must copy the complete authorization URL"
+    );
+    let copy_x_cmds = oauth_app.handle_key_sequence("\x18", ctx, now);
+    assert!(
+        copy_x_cmds.iter().any(|c| matches!(c, AppCommand::CopyToClipboard(u) if u == &long_oauth_url)),
+        "Ctrl+X in OAuth panel must copy the complete authorization URL"
     );
 
     let mut btw_busy_app = ready_app();

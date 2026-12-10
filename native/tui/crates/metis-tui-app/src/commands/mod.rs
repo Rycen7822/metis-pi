@@ -1136,6 +1136,9 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
                     cmds.push(AppCommand::CopyToClipboard(url));
                     app.store.push_notification(NotifyLevel::Info, "Authorization URL copied to clipboard");
                 }
+                SelectorOutcome::Action(AuthLoginAction::CopySelection(text)) => {
+                    cmds.extend(app.copy_with_toast(text));
+                }
                 SelectorOutcome::Action(AuthLoginAction::SubmitOAuthCode { login_id, code }) => {
                     let provider = match &a.phase {
                         metis_tui_widgets::AuthLoginPhase::OAuth { provider, .. } => provider.clone(),
@@ -1227,6 +1230,32 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
         app.modals.close_selector();
     }
     cmds
+}
+
+pub fn select_auth_provider_by_index(app: &mut AppState, idx: usize) -> Vec<AppCommand> {
+    let provider = match &mut app.modals.selector {
+        Some(ActiveSelector::AuthLogin(a)) => match &mut a.phase {
+            metis_tui_widgets::AuthLoginPhase::PickProvider { providers, selected } => {
+                let Some(choice) = providers.get(idx) else {
+                    return Vec::new();
+                };
+                *selected = idx;
+                let id = choice.id.clone();
+                *a = AuthLoginModal::progress(id.clone(), "", format!("Starting login for {id}..."));
+                id
+            }
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    send_control_op(
+        app,
+        "login",
+        Message::AuthLoginBegin(AuthProviderPayload {
+            provider: provider.clone(),
+        }),
+        PendingControlOp::AuthLoginBegin { provider },
+    )
 }
 
 pub fn handle_selector_mouse(app: &mut AppState, event: MouseEvent) -> Vec<AppCommand> {

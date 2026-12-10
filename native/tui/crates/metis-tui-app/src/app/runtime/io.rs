@@ -293,6 +293,17 @@ fn write_private_temp(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+fn try_spawn_browser(program: &str, args: &[&str]) -> bool {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    cmd.current_dir("/");
+    cmd.spawn().is_ok()
+}
+
 pub(super) fn open_url_in_browser(url: &str) {
     let clean = url.trim();
     if !(clean.starts_with("https://") || clean.starts_with("http://") || clean.starts_with("mailto:"))
@@ -300,22 +311,21 @@ pub(super) fn open_url_in_browser(url: &str) {
     {
         return;
     }
-    let mut cmd = if cfg!(target_os = "macos") {
-        let mut c = std::process::Command::new("open");
-        c.arg(clean);
-        c
+    if cfg!(target_os = "macos") {
+        let _ = try_spawn_browser("open", &[clean]);
     } else if cfg!(target_os = "windows") {
-        let mut c = std::process::Command::new("rundll32.exe");
-        c.args(["url.dll,FileProtocolHandler", clean]);
-        c
+        let _ = try_spawn_browser("rundll32.exe", &["url.dll,FileProtocolHandler", clean]);
     } else {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(clean);
-        c
-    };
-    let _ = cmd
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        let is_wsl = std::env::var_os("WSL_DISTRO_NAME").is_some()
+            || std::env::var_os("WSL_INTEROP").is_some();
+        if is_wsl {
+            if try_spawn_browser("wslview", &[clean]) {
+                return;
+            }
+            if try_spawn_browser("rundll32.exe", &["url.dll,FileProtocolHandler", clean]) {
+                return;
+            }
+        }
+        let _ = try_spawn_browser("xdg-open", &[clean]);
+    }
 }

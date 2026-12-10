@@ -627,7 +627,7 @@ impl AppState {
         usize::from(self.last_geometry.transcript.height.max(6))
     }
 
-    fn copy_with_toast(&mut self, text: String) -> Vec<AppCommand> {
+    pub(crate) fn copy_with_toast(&mut self, text: String) -> Vec<AppCommand> {
         let chars = text.chars().count();
         self.store
             .push_notification(NotifyLevel::Info, format!("Copied {chars} chars"));

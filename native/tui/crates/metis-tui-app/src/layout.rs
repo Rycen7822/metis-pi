@@ -78,6 +78,7 @@ pub struct FrameGeometry {
     pub composer_box: Rect,
     pub composer_inner: Rect,
     pub autocomplete: Rect,
+    pub auth_login: Rect,
     pub footer: Rect,
     pub hardware_cursor: Option<(u16, u16)>,
 }
@@ -256,6 +257,19 @@ pub fn render_fullscreen_frame_into(
         (vis + scroll_row) as u16
     });
 
+    let has_inline_auth = ctx.modals.boot.is_none()
+        && !ctx.modals.questionnaire.as_ref().is_some_and(|q| !q.collapsed)
+        && ctx.modals.decisions.is_empty()
+        && matches!(ctx.modals.selector, Some(crate::modals::ActiveSelector::AuthLogin(_)));
+    let max_auth_h = rows.saturating_sub(composer_box_h + footer_h + 4).clamp(4, 24);
+    let auth_login_h: u16 = if has_inline_auth
+        && let Some(crate::modals::ActiveSelector::AuthLogin(auth)) = &ctx.modals.selector
+    {
+        auth.desired_inline_height(content_w, max_auth_h, theme)
+    } else {
+        0
+    };
+
     let raw_dock_h = disconnected_h
         + toast_h
         + queue_h
@@ -267,6 +281,7 @@ pub fn render_fullscreen_frame_into(
         + above_widget_h
         + composer_box_h
         + autocomplete_h
+        + auth_login_h
         + below_widget_h
         + footer_h;
     let dock_h = raw_dock_h.min(rows.saturating_sub(2));
@@ -498,7 +513,7 @@ pub fn render_fullscreen_frame_into(
     let comp_y = y.min(rows.saturating_sub(1));
     let avail_for_composer = dock
         .bottom()
-        .saturating_sub(comp_y + below_widget_h + footer_h)
+        .saturating_sub(comp_y + auth_login_h + below_widget_h + footer_h)
         .max(1)
         .min(rows.saturating_sub(comp_y).max(1));
     let actual_comp_h = composer_box_h.min(avail_for_composer);
@@ -544,6 +559,25 @@ pub fn render_fullscreen_frame_into(
     } else {
         Rect::default()
     };
+
+    let (auth_login, auth_cursor) = if has_inline_auth
+        && let Some(crate::modals::ActiveSelector::AuthLogin(auth)) = &mut ctx.modals.selector
+    {
+        let avail_for_auth = dock.bottom().saturating_sub(y + below_widget_h + footer_h);
+        let actual_auth_h = auth_login_h.min(avail_for_auth);
+        if actual_auth_h > 0 {
+            let rect = Rect::new(content_x, y, content_w, actual_auth_h);
+            let cur = auth.render_inline(buf, rect, theme);
+            y = rect.bottom();
+            (rect, cur)
+        } else {
+            auth.last_area = Rect::default();
+            (Rect::default(), None)
+        }
+    } else {
+        (Rect::default(), None)
+    };
+    let hardware_cursor = auth_cursor.or(hardware_cursor);
 
     y = paint_extension_widgets(
         buf,
@@ -599,6 +633,7 @@ pub fn render_fullscreen_frame_into(
                 composer_box,
                 composer_inner,
                 autocomplete,
+                auth_login,
                 footer,
                 hardware_cursor,
             },
@@ -758,7 +793,10 @@ fn paint_active_overlays(
         overlay_rects.push(paint_metis_overlay(buf, content, overlay, theme));
     }
     if let Some(selector) = &mut ctx.modals.selector {
-        overlay_rects.push(paint_selector(buf, content, selector, theme));
+        let rect = paint_selector(buf, content, selector, theme);
+        if !rect.is_empty() {
+            overlay_rects.push(rect);
+        }
     }
     if let Some(decision) = ctx.modals.active_decision_mut() {
         overlay_rects.push(paint_decision_modal(buf, content, decision, theme));

@@ -10,6 +10,7 @@ use metis_tui_widgets::{
 use crate::app::AppCommand;
 use crate::commands;
 use crate::input_bridge::tty_mouse_to_widget_mouse;
+use crate::modals::ActiveSelector;
 use crate::panels;
 
 use super::{AppState, boot_resume_confirm_cmd};
@@ -59,13 +60,8 @@ impl AppState {
     }
 
     fn maybe_copy_composer_selection(&mut self) -> Vec<AppCommand> {
-        if self.appearance.selection_copy_enabled
-            && self.copy_on_select
-            && let Some(text) = self.composer.selected_text()
-        {
-            return self.copy_with_toast(text);
-        }
-        Vec::new()
+        let text = self.composer.selected_text();
+        self.maybe_copy_on_select(text)
     }
 
     pub fn handle_mouse(
@@ -75,7 +71,7 @@ impl AppState {
         now: Instant,
     ) -> Vec<AppCommand> {
         self.mark_full_dirty();
-        if let Some(cmds) = self.try_handle_modal_mouse(event) {
+        if let Some(cmds) = self.try_handle_modal_mouse(event, now) {
             return cmds;
         }
         if let Some(cmds) = self.try_handle_autocomplete_mouse(event) {
@@ -221,7 +217,7 @@ impl AppState {
         Vec::new()
     }
 
-    fn try_handle_modal_mouse(&mut self, event: MouseEvent) -> Option<Vec<AppCommand>> {
+    fn try_handle_modal_mouse(&mut self, event: MouseEvent, now: Instant) -> Option<Vec<AppCommand>> {
         if self.modals.boot.as_ref().is_some_and(|b| b.resume.is_some()) {
             let w_ev = self.translate_widget_mouse(event);
             let outcome = self
@@ -307,6 +303,9 @@ impl AppState {
             }
             return Some(Vec::new());
         }
+        if matches!(self.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
+            return self.try_handle_auth_login_mouse(event, now);
+        }
         if self.modals.selector.is_some() {
             let w_ev = self.translate_widget_mouse(event);
             return Some(commands::handle_selector_mouse(self, w_ev));
@@ -316,6 +315,93 @@ impl AppState {
             return Some(panels::handle_metis_overlay_mouse(self, w_ev));
         }
         None
+    }
+
+    fn auth_login_mut(&mut self) -> Option<&mut metis_tui_widgets::AuthLoginModal> {
+        match &mut self.modals.selector {
+            Some(ActiveSelector::AuthLogin(a)) => Some(a),
+            _ => None,
+        }
+    }
+
+    fn maybe_copy_on_select(&mut self, text: Option<String>) -> Vec<AppCommand> {
+        if self.appearance.selection_copy_enabled
+            && self.copy_on_select
+            && let Some(text) = text
+        {
+            return self.copy_with_toast(text);
+        }
+        Vec::new()
+    }
+
+    fn try_handle_auth_login_mouse(&mut self, event: MouseEvent, now: Instant) -> Option<Vec<AppCommand>> {
+        let auth_rect = self.last_geometry.auth_login;
+        let is_dragging = self.auth_login_mut().is_some_and(|a| a.is_dragging());
+        let in_rect = !auth_rect.is_empty() && auth_rect.contains(event.x, event.y);
+        if !in_rect && !is_dragging {
+            if matches!(event.action, MouseAction::WheelUp | MouseAction::WheelDown) {
+                return None;
+            }
+            if event.action == MouseAction::Press && event.button == MouseButton::Left
+                && let Some(a) = self.auth_login_mut()
+            {
+                a.clear_selection();
+            }
+            return Some(Vec::new());
+        }
+
+        match event.action {
+            MouseAction::WheelUp => {
+                if let Some(a) = self.auth_login_mut() { let _ = a.scroll_providers(-1); }
+                Some(Vec::new())
+            }
+            MouseAction::WheelDown => {
+                if let Some(a) = self.auth_login_mut() { let _ = a.scroll_providers(1); }
+                Some(Vec::new())
+            }
+            MouseAction::Press if event.button == MouseButton::Right => {
+                self.last_right_press = Some((event.x, event.y));
+                Some(Vec::new())
+            }
+            MouseAction::Release if self.last_right_press.take() == Some((event.x, event.y)) => {
+                let can_paste = in_rect && self.auth_login_mut().is_some_and(|a| a.accepts_text_input());
+                Some(if can_paste { vec![AppCommand::PasteFromClipboard] } else { Vec::new() })
+            }
+            MouseAction::Press if event.button == MouseButton::Left => {
+                self.last_left_press = Some((event.x, event.y));
+                let click_count = self.selection.next_auth_click_count(event.x, event.y, now);
+                self.selection.was_multi_click = click_count >= 2;
+                let copied = self.auth_login_mut().and_then(|a| a.on_mouse_press(event.x, event.y, click_count));
+                Some(self.maybe_copy_on_select(copied))
+            }
+            MouseAction::Drag if event.button == MouseButton::Left => {
+                if let Some(a) = self.auth_login_mut() { a.on_mouse_drag(event.x, event.y); }
+                Some(Vec::new())
+            }
+            MouseAction::Release => {
+                let clicked_pos = self.last_left_press.take();
+                let was_multi = std::mem::take(&mut self.selection.was_multi_click);
+                let is_click = !was_multi && clicked_pos == Some((event.x, event.y)) && in_rect;
+                let (extracted, clicked_provider, clicked_url) = self.auth_login_mut().map_or((None, None, None), |a| {
+                    let wd = a.on_mouse_release();
+                    let ext = (wd && clicked_pos != Some((event.x, event.y))).then(|| a.extract_selection()).flatten();
+                    let prov = is_click.then(|| a.provider_at_point(event.x, event.y)).flatten();
+                    let url = (is_click && prov.is_none())
+                        .then(|| a.hyperlink_at_point(event.x, event.y).map(ToString::to_string))
+                        .flatten();
+                    if url.is_some() { a.clear_selection(); }
+                    (ext, prov, url)
+                });
+                if let Some(idx) = clicked_provider {
+                    return Some(commands::select_auth_provider_by_index(self, idx));
+                }
+                if let Some(url) = clicked_url {
+                    return Some(vec![AppCommand::OpenUrl(url)]);
+                }
+                Some(self.maybe_copy_on_select(extracted))
+            }
+            _ => Some(Vec::new()),
+        }
     }
 
     fn try_handle_autocomplete_mouse(&mut self, event: MouseEvent) -> Option<Vec<AppCommand>> {
