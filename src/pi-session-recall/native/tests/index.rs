@@ -570,3 +570,78 @@ fn large_session_sampled_prefix_resumes_and_skips_non_visible_payloads() {
     let rebuilt = hits(&index, "firstbeacon", Scope::All).pop().unwrap();
     assert!(rebuilt.chunk_id > initial.chunk_id);
 }
+
+#[test]
+fn tool_call_summary_and_command_are_indexed_with_equal_weight_and_legacy_fallback() {
+    let f = Fixture::new();
+    let modern = json!({
+        "type": "message",
+        "id": "a1",
+        "parentId": null,
+        "timestamp": "2026-01-01T00:00:01Z",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "toolCall",
+                    "name": "bash",
+                    "arguments": {
+                        "toolSummary": "Recover deleted journal extents",
+                        "command": "debugfs -R logdump /dev/sdd"
+                    }
+                },
+                {
+                    "type": "toolCall",
+                    "name": "codemode",
+                    "arguments": {
+                        "toolSummary": "Audit CI cache misses",
+                        "code": concat!(
+                            "await toolSummary('Inspect Cargo opt level', async (s) => { ",
+                            "await s.bash({ command: 'echo CARGO_PROFILE_RELEASE_OPT_LEVEL' }); });"
+                        )
+                    }
+                }
+            ]
+        }
+    })
+    .to_string();
+    let legacy = json!({
+        "type": "message",
+        "id": "a2",
+        "parentId": "a1",
+        "timestamp": "2026-01-01T00:00:02Z",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "toolCall",
+                    "name": "bash",
+                    "arguments": {
+                        "command": "legacy_unique_flag --alpha-beta"
+                    }
+                }
+            ]
+        }
+    })
+    .to_string();
+    f.write("tools.jsonl", "/project", &[modern, legacy]);
+
+    let mut index = f.index();
+    assert!(index.refresh(|| Ok(())).unwrap().gaps.is_empty());
+
+    let by_summary = hits(&index, "Recover deleted journal extents", Scope::All);
+    assert_eq!(by_summary.len(), 1);
+    assert!(by_summary[0].text.contains("debugfs -R logdump"));
+
+    let by_command = hits(&index, "debugfs logdump", Scope::All);
+    assert_eq!(by_command.len(), 1);
+    assert!(by_command[0].text.contains("Recover deleted journal extents"));
+
+    let by_group = hits(&index, "Inspect Cargo opt level", Scope::All);
+    assert_eq!(by_group.len(), 1);
+    assert!(by_group[0].text.contains("CARGO_PROFILE_RELEASE_OPT_LEVEL"));
+
+    let by_legacy = hits(&index, "legacy_unique_flag", Scope::All);
+    assert_eq!(by_legacy.len(), 1);
+    assert!(by_legacy[0].text.contains("legacy_unique_flag --alpha-beta"));
+}

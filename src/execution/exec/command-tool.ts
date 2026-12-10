@@ -4,6 +4,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Foreground } from "../../presentation/terminal-text.ts";
 import { asRecord } from "../../presentation/tool-names.ts";
 import { Type } from "typebox";
+import { readToolSummaryConfig, TOOL_SUMMARY_DESCRIPTION } from "../../configuration/tool-summary.ts";
 import { getPiConfiguredShellPath } from "../runtime-shell.ts";
 import type { ExecCallContext, RenderTheme } from "../ui/rendering.ts";
 import { renderTerminalOutput } from "./output.ts";
@@ -38,14 +39,28 @@ function loadExecUiSync() {
 	return cachedExecUi;
 }
 
-const EXEC_COMMAND_PARAMETERS = Type.Object({
-	cmd: Type.String({ description: "Raw command string interpreted by the current shell; do not quote the entire command" }),
+const EXEC_COMMAND_OPTIONAL_PROPERTIES = {
 	workdir: Type.Optional(Type.String({ description: "Cwd" })),
 	shell: Type.Optional(Type.String()),
 	tty: Type.Optional(Type.Boolean({ description: "Keep stdin open for input or interruption" })),
 	yield_time_ms: Type.Optional(Type.Number({ description: "Wait ms" })),
 	max_output_tokens: Type.Optional(Type.Number({ description: "Truncate" })),
 	login: Type.Optional(Type.Boolean({ description: "Login shell" })),
+};
+
+const EXEC_COMMAND_CMD_PROPERTY = Type.String({
+	description: "Raw command string interpreted by the current shell; do not quote the entire command",
+});
+
+const EXEC_COMMAND_PARAMETERS = Type.Object({
+	cmd: EXEC_COMMAND_CMD_PROPERTY,
+	...EXEC_COMMAND_OPTIONAL_PROPERTIES,
+});
+
+const EXEC_COMMAND_PARAMETERS_WITH_SUMMARY = Type.Object({
+	cmd: EXEC_COMMAND_CMD_PROPERTY,
+	toolSummary: Type.String({ description: TOOL_SUMMARY_DESCRIPTION }),
+	...EXEC_COMMAND_OPTIONAL_PROPERTIES,
 });
 
 interface ExecCommandParams {
@@ -60,9 +75,10 @@ interface ExecCommandParams {
 
 interface ExecCommandToolOptions {
 	customRendering?: boolean | undefined;
+	toolSummaryEnabled?: boolean | undefined;
 }
 
-function prepareExecCommandArguments(args: unknown): ExecCommandParams {
+function prepareExecCommandArguments(args: unknown, toolSummaryEnabled = false): ExecCommandParams {
 	if (!args || typeof args !== "object") return args as ExecCommandParams;
 	const prepared = { ...(args as Record<string, unknown>) };
 	if (!("cmd" in prepared) && "command" in prepared) prepared["cmd"] = prepared["command"]!;
@@ -70,6 +86,7 @@ function prepareExecCommandArguments(args: unknown): ExecCommandParams {
 		if ("cwd" in prepared) prepared["workdir"] = prepared["cwd"]!;
 		else if ("working_directory" in prepared) prepared["workdir"] = prepared["working_directory"]!;
 	}
+	if (toolSummaryEnabled && !("toolSummary" in prepared)) prepared["toolSummary"] = "";
 	return prepared as unknown as ExecCommandParams;
 }
 
@@ -119,15 +136,16 @@ export function renderExecResult(
 }
 
 export function createExecCommandTool(sessions: ExecSessionManager, options: ExecCommandToolOptions = {}) {
+  const toolSummaryEnabled = options.toolSummaryEnabled ?? readToolSummaryConfig().enabled;
   const tool: Parameters<ExtensionAPI["registerTool"]>[0] = {
     name: "exec_command",
     label: "exec_command",
     description: "Run shell commands; may return session_id",
     promptSnippet: "Run command",
-    parameters: EXEC_COMMAND_PARAMETERS,
+    parameters: toolSummaryEnabled ? EXEC_COMMAND_PARAMETERS_WITH_SUMMARY : EXEC_COMMAND_PARAMETERS,
     outputSchema: EXEC_OUTPUT_SCHEMA,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
-    prepareArguments: prepareExecCommandArguments,
+    prepareArguments: (args) => prepareExecCommandArguments(args, toolSummaryEnabled),
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       if (signal?.aborted) throw new Error("exec_command aborted");
       const parsedInput = parseExecCommandParams(params);

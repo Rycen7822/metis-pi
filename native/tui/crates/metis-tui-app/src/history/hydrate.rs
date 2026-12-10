@@ -2,7 +2,8 @@ use base64::Engine as _;
 use metis_tui_protocol::HistoryItem;
 use metis_tui_visual::KittyIdAllocator;
 use metis_tui_widgets::{
-    BashExecutionCard, CompactToolCard, ToolCardStatus, ToolDiffPayload, parse_codemode_wall_time_ms,
+    BashExecutionCard, CodemodeGroupStatus, CodemodeSummaryGroup, CompactToolCard, ToolCardStatus,
+    ToolDiffPayload, parse_codemode_wall_time_ms,
 };
 use serde_json::Value;
 
@@ -113,8 +114,15 @@ pub(super) fn hydrate_from_history_item(
             ToolCardStatus::Succeeded { duration_ms }
         };
         let tool_call_id = item.tool_call_id.clone().unwrap_or_else(|| item.entry_id.clone());
+        let mut codemode_groups = Vec::new();
         if is_codemode {
-            hydrate_codemode_nested_calls(msg, details, &tool_call_id, &mut body.child_tools);
+            hydrate_codemode_nested_calls(
+                msg,
+                details,
+                &tool_call_id,
+                &mut body.child_tools,
+                &mut codemode_groups,
+            );
             if let Some(summary) = details.and_then(|d| d.get("callSummary")) {
                 let omitted = summary.get("omitted").and_then(Value::as_u64).unwrap_or(0);
                 let total = summary.get("total").and_then(Value::as_u64).unwrap_or(0);
@@ -154,9 +162,12 @@ pub(super) fn hydrate_from_history_item(
             card: CompactToolCard {
                 tool_call_id,
                 parent_tool_call_id: item.parent_tool_call_id.clone(),
+                group_id: None,
                 tool_name,
                 args_summary,
+                tool_summary: None,
                 codemode_script: None,
+                codemode_groups,
                 status,
                 output_preview: preview,
                 diff,
@@ -223,6 +234,7 @@ pub(super) fn hydrate_from_history_item(
                                 .get("arguments")
                                 .and_then(|a| format_tool_args_summary(&name, a))
                         };
+                        let tool_summary = block.get("arguments").and_then(extract_tool_summary);
                         let codemode_script = if is_codemode {
                             block
                                 .get("arguments")
@@ -235,9 +247,12 @@ pub(super) fn hydrate_from_history_item(
                             card: CompactToolCard {
                                 tool_call_id: id,
                                 parent_tool_call_id: None,
+                                group_id: None,
                                 tool_name: name,
                                 args_summary,
+                                tool_summary,
                                 codemode_script,
+                                codemode_groups: Vec::new(),
                                 status: ToolCardStatus::Pending,
                                 output_preview: String::new(),
                                 diff: None,
@@ -344,12 +359,45 @@ fn hydrate_image_blocks(content: Option<&Value>, image_ids: &mut KittyIdAllocato
     }
 }
 
+fn extract_tool_summary(args: &Value) -> Option<String> {
+    let raw = str_field(args, &["toolSummary"])?;
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
 fn hydrate_codemode_nested_calls(
     msg: Option<&Value>,
     details: Option<&Value>,
     parent_id: &str,
     out: &mut Vec<ToolCardData>,
+    groups_out: &mut Vec<CodemodeSummaryGroup>,
 ) {
+    if let Some(raw_groups) = details.and_then(|d| d.get("groups")).and_then(Value::as_array) {
+        for (idx, g) in raw_groups.iter().enumerate() {
+            let Some(id) = str_field(g, &["id"]) else {
+                continue;
+            };
+            let Some(summary) = str_field(g, &["summary"]) else {
+                continue;
+            };
+            let parent_group_id = str_field(g, &["parentGroupId"]);
+            let status = str_field(g, &["status"])
+                .as_deref()
+                .map_or(CodemodeGroupStatus::Succeeded, CodemodeGroupStatus::from_wire);
+            let sequence = g.get("sequence").and_then(Value::as_u64).unwrap_or(idx as u64);
+            groups_out.push(CodemodeSummaryGroup {
+                id,
+                summary,
+                parent_group_id,
+                status,
+                sequence,
+            });
+        }
+    }
     let mut historical_args: std::collections::HashMap<String, &Value> = std::collections::HashMap::new();
     if let Some(arr) = msg
         .and_then(|m| m.get("nestedCalls"))
@@ -385,6 +433,8 @@ fn hydrate_codemode_nested_calls(
         let args_summary = args_val
             .and_then(|a| format_tool_args_summary(&name, a))
             .or_else(|| str_field(call, &["args"]));
+        let tool_summary = args_val.and_then(extract_tool_summary);
+        let group_id = str_field(call, &["groupId"]);
         let language = args_summary.as_deref().and_then(infer_language_from_summary);
         let duration_ms = call.get("durationMs").and_then(Value::as_u64);
         let status_str = str_field(call, &["status"]);
@@ -402,9 +452,12 @@ fn hydrate_codemode_nested_calls(
             card: CompactToolCard {
                 tool_call_id: id,
                 parent_tool_call_id: Some(parent_id.to_string()),
+                group_id,
                 tool_name: name,
                 args_summary,
+                tool_summary,
                 codemode_script: None,
+                codemode_groups: Vec::new(),
                 status,
                 output_preview,
                 diff: None,
@@ -469,9 +522,12 @@ fn hydrate_codemode_nested_calls(
                 card: CompactToolCard {
                     tool_call_id: id,
                     parent_tool_call_id: Some(parent_id.to_string()),
+                    group_id: None,
                     tool_name: name,
                     args_summary,
+                    tool_summary: None,
                     codemode_script: None,
+                    codemode_groups: Vec::new(),
                     status,
                     output_preview,
                     diff: None,
@@ -509,9 +565,12 @@ fn hydrate_codemode_nested_calls(
                 card: CompactToolCard {
                     tool_call_id: format!("{parent_id}/stored/{}", idx + 1),
                     parent_tool_call_id: Some(parent_id.to_string()),
+                    group_id: None,
                     tool_name: "write".into(),
                     args_summary: Some(path),
+                    tool_summary: None,
                     codemode_script: None,
+                    codemode_groups: Vec::new(),
                     status: ToolCardStatus::Succeeded { duration_ms: None },
                     output_preview: String::new(),
                     diff,
@@ -575,9 +634,12 @@ fn hydrate_action_fusion_command(
         card: CompactToolCard {
             tool_call_id: format!("{parent_id}::fusion"),
             parent_tool_call_id: None,
+            group_id: None,
             tool_name: "bash".into(),
             args_summary: Some(command_text),
+            tool_summary: None,
             codemode_script: None,
+            codemode_groups: Vec::new(),
             status,
             output_preview: cmd_output,
             diff: None,

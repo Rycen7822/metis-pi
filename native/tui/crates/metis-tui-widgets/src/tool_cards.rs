@@ -192,13 +192,42 @@ impl KnownToolKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodemodeGroupStatus {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+impl CodemodeGroupStatus {
+    pub fn from_wire(raw: &str) -> Self {
+        match raw {
+            "running" => Self::Running,
+            "error" | "cancelled" => Self::Failed,
+            _ => Self::Succeeded,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodemodeSummaryGroup {
+    pub id: String,
+    pub summary: String,
+    pub parent_group_id: Option<String>,
+    pub status: CodemodeGroupStatus,
+    pub sequence: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactToolCard {
     pub tool_call_id: String,
     pub parent_tool_call_id: Option<String>,
+    pub group_id: Option<String>,
     pub tool_name: String,
     pub args_summary: Option<String>,
+    pub tool_summary: Option<String>,
     pub codemode_script: Option<String>,
+    pub codemode_groups: Vec<CodemodeSummaryGroup>,
     pub status: ToolCardStatus,
     pub output_preview: String,
     pub diff: Option<ToolDiffPayload>,

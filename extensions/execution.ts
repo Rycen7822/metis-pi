@@ -5,9 +5,11 @@ import { BG_SHELL_BRIDGE_ID, BgShellBridge } from "../src/tui-host/metis-bridges
 import { ensureNativeBridge, isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
 
 type ExecutionConfigModule = typeof import("../src/execution/config.ts");
+type ToolSummaryConfigModule = typeof import("../src/configuration/tool-summary.ts");
 type ExecutionModules = {
   readExecutionConfig: ExecutionConfigModule["readExecutionConfig"];
   executionConfigStamp: ExecutionConfigModule["executionConfigStamp"];
+  readToolSummaryConfig: ToolSummaryConfigModule["readToolSummaryConfig"];
   createExecSessionManager: (typeof import("../src/execution/exec/session-manager.ts"))["createExecSessionManager"];
   getBundledToolBinaryPath: (typeof import("../src/execution/native/binary.ts"))["getBundledToolBinaryPath"];
   createExecCommandTool: (typeof import("../src/execution/exec/command-tool.ts"))["createExecCommandTool"];
@@ -28,9 +30,11 @@ const loadExecutionModules = lazyModule<ExecutionModules>(() =>
     import("../src/execution/exec/write-stdin-tool.ts"),
     import("../src/execution/auto-reasoning.ts"),
     import("../src/collaboration.ts"),
-  ]).then(([config, manager, binary, commandTool, writeStdinTool, autoReasoning, collaboration]) => ({
+    import("../src/configuration/tool-summary.ts"),
+  ]).then(([config, manager, binary, commandTool, writeStdinTool, autoReasoning, collaboration, toolSummary]) => ({
     readExecutionConfig: config.readExecutionConfig,
     executionConfigStamp: config.executionConfigStamp,
+    readToolSummaryConfig: toolSummary.readToolSummaryConfig,
     createExecSessionManager: manager.createExecSessionManager,
     getBundledToolBinaryPath: binary.getBundledToolBinaryPath,
     createExecCommandTool: commandTool.createExecCommandTool,
@@ -67,10 +71,11 @@ export default function execution(pi: ExtensionAPI): void {
       }),
     };
     const register = (tool: ToolDefinition) => pi.registerTool({ ...tool, exposure: "deferred" });
+    let toolSummaryEnabled = mods.readToolSummaryConfig().enabled;
     const registerCore = () => {
       const config = runtime.config;
       const customRendering = !nativeUi && config.ui.toolRenaming;
-      register(mods.createExecCommandTool(runtime.sessions, { customRendering }));
+      register(mods.createExecCommandTool(runtime.sessions, { customRendering, toolSummaryEnabled }));
       register(mods.createWriteStdinTool(runtime.sessions, { customRendering }));
     };
     registerCore();
@@ -93,8 +98,10 @@ export default function execution(pi: ExtensionAPI): void {
       const nextStamp = mods.executionConfigStamp();
       if (forceCore || nextStamp !== lastConfigStamp) {
         const config = mods.readExecutionConfig();
-        const changed = JSON.stringify(config) !== JSON.stringify(runtime.config);
+        const nextToolSummary = mods.readToolSummaryConfig().enabled;
+        const changed = JSON.stringify(config) !== JSON.stringify(runtime.config) || nextToolSummary !== toolSummaryEnabled;
         runtime.config = config;
+        toolSummaryEnabled = nextToolSummary;
         lastConfigStamp = nextStamp;
         if (changed || forceCore) registerCore();
       }

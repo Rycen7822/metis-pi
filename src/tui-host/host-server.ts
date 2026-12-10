@@ -9,7 +9,9 @@ import {
 	DeltaOffsetTracker,
 	extractBoundedToolDiff,
 	extractBoundedToolImages,
+	extractCodemodeGroups,
 	extractToolLivePreview,
+	extractToolSummary,
 	summarizeBoundedPreview,
 	summarizeToolArgsFor,
 } from "./stream-helpers.ts";
@@ -119,6 +121,7 @@ export type HeadlessSessionEvent =
 			parentToolCallId?: string;
 			toolName: string;
 			argsSummary?: string;
+			toolSummary?: string;
 	  }
 	| {
 			type: "tool_execution_start";
@@ -126,6 +129,7 @@ export type HeadlessSessionEvent =
 			liveId?: string;
 			toolCallId: string;
 			parentToolCallId?: string;
+			groupId?: string;
 			toolName: string;
 			args?: unknown;
 	  }
@@ -919,11 +923,13 @@ export class NativeHostServer {
 					toolName: event.toolName,
 					phase: "args_received",
 					...(event.argsSummary ? { argsSummary: event.argsSummary } : {}),
+					...(event.toolSummary ? { toolSummary: event.toolSummary } : {}),
 				});
 				return;
 			}
 			case "tool_execution_start": {
 				const argsSummary = summarizeToolArgsFor(event.toolName, event.args);
+				const toolSummary = extractToolSummary(event.args);
 				const customStart = this.session?.renderLiveTool?.({
 					toolCallId: event.toolCallId,
 					toolName: event.toolName,
@@ -936,9 +942,11 @@ export class NativeHostServer {
 					liveId: event.liveId ?? event.toolCallId,
 					toolCallId: event.toolCallId,
 					...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
+					...(event.groupId ? { groupId: event.groupId } : {}),
 					toolName: event.toolName,
 					phase: "executing",
 					...(argsSummary ? { argsSummary } : {}),
+					...(toolSummary ? { toolSummary } : {}),
 					...(customStart ? { renderedLines: customStart.lines, renderedWidth: customStart.width } : {}),
 				});
 				const livePreview = extractToolLivePreview(event.toolName, event.args);
@@ -971,6 +979,7 @@ export class NativeHostServer {
 								isPartial: true,
 							})
 						: undefined;
+				const codemodeGroups = extractCodemodeGroups(event.partialResult);
 				this.emit("data", "tool.preview", {
 					runId: event.runId ?? this.activeRunId ?? "run-unknown",
 					liveId: event.liveId ?? event.toolCallId,
@@ -983,6 +992,8 @@ export class NativeHostServer {
 						? { bodyRef: { entryId: event.toolCallId, totalBytes: preview.totalBytes } }
 						: {}),
 					...(customUpdate ? { renderedLines: customUpdate.lines, renderedWidth: customUpdate.width } : {}),
+					...(codemodeGroups ? { codemodeGroups: codemodeGroups.groups } : {}),
+					...(codemodeGroups?.callGroups ? { codemodeCallGroups: codemodeGroups.callGroups } : {}),
 				});
 				return;
 			}
@@ -1083,6 +1094,7 @@ export class NativeHostServer {
 					durationMs: event.durationMs,
 				})
 			: undefined;
+		const codemodeGroups = extractCodemodeGroups(event.result);
 		this.emit("data", "tool.finished", {
 			runId,
 			liveId: event.liveId ?? event.toolCallId,
@@ -1097,6 +1109,8 @@ export class NativeHostServer {
 			...(imgRes.images.length > 0 ? { images: imgRes.images } : {}),
 			...(diffText ? { diff: diffText } : {}),
 			...(customFinished ? { renderedLines: customFinished.lines, renderedWidth: customFinished.width } : {}),
+			...(codemodeGroups ? { codemodeGroups: codemodeGroups.groups } : {}),
+			...(codemodeGroups?.callGroups ? { codemodeCallGroups: codemodeGroups.callGroups } : {}),
 		});
 		if (fusionCmd && typeof fusionCmd.command === "string" && fusionCmd.command.trim()) {
 			const fusionId = `${event.toolCallId}::fusion`;

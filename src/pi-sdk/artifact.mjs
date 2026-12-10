@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 export const sdkVersion = "1.9.0";
 export const sdkUpstreamCommit = "1a6ac0bd5f435e21e35f1f9314ac24765664820d";
-export const sdkPatchCount = 36;
+export const sdkPatchCount = 37;
 /** Shipped payloads in SDK build dependency order. */
 export const sdkPackages = ["ai", "tui", "codemode", "coding-agent"];
 export const sdkRuntimePackages = [...sdkPackages, "agent-core", "mcp", "schema", "telemetry"];

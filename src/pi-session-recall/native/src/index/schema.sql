@@ -82,7 +82,7 @@ CREATE TABLE graph_poll (
 ) STRICT;
 
 CREATE VIRTUAL TABLE chunks_fts USING fts5(
-    terms, content='', contentless_delete=1, tokenize='unicode61 tokenchars _'
+    terms, command_terms, content='', contentless_delete=1, tokenize='unicode61 tokenchars _'
 );
 
 CREATE TRIGGER delete_chunk AFTER DELETE ON chunks BEGIN

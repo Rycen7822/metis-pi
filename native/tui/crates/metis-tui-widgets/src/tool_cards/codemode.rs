@@ -1,8 +1,10 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use metis_tui_render::{
-    CellBuffer, ColorCapability, CopySpanKind, Rect, RowBreakKind, Style, StyledRow, StyledSpan,
-    Theme, ThemeToken, clip_styled_spans, display_width, truncate_to_width,
+    CellBuffer, ColorCapability, CopySpanKind, Rect, RowBreakKind, SanitizeMode, Style, StyledRow,
+    StyledSpan, Theme, ThemeToken, clip_styled_spans, display_width, sanitize_untrusted,
+    truncate_to_width,
 };
 
 use crate::ui::paint_rows_clamped;
@@ -11,8 +13,9 @@ use super::cache::{cache_key_tree, cached_rows_or_build};
 use super::compact::is_exploration_tool_name;
 use super::{
     CODEMODE_NESTED_CAP, CODEMODE_ORANGE, COLLAPSED_PREVIEW_LINES, CardRenderCtx,
-    CodemodeTreeCard, EXPANDED_MAX_LINES, ExplorationGroupCard, ExplorationMember, KnownToolKind,
-    ToolCardStatus, append_rail_output_rows,
+    CodemodeGroupStatus, CodemodeSummaryGroup, CodemodeTreeCard, EXPANDED_MAX_LINES,
+    ExplorationGroupCard, ExplorationMember, KnownToolKind, ToolCardStatus,
+    append_rail_output_rows, header_row_with_decor,
 };
 
 impl CodemodeTreeCard {
@@ -73,8 +76,9 @@ impl CodemodeTreeCard {
         let is_err = self.root.status.is_error();
         let dim = ctx.theme.fg(ThemeToken::Dim);
         let count = self.children.len();
+        let has_groups = !self.root.codemode_groups.is_empty();
 
-        if count == 0 {
+        if count == 0 && !has_groups {
             if !matches!(self.root.status, ToolCardStatus::Pending) {
                 let title = if is_err {
                     "Script failed"
@@ -95,55 +99,16 @@ impl CodemodeTreeCard {
                 ));
             }
         } else {
-            let start = if !expanded && count > CODEMODE_NESTED_CAP {
-                let hidden = count - CODEMODE_NESTED_CAP;
-                out.push(StyledRow::decoration(
-                    vec![StyledSpan::new(
-                        truncate_to_width(
-                            &format!("{body_prefix}… {hidden} earlier calls (Ctrl+O to expand)"),
-                            ctx.width,
-                            "…",
-                        ),
-                        dim,
-                    )],
-                    RowBreakKind::HardNewline,
-                ));
-                count - CODEMODE_NESTED_CAP
-            } else {
+            let start = if has_groups {
+                self.render_grouped_children(ctx, body_prefix, expanded, out, depth);
                 0
+            } else {
+                let start = push_earlier_calls_notice(count, body_prefix, expanded, ctx, out);
+                let refs: Vec<&CodemodeTreeCard> = self.children[start..].iter().collect();
+                render_children_refs(&refs, ctx, body_prefix, expanded, out, depth);
+                start
             };
-            let visible = &self.children[start..];
-            let mut i = 0;
-            while i < visible.len() {
-                if is_codemode_exploration_leaf(&visible[i]) {
-                    let mut members = Vec::new();
-                    while i < visible.len() && is_codemode_exploration_leaf(&visible[i]) {
-                        let c = &visible[i].root;
-                        members.push(ExplorationMember {
-                            tool_call_id: c.tool_call_id.clone(),
-                            tool_name: c.tool_name.clone(),
-                            args_summary: c.args_summary.clone(),
-                            status: c.status.clone(),
-                            output_preview: c.output_preview.clone(),
-                            image_count: 0,
-                        });
-                        i += 1;
-                    }
-                    let inner_w = ctx.width.saturating_sub(display_width(body_prefix)).max(1);
-                    let mut group_rows = ExplorationGroupCard { members }
-                        .render_rows(inner_w, ctx.theme, expanded, ctx.color_cap);
-                    if !body_prefix.is_empty() {
-                        for r in &mut group_rows {
-                            r.prepend(&[(StyledSpan::new(body_prefix, dim), CopySpanKind::Decoration)]);
-                        }
-                    }
-                    out.extend(group_rows);
-                } else {
-                    visible[i].render_recursive(ctx, body_prefix, body_prefix, out, depth + 1);
-                    i += 1;
-                }
-            }
-            if visible.iter().any(|c| c.root.history_missing_result) {
+            if self.children[start..].iter().any(|c| c.root.history_missing_result) {
                 out.push(StyledRow::decoration(
                     vec![StyledSpan::new(
                         truncate_to_width(
@@ -217,6 +182,78 @@ impl CodemodeTreeCard {
         }
     }
 
+    fn render_grouped_children(
+        &self,
+        ctx: &CardRenderCtx<'_>,
+        body_prefix: &str,
+        expanded: bool,
+        out: &mut Vec<StyledRow>,
+        depth: usize,
+    ) {
+        let mut group_by_id: HashMap<&str, &CodemodeSummaryGroup> = HashMap::new();
+        for g in &self.root.codemode_groups {
+            group_by_id.insert(g.id.as_str(), g);
+        }
+        let mut child_groups: HashMap<&str, Vec<&CodemodeSummaryGroup>> = HashMap::new();
+        let mut top_groups: Vec<&CodemodeSummaryGroup> = Vec::new();
+        for g in &self.root.codemode_groups {
+            if let Some(pid) = g.parent_group_id.as_deref()
+                && pid != g.id
+                && group_by_id.contains_key(pid)
+            {
+                child_groups.entry(pid).or_default().push(g);
+            } else {
+                top_groups.push(g);
+            }
+        }
+        top_groups.sort_by_key(|g| g.sequence);
+        for sub in child_groups.values_mut() {
+            sub.sort_by_key(|g| g.sequence);
+        }
+
+        let mut direct_calls: HashMap<&str, Vec<&CodemodeTreeCard>> = HashMap::new();
+        for child in &self.children {
+            if let Some(gid) = child.root.group_id.as_deref()
+                && group_by_id.contains_key(gid)
+            {
+                direct_calls.entry(gid).or_default().push(child);
+            }
+        }
+
+        let index = SummaryGroupIndex {
+            direct_calls,
+            child_groups,
+        };
+        let mut rendered_top: HashSet<&str> = HashSet::new();
+        let mut ungrouped_run: Vec<&CodemodeTreeCard> = Vec::new();
+        for child in &self.children {
+            if let Some(gid) = child.root.group_id.as_deref()
+                && group_by_id.contains_key(gid)
+            {
+                if !ungrouped_run.is_empty() {
+                    render_children_refs(&ungrouped_run, ctx, body_prefix, expanded, out, depth);
+                    ungrouped_run.clear();
+                }
+                let root_gid = top_group_ancestor(gid, &group_by_id);
+                if rendered_top.insert(root_gid)
+                    && let Some(group) = group_by_id.get(root_gid)
+                {
+                    index.render_group(group, ctx, body_prefix, expanded, out, depth);
+                }
+            } else {
+                ungrouped_run.push(child);
+            }
+        }
+        if !ungrouped_run.is_empty() {
+            render_children_refs(&ungrouped_run, ctx, body_prefix, expanded, out, depth);
+        }
+        for group in top_groups {
+            if rendered_top.insert(group.id.as_str()) {
+                index.render_group(group, ctx, body_prefix, expanded, out, depth);
+            }
+        }
+    }
+
     pub fn render(
         &self,
         buf: &mut CellBuffer,
@@ -230,6 +267,185 @@ impl CodemodeTreeCard {
         }
         let rows = self.render_rows_arc(usize::from(area.width), theme, global_expanded, color_cap);
         paint_rows_clamped(buf, area, &rows)
+    }
+}
+
+fn top_group_ancestor<'a>(
+    mut gid: &'a str,
+    group_by_id: &HashMap<&'a str, &'a CodemodeSummaryGroup>,
+) -> &'a str {
+    let mut hops = 0usize;
+    while hops < 16 {
+        let Some(g) = group_by_id.get(gid) else {
+            break;
+        };
+        let Some(pid) = g.parent_group_id.as_deref() else {
+            break;
+        };
+        if pid == gid || !group_by_id.contains_key(pid) {
+            break;
+        }
+        gid = pid;
+        hops += 1;
+    }
+    gid
+}
+
+fn push_earlier_calls_notice(
+    count: usize,
+    prefix: &str,
+    expanded: bool,
+    ctx: &CardRenderCtx<'_>,
+    out: &mut Vec<StyledRow>,
+) -> usize {
+    if expanded || count <= CODEMODE_NESTED_CAP {
+        return 0;
+    }
+    let hidden = count - CODEMODE_NESTED_CAP;
+    out.push(StyledRow::decoration(
+        vec![StyledSpan::new(
+            truncate_to_width(
+                &format!("{prefix}… {hidden} earlier calls (Ctrl+O to expand)"),
+                ctx.width,
+                "…",
+            ),
+            ctx.theme.fg(ThemeToken::Dim),
+        )],
+        RowBreakKind::HardNewline,
+    ));
+    hidden
+}
+
+fn render_children_refs(
+    visible: &[&CodemodeTreeCard],
+    ctx: &CardRenderCtx<'_>,
+    body_prefix: &str,
+    expanded: bool,
+    out: &mut Vec<StyledRow>,
+    depth: usize,
+) {
+    let dim = ctx.theme.fg(ThemeToken::Dim);
+    let mut i = 0;
+    while i < visible.len() {
+        if is_codemode_exploration_leaf(visible[i]) {
+            let mut members = Vec::new();
+            while i < visible.len() && is_codemode_exploration_leaf(visible[i]) {
+                let c = &visible[i].root;
+                members.push(ExplorationMember {
+                    tool_call_id: c.tool_call_id.clone(),
+                    tool_name: c.tool_name.clone(),
+                    args_summary: c.args_summary.clone(),
+                    status: c.status.clone(),
+                    output_preview: c.output_preview.clone(),
+                    image_count: 0,
+                });
+                i += 1;
+            }
+            let inner_w = ctx.width.saturating_sub(display_width(body_prefix)).max(1);
+            let mut group_rows =
+                ExplorationGroupCard { members }.render_rows(inner_w, ctx.theme, expanded, ctx.color_cap);
+            if !body_prefix.is_empty() {
+                for r in &mut group_rows {
+                    r.prepend(&[(StyledSpan::new(body_prefix, dim), CopySpanKind::Decoration)]);
+                }
+            }
+            out.extend(group_rows);
+        } else {
+            visible[i].render_recursive(ctx, body_prefix, body_prefix, out, depth + 1);
+            i += 1;
+        }
+    }
+}
+
+struct SummaryGroupIndex<'a> {
+    direct_calls: HashMap<&'a str, Vec<&'a CodemodeTreeCard>>,
+    child_groups: HashMap<&'a str, Vec<&'a CodemodeSummaryGroup>>,
+}
+
+impl SummaryGroupIndex<'_> {
+    fn tally_outcomes(&self, group: &CodemodeSummaryGroup, depth: usize) -> (usize, usize, bool, bool) {
+        if depth > 16 {
+            return (0, 0, false, false);
+        }
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        let mut any_running = group.status == CodemodeGroupStatus::Running;
+        let mut any_group_failed = group.status == CodemodeGroupStatus::Failed;
+        if let Some(calls) = self.direct_calls.get(group.id.as_str()) {
+            for call in calls {
+                if call.root.status.is_running() {
+                    any_running = true;
+                } else if call.root.status.is_error() {
+                    failed += 1;
+                } else {
+                    ok += 1;
+                }
+            }
+        }
+        if let Some(subs) = self.child_groups.get(group.id.as_str()) {
+            for sub in subs {
+                let (s_ok, s_fail, s_run, s_gfail) = self.tally_outcomes(sub, depth + 1);
+                ok += s_ok;
+                failed += s_fail;
+                any_running |= s_run;
+                any_group_failed |= s_gfail;
+            }
+        }
+        (ok, failed, any_running, any_group_failed)
+    }
+
+    fn diamond_token(&self, group: &CodemodeSummaryGroup) -> ThemeToken {
+        let (ok, failed, any_running, any_group_failed) = self.tally_outcomes(group, 0);
+        if any_running {
+            ThemeToken::Dim
+        } else if failed == 0 && !any_group_failed {
+            ThemeToken::Success
+        } else if ok == 0 {
+            ThemeToken::Error
+        } else {
+            ThemeToken::Dim
+        }
+    }
+
+    fn render_group(
+        &self,
+        group: &CodemodeSummaryGroup,
+        ctx: &CardRenderCtx<'_>,
+        body_prefix: &str,
+        expanded: bool,
+        out: &mut Vec<StyledRow>,
+        depth: usize,
+    ) {
+        if ctx.width == 0 || depth > 16 {
+            return;
+        }
+        let dim = ctx.theme.fg(ThemeToken::Dim);
+        let diamond_style = ctx.theme.fg(self.diamond_token(group));
+        let clean_summary = sanitize_untrusted(group.summary.trim(), SanitizeMode::SingleLine);
+        let mut header_spans = Vec::new();
+        if !body_prefix.is_empty() {
+            header_spans.push(StyledSpan::new(body_prefix, dim));
+        }
+        header_spans.push(StyledSpan::new("⬩ ", diamond_style));
+        header_spans.push(StyledSpan::new(
+            clean_summary.into_owned(),
+            ctx.theme.fg(ThemeToken::MdHeading).bold(),
+        ));
+        let decor_n = usize::from(!body_prefix.is_empty()) + 1;
+        out.push(header_row_with_decor(header_spans, decor_n, ctx.width));
+
+        let rail_prefix = format!("{body_prefix}  │ ");
+        if let Some(calls) = self.direct_calls.get(group.id.as_str())
+            && !calls.is_empty()
+        {
+            let start = push_earlier_calls_notice(calls.len(), &rail_prefix, expanded, ctx, out);
+            render_children_refs(&calls[start..], ctx, &rail_prefix, expanded, out, depth + 1);
+        }
+        if let Some(subs) = self.child_groups.get(group.id.as_str()) {
+            for sub in subs {
+                self.render_group(sub, ctx, &rail_prefix, expanded, out, depth + 1);
+            }
+        }
     }
 }
 

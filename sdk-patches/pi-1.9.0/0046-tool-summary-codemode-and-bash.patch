@@ -1,0 +1,998 @@
+diff --git a/packages/codemode/src/index.ts b/packages/codemode/src/index.ts
+index 3944651a0..f14058e79 100644
+--- a/packages/codemode/src/index.ts
++++ b/packages/codemode/src/index.ts
+@@ -52,6 +52,8 @@ export type {
+ 	CodemodeError,
+ 	CodemodeErrorKind,
+ 	CodemodeExecuteOptions,
++	CodemodeGroupEndEvent,
++	CodemodeGroupStartEvent,
+ 	CodemodeHostCall,
+ 	CodemodeJsonSchema,
+ 	CodemodeOutcome,
+diff --git a/packages/codemode/src/runtime/execution.ts b/packages/codemode/src/runtime/execution.ts
+index 0d488542e..23a0501af 100644
+--- a/packages/codemode/src/runtime/execution.ts
++++ b/packages/codemode/src/runtime/execution.ts
+@@ -31,6 +31,8 @@ import type {
+ 	CodemodeDuring,
+ 	CodemodeError,
+ 	CodemodeExecuteOptions,
++	CodemodeGroupEndEvent,
++	CodemodeGroupStartEvent,
+ 	CodemodeOutcome,
+ 	CodemodeOutputItem,
+ 	CodemodeResult,
+@@ -59,6 +61,7 @@ const RESERVED_GLOBALS: ReadonlySet<string> = new Set([
+ 	"globalThis",
+ 	"store",
+ 	"load",
++	"toolSummary",
+ ]);
+ 
+ /** Callbacks a launcher uses to report what its VM does. */
+@@ -186,6 +189,8 @@ interface ExecutionOptions {
+ 	control?: Control;
+ 	callLimits?: CodemodeCallLimits;
+ 	maxRecordedCalls?: number;
++	onGroupStart?: (event: CodemodeGroupStartEvent) => void;
++	onGroupEnd?: (event: CodemodeGroupEndEvent) => void;
+ 	launch: VmLauncher;
+ }
+ 
+@@ -228,6 +233,8 @@ class Execution {
+ 	private readonly replies: HostToWorkerMessage[] = [];
+ 	private readonly limits: CodemodeCallLimits | undefined;
+ 	private readonly maxRecordedCalls: number | undefined;
++	private readonly onGroupStart: ((event: CodemodeGroupStartEvent) => void) | undefined;
++	private readonly onGroupEnd: ((event: CodemodeGroupEndEvent) => void) | undefined;
+ 	private callsOmitted = 0;
+ 	private activeCalls = 0;
+ 	private inputChars = 0;
+@@ -244,6 +251,8 @@ class Execution {
+ 		this.signal = options.signal;
+ 		this.limits = options.callLimits;
+ 		this.maxRecordedCalls = options.maxRecordedCalls;
++		this.onGroupStart = options.onGroupStart;
++		this.onGroupEnd = options.onGroupEnd;
+ 
+ 		if (Number.isFinite(options.timeoutMs)) {
+ 			this.timer = setTimeout(() => {
+@@ -369,6 +378,20 @@ class Execution {
+ 			case "output":
+ 				this.output.push(message.item);
+ 				break;
++			case "group_start":
++				this.onGroupStart?.({
++					id: message.id,
++					summary: message.summary,
++					...(message.parentGroupId ? { parentGroupId: message.parentGroupId } : {}),
++				});
++				break;
++			case "group_end":
++				this.onGroupEnd?.({
++					id: message.id,
++					ok: message.ok,
++					...(message.error !== undefined ? { error: message.error } : {}),
++				});
++				break;
+ 			case "call":
+ 				if (this.pending.has(message.id)) throw new BridgeError(`duplicate call id ${message.id}`);
+ 				if (this.control) this.forwardCall(message, this.control);
+@@ -484,7 +507,10 @@ class Execution {
+ 			const tool = (isTool ? this.executors.tools : this.executors.globals).get(name);
+ 			if (!tool) throw new Error(`Unknown ${isTool ? "tool" : "global"} "${name}"`);
+ 			const args: unknown = message.args === undefined ? undefined : JSON.parse(message.args);
+-			const value = await tool.execute(args, { signal: pending.controller.signal });
++			const value = await tool.execute(args, {
++				signal: pending.controller.signal,
++				...(message.groupId ? { groupId: message.groupId } : {}),
++			});
+ 			// Uncooperative tools may finish after the VM ended; avoid late serialization too.
+ 			if (this.finished) return;
+ 			const payload = value === undefined ? undefined : JSON.stringify(value);
+@@ -658,6 +684,8 @@ export class CodemodeSandboxBase {
+ 			store: serializeStore(options.store),
+ 			callLimits,
+ 			maxRecordedCalls: options.maxRecordedCalls,
++			onGroupStart: options.onGroupStart,
++			onGroupEnd: options.onGroupEnd,
+ 			launch: this.launch,
+ 		});
+ 		this.running.add(execution);
+diff --git a/packages/codemode/src/runtime/prelude-source.ts b/packages/codemode/src/runtime/prelude-source.ts
+index 4347d8d04..39c28e355 100644
+--- a/packages/codemode/src/runtime/prelude-source.ts
++++ b/packages/codemode/src/runtime/prelude-source.ts
+@@ -142,15 +142,19 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 	})();
+ 	const stringify = JSON.stringify;
+ 	const parse = JSON.parse;
++	const PromiseCtor = Promise;
+ 	const promiseThen = Promise.prototype.then;
+ 	const ErrorCtor = Error;
+ 	const TypeErrorCtor = TypeError;
+ 	const RangeErrorCtor = RangeError;
+ 	const pending = new Map();
++	const groupStack = [];
+ 	const limits = limitsJson === undefined ? null : parse(limitsJson);
+ 	let inputChars = 0;
+ 	let nextId = 1;
++	let nextGroupId = 1;
+ 	let finished = false;
++	const activeGroupId = () => (groupStack.length > 0 ? groupStack[groupStack.length - 1] : undefined);
+ 	// Thrown by exit() to unwind the script after it already reported success.
+ 	const EXIT = Object.freeze({});
+ 
+@@ -211,9 +215,9 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 		}
+ 	}
+ 
+-	function caller(kind, name, spread) {
++	function caller(kind, name, spread, boundGroupId) {
+ 		return (...args) =>
+-			new Promise((resolve, reject) => {
++			new PromiseCtor((resolve, reject) => {
+ 				let json;
+ 				try {
+ 					json = serialize(spread ? args : args[0]);
+@@ -230,22 +234,19 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 				const id = nextId++;
+ 				inputChars += chars;
+ 				pending.set(id, { resolve, reject, chars });
+-				bridge(kind, id, name, json);
++				bridge(kind, id, name, json, boundGroupId !== undefined ? boundGroupId : activeGroupId());
+ 			});
+ 	}
+ 
+-	const tools = Object.create(null);
++	const parsedTools = parse(toolsJson);
+ 	const allTools = [];
+-	for (const { name, jsName, description } of parse(toolsJson)) {
+-		const fn = caller("call", name);
+-		// The first tool wins when two names normalize to the same identifier.
+-		if (!(jsName in tools)) {
+-			tools[jsName] = fn;
++	const seenJsNames = new Set();
++	for (const { jsName, description } of parsedTools) {
++		if (!seenJsNames.has(jsName)) {
++			seenJsNames.add(jsName);
+ 			allTools.push(Object.freeze({ name: jsName, description }));
+ 		}
+-		if (!(name in tools)) tools[name] = fn;
+ 	}
+-	Object.freeze(tools);
+ 	Object.freeze(allTools);
+ 
+ 	// A member spelled like exactly one member but for case and punctuation is that member: models trained on other
+@@ -282,39 +283,49 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 
+ 	// Models often write a namespace as a member: tools.a__b.c (or tools.a.b.c) calls tools.a__b__c. A namespace is a
+ 	// frozen function holding the tools below it, never listed in tools; calling it, as models also do, says what to call.
+-	const namespaces = new Map();
+-	function namespaceOf(prefix) {
+-		if (namespaces.has(prefix)) return namespaces.get(prefix);
+-		const members = () => {};
+-		const keys = [];
+-		for (const name of toolNames) {
+-			if (!name.startsWith(prefix + "__")) continue;
+-			const key = name.slice(prefix.length + 2);
+-			keys.push(key);
+-			Object.defineProperty(members, key, { value: tools[name], enumerable: true });
++	function createToolsView(boundGroupId) {
++		const map = Object.create(null);
++		for (const { name, jsName } of parsedTools) {
++			const fn = caller("call", name, false, boundGroupId);
++			if (!(jsName in map)) map[jsName] = fn;
++			if (!(name in map)) map[name] = fn;
+ 		}
+-		const label = "tools." + prefix;
+-		const called = () => {
+-			throw new TypeErrorCtor(
+-				label + " is a namespace, not a tool: call one of its tools, " + label + "." + keys[0] + "(args). " +
+-					(hasApi ? 'await api("' + prefix + '") shows them.' : "ALL_TOOLS lists every tool."),
+-			);
+-		};
+-		const value =
+-			keys.length === 0
+-				? undefined
+-				: guard(
+-						Object.freeze(members),
+-						label,
+-						keys,
+-						toolsHint(prefix + "__"),
+-						(property) => namespaceOf(prefix + "__" + property),
+-						called,
+-					);
+-		namespaces.set(prefix, value);
+-		return value;
++		Object.freeze(map);
++		const namespaces = new Map();
++		function namespaceOf(prefix) {
++			if (namespaces.has(prefix)) return namespaces.get(prefix);
++			const members = () => {};
++			const keys = [];
++			for (const name of toolNames) {
++				if (!name.startsWith(prefix + "__")) continue;
++				const key = name.slice(prefix.length + 2);
++				keys.push(key);
++				Object.defineProperty(members, key, { value: map[name], enumerable: true });
++			}
++			const label = "tools." + prefix;
++			const called = () => {
++				throw new TypeErrorCtor(
++					label + " is a namespace, not a tool: call one of its tools, " + label + "." + keys[0] + "(args). " +
++						(hasApi ? 'await api("' + prefix + '") shows them.' : "ALL_TOOLS lists every tool."),
++				);
++			};
++			const value =
++				keys.length === 0
++					? undefined
++					: guard(
++							Object.freeze(members),
++							label,
++							keys,
++							toolsHint(prefix + "__"),
++							(property) => namespaceOf(prefix + "__" + property),
++							called,
++						);
++			namespaces.set(prefix, value);
++			return value;
++		}
++		return guard(map, "tools", toolNames, toolsHint(""), namespaceOf);
+ 	}
+-	const toolsProxy = guard(tools, "tools", toolNames, toolsHint(""), namespaceOf);
++	const toolsProxy = createToolsView(undefined);
+ 
+ 	const globalNamespaces = new Map();
+ 	for (const { name, spread } of parse(globalsJson)) {
+@@ -512,12 +523,63 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 	}
+ 	Object.freeze(console);
+ 
++	function toolSummary(label, fn) {
++		if (typeof label !== "string" || !label.trim()) {
++			throw new TypeErrorCtor("toolSummary requires a non-empty summary string");
++		}
++		if (typeof fn !== "function") {
++			throw new TypeErrorCtor("toolSummary requires a callback function");
++		}
++		const id = "g" + nextGroupId++;
++		const summary = label.trim().slice(0, 200);
++		const parentGroupId = activeGroupId();
++		bridge("group_start", id, summary, parentGroupId);
++		groupStack.push(id);
++		const scopedTools = createToolsView(id);
++		const leave = () => {
++			const idx = groupStack.lastIndexOf(id);
++			if (idx !== -1) groupStack.splice(idx, 1);
++		};
++		let result;
++		try {
++			result = fn(scopedTools);
++		} catch (error) {
++			leave();
++			if (error === EXIT) {
++				bridge("group_end", id, true, undefined);
++				throw error;
++			}
++			const msg = error instanceof ErrorCtor ? error.message : String(error);
++			bridge("group_end", id, false, msg.slice(0, 200));
++			throw error;
++		}
++		return promiseThen.call(
++			PromiseCtor.resolve(result),
++			(value) => {
++				leave();
++				bridge("group_end", id, true, undefined);
++				return value;
++			},
++			(error) => {
++				leave();
++				if (error === EXIT) {
++					bridge("group_end", id, true, undefined);
++					throw error;
++				}
++				const msg = error instanceof ErrorCtor ? error.message : String(error);
++				bridge("group_end", id, false, msg.slice(0, 200));
++				throw error;
++			},
++		);
++	}
++
+ 	Object.defineProperty(globalThis, "tools", { value: toolsProxy, enumerable: true });
+ 	Object.defineProperty(globalThis, "ALL_TOOLS", { value: allTools, enumerable: true });
+ 	Object.defineProperty(globalThis, "console", { value: console, enumerable: true });
+ 	Object.defineProperty(globalThis, "text", { value: text, enumerable: true });
+ 	Object.defineProperty(globalThis, "image", { value: image, enumerable: true });
+ 	Object.defineProperty(globalThis, "exit", { value: exit, enumerable: true });
++	Object.defineProperty(globalThis, "toolSummary", { value: toolSummary, enumerable: true });
+ 
+ 	return {
+ 		settle(id, ok, payload, propertiesJson) {
+diff --git a/packages/codemode/src/runtime/protocol.ts b/packages/codemode/src/runtime/protocol.ts
+index ce34e1361..7e5d1d3fd 100644
+--- a/packages/codemode/src/runtime/protocol.ts
++++ b/packages/codemode/src/runtime/protocol.ts
+@@ -43,7 +43,9 @@ export type ScriptErrorJson = string;
+ 
+ export type WorkerToHostMessage =
+ 	| { type: "consumed"; id: number }
+-	| { type: "call"; id: number; target: "tool" | "global"; name: string; args: string | undefined }
++	| { type: "call"; id: number; target: "tool" | "global"; name: string; args: string | undefined; groupId?: string }
++	| { type: "group_start"; id: string; summary: string; parentGroupId?: string }
++	| { type: "group_end"; id: string; ok: boolean; error?: string }
+ 	| { type: "output"; item: CodemodeOutputItem }
+ 	/**
+ 	 * `writes` is a JSON array of `[key, json]` for `store()` and `[key]` for deletions. Deterministic mode: `during`
+@@ -82,6 +84,8 @@ export function isWorkerToHostMessage(value: unknown): value is WorkerToHostMess
+ 	const type = (value as { type?: unknown }).type;
+ 	return (
+ 		type === "call" ||
++		type === "group_start" ||
++		type === "group_end" ||
+ 		type === "consumed" ||
+ 		type === "output" ||
+ 		type === "done" ||
+diff --git a/packages/codemode/src/runtime/remote.ts b/packages/codemode/src/runtime/remote.ts
+index a44de7ad4..d8c8c302d 100644
+--- a/packages/codemode/src/runtime/remote.ts
++++ b/packages/codemode/src/runtime/remote.ts
+@@ -164,6 +164,8 @@ export function serveCodemodeRemote(
+ 					break;
+ 				}
+ 				case "started":
++				case "group_start":
++				case "group_end":
+ 					buffered.push(typed);
+ 					break;
+ 				// Sent at once: a host replaying a script waits for it to see that the script issued no further call.
+diff --git a/packages/codemode/src/runtime/vm.ts b/packages/codemode/src/runtime/vm.ts
+index c72119ceb..066a2ee7d 100644
+--- a/packages/codemode/src/runtime/vm.ts
++++ b/packages/codemode/src/runtime/vm.ts
+@@ -253,19 +253,42 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
+ 
+ 	try {
+ 		// Called from the prelude with primitives only.
+-		const bridge = vm.newFunction("bridge", (kind, a, b, c) => {
++		const bridge = vm.newFunction("bridge", (kind, a, b, c, d) => {
+ 			switch (kind.toString()) {
+ 				case "call":
+-				case "global":
++				case "global": {
+ 					issued++;
++					const groupId = d === undefined || d.isUndefined ? undefined : d.toString();
+ 					post({
+ 						type: "call",
+ 						id: a.toNumber(),
+ 						target: kind.toString() === "call" ? "tool" : "global",
+ 						name: b.toString(),
+ 						args: c === undefined || c.isUndefined ? undefined : c.toString(),
++						...(groupId ? { groupId } : {}),
+ 					});
+ 					break;
++				}
++				case "group_start": {
++					const parentGroupId = c === undefined || c.isUndefined ? undefined : c.toString();
++					post({
++						type: "group_start",
++						id: a.toString(),
++						summary: b.toString(),
++						...(parentGroupId ? { parentGroupId } : {}),
++					});
++					break;
++				}
++				case "group_end": {
++					const error = c === undefined || c.isUndefined ? undefined : c.toString();
++					post({
++						type: "group_end",
++						id: a.toString(),
++						ok: b.toBoolean(),
++						...(error !== undefined ? { error } : {}),
++					});
++					break;
++				}
+ 				case "output":
+ 					post({
+ 						type: "output",
+diff --git a/packages/codemode/src/types.ts b/packages/codemode/src/types.ts
+index eb3c64cd6..bd9b7a37d 100644
+--- a/packages/codemode/src/types.ts
++++ b/packages/codemode/src/types.ts
+@@ -6,6 +6,20 @@ export interface CodemodeToolContext {
+ 	 * execution times out, the caller aborts, or the sandbox is closed.
+ 	 */
+ 	signal: AbortSignal;
++	/** Active `toolSummary(...)` group id when the call was issued inside a summary group. */
++	groupId?: string;
++}
++
++export interface CodemodeGroupStartEvent {
++	id: string;
++	summary: string;
++	parentGroupId?: string;
++}
++
++export interface CodemodeGroupEndEvent {
++	id: string;
++	ok: boolean;
++	error?: string;
+ }
+ 
+ /** A JSON Schema document. Only used to render declarations; values are not validated against it. */
+@@ -267,4 +281,8 @@ export interface CodemodeExecuteOptions {
+ 	 * `store()` calls come back as `result.storeWrites`; persisting them is up to the caller.
+ 	 */
+ 	store?: Readonly<Record<string, unknown>>;
++	/** Called when the script enters a `toolSummary(label, fn)` block. */
++	onGroupStart?: (event: CodemodeGroupStartEvent) => void;
++	/** Called when a `toolSummary(label, fn)` block settles. */
++	onGroupEnd?: (event: CodemodeGroupEndEvent) => void;
+ }
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index df2d3bc6b..430121c2b 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -203,7 +203,7 @@ export function parseSkillBlock(text: string): ParsedSkillBlock | null {
+ type WithParentToolCallId<E> = E extends {
+ 	type: "tool_execution_start" | "tool_execution_update" | "tool_execution_end";
+ }
+-	? E & { parentToolCallId?: string }
++	? E & { parentToolCallId?: string; groupId?: string }
+ 	: E;
+ 
+ /** Session-specific events that extend the core AgentEvent */
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index fb62e5de5..fb04aeb11 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -405,6 +405,8 @@ export interface ExecuteToolOptions {
+ 	signal?: AbortSignal;
+ 	/** Receives partial results of the nested tool, in addition to `tool_execution_update` events. */
+ 	onUpdate?: AgentToolUpdateCallback;
++	/** Optional `toolSummary(...)` group id emitted by codemode. */
++	groupId?: string;
+ }
+ 
+ /**
+diff --git a/packages/coding-agent/src/core/nested-tool-calls.ts b/packages/coding-agent/src/core/nested-tool-calls.ts
+index ad5b79e63..ebbf4d1dd 100644
+--- a/packages/coding-agent/src/core/nested-tool-calls.ts
++++ b/packages/coding-agent/src/core/nested-tool-calls.ts
+@@ -105,11 +105,20 @@ export interface NestedToolCallOptions {
+ 	signal?: AbortSignal;
+ 	/** Receives partial results of the nested tool, in addition to `tool_execution_update` events. */
+ 	onUpdate?: AgentToolUpdateCallback;
++	/** Optional `toolSummary(...)` group id emitted by codemode. */
++	groupId?: string;
+ }
+ 
+ /** `tool_execution_*` events of nested calls. */
+ export type NestedToolExecutionEvent =
+-	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: unknown; parentToolCallId: string }
++	| {
++			type: "tool_execution_start";
++			toolCallId: string;
++			toolName: string;
++			args: unknown;
++			parentToolCallId: string;
++			groupId?: string;
++	  }
+ 	| {
+ 			type: "tool_execution_update";
+ 			toolCallId: string;
+@@ -197,6 +206,7 @@ export class NestedToolCallRunner {
+ 			toolName: name,
+ 			args: toolCall.arguments,
+ 			parentToolCallId: callerId,
++			...(options.groupId ? { groupId: options.groupId } : {}),
+ 		});
+ 
+ 		const exclusive =
+diff --git a/packages/coding-agent/src/core/tools/bash.ts b/packages/coding-agent/src/core/tools/bash.ts
+index 2d9e67afc..4a447961c 100644
+--- a/packages/coding-agent/src/core/tools/bash.ts
++++ b/packages/coding-agent/src/core/tools/bash.ts
+@@ -17,6 +17,7 @@ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+ import { getBuiltinToolRenderers } from "./builtin-renderers.ts";
+ import { OutputAccumulator, type OutputSnapshot } from "./output-accumulator.ts";
+ import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
++import { isToolSummaryEnabled, TOOL_SUMMARY_DESCRIPTION } from "./tool-summary-config.ts";
+ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "./truncate.ts";
+ 
+ const BASH_UPDATE_THROTTLE_MS = 100;
+@@ -44,6 +45,12 @@ const bashSchema = Type.Object({
+ 	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
+ });
+ 
++const bashSchemaWithSummary = Type.Object({
++	command: Type.String({ description: "Shell command to execute" }),
++	toolSummary: Type.String({ description: TOOL_SUMMARY_DESCRIPTION }),
++	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
++});
++
+ export const bashToolSystemPromptContribution = {
+ 	snippet: "Execute bash commands (ls, grep, find, etc.)",
+ 	guidelines: ["You can inspect PI_* environment variables for current model and session details."],
+@@ -291,15 +298,26 @@ export function createShellToolDefinition(
+ 	const commandPrefix = options?.commandPrefix;
+ 	const exposeSessionEnvironment = options?.exposeSessionEnvironment ?? true;
+ 	const spawnHook = options?.spawnHook;
++	const withSummary = config.name === "bash" && isToolSummaryEnabled();
+ 	return {
+ 		name: config.name,
+ 		label: config.label,
+ 		description: `Execute a ${config.shellName} command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.`,
+ 		promptSnippet: config.promptSnippet,
+ 		promptGuidelines: exposeSessionEnvironment && config.promptGuidelines ? [...config.promptGuidelines] : undefined,
+-		parameters: bashSchema,
++		parameters: (withSummary ? bashSchemaWithSummary : bashSchema) as typeof bashSchema,
+ 		outputSchema: bashOutputSchema,
+ 		constrainedSampling: { type: "json_schema", strict: "prefer" },
++		...(withSummary
++			? {
++					prepareArguments: (args: unknown) => {
++						if (args && typeof args === "object" && !Array.isArray(args) && !("toolSummary" in args)) {
++							return { ...(args as Record<string, unknown>), toolSummary: "" } as any;
++						}
++						return args as any;
++					},
++				}
++			: {}),
+ 		async execute(
+ 			_toolCallId,
+ 			{ command, timeout }: { command: string; timeout?: number },
+diff --git a/packages/coding-agent/src/core/tools/tool-summary-config.ts b/packages/coding-agent/src/core/tools/tool-summary-config.ts
+new file mode 100644
+index 000000000..57103cd5d
+--- /dev/null
++++ b/packages/coding-agent/src/core/tools/tool-summary-config.ts
+@@ -0,0 +1,100 @@
++import { existsSync, readFileSync } from "node:fs";
++import { join } from "node:path";
++import { getAgentDir } from "../../config.ts";
++
++export const TOOL_SUMMARY_DESCRIPTION =
++	"Concise purpose-oriented summary naming the concrete intent and target/module " +
++	"(4-12 words or matching CJK phrase; avoid generic phrases like 'Run tests' or 'Check files').";
++
++function unquoteTomlScalar(raw: string): string {
++	const trimmed = raw.trim();
++	if (
++		(trimmed.startsWith('"') && trimmed.endsWith('"')) ||
++		(trimmed.startsWith("'") && trimmed.endsWith("'"))
++	) {
++		return trimmed.slice(1, -1);
++	}
++	return trimmed;
++}
++
++function stripTomlComment(line: string): string {
++	let inSingle = false;
++	let inDouble = false;
++	let escaped = false;
++	for (let i = 0; i < line.length; i++) {
++		const ch = line[i];
++		if (escaped) {
++			escaped = false;
++			continue;
++		}
++		if (ch === "\\" && inDouble) {
++			escaped = true;
++			continue;
++		}
++		if (ch === "'" && !inDouble) {
++			inSingle = !inSingle;
++			continue;
++		}
++		if (ch === '"' && !inSingle) {
++			inDouble = !inDouble;
++			continue;
++		}
++		if (ch === "#" && !inSingle && !inDouble) {
++			return line.slice(0, i);
++		}
++	}
++	return line;
++}
++
++function parseToolSummaryEnabled(text: string): boolean | undefined {
++	let section = "";
++	let result: boolean | undefined;
++	for (const rawLine of text.split(/\r?\n/)) {
++		const line = stripTomlComment(rawLine).trim();
++		if (!line) continue;
++		const header = line.match(/^\[([^\]]+)\]$/);
++		if (header) {
++			section = header[1].trim();
++			continue;
++		}
++		const eq = line.indexOf("=");
++		if (eq === -1) continue;
++		const lhs = line.slice(0, eq).trim();
++		const rhs = line.slice(eq + 1).trim();
++		if (section === "toolSummary" && unquoteTomlScalar(lhs) === "enabled") {
++			if (rhs === "true") result = true;
++			else if (rhs === "false") result = false;
++		} else if (section === "" && unquoteTomlScalar(lhs) === "toolSummary" && rhs.startsWith("{") && rhs.endsWith("}")) {
++			for (const entry of rhs.slice(1, -1).split(",")) {
++				const innerEq = entry.indexOf("=");
++				if (innerEq === -1) continue;
++				if (unquoteTomlScalar(entry.slice(0, innerEq)) === "enabled") {
++					const val = entry.slice(innerEq + 1).trim();
++					if (val === "true") result = true;
++					else if (val === "false") result = false;
++				}
++			}
++		} else if (section === "" && lhs.includes(".")) {
++			const dot = lhs.indexOf(".");
++			if (unquoteTomlScalar(lhs.slice(0, dot)) === "toolSummary" && unquoteTomlScalar(lhs.slice(dot + 1)) === "enabled") {
++				if (rhs === "true") result = true;
++				else if (rhs === "false") result = false;
++			}
++		}
++	}
++	return result;
++}
++
++export function isToolSummaryEnabled(agentDir: string = getAgentDir()): boolean {
++	const env = process.env.METIS_TOOL_SUMMARY_ENABLED?.trim().toLowerCase();
++	if (env === "0" || env === "false" || env === "off") return false;
++	if (env === "1" || env === "true" || env === "on") return true;
++	try {
++		const tomlPath = join(agentDir, "metis-pi.toml");
++		if (!existsSync(tomlPath)) return true;
++		const parsed = parseToolSummaryEnabled(readFileSync(tomlPath, "utf8"));
++		return parsed ?? true;
++	} catch {
++		return true;
++	}
++}
+diff --git a/packages/coding-agent/src/extensions/codemode/call-tracker.ts b/packages/coding-agent/src/extensions/codemode/call-tracker.ts
+index 9fc16ff14..726f486cc 100644
+--- a/packages/coding-agent/src/extensions/codemode/call-tracker.ts
++++ b/packages/coding-agent/src/extensions/codemode/call-tracker.ts
+@@ -1,10 +1,16 @@
+ import type { AgentToolResult } from "@earendil-works/pi-agent-core";
+-import type { CodemodeNestedCall, CodemodeToolDetails } from "./tool.ts";
++import type { CodemodeGroupEndEvent, CodemodeGroupStartEvent } from "@earendil-works/pi-codemode";
++import type { CodemodeNestedCall, CodemodeSummaryGroup, CodemodeToolDetails } from "./tool.ts";
++
++const MAX_TRACKED_GROUPS = 128;
+ 
+ /** Live previews are not the transcript: keep bounded rows and independent totals. */
+ export class CodemodeCallTracker {
+ 	readonly calls: CodemodeNestedCall[] = [];
++	readonly groups: CodemodeSummaryGroup[] = [];
+ 	private readonly active = new Map<CodemodeNestedCall, boolean>();
++	private readonly activeGroups = new Map<string, { group: CodemodeSummaryGroup; startedAt: number }>();
++	private nextSequence = 0;
+ 	private readonly summary = {
+ 		total: 0,
+ 		ok: 0,
+@@ -21,9 +27,35 @@ export class CodemodeCallTracker {
+ 		this.onUpdate = onUpdate;
+ 	}
+ 
++	startGroup(event: CodemodeGroupStartEvent): void {
++		if (this.closed || this.activeGroups.has(event.id)) return;
++		const group: CodemodeSummaryGroup = {
++			id: event.id,
++			summary: event.summary,
++			...(event.parentGroupId ? { parentGroupId: event.parentGroupId } : {}),
++			status: "running",
++			sequence: this.nextSequence++,
++		};
++		this.activeGroups.set(event.id, { group, startedAt: performance.now() });
++		this.groups.push(group);
++		if (this.groups.length > MAX_TRACKED_GROUPS) this.groups.shift();
++		this.publish();
++	}
++
++	endGroup(event: CodemodeGroupEndEvent): void {
++		if (this.closed) return;
++		const entry = this.activeGroups.get(event.id);
++		if (!entry) return;
++		this.activeGroups.delete(event.id);
++		entry.group.status = event.ok ? "ok" : "error";
++		entry.group.durationMs = Math.round(performance.now() - entry.startedAt);
++		if (!event.ok && event.error) entry.group.error = event.error;
++		this.publish();
++	}
++
+ 	start(call: CodemodeNestedCall, dispatched = true): void {
+ 		if (this.closed) return;
+-		call.sequence = this.summary.total;
++		call.sequence = this.nextSequence++;
+ 		this.active.set(call, dispatched);
+ 		this.summary.total++;
+ 		this.calls.push(call);
+@@ -58,11 +90,17 @@ export class CodemodeCallTracker {
+ 			this.summary[call.status]++;
+ 		}
+ 		this.active.clear();
++		for (const { group, startedAt } of this.activeGroups.values()) {
++			group.status = "cancelled";
++			group.durationMs = Math.round(performance.now() - startedAt);
++		}
++		this.activeGroups.clear();
+ 	}
+ 
+ 	snapshot(): CodemodeToolDetails & { callSummary: NonNullable<CodemodeToolDetails["callSummary"]> } {
+ 		return {
+ 			calls: this.calls.map((call) => ({ ...call })),
++			...(this.groups.length > 0 ? { groups: this.groups.map((group) => ({ ...group })) } : {}),
+ 			callSummary: { ...this.summary, running: this.active.size, omitted: this.summary.total - this.calls.length },
+ 		};
+ 	}
+diff --git a/packages/coding-agent/src/extensions/codemode/execute.ts b/packages/coding-agent/src/extensions/codemode/execute.ts
+index ec54f0bc7..12ef98136 100644
+--- a/packages/coding-agent/src/extensions/codemode/execute.ts
++++ b/packages/coding-agent/src/extensions/codemode/execute.ts
+@@ -580,45 +580,62 @@ export async function executeCodemode(
+ 	const samples = new Map(
+ 		callable.map((tool) => [tool.name, renderToolSample(toCodemodeDeclaration(tool, guidelines?.get(tool.name)))]),
+ 	);
+-	const sandboxTools: CodemodeTool[] = callable.map((tool) => ({
+-		name: tool.name,
+-		description: samples.get(tool.name),
+-		execute: async (args, { signal: callSignal }) => {
+-			const record: CodemodeNestedCall = {
+-				id: `${toolCallId}/?`,
+-				name: tool.name,
+-				args: previewArgs(args),
+-				status: "running",
+-				order: toolOrder++,
+-			};
+-			tracker.start(record);
+-			const callStartedAt = performance.now();
+-			try {
+-				// Only tools from ctx.tools are callable, so ctx is set here.
+-				if (!ctx) throw new Error("Tool calls need a session");
+-				const outcome = await ctx.executeTool(tool.name, args, { signal: callSignal });
+-				tracker.settle(record, outcome.isError ? (callSignal.aborted ? "cancelled" : "error") : "ok", {
+-					id: outcome.toolCall.id,
+-					durationMs: performance.now() - callStartedAt,
+-					...(outcome.isError
+-						? {
+-								error: truncateText(
+-									textOf(outcome.result) || `Tool "${tool.name}" failed`,
+-									ERROR_PREVIEW_CHARS,
+-								),
+-							}
+-						: {}),
+-				});
+-				return toScriptValue(tool, outcome);
+-			} catch (error) {
+-				tracker.settle(record, callSignal.aborted ? "cancelled" : "error", {
+-					durationMs: performance.now() - callStartedAt,
+-					error: truncateText(error instanceof Error ? error.message : String(error), ERROR_PREVIEW_CHARS),
+-				});
+-				throw error;
+-			}
+-		},
+-	}));
++	const sandboxTools: CodemodeTool[] = callable.map((tool) => {
++		const needsSummaryFallback =
++			Array.isArray((tool.parameters as { required?: unknown } | undefined)?.required) &&
++			((tool.parameters as { required: unknown[] }).required).includes("toolSummary");
++		return {
++			name: tool.name,
++			description: samples.get(tool.name),
++			execute: async (args, { signal: callSignal, groupId }) => {
++				const record: CodemodeNestedCall = {
++					id: `${toolCallId}/?`,
++					name: tool.name,
++					args: previewArgs(args),
++					status: "running",
++					...(groupId ? { groupId } : {}),
++					order: toolOrder++,
++				};
++				tracker.start(record);
++				const callStartedAt = performance.now();
++				try {
++					// Only tools from ctx.tools are callable, so ctx is set here.
++					if (!ctx) throw new Error("Tool calls need a session");
++					const effectiveArgs =
++						needsSummaryFallback &&
++						args !== null &&
++						typeof args === "object" &&
++						!Array.isArray(args) &&
++						!("toolSummary" in (args as Record<string, unknown>))
++							? { ...(args as Record<string, unknown>), toolSummary: "" }
++							: args;
++					const outcome = await ctx.executeTool(tool.name, effectiveArgs, {
++						signal: callSignal,
++						...(groupId ? { groupId } : {}),
++					});
++					tracker.settle(record, outcome.isError ? (callSignal.aborted ? "cancelled" : "error") : "ok", {
++						id: outcome.toolCall.id,
++						durationMs: performance.now() - callStartedAt,
++						...(outcome.isError
++							? {
++									error: truncateText(
++										textOf(outcome.result) || `Tool "${tool.name}" failed`,
++										ERROR_PREVIEW_CHARS,
++									),
++								}
++							: {}),
++					});
++					return toScriptValue(tool, outcome);
++				} catch (error) {
++					tracker.settle(record, callSignal.aborted ? "cancelled" : "error", {
++						durationMs: performance.now() - callStartedAt,
++						error: truncateText(error instanceof Error ? error.message : String(error), ERROR_PREVIEW_CHARS),
++					});
++					throw error;
++				}
++			},
++		};
++	});
+ 
+ 	// The wait for a worker counts toward the script's deadline.
+ 	const deadline = sourceOptions.timeoutMs ?? Number.POSITIVE_INFINITY;
+@@ -677,7 +694,14 @@ export async function executeCodemode(
+ 			},
+ 		});
+ 		const store = ctx ? readCodemodeStore(ctx.sessionManager) : {};
+-		result = await sandbox.execute(code, { signal, store, callLimits: CODEMODE_CALL_LIMITS, maxRecordedCalls: 256 });
++		result = await sandbox.execute(code, {
++			signal,
++			store,
++			callLimits: CODEMODE_CALL_LIMITS,
++			maxRecordedCalls: 256,
++			onGroupStart: (event) => tracker.startGroup(event),
++			onGroupEnd: (event) => tracker.endGroup(event),
++		});
+ 	} finally {
+ 		tracker.close();
+ 		await sandbox?.close();
+diff --git a/packages/coding-agent/src/extensions/codemode/tool.ts b/packages/coding-agent/src/extensions/codemode/tool.ts
+index f4af0e87b..fee319d0c 100644
+--- a/packages/coding-agent/src/extensions/codemode/tool.ts
++++ b/packages/coding-agent/src/extensions/codemode/tool.ts
+@@ -41,6 +41,7 @@ import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
+ import type { CodemodeMode } from "../../core/settings-manager.ts";
+ import { getBuiltinToolRenderers } from "../../core/tools/builtin-renderers.ts";
+ import { type TypeBoxAgentTool, wrapToolDefinition } from "../../core/tools/tool-definition-wrapper.ts";
++import { isToolSummaryEnabled, TOOL_SUMMARY_DESCRIPTION } from "../../core/tools/tool-summary-config.ts";
+ import { loadCodemodeExecutor } from "./execute.lazy.ts";
+ 
+ export const CODEMODE_TOOL_NAME = "codemode";
+@@ -92,9 +93,29 @@ export const codemodeSchema = Type.Object({
+ 	}),
+ });
+ 
+-export type CodemodeToolInput = Static<typeof codemodeSchema>;
++export const codemodeSchemaWithSummary = Type.Object({
++	toolSummary: Type.String({
++		description: TOOL_SUMMARY_DESCRIPTION,
++	}),
++	code: Type.String({
++		description: "Raw JavaScript source.",
++	}),
++});
++
++export type CodemodeToolInput = Static<typeof codemodeSchema> & { toolSummary?: string };
+ 
+ export type CodemodeNestedCallStatus = "running" | "ok" | "error" | "cancelled" | "unfinished";
++export type CodemodeSummaryGroupStatus = "running" | "ok" | "error" | "cancelled";
++
++export interface CodemodeSummaryGroup {
++	id: string;
++	summary: string;
++	parentGroupId?: string;
++	status: CodemodeSummaryGroupStatus;
++	sequence: number;
++	durationMs?: number;
++	error?: string;
++}
+ 
+ export interface CodemodeNestedCall {
+ 	/** Tool call id of the nested call, `<codemode call id>/<n>`. */
+@@ -103,6 +124,8 @@ export interface CodemodeNestedCall {
+ 	/** Compact JSON of the arguments, truncated for display. */
+ 	args: string;
+ 	status: CodemodeNestedCallStatus;
++	/** Optional `toolSummary(...)` group id containing this nested call. */
++	groupId?: string;
+ 	/** Tool issue order, for matching live events when only the bounded tail is retained. */
+ 	order?: number;
+ 	/** Issue position across tools and model calls, for helper action ordering. */
+@@ -116,6 +139,7 @@ export interface CodemodeNestedCall {
+ 
+ export interface CodemodeToolDetails {
+ 	calls: CodemodeNestedCall[];
++	groups?: CodemodeSummaryGroup[];
+ 	/** Totals independent of the bounded preview. Unfinished does not imply side effects stopped. */
+ 	callSummary?: {
+ 		total: number;
+@@ -157,6 +181,14 @@ function describeScripts(models: boolean): string {
+  * What a script sees of a tool: its description followed by its prompt guidelines, which the system
+  * prompt only has for declared tools. Tools without an output schema resolve to their text output.
+  */
++function relaxNestedToolSummarySchema(schema: CodemodeJsonSchema): CodemodeJsonSchema {
++	if (!schema || typeof schema !== "object" || Array.isArray(schema)) return schema;
++	const required = schema.required;
++	if (!Array.isArray(required) || !required.includes("toolSummary")) return schema;
++	const nextRequired = required.filter((key) => key !== "toolSummary");
++	return { ...schema, required: nextRequired };
++}
++
+ export function toCodemodeDeclaration(
+ 	tool: Pick<AgentTool<any>, "name" | "description" | "parameters" | "outputSchema">,
+ 	guidelines: readonly string[] = [],
+@@ -165,7 +197,7 @@ export function toCodemodeDeclaration(
+ 	return {
+ 		name: tool.name,
+ 		description: bullets.length > 0 ? `${tool.description.trim()}\n\n${bullets.join("\n")}` : tool.description,
+-		inputSchema: tool.parameters as CodemodeJsonSchema,
++		inputSchema: relaxNestedToolSummarySchema(tool.parameters as CodemodeJsonSchema),
+ 		outputSchema: (tool.outputSchema as CodemodeJsonSchema | undefined) ?? TEXT_OUTPUT_SCHEMA,
+ 	};
+ }
+@@ -266,19 +298,33 @@ function getScriptReach(code: unknown): "all" | readonly string[] {
+ export function createCodemodeToolDefinition(
+ 	options: CodemodeToolOptions = {},
+ ): ToolDefinition<typeof codemodeSchema, CodemodeToolDetails | undefined> {
++	const summaryEnabled = isToolSummaryEnabled();
+ 	return {
+ 		name: CODEMODE_TOOL_NAME,
+ 		label: CODEMODE_TOOL_NAME,
+ 		description: describeScripts(options.models === true),
+ 		promptSnippet: codemodeToolSystemPromptContribution.snippet,
+ 		promptGuidelines: [...codemodeToolSystemPromptContribution.guidelines],
+-		parameters: codemodeSchema,
++		parameters: (summaryEnabled ? codemodeSchemaWithSummary : codemodeSchema) as typeof codemodeSchema,
+ 		// Scripts must not start other scripts.
+ 		exposure: "model-only",
+ 		prepareLoadout: (loadout) => prepareCodemodeLoadout(loadout, options),
+ 		reachesTools: (input) => getScriptReach(input.code),
+-		// Capable models write the script as raw text instead of a JSON-escaped string.
+-		constrainedSampling: { type: "grammar", variants: { openai_lark: CODEMODE_SOURCE_GRAMMAR } },
++		// Capable models write the script as raw text instead of a JSON-escaped string when single-field;
++		// two-field schema (toolSummary + code) uses strict-prefer JSON schema.
++		constrainedSampling: summaryEnabled
++			? { type: "json_schema", strict: "prefer" }
++			: { type: "grammar", variants: { openai_lark: CODEMODE_SOURCE_GRAMMAR } },
++		...(summaryEnabled
++			? {
++					prepareArguments: (args: unknown) => {
++						if (args && typeof args === "object" && !Array.isArray(args) && !("toolSummary" in args)) {
++							return { ...(args as Record<string, unknown>), toolSummary: "" } as any;
++						}
++						return args as any;
++					},
++				}
++			: {}),
+ 		// The sandbox (worker, QuickJS wasm) loads on the first call, not at startup.
+ 		execute: async (toolCallId, params, signal, onUpdate, ctx) =>
+ 			(await loadCodemodeExecutor()).executeCodemode(toolCallId, params, signal, onUpdate, ctx, options),
+diff --git a/packages/coding-agent/src/headless.ts b/packages/coding-agent/src/headless.ts
+index 1aae07965..bb861228f 100644
+--- a/packages/coding-agent/src/headless.ts
++++ b/packages/coding-agent/src/headless.ts
+@@ -446,7 +446,7 @@ export function createCodemodeExtension(options?: import("./extensions/codemode/
+ 		return mod.createCodemodeExtension(options)(pi);
+ 	};
+ }
+-export type { CodemodeStoreEntryData, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
++export type { CodemodeStoreEntryData, CodemodeSummaryGroup, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
+ export async function loadBuiltInExtensions() {
+ 	const mod = await import("./extensions/index.ts");
+ 	return mod.builtInExtensions;
+diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
+index adc88a47d..bad02dd13 100644
+--- a/packages/coding-agent/src/index.ts
++++ b/packages/coding-agent/src/index.ts
+@@ -419,7 +419,7 @@ export {
+ } from "./core/virtual-models.ts";
+ // Built-in extensions. The CLI loads them; SDK sessions add them to their extension factories.
+ export { type CodemodeExtensionOptions, createCodemodeExtension } from "./extensions/codemode/index.ts";
+-export type { CodemodeStoreEntryData, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
++export type { CodemodeStoreEntryData, CodemodeSummaryGroup, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
+ export type { LoadedMcpConfig, McpExposure, McpServerConfig, McpServerEntry } from "./extensions/mcp/config.ts";
+ export { createMcpExtension, type McpExtensionOptions, type McpTransportFactory } from "./extensions/mcp/index.ts";
+ export { createToolSearchExtension } from "./extensions/tool-search/index.ts";

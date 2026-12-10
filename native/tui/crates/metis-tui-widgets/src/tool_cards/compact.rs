@@ -202,9 +202,12 @@ impl CompactToolCard {
         Self {
             tool_call_id: tool_call_id.into(),
             parent_tool_call_id: None,
+            group_id: None,
             tool_name: tool_name.into(),
             args_summary: None,
+            tool_summary: None,
             codemode_script: None,
+            codemode_groups: Vec::new(),
             status: ToolCardStatus::Running,
             output_preview: String::new(),
             diff: None,
@@ -356,11 +359,21 @@ impl CompactToolCard {
             header_spans.push(StyledSpan::new(header_prefix, dim));
         }
         header_spans.push(StyledSpan::new("• ", bullet_style));
-        header_spans.push(StyledSpan::new(verb, title_style));
-
-        if let Some(summary) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty()) {
-            let clean = sanitize_untrusted(summary.trim(), SanitizeMode::SingleLine);
-            header_spans.push(StyledSpan::new(format!(" {clean}"), theme.fg(ThemeToken::ToolTitle)));
+        if let Some(ts) = self.tool_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clean_ts = sanitize_untrusted(ts, SanitizeMode::SingleLine);
+            header_spans.push(StyledSpan::new(clean_ts.into_owned(), title_style));
+            if let Some(summary) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                let clean = sanitize_untrusted(summary.trim(), SanitizeMode::SingleLine);
+                if clean != ts {
+                    header_spans.push(StyledSpan::new(format!(" ({clean})"), dim));
+                }
+            }
+        } else {
+            header_spans.push(StyledSpan::new(verb, title_style));
+            if let Some(summary) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                let clean = sanitize_untrusted(summary.trim(), SanitizeMode::SingleLine);
+                header_spans.push(StyledSpan::new(format!(" {clean}"), theme.fg(ThemeToken::ToolTitle)));
+            }
         }
 
         if !is_err
@@ -538,10 +551,20 @@ impl CompactToolCard {
             header_spans.push(StyledSpan::new(header_prefix, dim));
         }
         header_spans.push(StyledSpan::new("codemode", orange.bold()));
-        let mut rows = vec![StyledRow::decoration(
-            clip_styled_spans(&header_spans, width),
-            RowBreakKind::HardNewline,
-        )];
+        let mut rows = if let Some(ts) = self.tool_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clean_ts = sanitize_untrusted(ts, SanitizeMode::SingleLine);
+            let decor_n = usize::from(!header_prefix.is_empty()) + 1;
+            header_spans.push(StyledSpan::new(
+                format!("  {clean_ts}"),
+                theme.fg(ThemeToken::MdHeading),
+            ));
+            vec![header_row_with_decor(header_spans, decor_n, width)]
+        } else {
+            vec![StyledRow::decoration(
+                clip_styled_spans(&header_spans, width),
+                RowBreakKind::HardNewline,
+            )]
+        };
 
         let generating = matches!(self.status, ToolCardStatus::Pending);
         if (generating || expanded)
@@ -752,32 +775,50 @@ impl CompactToolCard {
             Vec::new()
         };
 
+        let explicit_summary = self
+            .tool_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_untrusted(s, SanitizeMode::SingleLine).into_owned());
+
         let mut header_spans: Vec<StyledSpan> = Vec::new();
         if !header_prefix.is_empty() {
             header_spans.push(StyledSpan::new(header_prefix, dim));
         }
         header_spans.push(StyledSpan::new("• ", bullet_style));
-        header_spans.push(StyledSpan::new(verb, theme.fg(ThemeToken::ToolTitle).bold()));
-        if let Some(first_spans) = highlighted_cmd.first() {
-            header_spans.push(StyledSpan::new(" ", theme.fg(ThemeToken::Text)));
-            header_spans.extend(first_spans.iter().cloned());
+        if let Some(summary_text) = &explicit_summary {
+            header_spans.push(StyledSpan::new(
+                summary_text.clone(),
+                theme.fg(ThemeToken::ToolTitle).bold(),
+            ));
+        } else {
+            header_spans.push(StyledSpan::new(verb, theme.fg(ThemeToken::ToolTitle).bold()));
+            if let Some(first_spans) = highlighted_cmd.first() {
+                header_spans.push(StyledSpan::new(" ", theme.fg(ThemeToken::Text)));
+                header_spans.extend(first_spans.iter().cloned());
+            }
         }
         if let ToolCardStatus::Failed { exit_code: Some(code), .. } = self.status {
             header_spans.push(StyledSpan::new(format!(" · exit {code}"), dim));
         }
         let mut rows = vec![header_row_with_decor(header_spans, decor_n, width)];
 
-        let cont_cap = if expanded { cmd_lines.len() } else { 2 };
+        let (skip_cmd, cont_cap) = if explicit_summary.is_some() {
+            (0usize, if expanded { cmd_lines.len() } else { 3 })
+        } else {
+            (1usize, if expanded { cmd_lines.len() } else { 2 })
+        };
         let cont_prefix = format!("{body_prefix}  │ ");
-        for spans in highlighted_cmd.iter().skip(1).take(cont_cap) {
+        for spans in highlighted_cmd.iter().skip(skip_cmd).take(cont_cap) {
             let mut parts = vec![(StyledSpan::new(cont_prefix.clone(), dim), CopySpanKind::Decoration)];
             for sp in spans {
                 parts.push((sp.clone(), CopySpanKind::Literal(sp.text.clone())));
             }
             rows.push(build_mixed_row(parts, width, RowBreakKind::HardNewline));
         }
-        if !expanded && highlighted_cmd.len() > cont_cap + 1 {
-            let hidden = highlighted_cmd.len() - (cont_cap + 1);
+        if !expanded && highlighted_cmd.len() > skip_cmd + cont_cap {
+            let hidden = highlighted_cmd.len() - (skip_cmd + cont_cap);
             rows.push(StyledRow::decoration(
                 vec![StyledSpan::new(
                     truncate_to_width(

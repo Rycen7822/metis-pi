@@ -146,13 +146,17 @@
     {
       "file": "0045-sqlite-session-store.patch",
       "sha256": "bd529ff65db5207ac052eb1c59d7f24e49a60eeb6b5aa2efa63f20f0b0d1e07b"
+    },
+    {
+      "file": "0046-tool-summary-codemode-and-bash.patch",
+      "sha256": "3dfed2ced1178dded7cdc4efa0d6ec75e007a6cc19ccb918091ad57e14f46d5e"
     }
   ],
-  "patchSet": "3979f02f077270ffd3f0fcdf4bfa2376ee407285a5bb4e8f27e0a987b6eba0c7",
+  "patchSet": "b989c7872dca87cf89ad67e889e236f7463ee8595f2a5610c9e716343fb946c3",
   "archive": {
     "file": "pi-1.9.0.tgz",
-    "sha256": "114c5856248fccec76ac4401f732857529a3dcaf9355ec6b140b8e3a888ada00",
-    "bytes": 7807496,
-    "unpackedBytes": 33967421
+    "sha256": "94bf8c54f9b3e6150797ca664cc69358302e1fd9d4e7e85a659e09704f8d1b07",
+    "bytes": 7822254,
+    "unpackedBytes": 34026949
   }
 }

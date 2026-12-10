@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, getDocsPath, getExamplesPath, getReadmePath, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { readToolSummaryConfig } from "../src/configuration/tool-summary.ts";
 
 export default function systemPrompt(pi: ExtensionAPI): void {
   const agentDir = getAgentDir();
@@ -22,7 +23,7 @@ export default function systemPrompt(pi: ExtensionAPI): void {
     options.sections.docs = "Pi documentation (read only when the user asks about Pi itself, its SDK, extensions, themes, skills, or TUI):\n" +
       `- Read ${guidePath} for documentation locations and usage guidance.`;
     if (options.selectedTools.includes("codemode")) {
-      options.sections.metis_codemode = [
+      const codemodeLines = [
         "Use one codemode script for a bounded workflow up to the next step needing model judgment, not a script per tool call.",
         "Keep deterministic pagination, filtering, counting and checks in the program. Batch independent calls with Promise.allSettled; " +
           "run dependent calls and timing measurements in order, and split large fan-outs into bounded batches.",
@@ -30,7 +31,15 @@ export default function systemPrompt(pi: ExtensionAPI): void {
           "check completeness and pagination before treating a result as the whole. Do not hide failures or truncation to save tokens.",
         "Await every outcome that matters. Cancellation does not undo side effects; do not automatically retry an operation " +
           "whose external result is unknown. Return for model judgment or user approval before proceeding when needed.",
-      ].join("\n");
+      ];
+      if (readToolSummaryConfig(agentDir).enabled) {
+        codemodeLines.push(
+          "Provide a concrete, purpose-oriented `toolSummary` naming the goal and target/module (avoid generic labels like 'Run tests'). " +
+            "For multi-phase codemode scripts, group each distinct purpose with `await toolSummary(\"阶段目的与模块\", async (s) => { ... })`; " +
+            "when running sibling `toolSummary` blocks concurrently in Promise.all, call tools via `s.*` (e.g. `s.bash`, `s.read`).",
+        );
+      }
+      options.sections.metis_codemode = codemodeLines.join("\n");
     } else {
       delete options.sections.metis_codemode;
     }

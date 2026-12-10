@@ -44,6 +44,7 @@
 | `0043` | 构建零 `pi-tui` 独立 `dist/bundle/headless.js` 并启用 `enableCompileCache()`，支持共享 `jiti` `moduleCache`（随缓存清理）、`pi.extensionBundle` 实体安全加载及 `pi.host-modules.v1` 桥接。 |
 | `0044` | 实现冷模型目录（`ensureBuiltinProvider`/`ensureAllBuiltinsLoaded`，按需预热已配置/凭据/环境变量提供商及 `google-ai-ultra`，消除 3x 顶层目录加载），并将 `undici`/`yaml`/`diff`/`semver`/内置扩展与 `@earendil-works/pi-mcp` 改为惰性加载。 |
 | `0045` | 为 `SessionEntryStore` 与 `SessionManager` 接入原生 Rust SQLite 会话存储后端（`session-sqlite-store.ts`），支持 `metis-pi.toml` `[sessionStorage]` 灰度切换 `.db`/`.jsonl`、双格式透明发现/直读、热路径外 `PASSIVE`/`TRUNCATE` checkpoint 与 `compaction` 后异步冷区封块。 |
+| `0046` | 支持 `metis-pi.toml` `[toolSummary]` 开关控制的 `bash`/`codemode` 顶层必填 `toolSummary` 参数，在 QuickJS `codemode` 沙箱提供 `toolSummary(label, fn)` 多阶段分组（含并发隔离代理 `s.*`）与 `CodemodeCallTracker`/嵌套调用 `groupId` 实时与落盘追踪。 |
 
 按编号顺序应用现有补丁；被上游覆盖或退役的编号留空（Pi 1.9.0 原生提供 `getAllTools().outputSchema` 与 `api(...)` 脚本内发现，原 `0008`/`0017` 退役）。
 保留上游的会话目录及 cwd 恢复规则、model/thinking 分离记录、树切换后的 thinking 恢复及 clamp 判断；

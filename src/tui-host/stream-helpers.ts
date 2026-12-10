@@ -22,6 +22,64 @@ function boundSingleLine(raw: string, maxChars: number): string | undefined {
 	return collapsed.length > maxChars ? `${collapsed.slice(0, Math.max(1, maxChars - 1))}…` : collapsed;
 }
 
+export function extractToolSummary(
+	args: unknown,
+	maxChars: number = DEFAULT_MAX_TOOL_ARGS_SUMMARY_CHARS,
+): string | undefined {
+	if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+	const raw = (args as Record<string, unknown>).toolSummary;
+	return typeof raw === "string" ? boundSingleLine(raw, maxChars) : undefined;
+}
+
+export interface ExtractedCodemodeGroups {
+	groups: Array<{
+		id: string;
+		summary: string;
+		parentGroupId?: string;
+		status: "running" | "ok" | "error" | "cancelled";
+		sequence: number;
+	}>;
+	callGroups?: Record<string, string>;
+}
+
+export function extractCodemodeGroups(result: unknown): ExtractedCodemodeGroups | undefined {
+	if (!result || typeof result !== "object") return undefined;
+	const details = (result as { details?: unknown }).details;
+	if (!details || typeof details !== "object") return undefined;
+	const rawGroups = (details as { groups?: unknown }).groups;
+	if (!Array.isArray(rawGroups) || rawGroups.length === 0) return undefined;
+	const groups: ExtractedCodemodeGroups["groups"] = [];
+	for (const item of rawGroups.slice(0, 128)) {
+		if (!item || typeof item !== "object") continue;
+		const rec = item as Record<string, unknown>;
+		const id = typeof rec.id === "string" ? rec.id.trim() : "";
+		const summary = typeof rec.summary === "string" ? boundSingleLine(rec.summary, DEFAULT_MAX_TOOL_ARGS_SUMMARY_CHARS) : undefined;
+		if (!id || !summary) continue;
+		const statusRaw = rec.status;
+		const status =
+			statusRaw === "running" || statusRaw === "ok" || statusRaw === "error" || statusRaw === "cancelled"
+				? statusRaw
+				: "ok";
+		const sequence = typeof rec.sequence === "number" && Number.isFinite(rec.sequence) ? Math.max(0, Math.floor(rec.sequence)) : groups.length;
+		const parentGroupId = typeof rec.parentGroupId === "string" && rec.parentGroupId.trim() ? rec.parentGroupId.trim() : undefined;
+		groups.push({ id, summary, ...(parentGroupId ? { parentGroupId } : {}), status, sequence });
+	}
+	if (groups.length === 0) return undefined;
+	const rawCalls = (details as { calls?: unknown }).calls;
+	let callGroups: Record<string, string> | undefined;
+	if (Array.isArray(rawCalls)) {
+		for (const call of rawCalls) {
+			if (!call || typeof call !== "object") continue;
+			const rec = call as Record<string, unknown>;
+			if (typeof rec.id === "string" && rec.id && typeof rec.groupId === "string" && rec.groupId) {
+				callGroups ??= {};
+				callGroups[rec.id] = rec.groupId;
+			}
+		}
+	}
+	return { groups, ...(callGroups ? { callGroups } : {}) };
+}
+
 export function summarizeToolArgs(
 	args: unknown,
 	maxChars: number = DEFAULT_MAX_TOOL_ARGS_SUMMARY_CHARS,

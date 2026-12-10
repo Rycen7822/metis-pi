@@ -2027,3 +2027,112 @@ fn pi_19_model_label_rank_and_auth_login_label() {
         })
     );
 }
+
+#[test]
+fn tool_summary_renders_diamond_status_colors_yellow_title_and_shell_bullet() {
+    let theme = Theme::metis_default();
+    assert_eq!(metis_tui_render::display_width("⬩"), 1);
+
+    let mut direct_bash = CompactToolCard::new("b1", "bash");
+    direct_bash.tool_summary = Some("Inspect repo status".into());
+    direct_bash.args_summary = Some("git status\ngit log -1\necho a\necho b".into());
+    direct_bash.status = ToolCardStatus::Succeeded { duration_ms: Some(25) };
+    let bash_rows = direct_bash.render_rows(96, &theme, false, ColorCapability::TrueColor);
+    assert!(bash_rows[0].plain_text().starts_with("• Inspect repo status"));
+    assert!(!bash_rows[0].plain_text().contains('⬩'));
+    let bash_all: String = bash_rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+    assert!(bash_all.contains("│ git status"), "{bash_all}");
+    assert!(bash_all.contains("… +1 more command line"), "{bash_all}");
+
+    let mut plain_cm_root = CompactToolCard::new("cm-plain", "codemode");
+    plain_cm_root.tool_summary = Some("Top-level codemode goal".into());
+    plain_cm_root.status = ToolCardStatus::Succeeded { duration_ms: Some(100) };
+    let mut plain_child = CompactToolCard::new("cm-plain/1", "bash");
+    plain_child.parent_tool_call_id = Some("cm-plain".into());
+    plain_child.args_summary = Some("echo hi".into());
+    plain_child.status = ToolCardStatus::Succeeded { duration_ms: Some(10) };
+    let plain_tree = CodemodeTreeCard {
+        root: plain_cm_root,
+        children: vec![CodemodeTreeCard::new(plain_child)],
+    };
+    let plain_rows = plain_tree.render_rows(96, &theme, false, ColorCapability::TrueColor);
+    assert!(plain_rows[0].plain_text().contains("codemode  Top-level codemode goal"));
+    let plain_text: String = plain_rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+    assert!(!plain_text.contains('⬩'), "{plain_text}");
+
+    let mut cm_root = CompactToolCard::new("cm1", "codemode");
+    cm_root.tool_summary = Some("Verify build and tests".into());
+    cm_root.status = ToolCardStatus::Succeeded { duration_ms: Some(300) };
+    cm_root.codemode_groups = vec![
+        CodemodeSummaryGroup {
+            id: "g1".into(),
+            summary: "All ok group".into(),
+            parent_group_id: None,
+            status: CodemodeGroupStatus::Succeeded,
+            sequence: 0,
+        },
+        CodemodeSummaryGroup {
+            id: "g2".into(),
+            summary: "All failed group".into(),
+            parent_group_id: None,
+            status: CodemodeGroupStatus::Succeeded,
+            sequence: 1,
+        },
+        CodemodeSummaryGroup {
+            id: "g3".into(),
+            summary: "Mixed group".into(),
+            parent_group_id: None,
+            status: CodemodeGroupStatus::Succeeded,
+            sequence: 2,
+        },
+    ];
+    let mk_child = |id: &str, gid: &str, name: &str, args: &str, status: ToolCardStatus| {
+        let mut c = CompactToolCard::new(id, name);
+        c.parent_tool_call_id = Some("cm1".into());
+        c.group_id = Some(gid.into());
+        c.args_summary = Some(args.into());
+        c.status = status;
+        CodemodeTreeCard::new(c)
+    };
+    let tree = CodemodeTreeCard {
+        root: cm_root,
+        children: vec![
+            mk_child("cm1/1", "g1", "read", "Cargo.toml", ToolCardStatus::Succeeded { duration_ms: Some(5) }),
+            mk_child("cm1/2", "g1", "grep", "foo", ToolCardStatus::Succeeded { duration_ms: Some(5) }),
+            mk_child(
+                "cm1/3",
+                "g2",
+                "bash",
+                "cargo test",
+                ToolCardStatus::Failed { duration_ms: Some(20), exit_code: Some(1) },
+            ),
+            mk_child("cm1/4", "g3", "bash", "npm run lint", ToolCardStatus::Succeeded { duration_ms: Some(10) }),
+            mk_child(
+                "cm1/5",
+                "g3",
+                "bash",
+                "npm test",
+                ToolCardStatus::Failed { duration_ms: Some(15), exit_code: Some(1) },
+            ),
+        ],
+    };
+    let rows = tree.render_rows(96, &theme, false, ColorCapability::TrueColor);
+    let find_group_row = |label: &str| {
+        rows.iter()
+            .find(|r| r.plain_text().contains(label))
+            .unwrap_or_else(|| panic!("missing group row {label}"))
+    };
+    let g1_row = find_group_row("All ok group");
+    let g2_row = find_group_row("All failed group");
+    let g3_row = find_group_row("Mixed group");
+    assert_eq!(g1_row.cells[0].text, "⬩ ");
+    assert_eq!(g1_row.cells[0].style.fg, theme.fg(metis_tui_render::ThemeToken::Success).fg);
+    assert_eq!(g1_row.cells[1].style.fg, theme.fg(metis_tui_render::ThemeToken::MdHeading).fg);
+    assert_eq!(g2_row.cells[0].style.fg, theme.fg(metis_tui_render::ThemeToken::Error).fg);
+    assert_eq!(g3_row.cells[0].style.fg, theme.fg(metis_tui_render::ThemeToken::Dim).fg);
+
+    let full_text: String = rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+    assert!(full_text.contains("│ • Explored"), "{full_text}");
+    assert!(full_text.contains("│ • Failed cargo test"), "{full_text}");
+    assert!(full_text.contains("│ • Ran npm run lint"), "{full_text}");
+}

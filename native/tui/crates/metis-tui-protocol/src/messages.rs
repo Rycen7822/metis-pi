@@ -530,16 +530,31 @@ pub struct BlockDeltaPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CodemodeGroupWire {
+    pub id: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_group_id: Option<String>,
+    pub status: String,
+    pub sequence: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolStartedPayload {
     pub run_id: String,
     pub live_id: String,
     pub tool_call_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     pub tool_name: String,
     pub phase: ToolPhase,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered_lines: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -565,6 +580,10 @@ pub struct ToolPreviewPayload {
     pub rendered_lines: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered_width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemode_groups: Option<Vec<CodemodeGroupWire>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemode_call_groups: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -601,6 +620,10 @@ pub struct ToolFinishedPayload {
     pub rendered_lines: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered_width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemode_groups: Option<Vec<CodemodeGroupWire>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemode_call_groups: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

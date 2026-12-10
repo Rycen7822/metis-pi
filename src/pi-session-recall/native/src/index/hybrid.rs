@@ -251,9 +251,9 @@ pub(self) fn scan_lexical(
         return Ok(scores);
     }
     let mut select = db.prepare(&format!(
-        "SELECT c.id,c.source,-bm25(chunks_fts) FROM chunks_fts
+        "SELECT c.id,c.source,-bm25(chunks_fts, 1.0, 1.0) FROM chunks_fts
          JOIN chunks c ON c.id=chunks_fts.rowid JOIN sources s ON s.id=c.source
-         WHERE {IN_SCOPE} AND chunks_fts MATCH ?4 ORDER BY bm25(chunks_fts),c.id",
+         WHERE {IN_SCOPE} AND chunks_fts MATCH ?4 ORDER BY bm25(chunks_fts, 1.0, 1.0),c.id",
     ))?;
     let mut rows = select.query(params![project, source, ancestors, expression])?;
     let mut collecting = true;

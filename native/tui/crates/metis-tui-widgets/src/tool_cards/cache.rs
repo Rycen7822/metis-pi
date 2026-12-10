@@ -7,8 +7,8 @@ use std::sync::Arc;
 use metis_tui_render::{ColorCapability, StyledRow, Theme, ThemeToken};
 
 use super::{
-    BashExecutionCard, CodemodeTreeCard, CompactToolCard, ThinkingBlockCard, ThinkingDisplayMode,
-    ToolCardStatus, ToolDiffPayload,
+    BashExecutionCard, CodemodeGroupStatus, CodemodeTreeCard, CompactToolCard, ThinkingBlockCard,
+    ThinkingDisplayMode, ToolCardStatus, ToolDiffPayload,
 };
 
 const TOOL_CARD_CACHE_CAP: usize = 128;
@@ -118,9 +118,23 @@ impl DualHasher {
     fn write_compact(&mut self, card: &CompactToolCard) {
         self.write_str(&card.tool_call_id);
         self.write_opt_str(card.parent_tool_call_id.as_deref());
+        self.write_opt_str(card.group_id.as_deref());
         self.write_str(&card.tool_name);
         self.write_opt_str(card.args_summary.as_deref());
+        self.write_opt_str(card.tool_summary.as_deref());
         self.write_opt_str(card.codemode_script.as_deref());
+        self.write_u64(card.codemode_groups.len() as u64);
+        for group in &card.codemode_groups {
+            self.write_str(&group.id);
+            self.write_str(&group.summary);
+            self.write_opt_str(group.parent_group_id.as_deref());
+            self.write_u64(match group.status {
+                CodemodeGroupStatus::Running => 1,
+                CodemodeGroupStatus::Succeeded => 2,
+                CodemodeGroupStatus::Failed => 3,
+            });
+            self.write_u64(group.sequence);
+        }
         match card.status {
             ToolCardStatus::Pending => self.write_u64(1),
             ToolCardStatus::Running => self.write_u64(2),

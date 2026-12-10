@@ -72,7 +72,12 @@ import type {
 	DiagnosticItem,
 	TurnPromptPayload,
 } from "./protocol-types.ts";
-import { extractToolLivePreview, findToolCallArgsInEntry, summarizeToolArgsFor } from "./stream-helpers.ts";
+import {
+	extractToolLivePreview,
+	extractToolSummary,
+	findToolCallArgsInEntry,
+	summarizeToolArgsFor,
+} from "./stream-helpers.ts";
 
 export { createBootPrompter };
 export type {
@@ -752,13 +757,15 @@ export function adaptRuntimeToAdapter(
 							const args = tc?.arguments;
 							const livePreview = extractToolLivePreview(tcName, args);
 							const argsSummary = summarizeToolArgsFor(tcName, args);
-							if (livePreview || argsSummary) {
+							const toolSummary = extractToolSummary(args);
+							if (livePreview || argsSummary || toolSummary) {
 								listener({
 									type: "tool_args_received",
 									runId: currentRunId,
 									toolCallId: tcId,
 									toolName: tcName,
 									...(argsSummary ? { argsSummary } : {}),
+									...(toolSummary ? { toolSummary } : {}),
 								});
 								if (livePreview) {
 									listener({
@@ -791,12 +798,14 @@ export function adaptRuntimeToAdapter(
 				} else if (type === "tool_execution_start") {
 					const toolCallId = String(ev.toolCallId ?? "");
 					const parentToolCallId = nonEmptyString(ev.parentToolCallId);
+					const groupId = nonEmptyString(ev.groupId);
 					if (toolCallId) toolStartTimes.set(toolCallId, Date.now());
 					listener({
 						type: "tool_execution_start",
 						runId: currentRunId,
 						toolCallId,
 						...(parentToolCallId ? { parentToolCallId } : {}),
+						...(groupId ? { groupId } : {}),
 						toolName: String(ev.toolName ?? ""),
 						args: ev.args,
 					});

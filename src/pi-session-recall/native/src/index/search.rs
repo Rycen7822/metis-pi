@@ -57,7 +57,7 @@ impl Index {
             return Ok(LexicalResult::default());
         }
         let mut select = tx.prepare(
-            "SELECT c.id, s.path, s.session_id, s.cwd, e.id, e.parent, c.role, -bm25(chunks_fts),
+            "SELECT c.id, s.path, s.session_id, s.cwd, e.id, e.parent, c.role, -bm25(chunks_fts, 1.0, 1.0),
                     s.device, s.inode, e.byte_offset, e.byte_len, e.terminated,
                     e.line_digest, c.block, c.text_start, c.text_end, s.observed
              FROM chunks_fts
@@ -67,7 +67,7 @@ impl Index {
              WHERE chunks_fts MATCH ?1 AND (?2 IS NULL OR s.cwd=?2)
                AND (?3 IS NULL OR s.id=?3)
                AND (?4 IS NULL OR e.id IN (SELECT value FROM json_each(?4)))
-             ORDER BY bm25(chunks_fts), c.id
+             ORDER BY bm25(chunks_fts, 1.0, 1.0), c.id
              LIMIT ?5",
         )?;
         let candidates = select.query_map(

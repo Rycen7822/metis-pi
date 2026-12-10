@@ -528,8 +528,8 @@ impl SessionReader {
                 content
                     .blocks
                     .into_iter()
-                    .find(|(index, _)| *index == anchor.block)
-                    .and_then(|(_, text)| text.get(anchor.text_bytes.clone()).map(str::to_owned))
+                    .find(|block| block.index == anchor.block)
+                    .and_then(|block| block.text.get(anchor.text_bytes.clone()).map(str::to_owned))
             })
             .ok_or_else(|| "Recall text span does not match the anchored line".into())
     }
@@ -593,16 +593,34 @@ impl Record {
         &self,
         mut emit: impl FnMut(Role, FragmentAnchor, &str) -> Result<()>,
     ) -> Result<()> {
+        self.visit_indexed_fragments(|role, anchor, text, _, _| emit(role, anchor, text))
+    }
+
+    pub fn visit_indexed_fragments(
+        &self,
+        mut emit: impl FnMut(Role, FragmentAnchor, &str, &str, &str) -> Result<()>,
+    ) -> Result<()> {
         if let Some(visible) = &self.visible {
-            for (block, text) in &visible.blocks {
-                visit_paragraphs(text, |text_bytes| {
-                    let fragment = &text[text_bytes.clone()];
+            for block in &visible.blocks {
+                if let Some((summary_text, command_text)) = &block.tool_terms {
+                    if !block.text.is_empty() {
+                        let anchor = FragmentAnchor {
+                            record: self.anchor,
+                            block: block.index,
+                            text_bytes: 0..block.text.len(),
+                        };
+                        emit(visible.role, anchor, &block.text, summary_text, command_text)?;
+                    }
+                    continue;
+                }
+                visit_paragraphs(&block.text, |text_bytes| {
+                    let fragment = &block.text[text_bytes.clone()];
                     let anchor = FragmentAnchor {
                         record: self.anchor,
-                        block: *block,
+                        block: block.index,
                         text_bytes,
                     };
-                    emit(visible.role, anchor, fragment)
+                    emit(visible.role, anchor, fragment, fragment, "")
                 })?;
             }
         }
@@ -666,12 +684,22 @@ struct Block<'a> {
     kind: String,
     #[serde(borrow)]
     text: Option<&'a RawValue>,
+    name: Option<String>,
+    #[serde(borrow)]
+    arguments: Option<&'a RawValue>,
+}
+
+#[derive(Debug)]
+struct VisibleBlock {
+    index: usize,
+    text: String,
+    tool_terms: Option<(String, String)>,
 }
 
 #[derive(Debug)]
 struct Visible {
     role: Role,
-    blocks: Vec<(usize, String)>,
+    blocks: Vec<VisibleBlock>,
 }
 
 #[inline]
@@ -900,19 +928,155 @@ fn decode_entry(bytes: &[u8]) -> Result<(Entry, Option<Visible>)> {
     };
     let content = message.content.ok_or("Missing Pi message content")?.get();
     let blocks = if content.starts_with('"') {
-        vec![(0, serde_json::from_str(content)?)]
+        vec![VisibleBlock {
+            index: 0,
+            text: serde_json::from_str(content)?,
+            tool_terms: None,
+        }]
     } else {
         let wire: Vec<Block<'_>> = serde_json::from_str(content)?;
         let mut visible = Vec::new();
         for (index, block) in wire.into_iter().enumerate() {
             if block.kind == "text" {
                 let text = block.text.ok_or("Missing Pi text block")?;
-                visible.push((index, serde_json::from_str(text.get())?));
+                visible.push(VisibleBlock {
+                    index,
+                    text: serde_json::from_str(text.get())?,
+                    tool_terms: None,
+                });
+            } else if block.kind == "toolCall"
+                && role == Role::Assistant
+                && let Some(tool_block) = decode_tool_call_block(index, block)
+            {
+                visible.push(tool_block);
             }
         }
         visible
     };
     Ok((entry, Some(Visible { role, blocks })))
+}
+
+fn clamp_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    match trimmed.char_indices().nth(max_chars) {
+        Some((idx, _)) => trimmed[..idx].to_owned(),
+        None => trimmed.to_owned(),
+    }
+}
+
+fn collapse_single_line(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    clamp_chars(&collapsed, max_chars)
+}
+
+fn extract_codemode_group_summaries(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let needle = "toolSummary(";
+    let mut rest = code;
+    while let Some(pos) = rest.find(needle) {
+        rest = &rest[pos + needle.len()..];
+        let trimmed = rest.trim_start();
+        let Some(quote) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') else {
+            continue;
+        };
+        let mut chars = trimmed[quote.len_utf8()..].chars();
+        let mut buf = String::new();
+        let mut escaped = false;
+        let mut closed = false;
+        for ch in chars.by_ref() {
+            if escaped {
+                buf.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                closed = true;
+                break;
+            } else if buf.len() < 240 {
+                buf.push(ch);
+            }
+        }
+        if closed {
+            let label = collapse_single_line(&buf, 160);
+            if !label.is_empty() && !out.contains(&label) {
+                out.push(label);
+                if out.len() >= 16 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn decode_tool_call_block(index: usize, block: Block<'_>) -> Option<VisibleBlock> {
+    let raw_name = block.name.as_deref()?.trim();
+    if raw_name.is_empty() {
+        return None;
+    }
+    let args_raw = block.arguments?.get();
+    let args: serde_json::Value = serde_json::from_str(args_raw).ok()?;
+    let obj = args.as_object()?;
+    let lower = raw_name.to_ascii_lowercase();
+    let is_shell = matches!(lower.as_str(), "bash" | "exec_command" | "exec-command" | "powershell");
+    let is_codemode = lower == "codemode";
+
+    let mut summary_parts = Vec::new();
+    if let Some(ts) = obj.get("toolSummary").and_then(|v| v.as_str()) {
+        let clean = collapse_single_line(ts, 200);
+        if !clean.is_empty() {
+            summary_parts.push(clean);
+        }
+    }
+    let command_raw = if is_shell {
+        obj.get("command")
+            .or_else(|| obj.get("cmd"))
+            .and_then(|v| v.as_str())
+    } else if is_codemode {
+        obj.get("code").and_then(|v| v.as_str())
+    } else {
+        None
+    };
+    if is_codemode
+        && let Some(code) = command_raw
+    {
+        for group_label in extract_codemode_group_summaries(code) {
+            if !summary_parts.contains(&group_label) {
+                summary_parts.push(group_label);
+            }
+        }
+    }
+
+    let summary_text = summary_parts.join("; ");
+    let command_text = if let Some(cmd) = command_raw {
+        clamp_chars(cmd, 512)
+    } else if !summary_text.is_empty() {
+        let fallback_keys = ["command", "cmd", "path", "file_path", "pattern", "query", "url", "action", "target"];
+        fallback_keys
+            .iter()
+            .filter_map(|key| obj.get(*key).and_then(|v| v.as_str()))
+            .map(|val| collapse_single_line(val, 200))
+            .find(|val| !val.is_empty())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    if summary_text.is_empty() && command_text.is_empty() {
+        return None;
+    }
+    let display = if summary_text.is_empty() {
+        clamp_chars(&format!("[{raw_name}] {command_text}"), MAX_FRAGMENT_CHARS)
+    } else if command_text.is_empty() {
+        clamp_chars(&format!("[{raw_name}] {summary_text}"), MAX_FRAGMENT_CHARS)
+    } else {
+        clamp_chars(&format!("[{raw_name}] {summary_text}\n{command_text}"), MAX_FRAGMENT_CHARS)
+    };
+    Some(VisibleBlock {
+        index,
+        text: display,
+        tool_terms: Some((summary_text, command_text)),
+    })
 }
 
 fn visit_paragraphs(text: &str, mut emit: impl FnMut(Range<usize>) -> Result<()>) -> Result<()> {

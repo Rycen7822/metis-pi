@@ -1240,9 +1240,11 @@ mod tests {
                 live_id: format!("tc-{i}"),
                 tool_call_id: format!("tc-{i}"),
                 parent_tool_call_id: None,
+                group_id: None,
                 tool_name: "bash".into(),
                 phase: metis_tui_protocol::ToolPhase::Executing,
                 args_summary: Some("echo".into()),
+                tool_summary: None,
                 rendered_lines: None,
                 rendered_width: None,
             });
@@ -1261,6 +1263,8 @@ mod tests {
                 diff: None,
                 rendered_lines: None,
                 rendered_width: None,
+                codemode_groups: None,
+                codemode_call_groups: None,
             });
         }
         let vp_theme = Theme::metis_default();

@@ -21,7 +21,8 @@ fn selected_branch_recovers_only_visible_text_from_its_own_jsonl_records() {
         json!({"type":"message","id":"a","parentId":"m","message":{"role":"assistant","content":[
             {"type":"thinking","thinking":"not visible"},
             {"type":"text","text":format!("{long}\r\n\r\n第二段")},
-            {"type":"toolCall","name":"bash","arguments":{"command":"not visible"}},
+            {"type":"toolCall","name":"read","arguments":{"path":"not-indexed-without-summary.rs"}},
+            {"type":"toolCall","name":"bash","arguments":{"toolSummary":"Inspect repo state","command":"git status -sb"}},
             {"type":"text","text":"同条消息的另一个文本块"}
         ]}}),
         json!({"type":"branch_summary","id":"s","parentId":"m","summary":"not visible"}),
@@ -64,12 +65,13 @@ fn selected_branch_recovers_only_visible_text_from_its_own_jsonl_records() {
         .iter()
         .filter(|(id, _, _, _)| lineage.contains(id))
         .collect();
-    assert_eq!(selected.len(), 5);
+    assert_eq!(selected.len(), 6);
     let expected = [
         (Role::User, escaped.to_owned()),
         (Role::Assistant, "界".repeat(512)),
         (Role::Assistant, "界".to_owned()),
         (Role::Assistant, "第二段".to_owned()),
+        (Role::Assistant, "[bash] Inspect repo state\ngit status -sb".to_owned()),
         (Role::Assistant, "同条消息的另一个文本块".to_owned()),
     ];
     for ((id, role, anchor, text), (expected_role, expected_text)) in

@@ -554,14 +554,24 @@ export interface BlockDeltaPayload {
 	delta: string;
 }
 
+export interface CodemodeGroupWire {
+	id: string;
+	summary: string;
+	parentGroupId?: string;
+	status: "running" | "ok" | "error" | "cancelled";
+	sequence: number;
+}
+
 export interface ToolStartedPayload {
 	runId: string;
 	liveId: string;
 	toolCallId: string;
 	parentToolCallId?: string;
+	groupId?: string;
 	toolName: string;
 	phase: ToolPhase;
 	argsSummary?: string;
+	toolSummary?: string;
 	renderedLines?: string[];
 	renderedWidth?: number;
 }
@@ -577,6 +587,8 @@ export interface ToolPreviewPayload {
 	bodyRef?: BodyRef;
 	renderedLines?: string[];
 	renderedWidth?: number;
+	codemodeGroups?: CodemodeGroupWire[];
+	codemodeCallGroups?: Record<string, string>;
 }
 
 export interface ToolImagePayload {
@@ -600,6 +612,8 @@ export interface ToolFinishedPayload {
 	diff?: string;
 	renderedLines?: string[];
 	renderedWidth?: number;
+	codemodeGroups?: CodemodeGroupWire[];
+	codemodeCallGroups?: Record<string, string>;
 }
 
 export interface EntryLinkPayload {

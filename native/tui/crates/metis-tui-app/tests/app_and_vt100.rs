@@ -312,9 +312,11 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
             live_id: "tc1".into(),
             tool_call_id: "tc1".into(),
             parent_tool_call_id: None,
+            group_id: None,
             tool_name: "bash".into(),
             phase: ToolPhase::Executing,
             args_summary: None,
+            tool_summary: None,
             rendered_lines: None,
             rendered_width: None,
         }),
@@ -333,6 +335,8 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
             body_ref: None,
             rendered_lines: None,
             rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
         }),
     ));
     let _ = app.handle_host_envelope(WireEnvelope::data(
@@ -353,6 +357,8 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
             diff: None,
             rendered_lines: None,
             rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
         }),
     ));
 
@@ -2482,9 +2488,11 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
             live_id: "tc-big".into(),
             tool_call_id: "tc-big".into(),
             parent_tool_call_id: None,
+            group_id: None,
             tool_name: "bash".into(),
             phase: ToolPhase::Executing,
             args_summary: Some("cat big.log".into()),
+            tool_summary: None,
             rendered_lines: None,
             rendered_width: None,
         }),
@@ -2512,6 +2520,8 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
             diff: None,
             rendered_lines: None,
             rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
         }),
     ));
     let _ = app.handle_host_envelope(WireEnvelope::data(
@@ -4191,6 +4201,8 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
             diff: None,
             rendered_lines: None,
             rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
         }),
     ));
     let live_tool_entry = live_img_app.store.doc.entries().first().expect("live tool entry");
@@ -4247,6 +4259,8 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
             diff: None,
             rendered_lines: None,
             rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
         }),
     ));
     let link_cmds = big_img_app.handle_host_envelope(WireEnvelope::data(
@@ -4418,6 +4432,8 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
             diff: None,
             rendered_lines: None,
             rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
         }),
     ));
     let link_cmds = giant_img_app.handle_host_envelope(WireEnvelope::data(
@@ -4607,6 +4623,8 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
             diff: None,
             rendered_lines: None,
             rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
         }),
     ));
     let (_, ansi_hidden) = img_pref_app.render_ansi(None, 100, 30, &emitter);
@@ -5944,9 +5962,11 @@ fn thinking_block_folds_immediately_on_tool_start_and_keeps_per_message_duration
             live_id: "tc-1".into(),
             tool_call_id: "tc-1".into(),
             parent_tool_call_id: None,
+            group_id: None,
             tool_name: "bash".into(),
             phase: ToolPhase::Executing,
             args_summary: Some("echo ok".into()),
+            tool_summary: None,
             rendered_lines: None,
             rendered_width: None,
         }),

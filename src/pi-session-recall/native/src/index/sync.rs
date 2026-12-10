@@ -382,6 +382,7 @@ struct PreparedChunk {
     role: Role,
     anchor: FragmentAnchor,
     terms: String,
+    command_terms: String,
     vector: Option<[u8; DOCUMENT_BYTES]>,
 }
 
@@ -392,7 +393,7 @@ impl Prepared {
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Self> {
         let mut chunks = Vec::new();
-        record.visit_fragments(|role, anchor, text| {
+        record.visit_indexed_fragments(|role, anchor, text, summary_text, command_text| {
             check()?;
             let vector = match encoder {
                 Some(encoder) => {
@@ -403,7 +404,8 @@ impl Prepared {
             chunks.push(PreparedChunk {
                 role,
                 anchor,
-                terms: terms::index(text),
+                terms: terms::index(summary_text),
+                command_terms: terms::index(command_text),
                 vector,
             });
             Ok(())
@@ -445,14 +447,15 @@ impl Prepared {
         let mut insert_chunk = tx.prepare_cached(
             "INSERT INTO chunks(source,entry,role,block,text_start,text_end) VALUES(?,?,?,?,?,?)",
         )?;
-        let mut insert_terms =
-            tx.prepare_cached("INSERT INTO chunks_fts(rowid,terms) VALUES(?,?)")?;
+        let mut insert_terms = tx
+            .prepare_cached("INSERT INTO chunks_fts(rowid,terms,command_terms) VALUES(?,?,?)")?;
         let mut insert_vector =
             tx.prepare_cached("INSERT INTO vectors(chunk,payload,indexed_at,day) VALUES(?,?,?,?)")?;
         for PreparedChunk {
             role,
             anchor,
             terms,
+            command_terms,
             vector,
         } in self.chunks
         {
@@ -470,7 +473,7 @@ impl Prepared {
                 anchor.text_bytes.end,
             ])?;
             let id = tx.last_insert_rowid();
-            insert_terms.execute(params![id, terms])?;
+            insert_terms.execute(params![id, terms, command_terms])?;
             if let Some(vector) = vector {
                 insert_vector.execute(params![id, vector.as_slice(), indexed_at, day])?;
             }

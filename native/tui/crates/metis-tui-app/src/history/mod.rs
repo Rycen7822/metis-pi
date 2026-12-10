@@ -47,9 +47,17 @@ impl ToolCardData {
     pub(crate) fn accounted_bytes(&self) -> usize {
         self.card.tool_call_id.capacity()
             + self.card.parent_tool_call_id.as_ref().map_or(0, String::capacity)
+            + self.card.group_id.as_ref().map_or(0, String::capacity)
             + self.card.tool_name.capacity()
             + self.card.args_summary.as_ref().map_or(0, String::capacity)
+            + self.card.tool_summary.as_ref().map_or(0, String::capacity)
             + self.card.codemode_script.as_ref().map_or(0, String::capacity)
+            + self.card.codemode_groups.iter().map(|g| {
+                g.id.capacity()
+                    + g.summary.capacity()
+                    + g.parent_group_id.as_ref().map_or(0, String::capacity)
+                    + 32
+            }).sum::<usize>()
             + self.card.output_preview.capacity()
             + self.card.language.as_ref().map_or(0, String::capacity)
             + self
@@ -695,9 +703,11 @@ mod tests {
             live_id: "tc-parent".into(),
             tool_call_id: "tc-parent".into(),
             parent_tool_call_id: None,
+            group_id: None,
             tool_name: "codemode".into(),
             phase: ToolPhase::ArgsReceived,
             args_summary: Some("script.ts".into()),
+            tool_summary: None,
             rendered_lines: None,
             rendered_width: None,
         });
@@ -712,6 +722,8 @@ mod tests {
             body_ref: None,
             rendered_lines: None,
             rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
         });
         store.apply_tool_preview(ToolPreviewPayload {
             run_id: "run-1".into(),
@@ -724,15 +736,19 @@ mod tests {
             body_ref: None,
             rendered_lines: None,
             rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
         });
         store.apply_tool_started(ToolStartedPayload {
             run_id: "run-1".into(),
             live_id: "tc-child".into(),
             tool_call_id: "tc-child".into(),
             parent_tool_call_id: Some("tc-parent".into()),
+            group_id: None,
             tool_name: "read".into(),
             phase: ToolPhase::Executing,
             args_summary: None,
+            tool_summary: None,
             rendered_lines: None,
             rendered_width: None,
         });
@@ -1521,9 +1537,11 @@ mod tests {
                 live_id: "tc-late".into(),
                 tool_call_id: "tc-late".into(),
                 parent_tool_call_id: None,
+                group_id: None,
                 tool_name: "read".into(),
                 phase: ToolPhase::Executing,
                 args_summary: Some("a.rs".into()),
+                tool_summary: None,
                 rendered_lines: None,
                 rendered_width: None,
             },
@@ -1541,9 +1559,11 @@ mod tests {
             live_id: "tc-abort".into(),
             tool_call_id: "tc-abort".into(),
             parent_tool_call_id: None,
+            group_id: None,
             tool_name: "bash".into(),
             phase: ToolPhase::Executing,
             args_summary: Some("sleep 10".into()),
+            tool_summary: None,
             rendered_lines: None,
             rendered_width: None,
         });
@@ -1560,9 +1580,11 @@ mod tests {
             live_id: "tc-img".into(),
             tool_call_id: "tc-img".into(),
             parent_tool_call_id: None,
+            group_id: None,
             tool_name: "read".into(),
             phase: ToolPhase::Executing,
             args_summary: None,
+            tool_summary: None,
             rendered_lines: None,
             rendered_width: None,
         });
@@ -1590,6 +1612,8 @@ mod tests {
             diff: None,
             rendered_lines: None,
             rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
         });
         assert!(
             !store.take_needed_tool_expansions_in_viewport(40, 4).iter().any(|(_, id)| id == "tc-img"),
@@ -1629,5 +1653,108 @@ mod tests {
             truncated: false,
         });
         assert!(!store.get_entry("entry-img").unwrap().image_rehydration_exhausted);
+    }
+
+    #[test]
+    fn codemode_and_custom_tool_history_hydrates_tool_summary_and_groups() {
+        let mut store = DocStore::default();
+        store.set_snapshot(sample_snapshot("tr-cm-g"));
+        let page = metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot("tr-cm-g"),
+            items: vec![
+                metis_tui_protocol::HistoryItem {
+                    entry_id: "asst-cm-g".into(),
+                    parent_id: None,
+                    entry_type: "message".into(),
+                    role: Some("assistant".into()),
+                    custom_type: None,
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    preview_text: Some(String::new()),
+                    truncated: false,
+                    oversized: false,
+                    raw_bytes: 0,
+                    body_ref: None,
+                    tool_call_id: None,
+                    parent_tool_call_id: None,
+                    group_key: None,
+                    body: Some(serde_json::json!({
+                        "type": "message",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "toolCall",
+                                    "id": "call-cm-g",
+                                    "name": "codemode",
+                                    "arguments": {
+                                        "toolSummary": "Check build and git status",
+                                        "code": "await toolSummary('Inspect git', async (s) => s.bash({ command: 'git status' }));"
+                                    }
+                                }
+                            ]
+                        }
+                    })),
+                },
+                metis_tui_protocol::HistoryItem {
+                    entry_id: "tr-cm-g".into(),
+                    parent_id: Some("asst-cm-g".into()),
+                    entry_type: "message".into(),
+                    role: Some("toolResult".into()),
+                    custom_type: None,
+                    timestamp: "2026-01-01T00:00:01Z".into(),
+                    preview_text: Some("Script completed\nWall time 0.2 seconds\nOutput:\nok".into()),
+                    truncated: false,
+                    oversized: false,
+                    raw_bytes: 0,
+                    body_ref: None,
+                    tool_call_id: Some("call-cm-g".into()),
+                    parent_tool_call_id: None,
+                    group_key: Some("call-cm-g".into()),
+                    body: Some(serde_json::json!({
+                        "type": "message",
+                        "message": {
+                            "role": "toolResult",
+                            "toolCallId": "call-cm-g",
+                            "toolName": "codemode",
+                            "content": [{ "type": "text", "text": "Script completed\nWall time 0.2 seconds\nOutput:\nok" }],
+                            "details": {
+                                "groups": [
+                                    { "id": "g1", "summary": "Inspect git", "status": "ok", "sequence": 0 }
+                                ],
+                                "calls": [
+                                    {
+                                        "id": "call-cm-g/1",
+                                        "name": "bash",
+                                        "args": "{\"command\":\"git status\"}",
+                                        "status": "ok",
+                                        "groupId": "g1",
+                                        "sequence": 1
+                                    }
+                                ]
+                            }
+                        }
+                    })),
+                },
+            ],
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 1,
+            active_run_ids: Vec::new(),
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: 1,
+        };
+        store.apply_history_page(None, page);
+        let tr = store.get_entry("tr-cm-g").expect("codemode result entry");
+        let body = tr.hydrated.as_ref().expect("hydrated");
+        let root = &body.tool_card.as_ref().unwrap().card;
+        assert_eq!(root.tool_summary.as_deref(), Some("Check build and git status"));
+        assert_eq!(root.codemode_groups.len(), 1);
+        assert_eq!(root.codemode_groups[0].summary, "Inspect git");
+        assert_eq!(body.child_tools.len(), 1);
+        assert_eq!(body.child_tools[0].card.group_id.as_deref(), Some("g1"));
     }
 }

@@ -491,3 +491,11 @@ mapRows = 16
 format = "jsonl"
 # SQLite WAL 持久性模式："normal"（默认，空闲 PASSIVE checkpoint）或 "full"（每笔 fsync）。
 synchronous = "normal"
+
+# =============================================================================
+# 13. 工具摘要模式 / Tool summary
+# =============================================================================
+[toolSummary]
+# 启用后为 bash / exec_command / codemode 注入必填 toolSummary 参数，并在 codemode 内提供
+# toolSummary("目的", async (s) => { ... }) 多阶段分组及 Rust TUI ⬩ 摘要折叠；关闭则零额外 token。
+enabled = true

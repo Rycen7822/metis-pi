@@ -876,6 +876,9 @@ impl DocStore {
                 if card.card.args_summary.is_none() {
                     card.card.args_summary = call_data.card.args_summary;
                 }
+                if card.card.tool_summary.is_none() {
+                    card.card.tool_summary = call_data.card.tool_summary;
+                }
                 if card.card.codemode_script.is_none() {
                     card.card.codemode_script = call_data.card.codemode_script;
                 }

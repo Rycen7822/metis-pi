@@ -1,12 +1,12 @@
 use std::time::Instant;
 
 use metis_tui_protocol::{
-    BlockDeltaPayload, BodyRef, Durability, EntryLinkPayload, ToolFinishedPayload, ToolPhase,
-    ToolPreviewPayload, ToolStartedPayload,
+    BlockDeltaPayload, BodyRef, CodemodeGroupWire, Durability, EntryLinkPayload,
+    ToolFinishedPayload, ToolPhase, ToolPreviewPayload, ToolStartedPayload,
 };
 use metis_tui_widgets::{
-    BashExecutionCard, CompactToolCard, KnownToolKind, ThinkingDisplayMode, ToolCardStatus,
-    ToolDiffPayload, parse_codemode_wall_time_ms,
+    BashExecutionCard, CodemodeGroupStatus, CodemodeSummaryGroup, CompactToolCard, KnownToolKind,
+    ThinkingDisplayMode, ToolCardStatus, ToolDiffPayload, parse_codemode_wall_time_ms,
 };
 
 use super::super::hydrate::infer_language_from_summary;
@@ -17,14 +17,48 @@ use super::super::{
 use super::thinking::rendered_thinking_run_slots;
 use super::{DocStore, find_tool_card_mut};
 
-fn settle_pending_tools(body: &mut HydratedBody) {
-    if let Some(data) = body.tool_card.as_mut()
-        && matches!(data.card.status, ToolCardStatus::Pending | ToolCardStatus::Running)
+fn apply_codemode_group_updates(
+    body: &mut HydratedBody,
+    tool_call_id: &str,
+    codemode_groups: Option<&[CodemodeGroupWire]>,
+    codemode_call_groups: Option<&std::collections::BTreeMap<String, String>>,
+) {
+    if let Some(groups) = codemode_groups
+        && let Some(data) = find_tool_card_mut(body, tool_call_id)
     {
-        data.card.status = ToolCardStatus::Failed {
-            duration_ms: None,
-            exit_code: None,
-        };
+        data.card.codemode_groups = groups
+            .iter()
+            .map(|g| CodemodeSummaryGroup {
+                id: g.id.clone(),
+                summary: g.summary.clone(),
+                parent_group_id: g.parent_group_id.clone(),
+                status: CodemodeGroupStatus::from_wire(&g.status),
+                sequence: g.sequence,
+            })
+            .collect();
+    }
+    if let Some(call_groups) = codemode_call_groups {
+        for child in &mut body.child_tools {
+            if let Some(gid) = call_groups.get(&child.card.tool_call_id) {
+                child.card.group_id = Some(gid.clone());
+            }
+        }
+    }
+}
+
+fn settle_pending_tools(body: &mut HydratedBody) {
+    if let Some(data) = body.tool_card.as_mut() {
+        if matches!(data.card.status, ToolCardStatus::Pending | ToolCardStatus::Running) {
+            data.card.status = ToolCardStatus::Failed {
+                duration_ms: None,
+                exit_code: None,
+            };
+        }
+        for group in &mut data.card.codemode_groups {
+            if group.status == CodemodeGroupStatus::Running {
+                group.status = CodemodeGroupStatus::Failed;
+            }
+        }
     }
     for child in &mut body.child_tools {
         if matches!(child.card.status, ToolCardStatus::Pending | ToolCardStatus::Running) {
@@ -285,6 +319,8 @@ impl DocStore {
             self.close_active_thinking(Instant::now());
         }
         let args_summary = payload.args_summary.clone();
+        let tool_summary = payload.tool_summary.clone();
+        let group_id = payload.group_id.clone();
         let status = if !is_live {
             ToolCardStatus::Failed {
                 duration_ms: None,
@@ -313,6 +349,12 @@ impl DocStore {
                     if args_summary.is_some() {
                         child.card.args_summary = args_summary;
                     }
+                    if tool_summary.is_some() {
+                        child.card.tool_summary = tool_summary;
+                    }
+                    if group_id.is_some() {
+                        child.card.group_id = group_id;
+                    }
                     if language.is_some() {
                         child.card.language = language;
                     }
@@ -322,7 +364,9 @@ impl DocStore {
                 } else {
                     let mut card = CompactToolCard::new(payload.tool_call_id, payload.tool_name);
                     card.parent_tool_call_id = Some(parent_id_owned);
+                    card.group_id = group_id;
                     card.args_summary = args_summary;
+                    card.tool_summary = tool_summary;
                     card.status = status;
                     card.language = language;
                     card.custom_rendered_lines = payload.rendered_lines;
@@ -345,6 +389,12 @@ impl DocStore {
                     if args_summary.is_some() {
                         data.card.args_summary = args_summary;
                     }
+                    if tool_summary.is_some() {
+                        data.card.tool_summary = tool_summary;
+                    }
+                    if group_id.is_some() {
+                        data.card.group_id = group_id;
+                    }
                     if language.is_some() {
                         data.card.language = language;
                     }
@@ -360,7 +410,9 @@ impl DocStore {
         let mut body = HydratedBody::empty();
         let mut card = CompactToolCard::new(payload.tool_call_id, payload.tool_name);
         card.parent_tool_call_id = payload.parent_tool_call_id;
+        card.group_id = group_id;
         card.args_summary = args_summary;
+        card.tool_summary = tool_summary;
         card.status = status;
         card.language = language;
         card.custom_rendered_lines = payload.rendered_lines;
@@ -386,6 +438,12 @@ impl DocStore {
             return;
         };
         self.mutate_entry_body(idx, None, |_, body| {
+            apply_codemode_group_updates(
+                body,
+                &payload.tool_call_id,
+                payload.codemode_groups.as_deref(),
+                payload.codemode_call_groups.as_ref(),
+            );
             if let Some(data) = find_tool_card_mut(body, &payload.tool_call_id) {
                 if data.card.kind() == KnownToolKind::Codemode {
                     if !payload.preview_text.is_empty()
@@ -414,9 +472,11 @@ impl DocStore {
                 live_id: payload.live_id.clone(),
                 tool_call_id: payload.tool_call_id.clone(),
                 parent_tool_call_id: payload.parent_tool_call_id.clone(),
+                group_id: None,
                 tool_name: payload.tool_name.clone(),
                 phase: ToolPhase::Executing,
                 args_summary: None,
+                tool_summary: None,
                 rendered_lines: None,
                 rendered_width: None,
             });
@@ -470,6 +530,12 @@ impl DocStore {
                     data.card.custom_rendered_lines = payload.rendered_lines;
                 }
             }
+            apply_codemode_group_updates(
+                body,
+                &payload.tool_call_id,
+                payload.codemode_groups.as_deref(),
+                payload.codemode_call_groups.as_ref(),
+            );
             if !hydrated_images.is_empty() {
                 let has_placeholder = hydrated_images.iter().any(|img| img.png_bytes.is_none());
                 body.images.extend(hydrated_images);
