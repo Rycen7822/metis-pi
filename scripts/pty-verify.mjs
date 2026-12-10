@@ -5,9 +5,9 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import http from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { createMockOpenAIServer, createTmuxHarness, messageText, sgrMouse, toolCall } from "./lib/pty-harness.mjs";
 
 const PI_BIN = process.env.PI_BIN ?? execFileSync("which", ["pi"], { encoding: "utf8" }).trim();
 execFileSync(PI_BIN, ["--version"], { stdio: "ignore" });
@@ -59,82 +59,23 @@ for (const probe of ["pcx-pty-mux-a", "pcx-pty-mux-b"]) {
 // published copy of THIS extension) must not shadow the code under test.
 const ISOLATED_ENV = { ...process.env, HOME: HOME_DIR, PI_CODING_AGENT_DIR: AGENT_DIR };
 
-const toolCall = (id, name, args, index = 0) => ({
-  index, id, type: "function", function: { name, arguments: JSON.stringify(args) },
-});
 // Journeys supply response data; this transport never interprets prompts or tool history.
-let lastRequest;
-const responses = [];
-const unexpectedRequests = [];
-let retryResponse;
-const messageText = (message) => typeof message?.content === "string"
-  ? message.content : (message?.content ?? []).map((part) => part.text ?? "").join("\n");
-const lastUserText = () => messageText(lastRequest?.messages?.findLast((message) => message.role === "user"));
-const server = http.createServer((req, res) => {
-  if (req.method === "POST" && req.url.startsWith("/v1/chat/completions")) {
-    let body = "";
-    req.on("data", (chunk) => { body += chunk; });
-    req.on("end", async () => {
-      let parsed;
-      try { parsed = JSON.parse(body); } catch { parsed = {}; }
-      lastRequest = parsed;
-      const response = responses.shift() ?? retryResponse;
-      if (!response) unexpectedRequests.push(parsed);
-      if (!response || response.error) {
-        retryResponse = response; // A planned provider failure also answers Pi's retries.
-        res.writeHead(500, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { message: response?.error ?? "Unexpected PTY provider request" } }));
-        return;
-      }
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      const send = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
-      const usage = {
-        prompt_tokens: 1200,
-        completion_tokens: 80,
-        total_tokens: 1280,
-        prompt_tokens_details: { cached_tokens: 1000 },
-      };
-      const base = { id: "chatcmpl-pcx", object: "chat.completion.chunk", created: 1, model: "pcx-mock-model" };
-      const chunk = (delta, finish_reason = null) =>
-        send({ ...base, choices: [{ index: 0, delta, finish_reason }] });
-      const finish = (reason) => {
-        chunk({}, reason);
-        send({ ...base, choices: [], usage });
-        res.end("data: [DONE]\n\n");
-      };
-      const streamField = async (field, text, size, interval) => {
-        for (let offset = 0; offset < text.length; offset += size) {
-          await delay(interval);
-          chunk({ [field]: text.slice(offset, offset + size) });
-        }
-      };
-      if (response.calls) {
-        chunk({ role: "assistant", tool_calls: response.calls });
-        await delay(400);
-        finish("tool_calls");
-        return;
-      }
-      if (response.reasoning) {
-        await streamField("reasoning_content", response.reasoning, 80, 300);
-        await delay(300);
-      }
-      chunk({ role: "assistant", content: "" });
-      await streamField("content", response.text, response.streamed ? 2 : response.text.length, response.streamed ? 250 : 0);
-      await delay(200);
-      finish("stop");
-    });
-    return;
-  }
-  if (req.url.startsWith("/v1/models")) {
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ object: "list", data: [{ id: "pcx-mock-model", object: "model" }] }));
-    return;
-  }
-  res.writeHead(404).end("{}");
+const mock = createMockOpenAIServer({
+  models: ["pcx-mock-model"],
+  defaultModel: "pcx-mock-model",
+  completionId: "chatcmpl-pcx",
+  unexpectedMessage: "Unexpected PTY provider request",
+  stickyErrors: true,
+  reasoningChunkSize: 80,
+  reasoningIntervalMs: 300,
+  reasoningPostDelayMs: 300,
+  toolCallDelayMs: 400,
+  streamedChunkSize: 2,
+  streamedIntervalMs: 250,
+  finishDelayMs: 200,
 });
-
-await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-const PORT = server.address().port;
+const { server, responses, unexpectedRequests, lastUserText } = mock;
+const PORT = await mock.listen();
 
 fs.writeFileSync(path.join(AGENT_DIR, "models.json"), JSON.stringify({
   providers: {
@@ -177,33 +118,16 @@ execFileSync(PI_BIN, ["install", path.resolve(new URL("..", import.meta.url).pat
 });
 
 const SESSION = `pcx-pty-${process.pid}`;
-const tmux = (args, options) => execFileSync("tmux", ["-L", SESSION, ...args], options);
-/** Both views capture the same scrollback; ANSI is needed only for visual attributes. */
-const capture = (styled = false) => {
-  try {
-    return tmux(["capture-pane", "-p", ...(styled ? ["-e"] : []), "-t", SESSION, "-S", "-200"], { encoding: "utf8" });
-  } catch {
-    return "";
-  }
-};
-const sendKeys = (keys) => tmux(["send-keys", "-t", SESSION, ...keys]);
-const type = (text) => sendKeys(["-l", text]);
+const { tmux, capture, sendKeys, type, sendRaw, waitUntil, waitFor, startSession } = createTmuxHarness({
+  session: SESSION,
+  scrollbackLines: 200,
+  defaultPollMs: 300,
+  failSliceChars: 2200,
+});
 const submit = (text) => {
   type(text);
   sendKeys(["Enter"]);
 };
-const waitUntil = async (check, timeoutMs, label, intervalMs = 300) => {
-  const start = Date.now();
-  for (;;) {
-    const frame = capture();
-    const found = check(frame);
-    if (found !== undefined) return found;
-    if (Date.now() - start > timeoutMs) assert.fail(`timeout waiting for ${label}:\n${frame.slice(-2200)}`);
-    await delay(intervalMs);
-  }
-};
-const waitFor = (pattern, timeoutMs, label) =>
-  waitUntil((frame) => pattern.test(frame) ? frame : undefined, timeoutMs, label);
 const copiedTexts = () => fs.existsSync(CLIPBOARD_SINK)
   ? fs.readFileSync(CLIPBOARD_SINK, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line).text)
   : [];
@@ -245,18 +169,14 @@ const cellOf = (rowText, needle, offset = 0) => {
   const at = rowText.indexOf(needle) + offset;
   return visibleWidth(rowText.slice(0, at)) + 1;
 };
-const sgrSeq = (button, x, y, release) => {
-  const s = `\x1b[<${button};${x};${y}${release ? "m" : "M"}`;
-  return [...Buffer.from(s, "utf8")].map((b) => b.toString(16).padStart(2, "0"));
-};
 /** Click on a viewport row (0-based; SGR button 0 = left, 2 = right). */
 const clickRow = (rowIndex0, col, button = 0) => {
-  sendKeys(["-H", ...sgrSeq(button, col, rowIndex0 + 1)]);
-  sendKeys(["-H", ...sgrSeq(button, col, rowIndex0 + 1, true)]);
+  sendRaw(sgrMouse(button, col, rowIndex0 + 1));
+  sendRaw(sgrMouse(button, col, rowIndex0 + 1, true));
 };
 /** Wheel over a viewport row (64 = up / older, 65 = down / newer). */
 const wheelRow = (rowIndex0, col, up = true) => {
-  sendKeys(["-H", ...sgrSeq(up ? 64 : 65, col, rowIndex0 + 1)]);
+  sendRaw(sgrMouse(up ? 64 : 65, col, rowIndex0 + 1));
 };
 const visibleText = () => visibleRows(capture()).join("\n");
 const waitForVisible = (pattern, timeoutMs, label) =>
@@ -264,18 +184,8 @@ const waitForVisible = (pattern, timeoutMs, label) =>
     timeoutMs, `${label} (visible rows only)`);
 
 /** Start a fresh TUI for each journey on the same isolated tmux server. */
-let journeyStarted = false;
 const bootPi = () => {
-  if (journeyStarted) tmux(["kill-session", "-t", SESSION], { stdio: "pipe" });
-  tmux(["new-session", "-d", "-s", SESSION, "-x", "120", "-y", "35", "-c", WORKSPACE]);
-  // Killing the last session otherwise starts asynchronous server shutdown;
-  // the next new-session can connect to that dying server on the same socket.
-  tmux(["set-option", "-s", "exit-empty", "off"]);
-  journeyStarted = true;
-  tmux(["set-option", "-g", "mouse", "on"]);
-  tmux(["set-option", "-g", "extended-keys", "on"]);
-  tmux(["set-option", "-g", "set-clipboard", "off"]);
-  tmux(["set-option", "-g", "allow-passthrough", "off"]);
+  startSession(WORKSPACE);
   // Keep asynchronous update banners from moving mouse targets.
   sendKeys([
     "-l",
@@ -295,7 +205,7 @@ const bootPi = () => {
 };
 const startJourney = async (name) => {
   assert.equal(responses.length, 0, `${name}: the preceding journey consumed its planned responses`);
-  retryResponse = undefined;
+  mock.clearRetryResponse();
   // Distinct names isolate each journey in its own workspace.
   WORKSPACE = path.join(ROOT, name);
   fs.mkdirSync(WORKSPACE, { recursive: true });
@@ -381,7 +291,7 @@ try {
 
     submit("please PCX_TOOL now");
     await waitForAfter(/Worked for/, "PCX_TOOL_MARK", 60_000, "post-tool Worked summary");
-    const toolResult = lastRequest.messages.find((message) => message.role === "tool" && message.tool_call_id === "call_pcx1");
+    const toolResult = mock.getLastRequest().messages.find((message) => message.role === "tool" && message.tool_call_id === "call_pcx1");
     assert.equal(lastUserText(), "please PCX_TOOL now");
     assert.equal(messageText(toolResult).trim(), "PCX_TOOL_MARK", "the provider receives stdout from the real bash execution");
 

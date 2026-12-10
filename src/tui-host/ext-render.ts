@@ -9,7 +9,7 @@ import {
 	matchVtDataToKeyId,
 } from "./keybindings-config.ts";
 import { emptyCompletionResult } from "./metis-bridges/bridge-helpers.ts";
-import { utf16ToUtf8ByteOffset, utf8ByteOffsetToUtf16 } from "./metis-bridges/completions.ts";
+import { buildCompletionResult, toUtf16Cursor } from "./metis-bridges/completions.ts";
 import type { MetisBridgeRegistry } from "./metis-bridges/registry.ts";
 import type { NativeExtensionUIContext, NativeUiBridge } from "./native-ui-context.ts";
 import type {
@@ -966,10 +966,7 @@ export class ExtensionRenderHost {
 			id: "ext-autocomplete",
 			priority: 5,
 			query: async (query: CompletionQueryPayload, signal: AbortSignal): Promise<CompletionResultPayload> => {
-				const isUtf8 = query.coordUnit === "utf8_byte";
-				const cursorUtf16 = isUtf8
-					? utf8ByteOffsetToUtf16(query.lineText, query.cursor)
-					: Math.max(0, Math.min(query.lineText.length, query.cursor));
+				const cursorUtf16 = toUtf16Cursor(query.lineText, query.cursor, query.coordUnit);
 				const res = await this.autocompleteProvider.getSuggestions?.([query.lineText], 0, cursorUtf16, {
 					signal,
 				});
@@ -977,21 +974,12 @@ export class ExtensionRenderHost {
 					return emptyCompletionResult(query);
 				}
 				const prefixLen = typeof res.prefix === "string" ? res.prefix.length : query.prefix.length;
-				const toCoord = (u16: number) => (isUtf8 ? utf16ToUtf8ByteOffset(query.lineText, u16) : u16);
-				const replaceStart = toCoord(Math.max(0, cursorUtf16 - prefixLen));
-				const replaceEnd = toCoord(cursorUtf16);
 				const items: CompletionItem[] = res.items.slice(0, query.limit || 50).map((it) => ({
 					value: String(it.value),
 					label: String(it.label ?? it.value),
 					...(typeof it.description === "string" ? { description: it.description } : {}),
 				}));
-				return {
-					draftRev: query.draftRev,
-					coordUnit: query.coordUnit,
-					replaceStart,
-					replaceEnd,
-					items,
-				};
+				return buildCompletionResult(query, query.lineText, Math.max(0, cursorUtf16 - prefixLen), cursorUtf16, items);
 			},
 		});
 	}

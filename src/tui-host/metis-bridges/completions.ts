@@ -32,13 +32,13 @@ export function utf16ToUtf8ByteOffset(text: string, utf16Offset: number): number
 	return Buffer.byteLength(text.slice(0, clamped), "utf8");
 }
 
-function toUtf16Cursor(lineText: string, cursor: number, coordUnit: CoordUnit): number {
+export function toUtf16Cursor(lineText: string, cursor: number, coordUnit: CoordUnit): number {
 	if (Number.isNaN(cursor) || cursor <= 0) return 0;
 	if (coordUnit === "utf8_byte") return utf8ByteOffsetToUtf16(lineText, cursor);
 	return Math.max(0, Math.min(lineText.length, cursor));
 }
 
-function buildCompletionResult(
+export function buildCompletionResult(
 	req: CompletionQueryPayload,
 	lineText: string,
 	startUtf16: number,
@@ -48,6 +48,25 @@ function buildCompletionResult(
 	const replaceStart = req.coordUnit === "utf8_byte" ? utf16ToUtf8ByteOffset(lineText, startUtf16) : startUtf16;
 	const replaceEnd = req.coordUnit === "utf8_byte" ? utf16ToUtf8ByteOffset(lineText, endUtf16) : endUtf16;
 	return { draftRev: req.draftRev, coordUnit: req.coordUnit, replaceStart, replaceEnd, items };
+}
+
+export function formatSkillCompletionItems(
+	skills: readonly { name: string; description?: string | undefined }[],
+	trigger: string,
+	needle: string,
+	limit: number,
+): CompletionItem[] {
+	const lower = needle.toLowerCase();
+	const prefix = trigger === "/" ? "/skill:" : "￥";
+	return skills
+		.filter((skill) => lower.length === 0 || skill.name.toLowerCase().includes(lower))
+		.slice(0, limit)
+		.map((skill) => ({
+			value: `${prefix}${skill.name} `,
+			label: `skill:${skill.name}`,
+			...(skill.description ? { description: skill.description } : {}),
+			kind: "skill",
+		}));
 }
 
 export interface CommandCompletionEntry {
@@ -143,17 +162,8 @@ export class CompletionBridge implements MetisBridge, CompletionSourceProvider {
 			if (skillCtx || firstSkillMatch) {
 				const partial = skillCtx ? skillCtx.partial : beforeCursor;
 				const trigger = skillCtx ? skillCtx.trigger : "/";
-				const needle = (skillCtx ? skillCtx.needle : (firstSkillMatch?.[1] ?? "")).toLowerCase();
-				const prefix = trigger === "/" ? "/skill:" : "￥";
-				const items: CompletionItem[] = this.listSkillsFn()
-					.filter((skill) => needle.length === 0 || skill.name.toLowerCase().includes(needle))
-					.slice(0, limit)
-					.map((skill) => ({
-						value: `${prefix}${skill.name} `,
-						label: `skill:${skill.name}`,
-						...(skill.description ? { description: skill.description } : {}),
-						kind: "skill",
-					}));
+				const needle = skillCtx ? skillCtx.needle : (firstSkillMatch?.[1] ?? "");
+				const items = formatSkillCompletionItems(this.listSkillsFn(), trigger, needle, limit);
 				if (items.length > 0) {
 					return buildCompletionResult(req, line, cursorUtf16 - partial.length, cursorUtf16, items);
 				}

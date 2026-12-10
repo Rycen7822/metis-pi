@@ -1,4 +1,4 @@
-use crate::oklab::{Okhsl, Oklch, mix_rgb_oklch, okhsl_to_rgb, oklab_distance_sq, oklch_to_rgb, rgb_to_oklab};
+use crate::oklab::{Okhsl, Oklch, okhsl_to_rgb, oklab_distance_sq, oklch_to_rgb, rgb_to_oklab};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -131,15 +131,6 @@ pub fn rgb_to_ansi16(r: u8, g: u8, b: u8) -> u8 {
 }
 
 impl Color {
-    pub fn to_rgb(self) -> Option<(u8, u8, u8)> {
-        match self {
-            Color::Default => None,
-            Color::Ansi16(i) => Some(BASIC_16_RGB[usize::from(i.min(15))]),
-            Color::Indexed256(i) => Some(indexed256_to_rgb(i)),
-            Color::Rgb(r, g, b) => Some((r, g, b)),
-        }
-    }
-
     pub fn downgrade(self, cap: ColorCapability) -> Color {
         match (self, cap) {
             (Color::Default, _) | (_, ColorCapability::Mono) => Color::Default,
@@ -153,19 +144,6 @@ impl Color {
                 Color::Ansi16(rgb_to_ansi16(r, g, b))
             }
             (Color::Rgb(r, g, b), ColorCapability::Ansi16) => Color::Ansi16(rgb_to_ansi16(r, g, b)),
-        }
-    }
-
-    /// Mix two concrete colors in OKLCH space (`t` in `0.0..=1.0`).
-    pub fn mix_oklch(self, other: Color, t: f64) -> Color {
-        match (self.to_rgb(), other.to_rgb()) {
-            (Some(a), Some(b)) => {
-                let (r, g, bl) = mix_rgb_oklch(a, b, t);
-                Color::Rgb(r, g, bl)
-            }
-            (Some(_), None) => self,
-            (None, Some(_)) => other,
-            (None, None) => Color::Default,
         }
     }
 
@@ -543,10 +521,6 @@ impl Theme {
 
     pub const fn color(&self, token: ThemeToken) -> Color {
         self.colors[token as usize]
-    }
-
-    pub fn color_for(&self, token: ThemeToken, cap: ColorCapability) -> Color {
-        self.colors[token as usize].downgrade(cap)
     }
 
     pub const fn fg(&self, token: ThemeToken) -> Style {

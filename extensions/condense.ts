@@ -12,31 +12,26 @@ export default function condense(pi: ExtensionAPI): void {
   let active = false;
   let generation = 0;
 
+  const warnIfExternalCondense = (ctx: { ui: { notify: (msg: string, level: "warning") => void } }): boolean => {
+    if (!pi.getAllTools().some((tool) => tool.name === "context_tree_query")) return false;
+    ctx.ui.notify(
+      "metis-pi: external context_tree_query detected; built-in condense is inactive. " +
+        "Remove the separate pi-condense installation and reload to use the built-in " +
+        "version. Existing configuration and archives are preserved.",
+      "warning",
+    );
+    return true;
+  };
+
   pi.on("session_start", async (_event, ctx) => {
     active = true;
     const epoch = ++generation;
     if (!runtime) {
-      if (pi.getAllTools().some((tool) => tool.name === "context_tree_query")) {
-        ctx.ui.notify(
-          "metis-pi: external context_tree_query detected; built-in condense is inactive. " +
-            "Remove the separate pi-condense installation and reload to use the built-in " +
-            "version. Existing configuration and archives are preserved.",
-          "warning",
-        );
-        return;
-      }
+      if (warnIfExternalCondense(ctx)) return;
       const { createCondenseRuntime } = await loadCondenseModule();
       if (!active || epoch !== generation) return;
       if (!runtime) {
-        if (pi.getAllTools().some((tool) => tool.name === "context_tree_query")) {
-          ctx.ui.notify(
-            "metis-pi: external context_tree_query detected; built-in condense is inactive. " +
-              "Remove the separate pi-condense installation and reload to use the built-in " +
-              "version. Existing configuration and archives are preserved.",
-            "warning",
-          );
-          return;
-        }
+        if (warnIfExternalCondense(ctx)) return;
         runtime = createCondenseRuntime(pi);
       }
     }

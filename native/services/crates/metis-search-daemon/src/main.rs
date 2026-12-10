@@ -590,22 +590,24 @@ fn handle_create(
         return Response::err(request_id, "Client disconnected");
     }
 
+    let track_handle = |res: Result<u64, String>| match res {
+        Ok(handle) => {
+            if let Some(ctx) = conn_ctx
+                && !ctx.try_track_handle(handle)
+            {
+                if let Some(detached) = state.detach_instance(handle) {
+                    detached.close_resources();
+                }
+                return Response::err(request_id, "Client disconnected");
+            }
+            Response::ok(request_id, CreateData { handle })
+        }
+        Err(error) => Response::err(request_id, error),
+    };
+
     let ws_key = WorkspaceKey::from_params(&params);
     if let Some(reused) = state.try_reuse_workspace(&ws_key) {
-        return match reused {
-            Ok(handle) => {
-                if let Some(ctx) = conn_ctx
-                    && !ctx.try_track_handle(handle)
-                {
-                    if let Some(detached) = state.detach_instance(handle) {
-                        detached.close_resources();
-                    }
-                    return Response::err(request_id, "Client disconnected");
-                }
-                Response::ok(request_id, CreateData { handle })
-            }
-            Err(error) => Response::err(request_id, error),
-        };
+        return track_handle(reused);
     }
 
     let picker = SharedFilePicker::default();
@@ -648,31 +650,27 @@ fn handle_create(
     }
 
     let instance = Arc::new(Instance::new(picker, frecency, query_tracker));
-    match state.insert_instance(ws_key, instance) {
-        Ok(handle) => {
-            if let Some(ctx) = conn_ctx
-                && !ctx.try_track_handle(handle)
-            {
-                if let Some(detached) = state.detach_instance(handle) {
-                    detached.close_resources();
-                }
-                return Response::err(request_id, "Client disconnected");
-            }
-            Response::ok(request_id, CreateData { handle })
-        }
-        Err(error) => Response::err(request_id, error),
-    }
+    track_handle(state.insert_instance(ws_key, instance))
 }
 
-fn handle_files(state: &DaemonState, request_id: u64, params: FilesParams) -> Response {
-    if contains_nul(&params.query) {
+fn run_fuzzy_search<T: serde::Serialize>(
+    state: &DaemonState,
+    request_id: u64,
+    handle: u64,
+    raw_query: &str,
+    parser: QueryParser<impl fff_query_parser::ParserConfig>,
+    offset: usize,
+    page_size: u32,
+    run: impl FnOnce(&FilePicker, &fff_query_parser::FFFQuery<'_>, Option<&QueryTracker>, FuzzySearchOptions<'_>) -> T,
+) -> Response {
+    if contains_nul(raw_query) {
         return Response::err(request_id, NUL_INPUT_ERROR);
     }
-    let query = QueryParser::default().parse(&params.query);
+    let query = parser.parse(raw_query);
     if unsupported_type(&query.constraints) {
         return Response::err(request_id, TYPE_ERROR);
     }
-    match with_picker(state, params.handle, |instance, picker| {
+    match with_picker(state, handle, |instance, picker| {
         let tracker = instance
             .query_tracker
             .read()
@@ -684,48 +682,87 @@ fn handle_files(state: &DaemonState, request_id: u64, params: FilesParams) -> Re
             combo_boost_score_multiplier: 100,
             min_combo_count: 3,
             pagination: PaginationArgs {
-                offset: params.offset as usize,
-                limit: limit(params.page_size, 100),
+                offset,
+                limit: limit(page_size, 100),
             },
         };
-        Ok(SearchResultData::new(
-            &picker.fuzzy_search(&query, tracker.as_ref(), options),
-            picker,
-        ))
+        Ok(run(picker, &query, tracker.as_ref(), options))
     }) {
         Ok(data) => Response::ok(request_id, data),
         Err(error) => Response::err(request_id, error),
     }
 }
 
+fn handle_files(state: &DaemonState, request_id: u64, params: FilesParams) -> Response {
+    run_fuzzy_search(
+        state,
+        request_id,
+        params.handle,
+        &params.query,
+        QueryParser::default(),
+        params.offset as usize,
+        params.page_size,
+        |picker, query, tracker, options| {
+            SearchResultData::new(&picker.fuzzy_search(query, tracker, options), picker)
+        },
+    )
+}
+
 fn handle_mixed(state: &DaemonState, request_id: u64, params: MixedParams) -> Response {
-    if contains_nul(&params.query) {
-        return Response::err(request_id, NUL_INPUT_ERROR);
-    }
-    let query = QueryParser::new(fff_query_parser::MixedSearchConfig).parse(&params.query);
-    if unsupported_type(&query.constraints) {
+    run_fuzzy_search(
+        state,
+        request_id,
+        params.handle,
+        &params.query,
+        QueryParser::new(fff_query_parser::MixedSearchConfig),
+        0,
+        params.page_size,
+        |picker, query, tracker, options| {
+            MixedSearchResultData::new(&picker.fuzzy_search_mixed(query, tracker, options), picker)
+        },
+    )
+}
+
+fn run_grep_common(
+    state: &DaemonState,
+    request_id: u64,
+    common: &protocol::GrepCommonParams,
+    mode: fff::GrepMode,
+    run: impl FnOnce(&FilePicker, &[Constraint<'_>], &fff::GrepSearchOptions) -> Result<GrepResultData, String>,
+) -> Response {
+    let constraints =
+        QueryParser::new(fff_query_parser::AiGrepConfig).parse_constraints(&common.constraints);
+    if unsupported_type(&constraints) {
         return Response::err(request_id, TYPE_ERROR);
     }
-    match with_picker(state, params.handle, |instance, picker| {
-        let tracker = instance
-            .query_tracker
-            .read()
-            .map_err(|error| error.to_string())?;
-        let options = FuzzySearchOptions {
-            max_threads: 0,
-            current_file: None,
-            project_path: Some(picker.base_path()),
-            combo_boost_score_multiplier: 100,
-            min_combo_count: 3,
-            pagination: PaginationArgs {
-                offset: 0,
-                limit: limit(params.page_size, 100),
-            },
-        };
-        Ok(MixedSearchResultData::new(
-            &picker.fuzzy_search_mixed(&query, tracker.as_ref(), options),
-            picker,
-        ))
+    let options = fff::GrepSearchOptions {
+        max_file_size: if common.max_file_size == 0 {
+            10 * 1024 * 1024
+        } else {
+            common.max_file_size
+        },
+        max_matches_per_file: common.max_matches_per_file as usize,
+        casing: if common.smart_case {
+            fff::Casing::Smart
+        } else {
+            fff::Casing::Sensitive
+        },
+        file_offset: common.file_offset as usize,
+        page_limit: limit(common.page_size, 50),
+        mode,
+        time_budget_ms: common.time_budget_ms,
+        enforce_time_budget: common.enforce_time_budget,
+        before_context: common.before_context as usize,
+        after_context: common.after_context as usize,
+        ..Default::default()
+    };
+    match with_picker(state, common.handle, |_, picker| {
+        if (common.file_offset != 0 || common.expected_index_version != 0)
+            && common.expected_index_version != picker.index_version()
+        {
+            return Err(CONTENT_CURSOR_ERROR.to_owned());
+        }
+        run(picker, &constraints, &options)
     }) {
         Ok(data) => Response::ok(request_id, data),
         Err(error) => Response::err(request_id, error),
@@ -733,53 +770,20 @@ fn handle_mixed(state: &DaemonState, request_id: u64, params: MixedParams) -> Re
 }
 
 fn handle_grep(state: &DaemonState, request_id: u64, params: GrepParams) -> Response {
-    if contains_nul(&params.pattern) || contains_nul(&params.constraints) {
+    if contains_nul(&params.pattern) || contains_nul(&params.common.constraints) {
         return Response::err(request_id, NUL_INPUT_ERROR);
     }
-    let constraints =
-        QueryParser::new(fff_query_parser::AiGrepConfig).parse_constraints(&params.constraints);
-    if unsupported_type(&constraints) {
-        return Response::err(request_id, TYPE_ERROR);
-    }
-    let options = fff::GrepSearchOptions {
-        max_file_size: if params.max_file_size == 0 {
-            10 * 1024 * 1024
-        } else {
-            params.max_file_size
-        },
-        max_matches_per_file: params.max_matches_per_file as usize,
-        casing: if params.smart_case {
-            fff::Casing::Smart
-        } else {
-            fff::Casing::Sensitive
-        },
-        file_offset: params.file_offset as usize,
-        page_limit: limit(params.page_size, 50),
-        mode: match params.mode {
-            GrepModeWire::Regex => fff::GrepMode::Regex,
-            GrepModeWire::Fuzzy => fff::GrepMode::Fuzzy,
-            GrepModeWire::Plain => fff::GrepMode::PlainText,
-        },
-        time_budget_ms: params.time_budget_ms,
-        enforce_time_budget: params.enforce_time_budget,
-        before_context: params.before_context as usize,
-        after_context: params.after_context as usize,
-        ..Default::default()
+    let mode = match params.mode {
+        GrepModeWire::Regex => fff::GrepMode::Regex,
+        GrepModeWire::Fuzzy => fff::GrepMode::Fuzzy,
+        GrepModeWire::Plain => fff::GrepMode::PlainText,
     };
-    match with_picker(state, params.handle, |_, picker| {
-        if (params.file_offset != 0 || params.expected_index_version != 0)
-            && params.expected_index_version != picker.index_version()
-        {
-            return Err(CONTENT_CURSOR_ERROR.to_owned());
-        }
+    run_grep_common(state, request_id, &params.common, mode, |picker, constraints, options| {
         Ok(GrepResultData::new(
-            &picker.grep_pattern(&params.pattern, &constraints, &options),
+            &picker.grep_pattern(&params.pattern, constraints, options),
             picker,
         ))
-    }) {
-        Ok(data) => Response::ok(request_id, data),
-        Err(error) => Response::err(request_id, error),
-    }
+    })
 }
 
 fn handle_multi_grep(state: &DaemonState, request_id: u64, params: MultiGrepParams) -> Response {
@@ -794,49 +798,22 @@ fn handle_multi_grep(state: &DaemonState, request_id: u64, params: MultiGrepPara
             "multiGrep patterns must not contain LF; use a single grep for multiline content.",
         );
     }
-    if params.patterns.iter().any(|p| contains_nul(p)) || contains_nul(&params.constraints) {
+    if params.patterns.iter().any(|p| contains_nul(p)) || contains_nul(&params.common.constraints) {
         return Response::err(request_id, NUL_INPUT_ERROR);
     }
-    let constraints =
-        QueryParser::new(fff_query_parser::AiGrepConfig).parse_constraints(&params.constraints);
-    if unsupported_type(&constraints) {
-        return Response::err(request_id, TYPE_ERROR);
-    }
-    let options = fff::GrepSearchOptions {
-        max_file_size: if params.max_file_size == 0 {
-            10 * 1024 * 1024
-        } else {
-            params.max_file_size
-        },
-        max_matches_per_file: params.max_matches_per_file as usize,
-        casing: if params.smart_case {
-            fff::Casing::Smart
-        } else {
-            fff::Casing::Sensitive
-        },
-        file_offset: params.file_offset as usize,
-        page_limit: limit(params.page_size, 50),
-        time_budget_ms: params.time_budget_ms,
-        enforce_time_budget: params.enforce_time_budget,
-        before_context: params.before_context as usize,
-        after_context: params.after_context as usize,
-        ..Default::default()
-    };
     let pattern_refs: Vec<&str> = params.patterns.iter().map(String::as_str).collect();
-    match with_picker(state, params.handle, |_, picker| {
-        if (params.file_offset != 0 || params.expected_index_version != 0)
-            && params.expected_index_version != picker.index_version()
-        {
-            return Err(CONTENT_CURSOR_ERROR.to_owned());
-        }
-        picker
-            .multi_grep(&pattern_refs, &constraints, &options)
-            .map(|result| GrepResultData::new(&result, picker))
-            .map_err(|error| format!("Failed to build search patterns: {error}"))
-    }) {
-        Ok(data) => Response::ok(request_id, data),
-        Err(error) => Response::err(request_id, error),
-    }
+    run_grep_common(
+        state,
+        request_id,
+        &params.common,
+        fff::GrepMode::default(),
+        |picker, constraints, options| {
+            picker
+                .multi_grep(&pattern_refs, constraints, options)
+                .map(|result| GrepResultData::new(&result, picker))
+                .map_err(|error| format!("Failed to build search patterns: {error}"))
+        },
+    )
 }
 
 fn handle_scan(state: &DaemonState, request_id: u64, handle: u64) -> Response {
@@ -1160,6 +1137,72 @@ pub(crate) fn dispatch_request(
     true
 }
 
+pub(crate) fn serve_ndjson_reader<R: BufRead>(
+    mut reader: R,
+    state: &Arc<DaemonState>,
+    queue: &Arc<WorkQueue>,
+    writer: &SharedWriter,
+    conn_ctx: Option<&Arc<ConnContext>>,
+    mut on_line: impl FnMut(),
+) {
+    let shutdown_on_error = conn_ctx.is_none();
+    loop {
+        match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+            Ok(ReadLineStatus::Eof) => {
+                if shutdown_on_error {
+                    state.mark_stdin_eof();
+                }
+                break;
+            }
+            Ok(ReadLineStatus::TooLong) => {
+                send_response(
+                    writer,
+                    state,
+                    &Response::err(0, "Request exceeds maximum frame size"),
+                    shutdown_on_error,
+                );
+            }
+            Ok(ReadLineStatus::Line(line)) => {
+                on_line();
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match Request::parse(trimmed) {
+                    Ok(req) => {
+                        if !dispatch_request(req, state, queue, writer, conn_ctx) {
+                            break;
+                        }
+                    }
+                    Err((request_id, error)) => {
+                        send_response(
+                            writer,
+                            state,
+                            &Response::err(request_id, error),
+                            shutdown_on_error,
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    send_response(
+                        writer,
+                        state,
+                        &Response::err(0, error.to_string()),
+                        shutdown_on_error,
+                    );
+                    continue;
+                }
+                if shutdown_on_error {
+                    state.mark_stdin_eof();
+                }
+                break;
+            }
+        }
+    }
+}
+
 pub(crate) fn spawn_workers(queue: &Arc<WorkQueue>) -> Vec<thread::JoinHandle<()>> {
     let num_workers = thread::available_parallelism()
         .map(|n| n.get())
@@ -1218,63 +1261,14 @@ where
     let reader_thread = thread::Builder::new()
         .name("search-stdin".to_owned())
         .spawn(move || {
-            let mut reader = reader;
-            loop {
-                match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
-                    Ok(ReadLineStatus::Eof) => {
-                        reader_state.mark_stdin_eof();
-                        break;
-                    }
-                    Ok(ReadLineStatus::TooLong) => {
-                        send_response(
-                            &reader_writer,
-                            &reader_state,
-                            &Response::err(0, "Request exceeds maximum frame size"),
-                            true,
-                        );
-                    }
-                    Ok(ReadLineStatus::Line(line)) => {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        match Request::parse(trimmed) {
-                            Ok(req) => {
-                                if !dispatch_request(
-                                    req,
-                                    &reader_state,
-                                    &reader_queue,
-                                    &reader_writer,
-                                    None,
-                                ) {
-                                    break;
-                                }
-                            }
-                            Err((request_id, error)) => {
-                                send_response(
-                                    &reader_writer,
-                                    &reader_state,
-                                    &Response::err(request_id, error),
-                                    true,
-                                );
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        if error.kind() == io::ErrorKind::InvalidData {
-                            send_response(
-                                &reader_writer,
-                                &reader_state,
-                                &Response::err(0, error.to_string()),
-                                true,
-                            );
-                            continue;
-                        }
-                        reader_state.mark_stdin_eof();
-                        break;
-                    }
-                }
-            }
+            serve_ndjson_reader(
+                reader,
+                &reader_state,
+                &reader_queue,
+                &reader_writer,
+                None,
+                || {},
+            );
         })
         .expect("spawn stdin reader thread");
 

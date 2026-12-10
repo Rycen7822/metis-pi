@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, chmodSync, renameSync, rmSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fileHash, hash, sourceInputs } from "./lib/native-assets.mjs";
+import { publishAtomic, verifyBundledReranker } from "./lib/native-build.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const native = "src/pi-session-recall/native";
@@ -74,16 +75,6 @@ function dependencyNotices() {
   return sections.join("\n\n") + "\n";
 }
 
-function verifyBundledReranker(directory) {
-  const manifest = JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8"));
-  assert.equal(manifest.model_id, "fleet-reranker-19m");
-  const artifacts = manifest.artifact_sha256;
-  assert.ok(artifacts && typeof artifacts === "object" && typeof artifacts["scorer.fleetbin"] === "string");
-  for (const [rel, sha256] of Object.entries(artifacts)) {
-    assert.equal(fileHash(join(directory, rel)), sha256, `Bundled reranker artifact ${rel} differs from manifest.json`);
-  }
-}
-
 function verify(directory) {
   const manifest = JSON.parse(readFileSync(join(directory, manifestFile), "utf8"));
   assert.equal(manifest.target, platform);
@@ -116,13 +107,11 @@ function build(directory) {
   assert.equal(sourceDigest(), sourceSha256, "Recall worker source changed during build");
   const executable = join(directory, worker);
   mkdirSync(dirname(executable), { recursive: true });
-  const incoming = `${executable}.${process.pid}.tmp`;
-  try {
+  publishAtomic(executable, incoming => {
     copyFileSync(join(target, platform, "release/metis_session_recall"), incoming);
     chmodSync(incoming, 0o755);
     verifyWorker(incoming);
-    renameSync(incoming, executable);
-  } finally { rmSync(incoming, { force: true }); }
+  });
   writeFileSync(join(directory, notice), notices);
   const manifest = { target: platform, minimumGlibc, sourceSha256, rust, files: payload(directory) };
   mkdirSync(dirname(join(directory, manifestFile)), { recursive: true });

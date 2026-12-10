@@ -245,9 +245,6 @@ impl AppState {
             }
             return Some(Vec::new());
         }
-        if self.modals.login.is_some() {
-            return Some(Vec::new());
-        }
         if let Some(q) = &self.modals.questionnaire {
             let collapsed_bar_y = self.last_geometry.dock.y.saturating_sub(1);
             if !q.collapsed || event.y == collapsed_bar_y {

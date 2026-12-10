@@ -2,9 +2,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use metis_tui_protocol::{
-    AuthLoginCancelPayload, AuthLoginReplyPayload, CycleDirection, DecisionKind, Message,
-    NotifyLevel, SessionOpPayload, SettingsUpdatePayload, ShortcutInvokePayload, TurnAbortPayload,
-    TurnPromptPayload, WireEnvelope,
+    CycleDirection, DecisionKind, Message, NotifyLevel, SessionOpPayload, SettingsUpdatePayload,
+    ShortcutInvokePayload, TurnAbortPayload, TurnPromptPayload, WireEnvelope,
 };
 use metis_tui_tty::keys::{KeyContext, is_key_release, matches_key};
 use metis_tui_widgets::{
@@ -27,12 +26,6 @@ impl AppState {
     pub fn handle_paste(&mut self, text: &str) -> Vec<AppCommand> {
         self.mark_full_dirty();
         match self.focus_target() {
-            FocusTarget::LoginModal => {
-                if let Some(login) = &mut self.modals.login {
-                    login.push_str(text);
-                }
-                Vec::new()
-            }
             FocusTarget::DecisionModal => {
                 if let Some(q) = &mut self.modals.questionnaire
                     && !q.collapsed
@@ -95,9 +88,6 @@ impl AppState {
         {
             self.quit_boot_resume_cancelled("No session selected".to_string());
             return vec![AppCommand::Quit { exit_dump: false }];
-        }
-        if self.modals.login.is_some() {
-            return self.handle_login_modal_key(seq, ctx);
         }
         if let Some(collapsed) = self.modals.questionnaire.as_ref().map(|q| q.collapsed) {
             let wk = tty_seq_to_widget_key(seq, ctx);
@@ -685,63 +675,6 @@ impl AppState {
         {
             self.modals.boot = None;
             return vec![AppCommand::control(None, Message::BootReply(reply))];
-        }
-        Vec::new()
-    }
-
-    fn handle_login_modal_key(&mut self, seq: &str, ctx: KeyContext) -> Vec<AppCommand> {
-        let Some(login) = &mut self.modals.login else {
-            return Vec::new();
-        };
-        if matches_key(seq, "escape", ctx) || matches_key(seq, "ctrl+c", ctx) {
-            let login_id = login.login_id.clone();
-            login.wipe_secret();
-            self.modals.login = None;
-            return login_id.map_or_else(Vec::new, |lid| {
-                vec![AppCommand::control(
-                    None,
-                    Message::AuthLoginCancel(AuthLoginCancelPayload { login_id: lid }),
-                )]
-            });
-        }
-        if matches_key(seq, "backspace", ctx) {
-            login.backspace();
-            return Vec::new();
-        }
-        if matches_key(seq, "enter", ctx) {
-            let login_id = login.login_id.clone();
-            let provider = login.provider.clone();
-            let secret = login.take_secret();
-            if secret.is_empty() {
-                return Vec::new();
-            }
-            self.modals.login = None;
-            if let Some(lid) = login_id {
-                let req_id = self.next_req_id("lreply");
-                self.pending_ops.insert(
-                    req_id.clone(),
-                    PendingControlOp::AuthLoginReply {
-                        provider,
-                        login_id: Some(lid.clone()),
-                    },
-                );
-                return vec![AppCommand::control(
-                    Some(req_id),
-                    Message::AuthLoginReply(AuthLoginReplyPayload {
-                        login_id: lid,
-                        value: Some(secret),
-                        cancelled: false,
-                    }),
-                )];
-            }
-            self.store.push_notification(
-                NotifyLevel::Error,
-                "No active backend login session — run /login <provider>",
-            );
-            return Vec::new();
-        }
-        if let Some(ch) = extract_plain_char(seq) {
-            login.push_char(ch);
         }
         Vec::new()
     }

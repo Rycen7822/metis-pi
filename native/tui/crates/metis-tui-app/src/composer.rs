@@ -490,12 +490,7 @@ impl Composer {
 
     pub fn reset_after_submit_with_images(&mut self, submitted_text: &str, images: Vec<PastedImageFile>) {
         self.record_history_with_images(submitted_text, images);
-        self.buffer.clear();
-        self.cursor = 0;
-        self.attached_images.clear();
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.reset_transient_edit_state();
+        self.clear_after_command();
     }
 
     pub fn insert_char(&mut self, ch: char) {
@@ -819,10 +814,6 @@ impl Composer {
         self.extend_selection_to(target, true, true);
     }
 
-    pub fn select_up(&mut self) {
-        self.select_up_in_width(usize::MAX);
-    }
-
     pub fn select_up_in_width(&mut self, inner_width: usize) {
         let width = inner_width.max(1);
         let (_, cur_row, cur_col) = self.visual_lines_and_cursor_arc(width);
@@ -834,10 +825,6 @@ impl Composer {
         }
         let target = self.byte_offset_at_visual(width, cur_row - 1, col);
         self.extend_selection_to(target, false, false);
-    }
-
-    pub fn select_down(&mut self) {
-        self.select_down_in_width(usize::MAX);
     }
 
     pub fn select_down_in_width(&mut self, inner_width: usize) {

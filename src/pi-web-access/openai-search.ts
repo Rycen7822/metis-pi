@@ -1,14 +1,14 @@
-import { extractAnswer, extractSnippetAround } from "./search-answer-formatting.ts";
+import { extractAnswer } from "./search-answer-formatting.ts";
 import { webPreferencesPath, loadWebAccessConfig, webCredentialsPath } from "./config.ts";
 import { fetchWithCredentialRedirects } from "./utils.ts";
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { activityMonitor } from "./activity.ts";
-import { normalizeDomainFilters as normalizeSharedDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
+import { normalizeDomainFilters as normalizeSharedDomainFilters } from "./domain-filter-normalization.ts";
 import { filterSearchResponseByDomain } from "./search-response-policy.ts";
 import { SearchHttpError, type SearchOptions, type SearchResponse, type SearchResult } from "./search-types.ts";
 import { hasCredentialSource, redactCredential, resolveCredential, toRequestHeaders } from "./credential-source.ts";
-import { forEachCitationAnnotation, forEachSearchCallSource } from "./responses-sources.ts";
+import { appendResponsesResult, extractResponsesSearchResults } from "./responses-sources.ts";
 
 const OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
 const CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
@@ -530,39 +530,13 @@ function cleanSourceUrl(rawUrl: string): string {
 	}
 }
 
-function addResult(results: SearchResult[], seen: Set<string>, url: unknown, title: unknown, snippet = ""): void {
-	if (typeof url !== "string" || url.trim().length === 0) return;
-	const cleanUrl = cleanSourceUrl(url);
-	if (seen.has(cleanUrl)) return;
-	seen.add(cleanUrl);
-	results.push({
-		title: typeof title === "string" && title.trim().length > 0 ? title : cleanUrl,
-		url: cleanUrl,
-		snippet,
-	});
-}
-
 function extractSearchResults(output: unknown[], numResults: number | undefined, domainFilter?: string[]): SearchResult[] {
-	const results: SearchResult[] = [];
-	const seenUrls = new Set<string>();
-	const filters = normalizeSharedDomainFilters(domainFilter);
-	const hasDomains = filters.include.length > 0 || filters.exclude.length > 0;
-
-	forEachCitationAnnotation(output, (citation, text) => {
-		addResult(results, seenUrls, citation.url, citation.title,
-			hasDomains ? "" : extractSnippetAround(text, citation.start_index, citation.end_index));
+	return extractResponsesSearchResults(output, {
+		callTypes: ["web_search_call"],
+		numResults,
+		domainFilter,
+		cleanUrl: cleanSourceUrl,
 	});
-	forEachSearchCallSource(output, ["web_search_call"], source => {
-		if (!source || typeof source !== "object") return;
-		const record = source as Record<string, unknown>;
-		addResult(results, seenUrls, record.url ?? record.source_website_url, record.title ?? record.caption);
-	});
-
-	const filtered = hasDomains ? results.filter(result => matchesDomainFilter(result.url, filters)) : results;
-	if (typeof numResults === "number" && Number.isFinite(numResults) && numResults > 0) {
-		return filtered.slice(0, Math.min(Math.floor(numResults), 20));
-	}
-	return filtered;
 }
 
 function isAlphaSearchEnabled(): boolean {
@@ -638,7 +612,14 @@ async function parseAlphaSearchResponse(response: Response, numResults = 5): Pro
 		} catch {
 			continue;
 		}
-		addResult(results, seen, item.url, item.title, typeof item.snippet === "string" ? item.snippet : "");
+		appendResponsesResult(
+			results,
+			seen,
+			item.url,
+			item.title,
+			typeof item.snippet === "string" ? item.snippet : "",
+			cleanSourceUrl,
+		);
 	}
 	if (!answer && results.length === 0) {
 		throw new Error("OpenAI alpha/search returned no parseable results or plaintext output");

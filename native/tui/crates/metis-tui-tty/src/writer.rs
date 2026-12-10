@@ -129,17 +129,6 @@ impl CursorShape {
     }
 }
 
-/// Relative vertical cursor movement (`lines < 0` moves up, `lines > 0` moves down).
-pub fn format_move_by(lines: i32) -> String {
-    if lines > 0 {
-        format!("\x1b[{lines}B")
-    } else if lines < 0 {
-        format!("\x1b[{}A", lines.unsigned_abs())
-    } else {
-        String::new()
-    }
-}
-
 fn has_control_byte(input: &str) -> bool {
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -461,11 +450,6 @@ impl TerminalWriter {
 
     pub fn from_env(env: &impl EnvLookup) -> Self {
         Self::new(SyncOutputPolicy::detect(env))
-    }
-
-    pub fn with_max_chunk_bytes(mut self, max_chunk_bytes: usize) -> Self {
-        self.max_chunk_bytes = max_chunk_bytes.clamp(16, MAX_CONPTY_WRITE_CHUNK_BYTES);
-        self
     }
 
     pub fn with_tmux_renew_interval(mut self, interval: Duration) -> Self {

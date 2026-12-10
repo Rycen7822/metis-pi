@@ -10,7 +10,7 @@ use metis_tui_widgets::{
 use super::super::render::{EntryRenderCtx, render_doc_entry};
 use super::super::{
     ClickableTranscriptCard, DEFAULT_OVERSCAN_ENTRIES, DocEntry, EntryKind, PreparedViewport,
-    RenderedEntryCache, RenderedTranscriptView, ScrollAnchor, ViewportImagePlacement,
+    EntryRenderKey, RenderedEntryCache, RenderedTranscriptView, ScrollAnchor, ViewportImagePlacement,
 };
 use super::DocStore;
 
@@ -434,19 +434,6 @@ impl DocStore {
         out
     }
 
-    pub fn collect_viewport_rows(
-        &mut self,
-        width: u16,
-        viewport_height: usize,
-        theme: &Theme,
-        tools_expanded: bool,
-        thinking_mode: ThinkingDisplayMode,
-        out: &mut Vec<StyledRow>,
-    ) {
-        let prepared = self.prepare_viewport(width, viewport_height, theme, tools_expanded, thinking_mode);
-        self.collect_prepared_rows(&prepared, out);
-    }
-
     pub fn scroll_by(&mut self, delta: i32, viewport_height: usize) {
         let target = {
             let cache = self.ensure_row_starts();
@@ -811,21 +798,19 @@ impl DocStore {
             self.thinking_inputs_and_hash(&self.entries[idx], thinking_mode, now);
         let effective_expanded = self.effective_entry_expanded(&self.entries[idx].id, tools_expanded);
         let (absorbed_by_exploration, exploration_members, exploration_hash) = self.exploration_group_for(idx);
-        let needs_render = self.entries[idx].rendered.as_ref().is_none_or(|r| {
-            !r.matches(
-                width,
-                tools_expanded,
-                thinking_state_hash,
-                kitty_graphics,
-                cell_dims,
-                entry_is_live,
-                separator_before,
-                effective_expanded,
-                exploration_hash,
-                color_cap,
-            )
-        });
-        if !needs_render {
+        let render_key = EntryRenderKey {
+            width,
+            tools_expanded,
+            thinking_state_hash,
+            kitty_graphics,
+            cell_dims,
+            is_live: entry_is_live,
+            separator_before,
+            local_expanded: effective_expanded,
+            exploration_hash,
+            color_cap,
+        };
+        if self.entries[idx].rendered.as_ref().is_some_and(|r| r.key == render_key) {
             return false;
         }
         let old_rows = self.entries[idx].row_count();
@@ -852,21 +837,7 @@ impl DocStore {
             &mut self.streaming_md,
             &mut self.streaming_md_key,
         );
-        let cache = RenderedEntryCache::new(
-            width,
-            tools_expanded,
-            thinking_state_hash,
-            kitty_graphics,
-            cell_dims,
-            entry_is_live,
-            separator_before,
-            effective_expanded,
-            exploration_hash,
-            color_cap,
-            thinking_runs,
-            rows,
-            images,
-        );
+        let cache = RenderedEntryCache::new(render_key, thinking_runs, rows, images);
         let new_row_bytes = cache.accounted_bytes;
         if self.entries[idx].hydrated.is_some() {
             self.entries[idx].estimated_rows = cache.rows.len();

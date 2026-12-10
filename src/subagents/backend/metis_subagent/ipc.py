@@ -76,16 +76,20 @@ def check_peer(writer):
         raise AgentError("permission_denied", "IPC peer belongs to another user")
 
 
+def _wrap_pipe(loop, handle, limit: int):
+    reader = asyncio.StreamReader(limit=limit)
+    protocol = asyncio.StreamReaderProtocol(reader)
+    transport = loop._make_duplex_pipe_transport(handle, protocol, extra={"pipe": handle})
+    return reader, asyncio.StreamWriter(transport, protocol, reader, loop), transport
+
+
 async def connect(home: Path, limit: int = MAX_FRAME):
     """Client side: (reader, writer) for a running daemon."""
     if not IS_WINDOWS:
         return await asyncio.open_unix_connection(str(address(home)), limit=limit)
     loop = asyncio.get_running_loop()
     handle = await asyncio.to_thread(windows.connect_pipe, address(home))
-    reader = asyncio.StreamReader(limit=limit)
-    protocol = asyncio.StreamReaderProtocol(reader)
-    transport = loop._make_duplex_pipe_transport(handle, protocol, extra={"pipe": handle})
-    writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+    reader, writer, transport = _wrap_pipe(loop, handle, limit)
     try:
         pid = windows.named_pipe_server_pid(handle)
         if pid is None or windows.process_sid(pid) != windows.current_user_sid():
@@ -136,11 +140,9 @@ class PipeServer:
             except (AgentError, OSError, ProcessLookupError):
                 handle.close()
                 continue
-            reader = asyncio.StreamReader(limit=self.limit)
-            protocol = asyncio.StreamReaderProtocol(reader)
-            transport = loop._make_duplex_pipe_transport(handle, protocol, extra={"pipe": handle})
+            reader, writer, _transport = _wrap_pipe(loop, handle, self.limit)
             # asyncio server handlers may be sync (they schedule their own task).
-            result = self.handler(reader, asyncio.StreamWriter(transport, protocol, reader, loop))
+            result = self.handler(reader, writer)
             if asyncio.iscoroutine(result):
                 asyncio.create_task(result)
 

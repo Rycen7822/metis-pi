@@ -1,14 +1,9 @@
-import { redactSearchFailure } from "./search-error-redaction.ts";
-import { withTimeout } from "./utils.ts";
-import { SearchHttpError } from "./search-types.ts";
-import { webFetch as fetch } from "./proxy-transport.ts";
+import { SearchHttpError, type SearchOptions, type SearchResponse } from "./search-types.ts";
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
-import { activityMonitor } from "./activity.ts";
 import { redactCredential } from "./credential-source.ts";
-import type { SearchOptions, SearchResponse } from "./search-types.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { createProviderCredential } from "./search-http.ts";
+import { createProviderCredential, fetchProviderJson } from "./search-http.ts";
 
 const SEARCHINFINITY_SEARCH_URL = "https://torchlight.byteintlapi.com/search_api/web_search";
 // API Key authenticated requests time out server-side after 30 seconds.
@@ -101,36 +96,8 @@ function businessErrorStatus(codeN: number | undefined, code: string, message: s
 	return undefined;
 }
 
-async function searchinfinityJsonRequest(
-	apiKey: string,
-	body: Record<string, unknown>,
-	signal?: AbortSignal,
-): Promise<SearchinfinitySearchResponse> {
-	let response: Response;
-	try {
-		response = await fetch(SEARCHINFINITY_SEARCH_URL, {
-			method: "POST",
-			headers: {
-				Authorization: `Bearer ${apiKey}`,
-				"Content-Type": "application/json",
-			},
-			body: JSON.stringify(body),
-			signal: withTimeout(signal, SEARCH_TIMEOUT_MS),
-		});
-	} catch (err) {
-		throw redactSearchFailure(err, apiKey).error;
-	}
-
-	const raw = await response.text();
-	if (!response.ok) {
-		throw new SearchHttpError(response.status, `Searchinfinity Search API error ${response.status}: ${redactCredential(raw, apiKey).slice(0, 300)}`);
-	}
-	let data: SearchinfinitySearchResponse;
-	try {
-		data = JSON.parse(raw) as SearchinfinitySearchResponse;
-	} catch {
-		throw new Error(`Searchinfinity Search API returned invalid JSON`);
-	}
+function parseSearchinfinityResponse(raw: unknown, apiKey: string): SearchResponse {
+	const data = raw as SearchinfinitySearchResponse;
 	const businessError = data.ResponseMetadata?.Error;
 	if (businessError && (businessError.Code || businessError.Message || typeof businessError.CodeN === "number")) {
 		const code = typeof businessError.Code === "string" && businessError.Code ? businessError.Code : "unknown";
@@ -140,7 +107,8 @@ async function searchinfinityJsonRequest(
 		const detail = redactCredential(`Searchinfinity Search API error ${status ?? "unknown"}: ${message} (code ${codeLabel})`, apiKey);
 		throw status === undefined ? new Error(detail) : new SearchHttpError(status, detail);
 	}
-	return data;
+	const results = mapSearchResults(data.Result?.WebResults);
+	return { answer: formatSearchResultsAsAnswer(results), results };
 }
 
 function mapSearchResults(results: SearchinfinityWebResult[] | undefined): SearchResponse["results"] {
@@ -165,17 +133,22 @@ export async function searchWithSearchinfinity(
 	options: SearchinfinitySearchOptions = {},
 ): Promise<SearchResponse> {
 	const apiKey = await credentials.requireKey(options.signal);
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	try {
-		const data = await searchinfinityJsonRequest(apiKey, buildSearchBody(query, options), options.signal);
-		const results = mapSearchResults(data.Result?.WebResults);
-		const response: SearchResponse = { answer: formatSearchResultsAsAnswer(results), results };
-		activityMonitor.logComplete(activityId, 200);
-		return response;
-	} catch (err) {
-		const failure = redactSearchFailure(err, apiKey);
-		if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, failure.message);
-		throw failure.error;
-	}
+	return fetchProviderJson({
+		query,
+		url: SEARCHINFINITY_SEARCH_URL,
+		init: {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${apiKey}`,
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify(buildSearchBody(query, options)),
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "Searchinfinity Search API",
+		redactParseErrors: true,
+		parse: (raw) => parseSearchinfinityResponse(raw, apiKey),
+	});
 }

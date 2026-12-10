@@ -451,6 +451,7 @@ version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
+ "metis-ipc",
  "metis-session-idx",
  "metis-session-store",
  "metis-sys",

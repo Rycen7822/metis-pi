@@ -312,6 +312,24 @@ fn create_private_temp_file(ext: &str) -> Result<(std::path::PathBuf, std::fs::F
     Err("Failed to allocate unique temp spill file".to_string())
 }
 
+struct TempFileGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl TempFileGuard {
+    fn disarm(&mut self) -> std::path::PathBuf {
+        self.path.take().expect("TempFileGuard already disarmed")
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn stream_body_to_temp_file(
     mut reader: impl Read,
     max_bytes: usize,
@@ -327,6 +345,7 @@ fn stream_body_to_temp_file(
         }
         None => create_private_temp_file(ext)?,
     };
+    let mut guard = TempFileGuard { path: Some(path) };
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0usize;
     loop {
@@ -336,28 +355,25 @@ fn stream_body_to_temp_file(
                 total = total.saturating_add(n);
                 if total > max_bytes {
                     drop(file);
-                    let _ = std::fs::remove_file(&path);
                     return Ok(Err(total));
                 }
                 if let Err(err) = file.write_all(&buf[..n]) {
                     drop(file);
-                    let _ = std::fs::remove_file(&path);
                     return Err(format!("Failed to write temp spill file: {err}"));
                 }
             }
             Err(err) => {
                 drop(file);
-                let _ = std::fs::remove_file(&path);
                 return Err(format!("Failed to read HTTP response body: {err}"));
             }
         }
     }
     if let Err(err) = file.flush() {
         drop(file);
-        let _ = std::fs::remove_file(&path);
         return Err(format!("Failed to flush temp spill file: {err}"));
     }
-    Ok(Ok(path.to_string_lossy().into_owned()))
+    drop(file);
+    Ok(Ok(guard.disarm().to_string_lossy().into_owned()))
 }
 
 pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtractResult, String> {
@@ -544,6 +560,14 @@ pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtr
         return Ok(res);
     }
 
+    let size_limit_error = |bytes: usize| {
+        let mb = (bytes / (1024 * 1024)).max(1);
+        let mut err_res = base("error");
+        err_res.error = Some(format!("Response too large ({mb}MB)"));
+        err_res.failure = Some("size-limit".to_string());
+        err_res
+    };
+
     if !is_pdf && mime_type_is_image(&mime_type) {
         let mut res = base("image");
         if let Some(raw_limit) = payload.image_max_bytes {
@@ -551,14 +575,10 @@ pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtr
                 return Ok(res);
             }
             let limit = raw_limit.min(MAX_ALLOWED_BYTES);
-            if let Some(len) = content_length {
-                if len > limit {
-                    let mb = (len / (1024 * 1024)).max(1);
-                    let mut err_res = base("error");
-                    err_res.error = Some(format!("Response too large ({mb}MB)"));
-                    err_res.failure = Some("size-limit".to_string());
-                    return Ok(err_res);
-                }
+            if let Some(len) = content_length
+                && len > limit
+            {
+                return Ok(size_limit_error(len));
             }
             match stream_body_to_temp_file(
                 response.into_body().into_reader(),
@@ -567,26 +587,16 @@ pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtr
                 "img",
             )? {
                 Ok(path) => res.body_path = Some(path),
-                Err(_) => {
-                    let mb = (limit / (1024 * 1024)).max(1);
-                    let mut err_res = base("error");
-                    err_res.error = Some(format!("Response too large ({mb}MB)"));
-                    err_res.failure = Some("size-limit".to_string());
-                    return Ok(err_res);
-                }
+                Err(_) => return Ok(size_limit_error(limit)),
             }
         }
         return Ok(res);
     }
 
-    if let Some(len) = content_length {
-        if len > max_bytes {
-            let mb = (len / (1024 * 1024)).max(1);
-            let mut err_res = base("error");
-            err_res.error = Some(format!("Response too large ({mb}MB)"));
-            err_res.failure = Some("size-limit".to_string());
-            return Ok(err_res);
-        }
+    if let Some(len) = content_length
+        && len > max_bytes
+    {
+        return Ok(size_limit_error(len));
     }
 
     if !is_pdf
@@ -601,13 +611,7 @@ pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtr
 
     let bytes = match read_body_bounded(response.into_body().into_reader(), max_bytes)? {
         Ok(b) => b,
-        Err(_) => {
-            let mb = (max_bytes / (1024 * 1024)).max(1);
-            let mut err_res = base("error");
-            err_res.error = Some(format!("Response too large ({mb}MB)"));
-            err_res.failure = Some("size-limit".to_string());
-            return Ok(err_res);
-        }
+        Err(_) => return Ok(size_limit_error(max_bytes)),
     };
 
     if is_pdf {

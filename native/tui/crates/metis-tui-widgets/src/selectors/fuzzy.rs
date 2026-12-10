@@ -16,15 +16,23 @@ pub struct FuzzyScratch {
     text_buf: String,
 }
 
-fn is_word_boundary_prev(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '-' | '_' | '.' | '/' | ':')
+trait FuzzyAtom: Copy + Eq {
+    fn is_word_boundary(self) -> bool;
 }
 
-fn is_word_boundary_prev_byte(b: u8) -> bool {
-    (b as char).is_whitespace() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':')
+impl FuzzyAtom for char {
+    fn is_word_boundary(self) -> bool {
+        self.is_whitespace() || matches!(self, '-' | '_' | '.' | '/' | ':')
+    }
 }
 
-fn score_positions(text_chars: &[char], positions: &[usize]) -> f64 {
+impl FuzzyAtom for u8 {
+    fn is_word_boundary(self) -> bool {
+        (self as char).is_whitespace() || matches!(self, b'-' | b'_' | b'.' | b'/' | b':')
+    }
+}
+
+fn score_positions_slice<T: FuzzyAtom>(text: &[T], positions: &[usize]) -> f64 {
     let mut score = 0.0f64;
     let mut last_idx: Option<usize> = None;
     let mut consecutive = 0usize;
@@ -39,7 +47,7 @@ fn score_positions(text_chars: &[char], positions: &[usize]) -> f64 {
                 score += ((i - prev - 1) as f64) * 2.0;
             }
         }
-        if i == 0 || is_word_boundary_prev(text_chars[i - 1]) {
+        if i == 0 || text[i - 1].is_word_boundary() {
             score -= 10.0;
         }
         score += (i as f64) * 0.1;
@@ -48,31 +56,7 @@ fn score_positions(text_chars: &[char], positions: &[usize]) -> f64 {
     score
 }
 
-fn score_positions_bytes(text_bytes: &[u8], positions: &[usize]) -> f64 {
-    let mut score = 0.0f64;
-    let mut last_idx: Option<usize> = None;
-    let mut consecutive = 0usize;
-
-    for &i in positions {
-        if last_idx == Some(i.wrapping_sub(1)) && i > 0 {
-            consecutive += 1;
-            score -= (consecutive as f64) * 5.0;
-        } else {
-            consecutive = 0;
-            if let Some(prev) = last_idx {
-                score += ((i - prev - 1) as f64) * 2.0;
-            }
-        }
-        if i == 0 || is_word_boundary_prev_byte(text_bytes[i - 1]) {
-            score -= 10.0;
-        }
-        score += (i as f64) * 0.1;
-        last_idx = Some(i);
-    }
-    score
-}
-
-fn match_query_chars(query: &[char], text: &[char], positions: &mut Vec<usize>) -> FuzzyMatch {
+fn match_query_slice<T: FuzzyAtom>(query: &[T], text: &[T], positions: &mut [usize]) -> FuzzyMatch {
     if query.is_empty() {
         return FuzzyMatch { matches: true, score: 0.0 };
     }
@@ -80,95 +64,6 @@ fn match_query_chars(query: &[char], text: &[char], positions: &mut Vec<usize>) 
         return FuzzyMatch { matches: false, score: 0.0 };
     }
 
-    positions.clear();
-    let mut search_from = 0usize;
-    for &qc in query {
-        let Some(rel) = text[search_from..].iter().position(|&tc| tc == qc) else {
-            return FuzzyMatch { matches: false, score: 0.0 };
-        };
-        let pos = search_from + rel;
-        positions.push(pos);
-        search_from = pos + 1;
-    }
-
-    let mut score = score_positions(text, positions);
-
-    let qlen = query.len();
-    let first = query[0];
-    let mut start = 0usize;
-    while start + qlen <= text.len() {
-        let Some(rel) = text[start..=text.len() - qlen].iter().position(|&tc| tc == first) else {
-            break;
-        };
-        let s = start + rel;
-        if &text[s..s + qlen] == query {
-            for (k, slot) in positions.iter_mut().enumerate() {
-                *slot = s + k;
-            }
-            score = score.min(score_positions(text, positions));
-        }
-        start = s + 1;
-    }
-
-    if query == text {
-        score -= 100.0;
-    }
-    FuzzyMatch { matches: true, score }
-}
-
-fn match_query_bytes(query: &[u8], text: &[u8], positions: &mut Vec<usize>) -> FuzzyMatch {
-    if query.is_empty() {
-        return FuzzyMatch { matches: true, score: 0.0 };
-    }
-    if query.len() > text.len() {
-        return FuzzyMatch { matches: false, score: 0.0 };
-    }
-
-    positions.clear();
-    let mut search_from = 0usize;
-    for &qc in query {
-        let Some(rel) = text[search_from..].iter().position(|&tc| tc == qc) else {
-            return FuzzyMatch { matches: false, score: 0.0 };
-        };
-        let pos = search_from + rel;
-        positions.push(pos);
-        search_from = pos + 1;
-    }
-
-    let mut score = score_positions_bytes(text, positions);
-
-    let qlen = query.len();
-    let first = query[0];
-    let mut start = 0usize;
-    while start + qlen <= text.len() {
-        let Some(rel) = text[start..=text.len() - qlen].iter().position(|&tc| tc == first) else {
-            break;
-        };
-        let s = start + rel;
-        if &text[s..s + qlen] == query {
-            for (k, slot) in positions.iter_mut().enumerate() {
-                *slot = s + k;
-            }
-            score = score.min(score_positions_bytes(text, positions));
-        }
-        start = s + 1;
-    }
-
-    if query == text {
-        score -= 100.0;
-    }
-    FuzzyMatch { matches: true, score }
-}
-
-fn match_query_bytes_stack(query: &[u8], text: &[u8]) -> FuzzyMatch {
-    if query.is_empty() {
-        return FuzzyMatch { matches: true, score: 0.0 };
-    }
-    if query.len() > text.len() {
-        return FuzzyMatch { matches: false, score: 0.0 };
-    }
-    let mut pos_buf = [0usize; 64];
-    let positions = &mut pos_buf[..query.len()];
     let mut search_from = 0usize;
     for (idx, &qc) in query.iter().enumerate() {
         let Some(rel) = text[search_from..].iter().position(|&tc| tc == qc) else {
@@ -179,7 +74,7 @@ fn match_query_bytes_stack(query: &[u8], text: &[u8]) -> FuzzyMatch {
         search_from = pos + 1;
     }
 
-    let mut score = score_positions_bytes(text, positions);
+    let mut score = score_positions_slice(text, positions);
 
     let qlen = query.len();
     let first = query[0];
@@ -193,7 +88,7 @@ fn match_query_bytes_stack(query: &[u8], text: &[u8]) -> FuzzyMatch {
             for (k, slot) in positions.iter_mut().enumerate() {
                 *slot = s + k;
             }
-            score = score.min(score_positions_bytes(text, positions));
+            score = score.min(score_positions_slice(text, positions));
         }
         start = s + 1;
     }
@@ -202,6 +97,21 @@ fn match_query_bytes_stack(query: &[u8], text: &[u8]) -> FuzzyMatch {
         score -= 100.0;
     }
     FuzzyMatch { matches: true, score }
+}
+
+fn match_query_chars(query: &[char], text: &[char], positions: &mut Vec<usize>) -> FuzzyMatch {
+    positions.resize(query.len(), 0);
+    match_query_slice(query, text, positions)
+}
+
+fn match_query_bytes(query: &[u8], text: &[u8], positions: &mut Vec<usize>) -> FuzzyMatch {
+    positions.resize(query.len(), 0);
+    match_query_slice(query, text, positions)
+}
+
+fn match_query_bytes_stack(query: &[u8], text: &[u8]) -> FuzzyMatch {
+    let mut pos_buf = [0usize; 64];
+    match_query_slice(query, text, &mut pos_buf[..query.len()])
 }
 
 fn swap_alpha_digits_bytes(bytes: &[u8], out: &mut [u8]) -> bool {

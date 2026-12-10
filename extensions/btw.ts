@@ -1,5 +1,7 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createEventProxy, lazyModule, type CapturedCommand } from "../src/lazy-extension.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  createEventProxy, createLazySessionController, lazyModule, type CapturedCommand,
+} from "../src/lazy-extension.ts";
 import { hasMetisHostSDK } from "../src/pi-sdk/host.ts";
 
 const loadBtwModule = lazyModule(() => import("../src/btw/runtime.ts"));
@@ -13,58 +15,22 @@ export default function btw(pi: ExtensionAPI): void {
       innerCommands.set(name, options);
     },
   });
-  let initialized = false;
-  let initPromise: Promise<void> | undefined;
-  let generation = 0;
-  let pendingSession: { type: "session_start" | "session_tree"; event: unknown; ctx: ExtensionContext } | undefined;
-
-  const ensureInitialized = async (): Promise<void> => {
-    if (initialized) return;
-    if (initPromise) return initPromise;
-    const startEpoch = generation;
-    initPromise = loadBtwModule()
-      .then(async ({ default: initBtw }) => {
-        initBtw(proxy.pi);
-        initialized = true;
-        if (pendingSession && generation === startEpoch) {
-          const session = pendingSession;
-          pendingSession = undefined;
-          await proxy.run(session.type, session.event, session.ctx);
-        }
-      })
-      .catch((error) => {
-        initPromise = undefined;
-        throw error;
-      });
-    return initPromise;
-  };
+  const lazy = createLazySessionController(pi, {
+    proxy,
+    forwardShutdown: true,
+    load: async () => {
+      const { default: initBtw } = await loadBtwModule();
+      initBtw(proxy.pi);
+    },
+  });
 
   pi.registerCommand("btw", {
     description: "Open a simple BTW side-chat popover. `/btw <text>` asks immediately, `/btw` opens the side thread.",
     handler: async (args, ctx) => {
-      const epoch = generation;
-      await ensureInitialized();
-      if (epoch !== generation) return;
+      const epoch = lazy.generation();
+      await lazy.ensureInitialized();
+      if (epoch !== lazy.generation()) return;
       await innerCommands.get("btw")?.handler(args, ctx);
     },
-  });
-
-  pi.on("session_start", async (event, ctx) => {
-    if (initPromise) await initPromise.catch(() => {});
-    if (initialized) await proxy.run("session_start", event, ctx);
-    else pendingSession = { type: "session_start", event, ctx };
-  });
-
-  pi.on("session_tree", async (event, ctx) => {
-    if (initPromise) await initPromise.catch(() => {});
-    if (initialized) await proxy.run("session_tree", event, ctx);
-    else pendingSession = { type: "session_tree", event, ctx };
-  });
-
-  pi.on("session_shutdown", async (event, ctx) => {
-    generation++;
-    pendingSession = undefined;
-    if (initPromise) await initPromise.catch(() => {});
-    if (initialized) await proxy.run("session_shutdown", event, ctx);
   });
 }

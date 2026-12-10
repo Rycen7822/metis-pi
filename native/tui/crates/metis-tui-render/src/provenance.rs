@@ -266,11 +266,6 @@ impl WrapInputSpan {
             source_offset: None,
         }
     }
-
-    pub fn with_source_offset(mut self, offset: usize) -> Self {
-        self.source_offset = Some(offset);
-        self
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

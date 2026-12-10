@@ -144,13 +144,10 @@ pub enum GrepModeWire {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GrepParams {
+pub struct GrepCommonParams {
     pub handle: u64,
-    pub pattern: String,
     #[serde(default)]
     pub constraints: String,
-    #[serde(default)]
-    pub mode: GrepModeWire,
     #[serde(default)]
     pub max_file_size: u64,
     #[serde(default)]
@@ -175,31 +172,20 @@ pub struct GrepParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GrepParams {
+    pub pattern: String,
+    #[serde(default)]
+    pub mode: GrepModeWire,
+    #[serde(flatten)]
+    pub common: GrepCommonParams,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MultiGrepParams {
-    pub handle: u64,
     pub patterns: Vec<String>,
-    #[serde(default)]
-    pub constraints: String,
-    #[serde(default)]
-    pub max_file_size: u64,
-    #[serde(default)]
-    pub max_matches_per_file: u32,
-    #[serde(default = "default_smart_case")]
-    pub smart_case: bool,
-    #[serde(default)]
-    pub file_offset: u32,
-    #[serde(default)]
-    pub page_size: u32,
-    #[serde(default)]
-    pub time_budget_ms: u64,
-    #[serde(default)]
-    pub enforce_time_budget: bool,
-    #[serde(default)]
-    pub before_context: u32,
-    #[serde(default)]
-    pub after_context: u32,
-    #[serde(default)]
-    pub expected_index_version: u64,
+    #[serde(flatten)]
+    pub common: GrepCommonParams,
 }
 
 #[derive(Debug, Deserialize)]

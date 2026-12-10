@@ -54,7 +54,6 @@ pub const RFLAG_ON_ACTIVE_BRANCH: u16 = 1 << 6;
 pub const RFLAG_THINKING_SHIFT: u16 = 7;
 pub const RFLAG_THINKING_MASK: u16 = 0b111 << RFLAG_THINKING_SHIFT;
 pub const RFLAG_STOP_REASON_SHIFT: u16 = 10;
-pub const RFLAG_STOP_REASON_MASK: u16 = 0b111 << RFLAG_STOP_REASON_SHIFT;
 
 pub const THINK_OFF: u8 = 0;
 pub const THINK_MINIMAL: u8 = 1;
@@ -673,17 +672,6 @@ pub fn stop_reason_from_bytes(b: &[u8]) -> u8 {
         b"error" => STOP_ERROR,
         b"aborted" => STOP_ABORTED,
         _ => STOP_NONE,
-    }
-}
-
-pub fn stop_reason_str(sr: u8) -> Option<&'static str> {
-    match sr {
-        STOP_STOP => Some("stop"),
-        STOP_LENGTH => Some("length"),
-        STOP_TOOL_USE => Some("toolUse"),
-        STOP_ERROR => Some("error"),
-        STOP_ABORTED => Some("aborted"),
-        _ => None,
     }
 }
 

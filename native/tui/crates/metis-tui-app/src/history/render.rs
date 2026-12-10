@@ -15,7 +15,10 @@ use metis_tui_widgets::{
 };
 use serde_json::Value;
 
-use super::{ContentBlock, DocEntry, EntryKind, RenderedImagePlacement, ThinkingRunRenderMeta, ToolCardData};
+use super::{
+    ContentBlock, DocEntry, EntryImage, EntryKind, RenderedImagePlacement, ThinkingRunRenderMeta,
+    ToolCardData,
+};
 
 const OUTPUT_PAD: usize = 1;
 
@@ -346,27 +349,7 @@ pub(super) fn render_doc_entry(
             && let Some(body) = &entry.hydrated
         {
             for img in &body.images {
-                if let (Some(png), Some(dims)) = (&img.png_bytes, img.dims) {
-                    let cell_size = calculate_image_cell_size(
-                        dims,
-                        width.min(u16::MAX as usize) as u16,
-                        Some(24),
-                        ctx.cell_dims,
-                        true,
-                    );
-                    let local_start_row = rows.len();
-                    images.push(RenderedImagePlacement {
-                        image_id: img.image_id,
-                        generation: img.generation,
-                        local_start_row,
-                        cell_size,
-                        dims,
-                        png_bytes: Arc::clone(png),
-                    });
-                    for _ in 0..usize::from(cell_size.rows.max(1)) {
-                        rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline));
-                    }
-                }
+                append_kitty_image_placement(img, width, ctx.cell_dims, &mut rows, &mut images);
             }
         }
         if !rows.is_empty() {
@@ -917,29 +900,9 @@ pub(super) fn render_doc_entry(
     }
 
     for img in &body.images {
-        if ctx.kitty_graphics
-            && let (Some(png), Some(dims)) = (&img.png_bytes, img.dims)
+        if !(ctx.kitty_graphics
+            && append_kitty_image_placement(img, width, ctx.cell_dims, &mut rows, &mut images))
         {
-            let cell_size = calculate_image_cell_size(
-                dims,
-                width.min(u16::MAX as usize) as u16,
-                Some(24),
-                ctx.cell_dims,
-                true,
-            );
-            let local_start_row = rows.len();
-            images.push(RenderedImagePlacement {
-                image_id: img.image_id,
-                generation: img.generation,
-                local_start_row,
-                cell_size,
-                dims,
-                png_bytes: Arc::clone(png),
-            });
-            for _ in 0..usize::from(cell_size.rows.max(1)) {
-                rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline));
-            }
-        } else {
             rows.push(image_fallback_row(
                 &img.mime_type,
                 img.dims,
@@ -988,6 +951,38 @@ pub(super) fn join_text_blocks(blocks: &[ContentBlock]) -> String {
         out.push_str(&block.text);
     }
     out
+}
+
+fn append_kitty_image_placement(
+    img: &EntryImage,
+    width: usize,
+    cell_dims: CellDimensions,
+    rows: &mut Vec<StyledRow>,
+    images: &mut Vec<RenderedImagePlacement>,
+) -> bool {
+    let (Some(png), Some(dims)) = (&img.png_bytes, img.dims) else {
+        return false;
+    };
+    let cell_size = calculate_image_cell_size(
+        dims,
+        width.min(u16::MAX as usize) as u16,
+        Some(24),
+        cell_dims,
+        true,
+    );
+    let local_start_row = rows.len();
+    images.push(RenderedImagePlacement {
+        image_id: img.image_id,
+        generation: img.generation,
+        local_start_row,
+        cell_size,
+        dims,
+        png_bytes: Arc::clone(png),
+    });
+    for _ in 0..usize::from(cell_size.rows.max(1)) {
+        rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline));
+    }
+    true
 }
 
 pub(super) fn estimate_rows_bytes(rows: &[StyledRow]) -> usize {

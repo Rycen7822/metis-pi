@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { cp, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import lockfile from "proper-lockfile";
 import * as tar from "tar";

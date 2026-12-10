@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
@@ -8,6 +9,33 @@ import { fileHash, hash, peInfo, sourceInputs } from "./native-assets.mjs";
 
 export const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 export const STATIC_RUST_FLAGS = ["-C", "target-feature=+crt-static", "-C", "target-cpu=x86-64"];
+
+export function nativeBuilderScripts(platform) {
+  const list = [
+    `native/tools/build-${platform}-x64.mjs`,
+    `native/tools/build-addon-${platform}-x64.mjs`,
+    `native/tools/build-subagent-${platform}-x64.mjs`,
+    `native/tui/build-${platform}-x64.mjs`,
+  ];
+  if (platform === "linux") list.push("scripts/build-session-recall.mjs");
+  return list;
+}
+
+export function runNodeScript(script, extraArgs = []) {
+  const res = spawnSync(process.execPath, [script, ...extraArgs], { cwd: ROOT, stdio: "inherit" });
+  if (res.error) throw res.error;
+  if (res.status !== 0) process.exit(res.status ?? 1);
+}
+
+export function verifyBundledReranker(directory = join(ROOT, "src/pi-session-recall/assets/models/fleet-reranker-19m")) {
+  const manifest = JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8"));
+  assert.equal(manifest.model_id, "fleet-reranker-19m");
+  const artifacts = manifest.artifact_sha256;
+  assert.ok(artifacts && typeof artifacts === "object" && typeof artifacts["scorer.fleetbin"] === "string");
+  for (const [rel, sha256] of Object.entries(artifacts)) {
+    assert.equal(fileHash(join(directory, rel)), sha256, `Bundled reranker artifact ${rel} differs from manifest.json`);
+  }
+}
 
 const SYSTEM_DLLS = [
   "KERNEL32", "NTDLL", "ADVAPI32", "WS2_32", "OLE32", "SECUR32", "SHELL32", "USER32",

@@ -1,13 +1,13 @@
-import { extractAnswer, extractSnippetAround } from "./search-answer-formatting.ts";
+import { extractAnswer } from "./search-answer-formatting.ts";
 import { webPreferencesPath, loadWebAccessConfig, webCredentialsPath } from "./config.ts";
 import { fetchWithCredentialRedirects } from "./utils.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { activityMonitor } from "./activity.ts";
-import { normalizeDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
+import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { filterSearchResponseByDomain } from "./search-response-policy.ts";
 import { SearchHttpError, type SearchOptions, type SearchResponse, type SearchResult } from "./search-types.ts";
 import { hasCredentialSource, redactCredential, resolveCredential, toRequestHeaders } from "./credential-source.ts";
-import { forEachCitationAnnotation, forEachSearchCallSource } from "./responses-sources.ts";
+import { extractResponsesSearchResults } from "./responses-sources.ts";
 
 // xAI's Agent Tools API: hosted `web_search` and opt-in `x_search` tools on an
 // OpenAI-compatible Responses endpoint. The search runs inside xAI's own inference, so — unlike
@@ -202,57 +202,14 @@ function buildInput(query: string, options: SearchOptions, tools: readonly XaiSe
 	return `${lines.join(" ")}\n\n${query}`;
 }
 
-function addResult(results: SearchResult[], seen: Set<string>, url: unknown, title: unknown, snippet = ""): void {
-	if (typeof url !== "string" || url.trim().length === 0) return;
-	if (seen.has(url)) return;
-	seen.add(url);
-	results.push({
-		title: typeof title === "string" && title.trim().length > 0 ? title : url,
-		url,
-		snippet,
-	});
-}
-
-function addSource(results: SearchResult[], seen: Set<string>, source: unknown): void {
-	if (typeof source === "string") {
-		addResult(results, seen, source, undefined);
-		return;
-	}
-	if (!source || typeof source !== "object") return;
-	const record = source as Record<string, unknown>;
-	addResult(results, seen, record.url ?? record.source_website_url, record.title ?? record.caption);
-}
-
-function addSources(results: SearchResult[], seen: Set<string>, sources: unknown): void {
-	if (!Array.isArray(sources)) return;
-	for (const source of sources) addSource(results, seen, source);
-}
-
-/**
- * Keep annotation sources first because they carry titles and offsets and must
- * win URL deduplication. Raw source lists from web/X search calls are next,
- * followed by xAI's response-level `citations` URL list. The latter is usually
- * strings, but object entries are tolerated when a compatible gateway adds
- * metadata.
- */
 function extractSearchResults(output: unknown[], citations: unknown, numResults: number | undefined, domainFilter?: string[]): SearchResult[] {
-	const results: SearchResult[] = [];
-	const seenUrls = new Set<string>();
-	const filters = normalizeDomainFilters(domainFilter);
-	const hasDomains = filters.include.length > 0 || filters.exclude.length > 0;
-
-	forEachCitationAnnotation(output, (citation, text) => {
-		addResult(results, seenUrls, citation.url, citation.title,
-			hasDomains ? "" : extractSnippetAround(text, citation.start_index, citation.end_index));
+	return extractResponsesSearchResults(output, {
+		callTypes: ["web_search_call", "x_search_call"],
+		numResults,
+		domainFilter,
+		extraSources: citations,
+		acceptStringSources: true,
 	});
-	forEachSearchCallSource(output, ["web_search_call", "x_search_call"], source => addSource(results, seenUrls, source));
-	addSources(results, seenUrls, citations);
-
-	const filtered = hasDomains ? results.filter(result => matchesDomainFilter(result.url, filters)) : results;
-	if (typeof numResults === "number" && Number.isFinite(numResults) && numResults > 0) {
-		return filtered.slice(0, Math.min(Math.floor(numResults), 20));
-	}
-	return filtered;
 }
 
 export async function searchWithXai(

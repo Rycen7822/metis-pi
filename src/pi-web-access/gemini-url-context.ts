@@ -67,14 +67,7 @@ export async function extractWithUrlContext(
 		const title = extractTitleFromContent(content, url);
 		return { url, title, content, error: null };
 	} catch (err) {
-		if (shouldRethrow(err)) throw err;
-		const message = err instanceof Error ? err.message : String(err);
-		if (message.toLowerCase().includes("abort")) {
-			activityMonitor.logComplete(activityId, 0);
-		} else {
-			activityMonitor.logError(activityId, message);
-		}
-		return null;
+		return handleExtractError(activityId, err);
 	}
 }
 
@@ -100,15 +93,19 @@ export async function extractWithGeminiWeb(
 		const title = extractTitleFromContent(text, url);
 		return { url, title, content: text, error: null };
 	} catch (err) {
-		if (shouldRethrow(err)) throw err;
-		const message = err instanceof Error ? err.message : String(err);
-		if (message.toLowerCase().includes("abort")) {
-			activityMonitor.logComplete(activityId, 0);
-		} else {
-			activityMonitor.logError(activityId, message);
-		}
-		return null;
+		return handleExtractError(activityId, err);
 	}
+}
+
+function handleExtractError(activityId: string, err: unknown): null {
+	if (shouldRethrow(err)) throw err;
+	const message = err instanceof Error ? err.message : String(err);
+	if (message.toLowerCase().includes("abort")) {
+		activityMonitor.logComplete(activityId, 0);
+	} else {
+		activityMonitor.logError(activityId, message);
+	}
+	return null;
 }
 
 function extractTitleFromContent(text: string, url: string): string {

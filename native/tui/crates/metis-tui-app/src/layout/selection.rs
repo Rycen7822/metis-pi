@@ -238,11 +238,6 @@ impl MouseSelectionState {
         };
         SelectionExtractor::extract(rows, local_range)
     }
-
-    pub fn extract_text(&self, rows: &[StyledRow]) -> Option<String> {
-        let range = self.active_range?;
-        SelectionExtractor::extract(rows, range)
-    }
 }
 
 fn union_selection_ranges(a_span: SelectionRange, cur_span: SelectionRange) -> SelectionRange {

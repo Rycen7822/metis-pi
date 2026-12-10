@@ -1,9 +1,6 @@
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn resolve_agent_dir_with<F>(get_env: F) -> Option<PathBuf>
 where
@@ -85,51 +82,6 @@ pub fn set_private_file_permissions(path: &Path) -> io::Result<()> {
         let _ = path;
         Ok(())
     }
-}
-
-pub fn atomic_write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        ensure_private_dir(parent)?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.{}.{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = path
-        .parent()
-        .map(|p| p.join(&tmp_name))
-        .unwrap_or_else(|| PathBuf::from(&tmp_name));
-
-    let write_res = (|| -> io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp_path)?;
-        let _ = set_private_file_permissions(&tmp_path);
-        f.write_all(data)?;
-        f.flush()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
 }
 
 pub fn file_dev_ino(path: &Path) -> Option<(u64, u64)> {
@@ -278,20 +230,5 @@ mod tests {
             Some(1_775_989_230_456)
         );
         assert_eq!(parse_iso8601_ms(b"not-a-timestamp"), None);
-    }
-
-    #[test]
-    fn atomic_write_private_creates_private_file() {
-        let dir = std::env::temp_dir().join(format!("metis-sys-test-{}", std::process::id()));
-        let target = dir.join("nested").join("secret.txt");
-        atomic_write_private(&target, b"hello").unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"hello");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-        let _ = fs::remove_dir_all(&dir);
     }
 }

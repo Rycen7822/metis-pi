@@ -68,6 +68,61 @@ fn is_same_baseline(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
     dot > 0.999 && (a.2 - b.2).abs() <= 1.5
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_pdf_text_op(
+    bytes: &[u8],
+    actual_text_depth: usize,
+    pending_actual_text: &mut Option<String>,
+    font: Option<&FontInfo>,
+    out: &mut String,
+    pending_same_baseline_reposition: &mut bool,
+    line_has_text: &mut bool,
+    last_text_ended_ws: &mut bool,
+    cur_baseline: Option<(f64, f64, f64)>,
+    last_emitted_baseline: &mut Option<(f64, f64, f64)>,
+) -> bool {
+    let emitted_start = if actual_text_depth > 0 {
+        if bytes.is_empty() {
+            return true;
+        }
+        let Some(text) = pending_actual_text.take() else {
+            return true;
+        };
+        if *pending_same_baseline_reposition
+            && !text.is_empty()
+            && !text.starts_with(char::is_whitespace)
+        {
+            return false;
+        }
+        *pending_same_baseline_reposition = false;
+        let start = out.len();
+        out.push_str(&text);
+        start
+    } else {
+        let start = out.len();
+        if !decode_font_bytes(bytes, font, out) {
+            return false;
+        }
+        if out.len() > start {
+            if *pending_same_baseline_reposition
+                && !out[start..].starts_with(char::is_whitespace)
+            {
+                return false;
+            }
+            *pending_same_baseline_reposition = false;
+        }
+        start
+    };
+    if out.len() > emitted_start {
+        *line_has_text = true;
+        *last_text_ended_ws = out.ends_with(char::is_whitespace);
+        if cur_baseline.is_some() {
+            *last_emitted_baseline = cur_baseline;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtractedPage {
@@ -1503,58 +1558,23 @@ impl<'a> PdfDoc<'a> {
                             }
                         }
                         b"Tj" => {
-                            if in_text {
-                                if let Some(bytes) =
-                                    operands.last().and_then(PdfObj::as_str_bytes)
-                                {
-                                    if actual_text_depth > 0 {
-                                        if !bytes.is_empty() {
-                                            if let Some(text) = pending_actual_text.take() {
-                                                if pending_same_baseline_reposition
-                                                    && !text.is_empty()
-                                                    && !text.starts_with(char::is_whitespace)
-                                                {
-                                                    self.saw_stream_error = true;
-                                                    break;
-                                                }
-                                                pending_same_baseline_reposition = false;
-                                                out.push_str(&text);
-                                                if !text.is_empty() {
-                                                    line_has_text = true;
-                                                    last_text_ended_ws =
-                                                        out.ends_with(char::is_whitespace);
-                                                    if cur_baseline.is_some() {
-                                                        last_emitted_baseline = cur_baseline;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        let start_len = out.len();
-                                        if !decode_font_bytes(
-                                            bytes,
-                                            current_font.as_deref(),
-                                            &mut out,
-                                        ) {
-                                            self.saw_stream_error = true;
-                                        } else if out.len() > start_len {
-                                            if pending_same_baseline_reposition
-                                                && !out[start_len..]
-                                                    .starts_with(char::is_whitespace)
-                                            {
-                                                self.saw_stream_error = true;
-                                                break;
-                                            }
-                                            pending_same_baseline_reposition = false;
-                                            line_has_text = true;
-                                            last_text_ended_ws =
-                                                out.ends_with(char::is_whitespace);
-                                            if cur_baseline.is_some() {
-                                                last_emitted_baseline = cur_baseline;
-                                            }
-                                        }
-                                    }
-                                }
+                            if in_text
+                                && let Some(bytes) = operands.last().and_then(PdfObj::as_str_bytes)
+                                && !emit_pdf_text_op(
+                                    bytes,
+                                    actual_text_depth,
+                                    &mut pending_actual_text,
+                                    current_font.as_deref(),
+                                    &mut out,
+                                    &mut pending_same_baseline_reposition,
+                                    &mut line_has_text,
+                                    &mut last_text_ended_ws,
+                                    cur_baseline,
+                                    &mut last_emitted_baseline,
+                                )
+                            {
+                                self.saw_stream_error = true;
+                                break;
                             }
                         }
                         b"'" | b"\"" => {
@@ -1577,116 +1597,74 @@ impl<'a> PdfDoc<'a> {
                                     push_break(&mut out, '\n');
                                     if let Some(bytes) =
                                         operands.last().and_then(PdfObj::as_str_bytes)
-                                    {
-                                        let start_len = out.len();
-                                        if !decode_font_bytes(
+                                        && !emit_pdf_text_op(
                                             bytes,
+                                            0,
+                                            &mut pending_actual_text,
                                             current_font.as_deref(),
                                             &mut out,
-                                        ) {
-                                            self.saw_stream_error = true;
-                                        } else if out.len() > start_len {
-                                            line_has_text = true;
-                                            last_text_ended_ws =
-                                                out.ends_with(char::is_whitespace);
-                                        }
+                                            &mut pending_same_baseline_reposition,
+                                            &mut line_has_text,
+                                            &mut last_text_ended_ws,
+                                            None,
+                                            &mut last_emitted_baseline,
+                                        )
+                                    {
+                                        self.saw_stream_error = true;
                                     }
                                 }
                             }
                         }
                         b"TJ" => {
-                            if in_text {
-                                if let Some(arr) = operands.last().and_then(PdfObj::as_array) {
-                                    let mut net_adj = 0.0_f64;
-                                    if actual_text_depth > 0 {
-                                        for item in arr {
-                                            if pending_actual_text.is_none() {
+                            if in_text
+                                && let Some(arr) = operands.last().and_then(PdfObj::as_array)
+                            {
+                                let mut net_adj = 0.0_f64;
+                                let mut err = false;
+                                for item in arr {
+                                    if actual_text_depth > 0 && pending_actual_text.is_none() {
+                                        break;
+                                    }
+                                    match item {
+                                        PdfObj::Str(bytes) if !bytes.is_empty() => {
+                                            if net_adj < -120.0 {
+                                                push_break(&mut out, ' ');
+                                                pending_same_baseline_reposition = false;
+                                            }
+                                            net_adj = 0.0;
+                                            if !emit_pdf_text_op(
+                                                bytes,
+                                                actual_text_depth,
+                                                &mut pending_actual_text,
+                                                current_font.as_deref(),
+                                                &mut out,
+                                                &mut pending_same_baseline_reposition,
+                                                &mut line_has_text,
+                                                &mut last_text_ended_ws,
+                                                cur_baseline,
+                                                &mut last_emitted_baseline,
+                                            ) {
+                                                err = true;
                                                 break;
                                             }
-                                            match item {
-                                                PdfObj::Str(bytes) if !bytes.is_empty() => {
-                                                    if net_adj < -120.0 {
-                                                        push_break(&mut out, ' ');
-                                                        pending_same_baseline_reposition = false;
-                                                    }
-                                                    net_adj = 0.0;
-                                                    if let Some(text) = pending_actual_text.take() {
-                                                        if pending_same_baseline_reposition
-                                                            && !text.is_empty()
-                                                            && !text
-                                                                .starts_with(char::is_whitespace)
-                                                        {
-                                                            self.saw_stream_error = true;
-                                                            break;
-                                                        }
-                                                        pending_same_baseline_reposition = false;
-                                                        out.push_str(&text);
-                                                        if !text.is_empty() {
-                                                            line_has_text = true;
-                                                            last_text_ended_ws =
-                                                                out.ends_with(char::is_whitespace);
-                                                            if cur_baseline.is_some() {
-                                                                last_emitted_baseline =
-                                                                    cur_baseline;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                PdfObj::Int(n) => net_adj += *n as f64,
-                                                PdfObj::Real(f) => net_adj += *f,
-                                                _ => {}
-                                            }
                                         }
-                                        if pending_actual_text.is_some() && net_adj < -120.0 {
-                                            push_break(&mut out, ' ');
-                                            pending_same_baseline_reposition = false;
-                                        }
-                                    } else {
-                                        for item in arr {
-                                            match item {
-                                                PdfObj::Str(bytes) if !bytes.is_empty() => {
-                                                    if net_adj < -120.0 {
-                                                        push_break(&mut out, ' ');
-                                                        pending_same_baseline_reposition = false;
-                                                    }
-                                                    net_adj = 0.0;
-                                                    let start_len = out.len();
-                                                    if !decode_font_bytes(
-                                                        bytes,
-                                                        current_font.as_deref(),
-                                                        &mut out,
-                                                    ) {
-                                                        self.saw_stream_error = true;
-                                                        break;
-                                                    }
-                                                    if out.len() > start_len {
-                                                        if pending_same_baseline_reposition
-                                                            && !out[start_len..]
-                                                                .starts_with(char::is_whitespace)
-                                                        {
-                                                            self.saw_stream_error = true;
-                                                            break;
-                                                        }
-                                                        pending_same_baseline_reposition = false;
-                                                        line_has_text = true;
-                                                        last_text_ended_ws =
-                                                            out.ends_with(char::is_whitespace);
-                                                        if cur_baseline.is_some() {
-                                                            last_emitted_baseline = cur_baseline;
-                                                        }
-                                                    }
-                                                }
-                                                PdfObj::Int(n) => net_adj += *n as f64,
-                                                PdfObj::Real(f) => net_adj += *f,
-                                                _ => {}
-                                            }
-                                        }
-                                        if net_adj < -120.0 {
-                                            push_break(&mut out, ' ');
-                                            last_text_ended_ws = true;
-                                            pending_same_baseline_reposition = false;
-                                        }
+                                        PdfObj::Int(n) => net_adj += *n as f64,
+                                        PdfObj::Real(f) => net_adj += *f,
+                                        _ => {}
                                     }
+                                }
+                                if err {
+                                    self.saw_stream_error = true;
+                                    break;
+                                }
+                                if net_adj < -120.0
+                                    && (actual_text_depth == 0 || pending_actual_text.is_some())
+                                {
+                                    push_break(&mut out, ' ');
+                                    if actual_text_depth == 0 {
+                                        last_text_ended_ws = true;
+                                    }
+                                    pending_same_baseline_reposition = false;
                                 }
                             }
                         }

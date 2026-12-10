@@ -1,5 +1,5 @@
-import { errorMessage } from "./search-error-redaction.ts";
-import { webPreferencesPath, loadWebAccessConfig, webCredentialsPath } from "./config.ts";
+import { redactSearchFailure } from "./search-error-redaction.ts";
+import { webPreferencesPath } from "./config.ts";
 import { GOOGLE_RECENCY_TBS, withTimeout } from "./utils.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { activityMonitor } from "./activity.ts";
@@ -7,10 +7,10 @@ import { normalizeDomainFilters, matchesDomainFilter, buildSiteFilteredQuery, ty
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import { SearchHttpError, type SearchOptions, type SearchResponse } from "./search-types.ts";
-import { hasCredentialSource, redactCredential, resolveCredential, requireProviderCredential } from "./credential-source.ts";
+import { redactCredential } from "./credential-source.ts";
+import { createProviderCredential } from "./search-http.ts";
 
 const BRIGHTDATA_API_URL = "https://api.brightdata.com/request";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
 
 // Bright Data proxies a real Google SERP through a provisioned "zone" and bills
@@ -27,6 +27,7 @@ const ZONE_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 
 interface WebSearchConfig {
+	[key: string]: unknown;
 	brightdataApiKey?: unknown;
 	brightdataSerpZone?: unknown;
 }
@@ -44,28 +45,12 @@ interface BrightDataSearchOptions extends SearchOptions {
 	includeContent?: boolean;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "Bright Data",
-		configuredValue: loadConfig().brightdataApiKey,
-		environmentValue: process.env.BRIGHTDATA_API_KEY,
-		signal,
-	});
-}
-
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	return requireProviderCredential(await getApiKey(signal), {
-		provider: "Bright Data", configPath: CONFIG_PATH,
-		configKey: "brightdataApiKey", envVar: "BRIGHTDATA_API_KEY",
-		keyInstructions: "Get a key at https://brightdata.com/cp/setting/users",
-	});
-}
+const credentials = createProviderCredential<WebSearchConfig>({
+	provider: "Bright Data",
+	configKey: "brightdataApiKey",
+	envVar: "BRIGHTDATA_API_KEY",
+	keyInstructions: "Get a key at https://brightdata.com/cp/setting/users",
+});
 
 // A zone name is an account-scoped identifier, not a URL. Validating the charset
 // here keeps a stray value out of the request body, where Bright Data reports it
@@ -99,7 +84,7 @@ function serpZoneSetting(): ZoneSetting | null {
 	if (typeof fromEnv === "string" && fromEnv.trim()) {
 		return { raw: fromEnv.trim(), label: "BRIGHTDATA_SERP_ZONE" };
 	}
-	const configured = loadConfig().brightdataSerpZone;
+	const configured = credentials.loadConfig().brightdataSerpZone;
 	if (typeof configured === "string" && configured.trim()) {
 		return { raw: configured.trim(), label: `brightdataSerpZone in ${webPreferencesPath()}` };
 	}
@@ -262,12 +247,7 @@ function mapResults(
 // makes this provider unavailable here; the request path reports it in detail.
 export function isBrightDataAvailable(): boolean {
 	try {
-		if (getSerpZone() === null) return false;
-		return hasCredentialSource({
-			provider: "Bright Data",
-			configuredValue: loadConfig().brightdataApiKey,
-			environmentValue: process.env.BRIGHTDATA_API_KEY,
-		});
+		return getSerpZone() !== null && credentials.hasKey();
 	} catch {
 		return false;
 	}
@@ -277,7 +257,7 @@ export async function searchWithBrightData(query: string, options: BrightDataSea
 	// Zone before key: a config mistake must not spawn a `!command` credential
 	// resolver, and must not reach a billable endpoint.
 	const zone = requireSerpZone();
-	const apiKey = await requireApiKey(options.signal);
+	const apiKey = await credentials.requireKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const filters = normalizeDomainFilters(options.domainFilter);
 	// Bright Data SERP accepts domain filters as Google site operators.
@@ -305,14 +285,10 @@ export async function searchWithBrightData(query: string, options: BrightDataSea
 			signal: withTimeout(options.signal, SEARCH_TIMEOUT_MS),
 		});
 	} catch (err) {
-		const message = errorMessage(err);
-		const redactedMessage = redactCredential(message, apiKey);
-		if (redactedMessage.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, redactedMessage);
-		if (redactedMessage === message) throw err;
-		const redactedError = new Error(redactedMessage);
-		if (err instanceof Error) redactedError.name = err.name;
-		throw redactedError;
+		const failure = redactSearchFailure(err, apiKey);
+		if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
+		else activityMonitor.logError(activityId, failure.message);
+		throw failure.error;
 	}
 
 	// Every thrown message names the zone the request was billed against: with two

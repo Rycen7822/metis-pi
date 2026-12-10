@@ -74,18 +74,20 @@ enum OutBackend {
     Sync(RawFd),
 }
 
-#[cfg(unix)]
 pub struct StdioWriter {
+    #[cfg(unix)]
     fd: RawFd,
+    #[cfg(unix)]
     orig_flags: Option<libc::c_int>,
+    #[cfg(unix)]
     backend: OutBackend,
     lock: Mutex<()>,
     closed: AtomicBool,
     shutdown: Arc<Notify>,
 }
 
-#[cfg(unix)]
 impl StdioWriter {
+    #[cfg(unix)]
     pub fn open(fd: RawFd, shutdown: Arc<Notify>) -> io::Result<Self> {
         let orig = get_fd_flags(fd).ok();
         let backend = if let Some(flags) = orig {
@@ -105,6 +107,15 @@ impl StdioWriter {
             fd,
             orig_flags: orig,
             backend,
+            lock: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            shutdown,
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn open_stdio(shutdown: Arc<Notify>) -> io::Result<Self> {
+        Ok(Self {
             lock: Mutex::new(()),
             closed: AtomicBool::new(false),
             shutdown,
@@ -147,7 +158,7 @@ impl StdioWriter {
             armed: true,
         };
 
-        let write_res = tokio::time::timeout(timeout, self.write_all_bytes(&data)).await;
+        let write_res = tokio::time::timeout(timeout, self.write_all_bytes(data)).await;
         match write_res {
             Ok(Ok(())) => {
                 abort_guard.armed = false;
@@ -160,7 +171,8 @@ impl StdioWriter {
         }
     }
 
-    async fn write_all_bytes(&self, data: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    async fn write_all_bytes(&self, data: Vec<u8>) -> io::Result<()> {
         let mut written = 0;
         match &self.backend {
             OutBackend::Async(afd) => {
@@ -220,6 +232,19 @@ impl StdioWriter {
                 Ok(())
             }
         }
+    }
+
+    #[cfg(windows)]
+    async fn write_all_bytes(&self, data: Vec<u8>) -> io::Result<()> {
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let stdout = io::stdout();
+            let mut lock = stdout.lock();
+            lock.write_all(&data)?;
+            lock.flush()
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 }
 
@@ -347,72 +372,6 @@ impl Drop for StdioReader {
     fn drop(&mut self) {
         if let Some(flags) = self.orig_flags {
             let _ = set_fd_flags(self.fd, flags);
-        }
-    }
-}
-
-#[cfg(windows)]
-pub struct StdioWriter {
-    lock: Mutex<()>,
-    closed: AtomicBool,
-    shutdown: Arc<Notify>,
-}
-
-#[cfg(windows)]
-impl StdioWriter {
-    pub fn open_stdio(shutdown: Arc<Notify>) -> io::Result<Self> {
-        Ok(Self {
-            lock: Mutex::new(()),
-            closed: AtomicBool::new(false),
-            shutdown,
-        })
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
-    }
-
-    pub fn mark_closed(&self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            self.shutdown.notify_waiters();
-        }
-    }
-
-    pub async fn output(&self, value: &Value, timeout: Duration) -> Result<(), RequestError> {
-        let _guard = self.lock.lock().await;
-        if self.is_closed() {
-            return Err(RequestError::OutputClosed);
-        }
-        let mut data = match serde_json::to_vec(value) {
-            Ok(v) => v,
-            Err(_) => {
-                self.mark_closed();
-                return Err(RequestError::OutputClosed);
-            }
-        };
-        data.push(b'\n');
-        if data.len() > MAX_FRAME {
-            self.mark_closed();
-            return Err(RequestError::OutputClosed);
-        }
-        let mut abort_guard = WriteAbortGuard {
-            writer: self,
-            armed: true,
-        };
-        let res = tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || {
-            use std::io::Write;
-            let stdout = io::stdout();
-            let mut lock = stdout.lock();
-            lock.write_all(&data)?;
-            lock.flush()
-        }))
-        .await;
-        match res {
-            Ok(Ok(Ok(()))) => {
-                abort_guard.armed = false;
-                Ok(())
-            }
-            _ => Err(RequestError::OutputClosed),
         }
     }
 }

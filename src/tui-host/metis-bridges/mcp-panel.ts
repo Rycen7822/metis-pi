@@ -1,6 +1,6 @@
 import type { ActionPayload } from "../protocol-types.ts";
-import { BridgeActionError, ManagedViewSlot, asPayloadRecord } from "./bridge-helpers.ts";
-import type { BridgeActionContext, MetisBridge, MetisBridgeHost } from "./types.ts";
+import { BridgeActionError, SingleViewBridge, asPayloadRecord } from "./bridge-helpers.ts";
+import type { BridgeActionContext } from "./types.ts";
 
 export const MCP_BRIDGE_ID = "mcp";
 export const MCP_VIEW_ID = "mcp";
@@ -43,32 +43,13 @@ export interface McpPanelController {
 	reload?(signal?: AbortSignal): Promise<void>;
 }
 
-export class McpPanelBridge implements MetisBridge {
-	readonly id = MCP_BRIDGE_ID;
-
-	private host: MetisBridgeHost | undefined;
-	private controller: McpPanelController | undefined;
-	private unregisterAction: (() => void) | undefined;
-	private readonly view = new ManagedViewSlot(MCP_VIEW_ID, "mcp", "MCP Servers");
-
+export class McpPanelBridge extends SingleViewBridge<McpPanelController, "mcp"> {
 	private servers: McpServerPanelItem[] = [];
 	private errors: string[] = [];
 	private busyServer: string | null = null;
 
 	constructor(controller?: McpPanelController) {
-		this.controller = controller;
-	}
-
-	attach(host: MetisBridgeHost): void {
-		this.host = host;
-		this.unregisterAction?.();
-		this.unregisterAction = host.registerActionHandler(MCP_VIEW_ID, (action, ctx) =>
-			this.handleAction(action, ctx),
-		);
-	}
-
-	setController(controller: McpPanelController | undefined): void {
-		this.controller = controller;
+		super(MCP_BRIDGE_ID, MCP_VIEW_ID, "mcp", "MCP Servers", controller);
 	}
 
 	getState(): McpPanelState {
@@ -98,18 +79,11 @@ export class McpPanelBridge implements MetisBridge {
 		this.view.close(this.host, reason);
 	}
 
-	onSessionTransition(reason: string): void {
-		this.close(reason);
+	override onSessionTransition(reason: string): void {
+		super.onSessionTransition(reason);
 		this.servers = [];
 		this.errors = [];
 		this.busyServer = null;
-	}
-
-	dispose(reason: string): void {
-		this.onSessionTransition(reason);
-		this.unregisterAction?.();
-		this.unregisterAction = undefined;
-		this.host = undefined;
 	}
 
 	private requireServer(name: string): McpServerPanelItem {
@@ -132,7 +106,7 @@ export class McpPanelBridge implements MetisBridge {
 		return this.getState();
 	}
 
-	private async handleAction(action: ActionPayload, ctx: BridgeActionContext): Promise<unknown> {
+	protected async handleAction(action: ActionPayload, ctx: BridgeActionContext): Promise<unknown> {
 		const payload = asPayloadRecord(action.payload);
 		switch (action.kind) {
 			case "open":

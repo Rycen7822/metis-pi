@@ -53,12 +53,6 @@ impl FramePacer {
         self.schedule_at(now);
     }
 
-    /// Schedule a normal redraw after `delay`, clamped and coalesced.
-    pub fn schedule_in(&mut self, now: Instant, delay: Duration) {
-        let target = now.checked_add(delay).unwrap_or(now);
-        self.schedule_at(target);
-    }
-
     /// Explicit immediate fast path (for keyboard input) that bypasses the 120 FPS throttle.
     pub fn request_immediate(&mut self, now: Instant) {
         self.pending_immediate = true;

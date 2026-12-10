@@ -82,41 +82,111 @@ function buildGoalBodyText(goal: Goal): string {
   return parts.join("\n");
 }
 
-export class GoalPopup implements Component, Focusable {
-  private tui: TUI;
-  private theme: Theme;
+abstract class ScrollableGoalOverlay implements Component, Focusable {
+  protected readonly tui: TUI;
+  protected readonly theme: Theme;
+  protected readonly reader: ScrollView;
+  protected readonly chrome: { readonly rail: string; readonly background: string };
+  protected disposed = false;
+  protected hasFocus = false;
+  protected bodyTop = 0;
+  protected bodyHeight = 0;
+  protected pageSize = 1;
+  protected contentLeft = 0;
+  protected contentWidth = 1;
+  protected readonly requestRender: () => void;
+  protected readonly onAbort: () => void;
+  private readonly doneCb: () => void;
+  private readonly abortSignal: AbortSignal;
+
+  protected constructor(tui: TUI, theme: Theme, reader: ScrollView, done: () => void, signal: AbortSignal) {
+    this.tui = tui;
+    this.theme = theme;
+    this.reader = reader;
+    this.chrome = createSurfaceChrome();
+    this.doneCb = done;
+    this.abortSignal = signal;
+    this.requestRender = () => this.tui.requestRender();
+    this.onAbort = () => this.close();
+  }
+
+  protected bindAbort(): void {
+    this.abortSignal.addEventListener("abort", this.onAbort, { once: true });
+    if (this.abortSignal.aborted) this.close();
+  }
+
+  protected handleScrollKey(data: string): boolean {
+    if (matchesKey(data, "home")) { this.reader.scrollToStart(); return true; }
+    if (matchesKey(data, "end")) { this.reader.scrollToEnd(); return true; }
+    if (matchesKey(data, "up")) { this.reader.scrollBy(-1); return true; }
+    if (matchesKey(data, "down")) { this.reader.scrollBy(1); return true; }
+    if (matchesKey(data, "pageUp")) { this.reader.scrollBy(-this.pageSize); return true; }
+    if (matchesKey(data, "pageDown")) { this.reader.scrollBy(this.pageSize); return true; }
+    return false;
+  }
+
+  protected buildHeaderRow(titleText: string, width: number): {
+    row: string;
+    closeTarget: { x: number; y: number; width: number };
+  } {
+    const framed = width >= 5;
+    this.contentLeft = framed ? 2 : 0;
+    this.contentWidth = framed ? width - 4 : width;
+    const headerWidth = framed ? width - 3 : width;
+    const close = truncateToWidth("[X]", headerWidth, "");
+    const title = truncateToWidth(titleText, Math.max(0, headerWidth - visibleWidth(close) - 1), "");
+    const x = headerWidth - visibleWidth(close);
+    return {
+      row: this.theme.fg("accent", title) + " ".repeat(Math.max(0, x - visibleWidth(title))) + this.theme.fg("accent", close),
+      closeTarget: { x: x + this.contentLeft, y: 0, width: visibleWidth(close) },
+    };
+  }
+
+  get focused(): boolean { return this.hasFocus; }
+  set focused(value: boolean) { this.hasFocus = value; }
+
+  protected finishScrollFrame(lines: string[], width: number, body: readonly string[], offset: number, footer: string): string[] {
+    const height = Math.max(1, Math.floor(this.tui.terminal.rows * 0.7));
+    const visible = body.slice(offset, offset + this.pageSize);
+    this.bodyHeight = visible.length;
+    while (visible.length < this.pageSize) visible.push("");
+    lines.push(...visible, footer);
+    return paintOverlayRows(lines, height, width, this.chrome);
+  }
+
+  abstract render(width: number): string[];
+  invalidate(): void { this.reader.invalidate(); }
+  protected close(): void { if (!this.disposed) { this.dispose(); this.doneCb(); } }
+  protected onDispose(): void {}
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.bodyHeight = 0;
+    this.onDispose();
+    this.abortSignal.removeEventListener("abort", this.onAbort);
+  }
+}
+
+export class GoalPopup extends ScrollableGoalOverlay {
   private goal: Goal;
   private options: GoalPopupOptions;
   private editor: Editor;
   private text: Text;
-  private reader: ScrollView;
   private original?: string;
   private error?: string;
-  private hasFocus = false;
-  private disposed = false;
-  private bodyTop = 0;
-  private bodyHeight = 0;
   private editorClip = 0;
   private editorHeight = 0;
-  private pageSize = 1;
-  private contentLeft = 0;
-  private contentWidth = 1;
-  private readonly chrome: { readonly rail: string; readonly background: string };
   private targets: Array<{ action: Action; x: number; y: number; width: number }> = [];
-  private requestRender = () => this.tui.requestRender();
-  private onAbort = () => this.close();
 
   constructor(tui: TUI, theme: Theme, goal: Goal, options: GoalPopupOptions) {
-    this.tui = tui; this.theme = theme; this.goal = goal; this.options = options;
-    this.chrome = createSurfaceChrome();
-    this.text = new Text(buildGoalBodyText(goal), 0, 0);
-    this.reader = new ScrollView(this.text, { scrollbar: "hidden" });
+    const text = new Text(buildGoalBodyText(goal), 0, 0);
+    super(tui, theme, new ScrollView(text, { scrollbar: "hidden" }), options.done, options.signal);
+    this.goal = goal; this.options = options; this.text = text;
     this.editor = new Editor(tui, {
-      borderColor: text => theme.fg("border", text), selectList: getSelectListTheme(),
+      borderColor: t => theme.fg("border", t), selectList: getSelectListTheme(),
     }, { paddingX: 1 });
     this.editor.disableSubmit = true;
-    options.signal.addEventListener("abort", this.onAbort, { once: true });
-    if (options.signal.aborted) this.close();
+    this.bindAbort();
   }
 
   private get editing() { return this.original !== undefined; }
@@ -124,8 +194,8 @@ export class GoalPopup implements Component, Focusable {
     return this.editing ? ["edit", "cancel", "save"] : ["edit", ...goalPopupControls(this.goal.status)];
   }
 
-  get focused() { return this.hasFocus; }
-  set focused(value: boolean) {
+  override get focused() { return this.hasFocus; }
+  override set focused(value: boolean) {
     this.hasFocus = value;
     this.editor.focused = value && this.editing;
   }
@@ -179,12 +249,7 @@ export class GoalPopup implements Component, Focusable {
       if (matchesKey(data, "ctrl+s")) this.activate("save");
       else if (matchesKey(data, "enter")) this.editor.insertTextAtCursor("\n");
       else this.editor.handleInput(data);
-    } else if (matchesKey(data, "home")) this.reader.scrollToStart();
-    else if (matchesKey(data, "end")) this.reader.scrollToEnd();
-    else if (matchesKey(data, "up")) this.reader.scrollBy(-1);
-    else if (matchesKey(data, "down")) this.reader.scrollBy(1);
-    else if (matchesKey(data, "pageUp")) this.reader.scrollBy(-this.pageSize);
-    else if (matchesKey(data, "pageDown")) this.reader.scrollBy(this.pageSize);
+    } else this.handleScrollKey(data);
     this.requestRender();
   }
 
@@ -212,23 +277,15 @@ export class GoalPopup implements Component, Focusable {
   render(width: number): string[] {
     this.targets = []; this.bodyHeight = 0;
     if (this.disposed || width <= 0) return [];
-    // Same viewer insets: rail + left space, a spare body column, and trailing padding.
-    const framed = width >= 5;
-    this.contentLeft = framed ? 2 : 0;
-    this.contentWidth = framed ? width - 4 : width;
-    const headerWidth = framed ? width - 3 : width;
-    const close = truncateToWidth("[X]", headerWidth, "");
-    const title = truncateToWidth("Goal", Math.max(0, headerWidth - visibleWidth(close) - 1), "");
-    const x = headerWidth - visibleWidth(close);
+    const { row: headerRow, closeTarget } = this.buildHeaderRow("Goal", width);
     const subtitleParts = [
       STATUS[this.goal.status],
       `Elapsed: ${formatElapsedSeconds(this.goal.timeUsedSeconds)}`,
       ...(this.goal.rounds > 0 ? [`Round ${this.goal.rounds}`] : []),
       ...(this.goal.lastJudgeVerdict ? [`Judge: ${this.goal.lastJudgeVerdict}`] : []),
     ];
-    const lines = [this.theme.fg("accent", title) + " ".repeat(x - visibleWidth(title)) + this.theme.fg("accent", close),
-      truncateToWidth(subtitleParts.join(" · "), this.contentWidth, "…")];
-    this.targets.push({ action: "close", x: x + this.contentLeft, y: 0, width: visibleWidth(close) });
+    const lines = [headerRow, truncateToWidth(subtitleParts.join(" · "), this.contentWidth, "…")];
+    this.targets.push({ action: "close", ...closeTarget });
     let row = "";
     for (const action of this.actions) {
       const name = action === "edit" && this.editing ? "Editing" : action.charAt(0).toUpperCase() + action.slice(1);
@@ -240,36 +297,23 @@ export class GoalPopup implements Component, Focusable {
       row += (row ? " " : "") + this.theme.fg("accent", text);
     }
     lines.push(row, "");
-    // Match the subagent overlay: reserve 70% of terminal rows, including empty body rows.
     const height = Math.max(1, Math.floor(this.tui.terminal.rows * 0.7));
     this.bodyTop = lines.length;
     this.pageSize = Math.max(0, height - this.bodyTop - 1);
-    // Overlays call render() directly, without native layout allocating a viewport.
     const body = this.editing ? this.editor.render(Math.max(EDITOR_MIN_WIDTH, this.contentWidth)) : this.reader.render(this.contentWidth);
     if (!this.editing) this.reader.updateLayout(body.length, this.pageSize, this.requestRender);
     this.editorHeight = body.length;
     const cursor = this.editing ? body.findIndex(line => line.includes(CURSOR_MARKER)) : -1;
     this.editorClip = Math.max(0, cursor - this.pageSize + 1);
-    const offset = this.editing ? this.editorClip : this.reader.scrollTop;
-    const visible = body.slice(offset, offset + this.pageSize);
-    this.bodyHeight = visible.length;
-    while (visible.length < this.pageSize) visible.push("");
-    lines.push(...visible, this.theme.fg(this.error ? "error" : "dim", safeText(this.error ??
-      (this.editing ? "Ctrl+S Save · Esc Cancel" : "Ctrl+E Edit · Esc Close"))));
-    const output = paintOverlayRows(lines, height, width, this.chrome);
+    const footer = this.theme.fg(this.error ? "error" : "dim", safeText(this.error ??
+      (this.editing ? "Ctrl+S Save · Esc Cancel" : "Ctrl+E Edit · Esc Close")));
+    const output = this.finishScrollFrame(lines, width, body, this.editing ? this.editorClip : this.reader.scrollTop, footer);
     this.targets = this.targets.filter(target => target.y < output.length);
     return output;
   }
 
-  invalidate(): void { this.reader.invalidate(); this.editor.invalidate(); }
-  private close(): void { if (!this.disposed) { this.dispose(); this.options.done(); } }
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.editor.focused = false;
-    this.targets = []; this.bodyHeight = 0;
-    this.options.signal.removeEventListener("abort", this.onAbort);
-  }
+  override invalidate(): void { super.invalidate(); this.editor.invalidate(); }
+  protected override onDispose(): void { this.editor.focused = false; this.targets = []; }
 }
 
 export function formatJudgeViewerLines(
@@ -329,48 +373,21 @@ export interface GoalJudgeViewerOptions {
 }
 
 /** Read-only Judge detail overlay styled like SubagentViewer, hard-capped at 500 lines. */
-export class GoalJudgeViewer implements Component, Focusable {
-  private readonly tui: TUI;
-  private readonly theme: Theme;
-  private readonly options: GoalJudgeViewerOptions;
-  private readonly text: Text;
-  private readonly reader: ScrollView;
-  private readonly chrome: { readonly rail: string; readonly background: string };
-  private disposed = false;
-  private hasFocus = false;
-  private bodyTop = 0;
-  private bodyHeight = 0;
-  private pageSize = 1;
-  private contentLeft = 0;
-  private contentWidth = 1;
+export class GoalJudgeViewer extends ScrollableGoalOverlay {
+  private readonly turnCount: number;
   private closeTarget?: { x: number; y: number; width: number };
-  private readonly requestRender = () => this.tui.requestRender();
-  private readonly onAbort = () => this.close();
 
   constructor(tui: TUI, theme: Theme, options: GoalJudgeViewerOptions) {
-    this.tui = tui;
-    this.theme = theme;
-    this.options = options;
-    this.chrome = createSurfaceChrome();
     const lines = formatJudgeViewerLines(options.turns, options.selectedTurnId, options.archivePath, MAX_JUDGE_VIEWER_LINES);
-    this.text = new Text(lines.join("\n"), 0, 0);
-    this.reader = new ScrollView(this.text, { scrollbar: "hidden" });
-    options.signal.addEventListener("abort", this.onAbort, { once: true });
-    if (options.signal.aborted) this.close();
+    super(tui, theme, new ScrollView(new Text(lines.join("\n"), 0, 0), { scrollbar: "hidden" }), options.done, options.signal);
+    this.turnCount = options.turns.length;
+    this.bindAbort();
   }
-
-  get focused() { return this.hasFocus; }
-  set focused(value: boolean) { this.hasFocus = value; }
 
   handleInput(data: string): void {
     if (this.disposed) return;
     if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) { this.close(); return; }
-    if (matchesKey(data, "home")) this.reader.scrollToStart();
-    else if (matchesKey(data, "end")) this.reader.scrollToEnd();
-    else if (matchesKey(data, "up")) this.reader.scrollBy(-1);
-    else if (matchesKey(data, "down")) this.reader.scrollBy(1);
-    else if (matchesKey(data, "pageUp")) this.reader.scrollBy(-this.pageSize);
-    else if (matchesKey(data, "pageDown")) this.reader.scrollBy(this.pageSize);
+    this.handleScrollKey(data);
     this.requestRender();
   }
 
@@ -382,52 +399,28 @@ export class GoalJudgeViewer implements Component, Focusable {
       if (event.type === "press" || event.type === "release" || event.type === "click") return { handled: true };
     }
     const y = event.y - this.bodyTop;
-    if (y < 0 || y >= this.bodyHeight) return;
-    if (event.type === "wheel") {
+    if (y >= 0 && y < this.bodyHeight && event.type === "wheel") {
       this.reader.scrollBy(event.wheelDelta ?? 0);
       return { handled: true };
     }
   }
 
   render(width: number): string[] {
-    this.closeTarget = undefined;
-    this.bodyHeight = 0;
+    this.closeTarget = undefined; this.bodyHeight = 0;
     if (this.disposed || width <= 0) return [];
-    const framed = width >= 5;
-    this.contentLeft = framed ? 2 : 0;
-    this.contentWidth = framed ? width - 4 : width;
-    const headerWidth = framed ? width - 3 : width;
-    const close = truncateToWidth("[X]", headerWidth, "");
-    const title = truncateToWidth("Goal Judge", Math.max(0, headerWidth - visibleWidth(close) - 1), "");
-    const x = headerWidth - visibleWidth(close);
-    this.closeTarget = { x: x + this.contentLeft, y: 0, width: visibleWidth(close) };
-    const subtitle = `${this.options.turns.length} evaluation(s) · read-only · cap ${MAX_JUDGE_VIEWER_LINES} lines`;
-    const lines = [
-      this.theme.fg("accent", title) + " ".repeat(Math.max(0, x - visibleWidth(title))) + this.theme.fg("accent", close),
-      this.theme.fg("dim", truncateToWidth(subtitle, this.contentWidth, "…")),
-      "",
-    ];
+    const { row: headerRow, closeTarget } = this.buildHeaderRow("Goal Judge", width);
+    this.closeTarget = closeTarget;
+    const subtitle = `${this.turnCount} evaluation(s) · read-only · cap ${MAX_JUDGE_VIEWER_LINES} lines`;
+    const lines = [headerRow, this.theme.fg("dim", truncateToWidth(subtitle, this.contentWidth, "…")), ""];
     const height = Math.max(1, Math.floor(this.tui.terminal.rows * 0.7));
     this.bodyTop = lines.length;
     this.pageSize = Math.max(0, height - this.bodyTop - 1);
     const body = this.reader.render(this.contentWidth);
     this.reader.updateLayout(body.length, this.pageSize, this.requestRender);
-    const visible = body.slice(this.reader.scrollTop, this.reader.scrollTop + this.pageSize);
-    this.bodyHeight = visible.length;
-    while (visible.length < this.pageSize) visible.push("");
-    lines.push(...visible, this.theme.fg("dim", "Up/Down/PgUp/PgDn Scroll · Esc Close"));
-    return paintOverlayRows(lines, height, width, this.chrome);
+    return this.finishScrollFrame(lines, width, body, this.reader.scrollTop, this.theme.fg("dim", "Up/Down/PgUp/PgDn Scroll · Esc Close"));
   }
 
-  invalidate(): void { this.reader.invalidate(); }
-  private close(): void { if (!this.disposed) { this.dispose(); this.options.done(); } }
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.closeTarget = undefined;
-    this.bodyHeight = 0;
-    this.options.signal.removeEventListener("abort", this.onAbort);
-  }
+  protected override onDispose(): void { this.closeTarget = undefined; }
 }
 
 export class ClickableJudgeSummary implements Component {

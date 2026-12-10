@@ -92,10 +92,6 @@ impl<B: TtyBackend> TtySession<B> {
         &self.writer
     }
 
-    pub fn stdin_buffer_mut(&mut self) -> &mut StdinBuffer {
-        &mut self.stdin_buffer
-    }
-
     pub fn negotiator(&self) -> &KeyboardProtocolNegotiator {
         &self.negotiator
     }

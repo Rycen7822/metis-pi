@@ -506,10 +506,6 @@ impl StreamingMarkdown {
         self.block_renders
     }
 
-    pub fn holdback_state(&self) -> TableHoldbackState {
-        self.scanner.state()
-    }
-
     /// Render streaming or complete Markdown into `Vec<StyledRow>` with full `CopySpan` provenance.
     ///
     /// Pass `is_final = false` while tokens are still streaming so incomplete tables stay

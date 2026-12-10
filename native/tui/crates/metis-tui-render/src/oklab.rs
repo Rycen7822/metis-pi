@@ -349,17 +349,6 @@ pub fn mix_rgb_oklch(first: (u8, u8, u8), second: (u8, u8, u8), t: f64) -> (u8, 
     })
 }
 
-/// Linearly interpolate two sRGB colors in sRGB space (`t` in `0.0..=1.0`).
-pub fn mix_rgb_srgb(first: (u8, u8, u8), second: (u8, u8, u8), t: f64) -> (u8, u8, u8) {
-    let t = t.clamp(0.0, 1.0);
-    let lerp = |a: u8, b: u8| -> u8 { (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8 };
-    (
-        lerp(first.0, second.0),
-        lerp(first.1, second.1),
-        lerp(first.2, second.2),
-    )
-}
-
 pub fn oklab_distance_sq(a: Vec3, b: Vec3) -> f64 {
     let dl = a[0] - b[0];
     let da = a[1] - b[1];

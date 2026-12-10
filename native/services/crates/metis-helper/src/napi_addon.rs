@@ -5,14 +5,15 @@ use std::sync::OnceLock;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 
 use crate::bash_parse::BashParser;
 use crate::bpe::{BpeService, TokenCompareRequest, TokenCountRequest};
 use crate::json_size::json_escaped_length_utf16;
 use crate::result_hash::hash_tool_result;
 use crate::session_store_napi as ss;
-use crate::write_diff::{handle_write_diff_file, handle_write_diff_rows};
+use crate::write_diff::{
+    DiffRowsRequest, WriteDiffFileRequest, handle_write_diff_file_req, handle_write_diff_rows_req,
+};
 
 #[allow(non_camel_case_types)]
 type napi_env = *mut c_void;
@@ -393,14 +394,14 @@ napi_fn!(fn_compare_tokens_json, "compareTokensJson", (raw: String) => {
 });
 
 napi_fn!(fn_write_diff_rows_json, "writeDiffRowsJson", (before: String, after: String) => {
-    handle_write_diff_rows(serde_json::json!({ "before": before, "after": after }))
-        .and_then(|v| serde_json::to_string(&v).map_err(|e| e.to_string()))
+    serde_json::to_string(&handle_write_diff_rows_req(DiffRowsRequest { before, after }))
+        .map_err(|e| e.to_string())
 });
 
 napi_fn!(fn_write_diff_file_json, "writeDiffFileJson", (raw: String) => {
-    let payload: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    handle_write_diff_file(payload)
-        .and_then(|v| serde_json::to_string(&v).map_err(|e| e.to_string()))
+    run_json_call::<WriteDiffFileRequest, _>(&raw, |r| {
+        handle_write_diff_file_req(r).map_err(anyhow::Error::msg)
+    })
 });
 
 napi_fn!(fn_ss_open, "sessionStoreOpen", (req: String) => ss::handle_open(&req));

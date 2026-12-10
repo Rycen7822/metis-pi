@@ -196,11 +196,6 @@ impl WheelScrollAccelerator {
         Self::new(lines, !terminal_accelerates_wheel(env))
     }
 
-    pub fn set_lines(&mut self, lines: WheelScrollLines) {
-        self.lines = lines;
-        self.reset();
-    }
-
     pub fn reset(&mut self) {
         self.last_time_ms = f64::NEG_INFINITY;
         self.last_direction = 0;

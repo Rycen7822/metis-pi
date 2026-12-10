@@ -29,7 +29,6 @@ use crate::safety::{
 };
 
 pub const STORAGE_HOT_SINGLE: i64 = 0;
-pub const STORAGE_COLD_BLOCK: i64 = 1;
 const MAX_DECOMPRESS_BYTES: usize = 128 * 1024 * 1024;
 
 pub const DEFAULT_HOT_TAIL_KEEP: i64 = 256;
@@ -40,8 +39,6 @@ pub const DEFAULT_COLD_MAX_RAW_BYTES: usize = 128 * 1024;
 pub const DEFAULT_COLD_SKIP_RAW_BYTES: usize = 64 * 1024;
 pub const DEFAULT_COLD_BLOCK_LRU_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_QUICK_CHECK_BUDGET_MS: u64 = 100;
-pub const DEFAULT_WAL_IDLE_BYTES: u64 = 4 * 1024 * 1024;
-pub const DEFAULT_WAL_CAP_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct StoreOptions {
@@ -159,40 +156,6 @@ pub struct SealStats {
     pub compressed_bytes_sealed: usize,
     pub skipped_oversized: usize,
     pub sealed_through_seq: i64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DbStatRow {
-    pub name: String,
-    pub pagetype: String,
-    pub pages: i64,
-    pub payload_bytes: i64,
-    pub unused_bytes: i64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DbDepthRow {
-    pub name: String,
-    pub max_depth: i64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DbStatReport {
-    pub page_size: i64,
-    pub page_count: i64,
-    pub freelist_count: i64,
-    pub entries_overflow: i64,
-    pub hot_payloads_overflow: i64,
-    pub cold_blocks_overflow: i64,
-    pub attachments_overflow: i64,
-    pub hot_payload_rows: i64,
-    pub cold_block_rows: i64,
-    pub attachment_rows: i64,
-    pub summary: Vec<DbStatRow>,
-    pub depths: Vec<DbDepthRow>,
 }
 
 struct ColdBlockCache {
@@ -641,16 +604,6 @@ impl SessionStore {
             let _ = handle.join();
         }
         self.quick_check_status()
-    }
-
-    pub fn quick_check_sync(&self, budget: Duration, force: bool) -> Result<QuickCheckOutcome, String> {
-        let outcome = quick_check_budgeted(&self.conn, &self.db_path, budget, force)
-            .map_err(|e| format!("quick_check: {e}"))?;
-        self.quick_check_state.store(outcome as u8, Ordering::Release);
-        if outcome == QuickCheckOutcome::Corrupted {
-            backup_corrupt_db(&self.db_path);
-        }
-        Ok(outcome)
     }
 
     fn ensure_writable(&self) -> Result<(), String> {
@@ -1353,52 +1306,7 @@ impl SessionStore {
     }
 
     pub fn append_raw_line(&mut self, raw_line: &[u8]) -> Result<Option<i64>, String> {
-        self.ensure_writable()?;
-        let seq_index = self.max_seq.max(0) as usize;
-        let Some(item) = self.prepare_entry_write(raw_line, seq_index)? else {
-            return Ok(None);
-        };
-        if item.meta.is_header {
-            self.set_header(raw_line)?;
-            return Ok(None);
-        }
-
-        self.conn
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|e| format!("begin immediate: {e}"))?;
-        let write_res: Result<i64, String> = (|| {
-            let db_max_seq: i64 = self
-                .conn
-                .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
-                .map_err(|e| format!("read max_seq: {e}"))?;
-            self.max_seq = db_max_seq;
-            let parent_seq = self.resolve_parent_seq(item.meta.parent_id.as_deref())?;
-            let seq = db_max_seq + 1;
-            Self::insert_prepared_entry(&self.conn, seq, parent_seq, raw_line.len(), &item, None)?;
-            Ok(seq)
-        })();
-
-        match write_res {
-            Ok(seq) => {
-                self.conn
-                    .execute_batch("COMMIT")
-                    .map_err(|e| format!("commit: {e}"))?;
-                self.max_seq = seq;
-                if !item.meta.id.is_empty() {
-                    self.id_to_seq.insert(item.meta.id, seq);
-                }
-                Ok(Some(seq))
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                self.max_seq = self
-                    .conn
-                    .query_row("SELECT COALESCE(MAX(seq), 0) FROM entries", [], |r| r.get(0))
-                    .unwrap_or(self.max_seq);
-                self.id_to_seq.clear();
-                Err(e)
-            }
-        }
+        Ok(self.append_raw_lines_batch(&[raw_line])?.into_iter().next())
     }
 
     pub fn append_raw_lines_batch(&mut self, raw_lines: &[&[u8]]) -> Result<Vec<i64>, String> {
@@ -1416,6 +1324,9 @@ impl SessionStore {
                 next_seq_index = next_seq_index.saturating_add(1);
             }
             prepared.push((line, item));
+        }
+        if prepared.is_empty() {
+            return Ok(Vec::new());
         }
 
         let mut seqs = Vec::with_capacity(prepared.len());
@@ -2128,19 +2039,6 @@ impl SessionStore {
         fs::metadata(Path::new(&s)).map(|m| m.len()).unwrap_or(0)
     }
 
-    pub fn maybe_passive_checkpoint(
-        &self,
-        min_wal_bytes: u64,
-    ) -> Result<Option<(i64, i64, i64)>, String> {
-        if self.opts.read_only || self.journal_policy != JournalPolicy::Wal {
-            return Ok(None);
-        }
-        if self.wal_size_bytes() < min_wal_bytes {
-            return Ok(None);
-        }
-        self.checkpoint("PASSIVE").map(Some)
-    }
-
     pub fn checkpoint(&self, mode: &str) -> Result<(i64, i64, i64), String> {
         if self.opts.read_only || self.journal_policy != JournalPolicy::Wal {
             return Ok((0, 0, 0));
@@ -2221,10 +2119,6 @@ impl SessionStore {
             raw_len: r.get(7)?,
             storage_kind: r.get(8)?,
         })
-    }
-
-    pub fn read_all_entry_rows(&self) -> Result<Vec<EntryRowMeta>, String> {
-        self.read_entries_after(0)
     }
 
     pub fn read_all_entry_rows_with_extra(&self) -> Result<Vec<(EntryRowMeta, String)>, String> {
@@ -2748,127 +2642,13 @@ impl SessionStore {
             )
             .map_err(|e| format!("prepare children page: {e}"))?;
         let rows = stmt
-            .query_map(params![parent_seq, limit as i64, offset as i64], |r| {
-                Ok(EntryRowMeta {
-                    seq: r.get(0)?,
-                    id: r.get(1)?,
-                    parent_seq: r.get(2)?,
-                    type_code: r.get(3)?,
-                    role_code: r.get(4)?,
-                    flags: r.get(5)?,
-                    ts_ms: r.get(6)?,
-                    raw_len: r.get(7)?,
-                    storage_kind: r.get(8)?,
-                })
-            })
+            .query_map(params![parent_seq, limit as i64, offset as i64], Self::row_to_entry_meta)
             .map_err(|e| format!("query children page: {e}"))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(|e| format!("children row: {e}"))?);
         }
         Ok(out)
-    }
-
-    pub fn cold_cache_stats(&self) -> (u64, u64, usize) {
-        (self.cold_cache.hits, self.cold_cache.misses, self.cold_cache.bytes)
-    }
-
-    pub fn inspect_dbstat(&self) -> Result<DbStatReport, String> {
-        let page_size: i64 = self
-            .conn
-            .query_row("PRAGMA page_size", [], |r| r.get(0))
-            .map_err(|e| format!("page_size: {e}"))?;
-        let page_count: i64 = self
-            .conn
-            .query_row("PRAGMA page_count", [], |r| r.get(0))
-            .map_err(|e| format!("page_count: {e}"))?;
-        let freelist_count: i64 = self
-            .conn
-            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
-            .map_err(|e| format!("freelist_count: {e}"))?;
-
-        let mut summary = Vec::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT name, pagetype, COUNT(*) AS pages, SUM(payload), SUM(unused)
-                     FROM dbstat GROUP BY name, pagetype ORDER BY name, pagetype",
-                )
-                .map_err(|e| format!("dbstat summary: {e}"))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok(DbStatRow {
-                        name: r.get(0)?,
-                        pagetype: r.get(1)?,
-                        pages: r.get(2)?,
-                        payload_bytes: r.get(3)?,
-                        unused_bytes: r.get(4)?,
-                    })
-                })
-                .map_err(|e| format!("dbstat map: {e}"))?;
-            for r in rows {
-                summary.push(r.map_err(|e| format!("dbstat row: {e}"))?);
-            }
-        }
-
-        let mut depths = Vec::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT name, MAX(LENGTH(path) - LENGTH(REPLACE(path, '/', ''))) AS max_depth
-                     FROM dbstat WHERE pagetype IN ('internal', 'leaf')
-                     GROUP BY name ORDER BY name",
-                )
-                .map_err(|e| format!("dbstat depth: {e}"))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok(DbDepthRow {
-                        name: r.get(0)?,
-                        max_depth: r.get(1)?,
-                    })
-                })
-                .map_err(|e| format!("dbstat depth map: {e}"))?;
-            for r in rows {
-                depths.push(r.map_err(|e| format!("dbstat depth row: {e}"))?);
-            }
-        }
-
-        let ov = |tbl: &str| -> i64 {
-            summary
-                .iter()
-                .find(|r| r.name == tbl && r.pagetype == "overflow")
-                .map(|r| r.pages)
-                .unwrap_or(0)
-        };
-        let hot_payload_rows: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM hot_payloads", [], |r| r.get(0))
-            .unwrap_or(0);
-        let cold_block_rows: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM cold_blocks", [], |r| r.get(0))
-            .unwrap_or(0);
-        let attachment_rows: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM attachments", [], |r| r.get(0))
-            .unwrap_or(0);
-
-        Ok(DbStatReport {
-            page_size,
-            page_count,
-            freelist_count,
-            entries_overflow: ov("entries"),
-            hot_payloads_overflow: ov("hot_payloads"),
-            cold_blocks_overflow: ov("cold_blocks"),
-            attachments_overflow: ov("attachments"),
-            hot_payload_rows,
-            cold_block_rows,
-            attachment_rows,
-            summary,
-            depths,
-        })
     }
 }
 
@@ -3082,10 +2862,15 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        let stat = store.inspect_dbstat().unwrap();
-        assert_eq!(stat.entries_overflow, 0);
-        assert_eq!(stat.freelist_count, 0);
-        assert_eq!(stat.attachment_rows, 1);
+        let entries_overflow: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM dbstat WHERE name = 'entries' AND pagetype = 'overflow'", [], |r| r.get(0))
+            .unwrap();
+        let freelist_count: i64 = store.conn.query_row("PRAGMA freelist_count", [], |r| r.get(0)).unwrap();
+        let attachment_rows: i64 = store.conn.query_row("SELECT COUNT(*) FROM attachments", [], |r| r.get(0)).unwrap();
+        assert_eq!(entries_overflow, 0);
+        assert_eq!(freelist_count, 0);
+        assert_eq!(attachment_rows, 1);
         drop(store);
 
         let mut reader = SessionStore::open_read_only(&db).unwrap();

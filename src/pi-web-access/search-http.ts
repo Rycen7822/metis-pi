@@ -79,12 +79,15 @@ export function recencyToStartDate(recency: SearchOptions["recencyFilter"]): str
 }
 
 export interface ProviderJsonRequestSpec<T> {
-	query: string;
+	query?: string;
+	activity?: { type: "api"; query: string } | { type: "fetch"; url: string };
 	url: string;
 	init: Omit<RequestInit, "signal">;
 	timeoutMs: number;
 	signal?: AbortSignal;
 	apiKey?: string | null;
+	/** Optional custom fetch function (e.g. fetchRemoteUrl) instead of webFetch/fetchWithCredentialRedirects. */
+	fetchFn?: (url: string, init: RequestInit) => Promise<Response>;
 	/** Label prefix for HTTP and invalid-JSON diagnostics (e.g. "Serper API", "SerpApi"). */
 	errorLabel: string;
 	/** When set, wraps provider-side timeouts as an Error with this message instead of rethrowing TimeoutError. */
@@ -107,41 +110,47 @@ export interface ProviderJsonRequestSpec<T> {
 	treatNonTimeoutAbortAsAborted?: boolean;
 }
 
+async function decodeProviderJsonResponse<T>(response: Response, spec: ProviderJsonRequestSpec<T>): Promise<T> {
+	if (!response.ok) {
+		const rawText = await response.text();
+		const detail = spec.formatHttpError
+			? spec.formatHttpError(response.status, rawText, spec.apiKey)
+			: `${spec.errorLabel} error ${response.status}: ${redactCredential(rawText, spec.apiKey).slice(0, 300)}`;
+		throw new SearchHttpError(response.status, detail);
+	}
+	let rawData: unknown;
+	try {
+		rawData = await response.json();
+	} catch (err) {
+		if (spec.signal?.aborted || (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"))) throw err;
+		throw spec.invalidJsonError ? spec.invalidJsonError(err) : new Error(`${spec.errorLabel} returned invalid JSON`);
+	}
+	return spec.parse(rawData);
+}
+
 /** Shared HTTP JSON search transport preserving per-provider timeout, redaction, redirect, and activity semantics. */
 export async function fetchProviderJson<T>(spec: ProviderJsonRequestSpec<T>): Promise<T> {
-	const activityId = activityMonitor.logStart({ type: "api", query: spec.query });
+	const activityId = activityMonitor.logStart(spec.activity ?? { type: "api", query: spec.query ?? spec.url });
 	const timeoutSignal = AbortSignal.timeout(spec.timeoutMs);
 	const requestSignal = spec.signal ? AbortSignal.any([timeoutSignal, spec.signal]) : timeoutSignal;
 	const requestInit: RequestInit = { ...spec.init, signal: requestSignal };
-	const runFetch = () => spec.credentialRedirects
-		? fetchWithCredentialRedirects(
-			spec.url,
-			requestInit,
-			spec.credentialRedirects.headers ?? [],
-			spec.credentialRedirects.queryParameters ?? [],
-		)
-		: webFetch(spec.url, requestInit);
+	const runFetch = () => spec.fetchFn
+		? spec.fetchFn(spec.url, requestInit)
+		: spec.credentialRedirects
+			? fetchWithCredentialRedirects(
+				spec.url,
+				requestInit,
+				spec.credentialRedirects.headers ?? [],
+				spec.credentialRedirects.queryParameters ?? [],
+			)
+			: webFetch(spec.url, requestInit);
 
 	if (spec.timeoutMessage !== undefined) {
-		let response: Response;
-		let parsed: T;
 		try {
-			response = await runFetch();
-			if (!response.ok) {
-				const rawText = await response.text();
-				const detail = spec.formatHttpError
-					? spec.formatHttpError(response.status, rawText, spec.apiKey)
-					: `${spec.errorLabel} error ${response.status}: ${redactCredential(rawText, spec.apiKey).slice(0, 300)}`;
-				throw new SearchHttpError(response.status, detail);
-			}
-			let rawData: unknown;
-			try {
-				rawData = await response.json();
-			} catch (err) {
-				if (spec.signal?.aborted || (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"))) throw err;
-				throw spec.invalidJsonError ? spec.invalidJsonError(err) : new Error(`${spec.errorLabel} returned invalid JSON`);
-			}
-			parsed = spec.parse(rawData);
+			const response = await runFetch();
+			const parsed = await decodeProviderJsonResponse(response, spec);
+			activityMonitor.logComplete(activityId, response.status);
+			return parsed;
 		} catch (err) {
 			if (
 				spec.signal?.aborted
@@ -151,18 +160,9 @@ export async function fetchProviderJson<T>(spec: ProviderJsonRequestSpec<T>): Pr
 				throw new Error("Aborted");
 			}
 			const providerTimeout = timeoutSignal.aborted || (err instanceof Error && err.name === "TimeoutError");
-			const message = errorMessage(err);
-			let outgoing: unknown;
-			if (providerTimeout) {
-				outgoing = new Error(spec.timeoutMessage);
-			} else if (spec.treatNonTimeoutAbortAsAborted) {
-				const safeMessage = redactCredential(message, spec.apiKey);
-				outgoing = safeMessage === message && err instanceof Error ? err
-					: err instanceof SearchHttpError ? new SearchHttpError(err.status, safeMessage)
-					: err instanceof TypeError ? new TypeError(safeMessage) : new Error(safeMessage);
-			} else {
-				outgoing = redactSearchFailure(err instanceof Error ? err : new Error(message), spec.apiKey).error;
-			}
+			const outgoing = providerTimeout
+				? new Error(spec.timeoutMessage)
+				: redactSearchFailure(err instanceof Error ? err : new Error(errorMessage(err)), spec.apiKey).error;
 			if (spec.logHttpErrorAsComplete && outgoing instanceof SearchHttpError) {
 				activityMonitor.logComplete(activityId, outgoing.status);
 			} else {
@@ -170,8 +170,6 @@ export async function fetchProviderJson<T>(spec: ProviderJsonRequestSpec<T>): Pr
 			}
 			throw outgoing;
 		}
-		activityMonitor.logComplete(activityId, response.status);
-		return parsed;
 	}
 
 	let response: Response;
@@ -183,26 +181,15 @@ export async function fetchProviderJson<T>(spec: ProviderJsonRequestSpec<T>): Pr
 		else activityMonitor.logError(activityId, failure.message);
 		throw failure.error;
 	}
-	if (!response.ok) {
-		activityMonitor.logComplete(activityId, response.status);
-		const rawText = await response.text();
-		const detail = spec.formatHttpError
-			? spec.formatHttpError(response.status, rawText, spec.apiKey)
-			: `${spec.errorLabel} error ${response.status}: ${redactCredential(rawText, spec.apiKey).slice(0, 300)}`;
-		throw new SearchHttpError(response.status, detail);
-	}
-	let rawData: unknown;
 	try {
-		rawData = await response.json();
-	} catch (err) {
+		const parsed = await decodeProviderJsonResponse(response, spec);
 		activityMonitor.logComplete(activityId, response.status);
-		if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-		throw spec.invalidJsonError ? spec.invalidJsonError(err) : new Error(`${spec.errorLabel} returned invalid JSON`);
-	}
-	let parsed: T;
-	try {
-		parsed = spec.parse(rawData);
+		return parsed;
 	} catch (err) {
+		if (err instanceof SearchHttpError) {
+			activityMonitor.logComplete(activityId, response.status);
+			throw err;
+		}
 		if (spec.redactParseErrors) {
 			const failure = redactSearchFailure(err, spec.apiKey);
 			activityMonitor.logError(activityId, failure.message);
@@ -212,6 +199,4 @@ export async function fetchProviderJson<T>(spec: ProviderJsonRequestSpec<T>): Pr
 		else activityMonitor.logComplete(activityId, response.status);
 		throw err;
 	}
-	activityMonitor.logComplete(activityId, response.status);
-	return parsed;
 }

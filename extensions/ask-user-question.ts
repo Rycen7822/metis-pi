@@ -10,32 +10,25 @@ export default function askUserQuestion(pi: ExtensionAPI): void {
   let active = false;
   let generation = 0;
 
-  pi.on("session_start", async (event, ctx) => {
+  const ensureLoaded = async (bumpGeneration: boolean): Promise<boolean> => {
     active = true;
-    const epoch = ++generation;
+    const epoch = bumpGeneration ? ++generation : generation;
+    if (initialized) return true;
+    const { default: register } = await loadAskModule();
+    if (!active || epoch !== generation) return false;
     if (!initialized) {
-      const { default: register } = await loadAskModule();
-      if (!active || epoch !== generation) return;
-      if (!initialized) {
-        register(proxy.pi);
-        initialized = true;
-      }
+      register(proxy.pi);
+      initialized = true;
     }
-    await proxy.run("session_start", event, ctx);
+    return true;
+  };
+
+  pi.on("session_start", async (event, ctx) => {
+    if (await ensureLoaded(true)) await proxy.run("session_start", event, ctx);
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    if (!initialized) {
-      active = true;
-      const epoch = generation;
-      const { default: register } = await loadAskModule();
-      if (!active || epoch !== generation) return;
-      if (!initialized) {
-        register(proxy.pi);
-        initialized = true;
-      }
-    }
-    await proxy.run("before_agent_start", event, ctx);
+    if (await ensureLoaded(false)) await proxy.run("before_agent_start", event, ctx);
   });
 
   pi.on("session_shutdown", async (event, ctx) => {

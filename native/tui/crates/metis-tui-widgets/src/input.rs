@@ -1,6 +1,5 @@
 use std::fmt;
 
-use metis_tui_render::display_width;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -81,14 +80,6 @@ impl KeyEvent {
         self.modifiers.ctrl
             && !self.modifiers.alt
             && !self.modifiers.shift
-            && matches!(self.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&ch))
-    }
-
-    /// True if `Ctrl+Shift+<ch>` (without Alt), case-insensitive for ASCII letters.
-    pub fn is_ctrl_shift(&self, ch: char) -> bool {
-        self.modifiers.ctrl
-            && self.modifiers.shift
-            && !self.modifiers.alt
             && matches!(self.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&ch))
     }
 
@@ -175,14 +166,6 @@ impl MouseEvent {
 
     pub const fn left_release(x: u16, y: u16) -> Self {
         Self::new(MouseKind::Release, MouseButton::Left, x, y)
-    }
-
-    pub const fn wheel_up(x: u16, y: u16) -> Self {
-        Self::new(MouseKind::WheelUp, MouseButton::None, x, y)
-    }
-
-    pub const fn wheel_down(x: u16, y: u16) -> Self {
-        Self::new(MouseKind::WheelDown, MouseButton::None, x, y)
     }
 
     pub const fn is_plain_left(&self) -> bool {
@@ -284,15 +267,6 @@ impl TextField {
             "•".repeat(self.value.graphemes(true).count())
         } else {
             self.value.clone()
-        }
-    }
-
-    pub fn cursor_display_col(&self) -> usize {
-        let prefix = &self.value[..self.cursor.min(self.value.len())];
-        if self.secret {
-            prefix.graphemes(true).count()
-        } else {
-            display_width(prefix)
         }
     }
 

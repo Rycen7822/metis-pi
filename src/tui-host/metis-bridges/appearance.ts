@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
 	InteractionOutcomeTracker,
 	type InteractionOutcome,
@@ -219,109 +220,6 @@ function toContextUsage(raw: unknown): ContextUsageTelemetry | undefined {
 	const tokens = finiteNonNegative(rec.tokens) ?? null;
 	const percent = finiteNonNegative(rec.percent) ?? (tokens !== null ? (tokens / contextWindow) * 100 : null);
 	return { tokens, contextWindow, percent, source: "host" };
-}
-
-function shallowToolMetaEqual(a: ToolCallMetadataTelemetry, b: ToolCallMetadataTelemetry): boolean {
-	return (
-		a.toolCallId === b.toolCallId &&
-		a.parentToolCallId === b.parentToolCallId &&
-		a.toolName === b.toolName &&
-		a.source === b.source &&
-		a.isCodemode === b.isCodemode &&
-		a.argsSummary === b.argsSummary &&
-		a.startedAt === b.startedAt &&
-		a.finishedAt === b.finishedAt &&
-		a.durationMs === b.durationMs &&
-		a.isError === b.isError
-	);
-}
-
-function toolMetaListsEqual(a: readonly ToolCallMetadataTelemetry[], b: readonly ToolCallMetadataTelemetry[]): boolean {
-	if (a.length !== b.length) return false;
-	for (let i = 0; i < a.length; i++) {
-		if (!shallowToolMetaEqual(a[i]!, b[i]!)) return false;
-	}
-	return true;
-}
-
-function telemetrySnapshotsEqual(a: AppearanceTelemetrySnapshot, b: AppearanceTelemetrySnapshot): boolean {
-	if (
-		a.appearanceVersion !== b.appearanceVersion ||
-		a.piVersion !== b.piVersion ||
-		a.sessionId !== b.sessionId ||
-		a.cwd !== b.cwd ||
-		a.cacheLastPct !== b.cacheLastPct ||
-		a.lastSafetyNotice !== b.lastSafetyNotice
-	) {
-		return false;
-	}
-	if (
-		a.model?.id !== b.model?.id ||
-		a.model?.name !== b.model?.name ||
-		a.model?.provider !== b.model?.provider ||
-		a.model?.responseModel !== b.model?.responseModel ||
-		a.model?.thinkingLevel !== b.model?.thinkingLevel ||
-		a.model?.contextWindow !== b.model?.contextWindow
-	) {
-		return false;
-	}
-	if (
-		a.contextUsage?.tokens !== b.contextUsage?.tokens ||
-		a.contextUsage?.contextWindow !== b.contextUsage?.contextWindow ||
-		a.contextUsage?.percent !== b.contextUsage?.percent ||
-		a.contextUsage?.source !== b.contextUsage?.source
-	) {
-		return false;
-	}
-	if (
-		a.sessionUsage?.input !== b.sessionUsage?.input ||
-		a.sessionUsage?.output !== b.sessionUsage?.output ||
-		a.sessionUsage?.cacheRead !== b.sessionUsage?.cacheRead ||
-		a.sessionUsage?.cacheWrite !== b.sessionUsage?.cacheWrite ||
-		a.sessionUsage?.costTotal !== b.sessionUsage?.costTotal
-	) {
-		return false;
-	}
-	if (
-		a.throughput?.seq !== b.throughput?.seq ||
-		a.throughput?.kind !== b.throughput?.kind ||
-		a.throughput?.sampleCount !== b.throughput?.sampleCount ||
-		a.throughput?.outputTokens !== b.throughput?.outputTokens ||
-		a.throughput?.durationMs !== b.throughput?.durationMs ||
-		a.throughput?.tokensPerSecond !== b.throughput?.tokensPerSecond
-	) {
-		return false;
-	}
-	if (
-		a.activity.active !== b.activity.active ||
-		a.activity.phase !== b.activity.phase ||
-		a.activity.startedAt !== b.activity.startedAt ||
-		a.activity.elapsedMs !== b.activity.elapsedMs ||
-		a.activity.thinkingMs !== b.activity.thinkingMs ||
-		a.activity.thinkingOpen !== b.activity.thinkingOpen ||
-		a.activity.usage.input !== b.activity.usage.input ||
-		a.activity.usage.output !== b.activity.usage.output ||
-		a.activity.usage.cacheRead !== b.activity.usage.cacheRead ||
-		a.activity.usage.cacheWrite !== b.activity.usage.cacheWrite ||
-		a.activity.tools?.first !== b.activity.tools?.first ||
-		a.activity.tools?.count !== b.activity.tools?.count
-	) {
-		return false;
-	}
-	if (
-		(a.lastSummary === undefined) !== (b.lastSummary === undefined) ||
-		a.lastSummary?.outcome !== b.lastSummary?.outcome ||
-		a.lastSummary?.reason !== b.lastSummary?.reason ||
-		a.lastSummary?.attempt !== b.lastSummary?.attempt ||
-		a.lastSummary?.toolErrorsObserved !== b.lastSummary?.toolErrorsObserved ||
-		a.lastSummary?.elapsedMs !== b.lastSummary?.elapsedMs ||
-		a.lastSummary?.thinkingMs !== b.lastSummary?.thinkingMs ||
-		a.lastSummary?.replyEndedAt !== b.lastSummary?.replyEndedAt ||
-		a.lastSummary?.formattedLine !== b.lastSummary?.formattedLine
-	) {
-		return false;
-	}
-	return toolMetaListsEqual(a.activeTools, b.activeTools) && toolMetaListsEqual(a.recentTools, b.recentTools);
 }
 
 export class AppearanceMetricsBridge implements MetisBridge {
@@ -812,7 +710,7 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		const candidate = this.getSnapshot(!immediate);
 		const prev = this.lastPublishedSnapshot;
 		const sameTools = prev !== undefined && this.lastPublishedToolsVersion === this.toolsVersion;
-		if (prev !== undefined && sameTools && telemetrySnapshotsEqual(prev, candidate)) {
+		if (prev !== undefined && sameTools && isDeepStrictEqual(prev, candidate)) {
 			return;
 		}
 

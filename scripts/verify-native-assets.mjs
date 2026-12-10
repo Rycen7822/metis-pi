@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { fileHash } from "./lib/native-assets.mjs";
+import { ROOT, nativeBuilderScripts, runNodeScript, verifyBundledReranker } from "./lib/native-build.mjs";
 
-const root = fileURLToPath(new URL("../", import.meta.url));
+const root = ROOT;
 const rootPkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 
 for (const [platform, arch] of [["linux", "x64"], ["win32", "x64"]]) {
@@ -19,12 +18,7 @@ for (const [platform, arch] of [["linux", "x64"], ["win32", "x64"]]) {
   assert.deepEqual(pkg.cpu, [arch], `${pkgPath}: cpu mismatch`);
 }
 
-const rerankerDir = join(root, "src/pi-session-recall/assets/models/fleet-reranker-19m");
-const rerankerManifest = JSON.parse(readFileSync(join(rerankerDir, "manifest.json"), "utf8"));
-assert.equal(rerankerManifest.model_id, "fleet-reranker-19m");
-for (const [rel, sha256] of Object.entries(rerankerManifest.artifact_sha256)) {
-  assert.equal(fileHash(join(rerankerDir, rel)), sha256, `Bundled reranker artifact ${rel} differs from manifest.json`);
-}
+verifyBundledReranker();
 
 if (process.arch !== "x64" || !["linux", "win32"].includes(process.platform)) {
   console.log("Platform optional package metadata and bundled fleet-reranker-19m verified.");
@@ -41,18 +35,8 @@ if (!existsSync(join(pkgDir, "bin"))) {
   throw new Error(`Missing locally built binaries in packages/metis-native-${process.platform}-x64/bin; run npm run build:native.`);
 }
 
-const builders = [
-  `native/tools/build-${process.platform}-x64.mjs`,
-  `native/tools/build-addon-${process.platform}-x64.mjs`,
-  `native/tools/build-subagent-${process.platform}-x64.mjs`,
-  `native/tui/build-${process.platform}-x64.mjs`,
-];
-if (process.platform === "linux") builders.push("scripts/build-session-recall.mjs");
-
-for (const script of builders) {
-  const result = spawnSync(process.execPath, [script, "verify"], { cwd: root, stdio: "inherit" });
-  if (result.error) throw result.error;
-  if (result.status !== 0) process.exit(result.status ?? 1);
+for (const script of nativeBuilderScripts(process.platform)) {
+  runNodeScript(script, ["verify"]);
 }
 
 const unifiedManifestPath = join(pkgDir, "manifest.json");

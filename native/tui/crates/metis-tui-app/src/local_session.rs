@@ -50,105 +50,81 @@ fn is_startup_bookkeeping_extension(path: &Path, wanted_leaf: &str, host_leaf: &
     if wanted_leaf == host_leaf {
         return true;
     }
-    if is_sqlite_session_path(path) {
-        let opts = StoreOptions {
-            read_only: true,
-            skip_quick_check: true,
-            ..Default::default()
-        };
-        let Ok(mut store) = SessionStore::open_or_create(path, opts, false) else {
-            return false;
-        };
-        let Ok(rows) = store.read_tree_window(MAX_STARTUP_BOOKKEEPING_STEPS * 4) else {
-            return false;
-        };
-        let mut bookkeeping_parents: HashMap<String, String> = HashMap::new();
-        for row in rows {
-            let et = ss_entry_type_str(row.type_code);
-            if !matches!(
-                et,
-                "thinking_level_change" | "model_change" | "session_info" | "custom"
-            ) {
-                continue;
-            }
-            if let Ok(Some(raw)) = store.read_entry_by_seq(row.seq, false)
-                && let Ok(val) = serde_json::from_slice::<Value>(&raw)
-                && let (Some(id), Some(parent_id)) = (
-                    val.get("id").and_then(Value::as_str),
-                    val.get("parentId").and_then(Value::as_str),
-                )
-            {
-                bookkeeping_parents.insert(id.to_string(), parent_id.to_string());
-            }
-        }
-        let mut cur = host_leaf;
-        let mut visited: HashSet<&str> = HashSet::new();
-        for _ in 0..MAX_STARTUP_BOOKKEEPING_STEPS {
-            if !visited.insert(cur) {
-                return false;
-            }
-            let Some(parent) = bookkeeping_parents.get(cur) else {
-                return false;
-            };
-            if parent == wanted_leaf {
-                return true;
-            }
-            cur = parent;
-        }
-        return false;
-    }
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
-    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
-        return false;
-    };
-    if file_len == 0 {
-        return false;
-    }
-    let start = file_len.saturating_sub(INITIAL_TAIL_CHUNK_BYTES);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return false;
-    }
-    let mut buf = Vec::with_capacity((file_len - start) as usize);
-    if file.read_to_end(&mut buf).is_err() {
-        return false;
-    }
-    let slice = if start > 0 {
-        match buf.iter().position(|&b| b == b'\n') {
-            Some(pos) => &buf[pos + 1..],
-            None => return false,
-        }
-    } else {
-        &buf[..]
-    };
-
-    let mut bookkeeping_parents: HashMap<String, String> = HashMap::new();
-    for raw_line in slice.split(|&b| b == b'\n') {
-        let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_slice::<Value>(trimmed) else {
-            continue;
-        };
-        let Some(entry_type) = val.get("type").and_then(Value::as_str) else {
-            continue;
-        };
-        if !matches!(
-            entry_type,
+    let is_bookkeeping = |et: &str| {
+        matches!(
+            et,
             "thinking_level_change" | "model_change" | "session_info" | "custom"
-        ) {
-            continue;
-        }
+        )
+    };
+    let mut bookkeeping_parents: HashMap<String, String> = HashMap::new();
+    let mut record_entry = |val: &Value| {
         if let (Some(id), Some(parent_id)) = (
             val.get("id").and_then(Value::as_str),
             val.get("parentId").and_then(Value::as_str),
         ) {
             bookkeeping_parents.insert(id.to_string(), parent_id.to_string());
         }
+    };
+    if is_sqlite_session_path(path) {
+        let Ok(mut store) = open_ro_store(path) else {
+            return false;
+        };
+        let Ok(rows) = store.read_tree_window(MAX_STARTUP_BOOKKEEPING_STEPS * 4) else {
+            return false;
+        };
+        for row in rows {
+            if !is_bookkeeping(ss_entry_type_str(row.type_code)) {
+                continue;
+            }
+            if let Ok(Some(raw)) = store.read_entry_by_seq(row.seq, false)
+                && let Ok(val) = serde_json::from_slice::<Value>(&raw)
+            {
+                record_entry(&val);
+            }
+        }
+    } else {
+        let Ok(mut file) = File::open(path) else {
+            return false;
+        };
+        let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+            return false;
+        };
+        if file_len == 0 {
+            return false;
+        }
+        let start = file_len.saturating_sub(INITIAL_TAIL_CHUNK_BYTES);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return false;
+        }
+        let mut buf = Vec::with_capacity((file_len - start) as usize);
+        if file.read_to_end(&mut buf).is_err() {
+            return false;
+        }
+        let slice = if start > 0 {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(pos) => &buf[pos + 1..],
+                None => return false,
+            }
+        } else {
+            &buf[..]
+        };
+        for raw_line in slice.split(|&b| b == b'\n') {
+            let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_slice::<Value>(trimmed) else {
+                continue;
+            };
+            if val
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(is_bookkeeping)
+            {
+                record_entry(&val);
+            }
+        }
     }
-
     let mut cur = host_leaf;
     let mut visited: HashSet<&str> = HashSet::new();
     for _ in 0..MAX_STARTUP_BOOKKEEPING_STEPS {
@@ -479,12 +455,7 @@ fn default_session_dir_for_cwd(
 
 pub fn read_session_id_from_path(path: &Path) -> Option<String> {
     if is_sqlite_session_path(path) {
-        let opts = StoreOptions {
-            read_only: true,
-            skip_quick_check: true,
-            ..Default::default()
-        };
-        let store = SessionStore::open_or_create(path, opts, false).ok()?;
+        let store = open_ro_store(path).ok()?;
         let hdr_bytes = store.get_header().ok()??;
         let (hdr_id, _) = parse_session_header_bytes(&hdr_bytes);
         return hdr_id;
@@ -1186,13 +1157,7 @@ impl LocalSessionReader {
         viewport_generation: u64,
         mut chrome: Option<&mut ChromeOverlay>,
     ) -> io::Result<HistoryPagePayload> {
-        let opts = StoreOptions {
-            read_only: true,
-            skip_quick_check: true,
-            ..Default::default()
-        };
-        let mut store =
-            SessionStore::open_or_create(&self.path, opts, false).map_err(io::Error::other)?;
+        let mut store = open_ro_store(&self.path)?;
         if self.cached_sqlite_sequence.is_none() {
             let mut branch = store
                 .read_compaction_aware_branch_meta(self.leaf_id.as_deref())
@@ -1430,32 +1395,28 @@ impl LocalSessionReader {
     }
 
     pub fn read_body_part(&self, req: &BodyPartRequestPayload) -> Option<BodyPartResultPayload> {
-        if is_sqlite_session_path(&self.path) {
-            let opts = StoreOptions {
-                read_only: true,
-                skip_quick_check: true,
-                ..Default::default()
-            };
-            let mut store = SessionStore::open_or_create(&self.path, opts, false).ok()?;
-            let raw = store.read_entry_by_id(&req.entry_id, true).ok().flatten()?;
-            let total_bytes = raw.len() as u64;
-            let start = req.byte_offset.min(total_bytes) as usize;
-            let to_read = (raw.len().saturating_sub(start))
-                .min(req.max_bytes.max(1024) as usize);
-            let slice = &raw[start..start + to_read];
-            let raw_eof = start + to_read >= raw.len();
+        let build_slice_result = |slice: &[u8], start: u64, total_bytes: u64| {
+            let raw_eof = start + (slice.len() as u64) >= total_bytes;
             let trimmed = trim_incomplete_utf8_tail(slice, raw_eof);
-            let next_offset = start + trimmed.len();
-            return Some(BodyPartResultPayload {
+            let eof = start + (trimmed.len() as u64) >= total_bytes;
+            BodyPartResultPayload {
                 entry_id: req.entry_id.clone(),
                 block_id: req.block_id.clone(),
-                byte_offset: start as u64,
+                byte_offset: start,
                 total_bytes,
                 text: Some(String::from_utf8_lossy(trimmed).into_owned()),
                 blob_id: None,
-                eof: next_offset >= raw.len(),
-                truncated: next_offset < raw.len(),
-            });
+                eof,
+                truncated: !eof,
+            }
+        };
+        if is_sqlite_session_path(&self.path) {
+            let mut store = open_ro_store(&self.path).ok()?;
+            let raw = store.read_entry_by_id(&req.entry_id, true).ok().flatten()?;
+            let total_bytes = raw.len() as u64;
+            let start = req.byte_offset.min(total_bytes) as usize;
+            let to_read = (raw.len().saturating_sub(start)).min(req.max_bytes.max(1024) as usize);
+            return Some(build_slice_result(&raw[start..start + to_read], start as u64, total_bytes));
         }
         if let Some(ref idx) = self.index
             && let Ok(Some(res)) = idx.read_raw_line_slice(
@@ -1478,25 +1439,12 @@ impl LocalSessionReader {
         let &(offset, total_bytes) = self.oversized_ranges.get(&req.entry_id)?;
         let mut file = File::open(&self.path).ok()?;
         let start = req.byte_offset.min(total_bytes);
-        let remaining = total_bytes.saturating_sub(start);
-        let to_read = remaining.min(u64::from(req.max_bytes.max(1024))) as usize;
+        let to_read = total_bytes.saturating_sub(start).min(u64::from(req.max_bytes.max(1024))) as usize;
         let mut buf = vec![0u8; to_read];
         file.seek(SeekFrom::Start(offset + start)).ok()?;
         let n = file.read(&mut buf).ok()?;
         buf.truncate(n);
-        let raw_eof = start + (n as u64) >= total_bytes;
-        let trimmed = trim_incomplete_utf8_tail(&buf, raw_eof);
-        let next_offset = start + (trimmed.len() as u64);
-        Some(BodyPartResultPayload {
-            entry_id: req.entry_id.clone(),
-            block_id: req.block_id.clone(),
-            byte_offset: start,
-            total_bytes,
-            text: Some(String::from_utf8_lossy(trimmed).into_owned()),
-            blob_id: None,
-            eof: next_offset >= total_bytes,
-            truncated: next_offset < total_bytes,
-        })
+        Some(build_slice_result(&buf, start, total_bytes))
     }
 
     pub fn ensure_index_ready(&mut self) -> io::Result<&SessionIndex> {
@@ -1931,17 +1879,52 @@ fn tag_metis_bin_markers(val: &mut Value, db_path: &str) {
     }
 }
 
-fn read_sqlite_tree_children(
-    path: &Path,
-    req: &TreeChildrenRequestPayload,
-    fallback_leaf: Option<&str>,
-) -> io::Result<TreeChildrenResultPayload> {
+fn open_ro_store(path: &Path) -> io::Result<SessionStore> {
     let opts = StoreOptions {
         read_only: true,
         skip_quick_check: true,
         ..Default::default()
     };
-    let mut store = SessionStore::open_or_create(path, opts, false).map_err(io::Error::other)?;
+    SessionStore::open_or_create(path, opts, false).map_err(io::Error::other)
+}
+
+fn build_sqlite_tree_item(
+    store: &mut SessionStore,
+    row: EntryRowMeta,
+    parent_id: Option<String>,
+    labels: &HashMap<String, String>,
+    child_counts: &HashMap<i64, u32>,
+) -> TreeChildItem {
+    let preview = if row.raw_len <= MAX_INLINE_ENTRY_BYTES as i64 {
+        store
+            .read_entry_by_seq(row.seq, false)
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| extract_preview_and_tool_ids(&v).0)
+    } else {
+        None
+    };
+    let child_count = child_counts.get(&row.seq).copied().unwrap_or(0);
+    let label = labels.get(&row.id).cloned();
+    TreeChildItem {
+        entry_id: row.id,
+        parent_id,
+        entry_type: ss_entry_type_str(row.type_code).to_string(),
+        role: ss_role_str(row.role_code).map(String::from),
+        timestamp: metis_session_idx::format_iso8601_ms(row.ts_ms),
+        label,
+        preview,
+        child_count,
+    }
+}
+
+fn read_sqlite_tree_children(
+    path: &Path,
+    req: &TreeChildrenRequestPayload,
+    fallback_leaf: Option<&str>,
+) -> io::Result<TreeChildrenResultPayload> {
+    let mut store = open_ro_store(path)?;
     let labels = store.read_entry_labels().unwrap_or_default();
     let max_items = (req.max_items as usize).clamp(1, 512);
     if req.window == Some(true) {
@@ -1972,28 +1955,7 @@ fn read_sqlite_tree_children(
             } else {
                 None
             };
-            let preview = if row.raw_len <= MAX_INLINE_ENTRY_BYTES as i64 {
-                store
-                    .read_entry_by_seq(row.seq, false)
-                    .ok()
-                    .flatten()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .and_then(|v| extract_preview_and_tool_ids(&v).0)
-            } else {
-                None
-            };
-            let child_count = child_counts.get(&row.seq).copied().unwrap_or(0);
-            let label = labels.get(&row.id).cloned();
-            items.push(TreeChildItem {
-                entry_id: row.id,
-                parent_id,
-                entry_type: ss_entry_type_str(row.type_code).to_string(),
-                role: ss_role_str(row.role_code).map(String::from),
-                timestamp: metis_session_idx::format_iso8601_ms(row.ts_ms),
-                label,
-                preview,
-                child_count,
-            });
+            items.push(build_sqlite_tree_item(&mut store, row, parent_id, &labels, &child_counts));
         }
         return Ok(TreeChildrenResultPayload {
             snapshot: req.snapshot.clone(),
@@ -2030,28 +1992,13 @@ fn read_sqlite_tree_children(
         .map_err(io::Error::other)?;
     let mut items = Vec::with_capacity(page_rows.len());
     for row in page_rows {
-        let preview = if row.raw_len <= MAX_INLINE_ENTRY_BYTES as i64 {
-            store
-                .read_entry_by_seq(row.seq, false)
-                .ok()
-                .flatten()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|v| extract_preview_and_tool_ids(&v).0)
-        } else {
-            None
-        };
-        let child_count = child_counts.get(&row.seq).copied().unwrap_or(0);
-        let label = labels.get(&row.id).cloned();
-        items.push(TreeChildItem {
-            entry_id: row.id,
-            parent_id: req.parent_id.clone(),
-            entry_type: ss_entry_type_str(row.type_code).to_string(),
-            role: ss_role_str(row.role_code).map(String::from),
-            timestamp: metis_session_idx::format_iso8601_ms(row.ts_ms),
-            label,
-            preview,
-            child_count,
-        });
+        items.push(build_sqlite_tree_item(
+            &mut store,
+            row,
+            req.parent_id.clone(),
+            &labels,
+            &child_counts,
+        ));
     }
     Ok(TreeChildrenResultPayload {
         snapshot: req.snapshot.clone(),

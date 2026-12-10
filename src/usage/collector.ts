@@ -552,6 +552,28 @@ function extractHeaderSessionId(headerLine: string | null | undefined): string {
   }
 }
 
+async function parseAndMergeDelta(
+  cached: ParsedSessionFile,
+  deltaBuf: Buffer,
+  signal?: AbortSignal,
+): Promise<ParsedSessionFile | null> {
+  const delta = await parseSessionBuffer(deltaBuf, signal, {
+    sessionId: cached.sessionId,
+    cwd: cached.cwd,
+    thinkingLevel: cached.tailThinkingLevel,
+    contextChangePending: cached.tailContextChangePending,
+  });
+  if (signal?.aborted) return null;
+  return {
+    sessionId: delta.sessionId || cached.sessionId,
+    cwd: delta.cwd || cached.cwd,
+    messages: delta.messages.length ? [...cached.messages, ...delta.messages] : cached.messages,
+    toolUsages: delta.toolUsages.length ? [...cached.toolUsages, ...delta.toolUsages] : cached.toolUsages,
+    tailThinkingLevel: delta.tailThinkingLevel,
+    tailContextChangePending: delta.tailContextChangePending,
+  };
+}
+
 async function parseSqliteSessionFile(
   filePath: string,
   size: number,
@@ -576,23 +598,9 @@ async function parseSqliteSessionFile(
         if (batch.lines.length === 0) {
           return { ...cached.parsed, sqliteMaxSeq: batch.maxSeq, sqliteRewriteGen: batch.rewriteGen };
         }
-        const delta = await parseSessionBuffer(Buffer.from(`${batch.lines.join("\n")}\n`, "utf8"), signal, {
-          sessionId: cached.parsed.sessionId,
-          cwd: cached.parsed.cwd,
-          thinkingLevel: cached.parsed.tailThinkingLevel,
-          contextChangePending: cached.parsed.tailContextChangePending,
-        });
-        if (signal?.aborted) return null;
-        return {
-          sessionId: delta.sessionId || cached.parsed.sessionId,
-          cwd: delta.cwd || cached.parsed.cwd,
-          messages: delta.messages.length ? [...cached.parsed.messages, ...delta.messages] : cached.parsed.messages,
-          toolUsages: delta.toolUsages.length ? [...cached.parsed.toolUsages, ...delta.toolUsages] : cached.parsed.toolUsages,
-          tailThinkingLevel: delta.tailThinkingLevel,
-          tailContextChangePending: delta.tailContextChangePending,
-          sqliteMaxSeq: batch.maxSeq,
-          sqliteRewriteGen: batch.rewriteGen,
-        };
+        const merged = await parseAndMergeDelta(cached.parsed, Buffer.from(`${batch.lines.join("\n")}\n`, "utf8"), signal);
+        if (!merged) return null;
+        return { ...merged, sqliteMaxSeq: batch.maxSeq, sqliteRewriteGen: batch.rewriteGen };
       }
     }
     const batch = bridge.readUsageLines(filePath, 0);
@@ -631,21 +639,7 @@ async function parseFileIncremental(
       const probeBuf = Buffer.allocUnsafe(deltaLen + 1);
       const { bytesRead } = await fh.read(probeBuf, 0, deltaLen + 1, cached.size - 1);
       if (bytesRead === deltaLen + 1 && probeBuf[0] === NEWLINE) {
-        const delta = await parseSessionBuffer(probeBuf.subarray(1), signal, {
-          sessionId: cached.parsed.sessionId,
-          cwd: cached.parsed.cwd,
-          thinkingLevel: cached.parsed.tailThinkingLevel,
-          contextChangePending: cached.parsed.tailContextChangePending,
-        });
-        if (signal?.aborted) return null;
-        return {
-          sessionId: delta.sessionId || cached.parsed.sessionId,
-          cwd: delta.cwd || cached.parsed.cwd,
-          messages: delta.messages.length ? [...cached.parsed.messages, ...delta.messages] : cached.parsed.messages,
-          toolUsages: delta.toolUsages.length ? [...cached.parsed.toolUsages, ...delta.toolUsages] : cached.parsed.toolUsages,
-          tailThinkingLevel: delta.tailThinkingLevel,
-          tailContextChangePending: delta.tailContextChangePending,
-        };
+        return parseAndMergeDelta(cached.parsed, probeBuf.subarray(1), signal);
       }
     } catch {
       // Fall through to full read.

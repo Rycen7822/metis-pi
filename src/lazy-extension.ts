@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export type LazyHandler = (...args: unknown[]) => unknown;
 export type CapturedCommand = { handler: (args: string, ctx: unknown) => Promise<void> | void };
@@ -248,6 +248,120 @@ export function forwardEvents(
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as PromiseLike<unknown>).then === "function";
+}
+
+export interface LazySessionController {
+  readonly isInitialized: () => boolean;
+  readonly generation: () => number;
+  readonly ensureInitialized: () => Promise<void>;
+}
+
+export interface LazySessionControllerOptions {
+  readonly proxy: ReturnType<typeof createEventProxy>;
+  readonly load: (startEpoch: number) => Promise<boolean | void>;
+  readonly afterSessionReplay?: (startEpoch: number) => Promise<void> | void;
+  readonly onBeforeSession?: (type: "session_start" | "session_tree", event: unknown, ctx: ExtensionContext) => void;
+  readonly shouldInitOnSession?: (ctx: ExtensionContext) => boolean;
+  readonly onShutdown?: () => void;
+  readonly forwardShutdown?: boolean;
+  readonly requireMatchingEpoch?: boolean;
+}
+
+/** Shared lazy-init + pending-session-replay lifecycle for deferred extensions. */
+export function createLazySessionController(
+  pi: ExtensionAPI,
+  options: LazySessionControllerOptions,
+): LazySessionController {
+  let initialized = false;
+  let initPromise: Promise<void> | undefined;
+  let gen = 0;
+  let pendingSession: { type: "session_start" | "session_tree"; event: unknown; ctx: ExtensionContext } | undefined;
+
+  const ensureInitialized = async (): Promise<void> => {
+    if (initialized) return;
+    if (initPromise) return initPromise;
+    const startEpoch = gen;
+    const pending = options.load(startEpoch)
+      .then(async (proceed) => {
+        if (proceed === false) {
+          if (initPromise === pending) initPromise = undefined;
+          return;
+        }
+        try {
+          if (pendingSession && gen === startEpoch) {
+            const session = pendingSession;
+            pendingSession = undefined;
+            await options.proxy.run(session.type, session.event, session.ctx);
+          }
+          if (gen === startEpoch) await options.afterSessionReplay?.(startEpoch);
+        } finally {
+          if (!options.requireMatchingEpoch || gen === startEpoch) {
+            initialized = true;
+          } else if (initPromise === pending) {
+            initPromise = undefined;
+          }
+        }
+      })
+      .catch((error) => {
+        if (initPromise === pending) initPromise = undefined;
+        throw error;
+      });
+    initPromise = pending;
+    return pending;
+  };
+
+  const onSession = async (type: "session_start" | "session_tree", event: unknown, ctx: ExtensionContext): Promise<void> => {
+    options.onBeforeSession?.(type, event, ctx);
+    if (initPromise) await initPromise.catch(() => {});
+    if (initialized) {
+      await options.proxy.run(type, event, ctx);
+      return;
+    }
+    pendingSession = { type, event, ctx };
+    if (options.shouldInitOnSession?.(ctx)) await ensureInitialized();
+  };
+
+  pi.on("session_start", (event, ctx) => onSession("session_start", event, ctx));
+  pi.on("session_tree", (event, ctx) => onSession("session_tree", event, ctx));
+  pi.on("session_shutdown", async (event, ctx) => {
+    gen++;
+    pendingSession = undefined;
+    options.onShutdown?.();
+    if (options.forwardShutdown) {
+      if (initPromise) await initPromise.catch(() => {});
+      if (initialized) await options.proxy.run("session_shutdown", event, ctx);
+    }
+  });
+
+  return {
+    isInitialized: () => initialized,
+    generation: () => gen,
+    ensureInitialized,
+  };
+}
+
+/** Register a one-shot async initializer on the first active `session_start`, fenced against `session_shutdown`. */
+export function registerOnceOnSessionStart(
+  pi: ExtensionAPI,
+  loadAndRegister: () => Promise<() => void>,
+): void {
+  let active = false;
+  let generation = 0;
+  let registered = false;
+
+  pi.on("session_start", async () => {
+    active = true;
+    const epoch = ++generation;
+    if (registered) return;
+    const register = await loadAndRegister();
+    if (!active || epoch !== generation || registered) return;
+    registered = true;
+    register();
+  });
+  pi.on("session_shutdown", () => {
+    active = false;
+    generation++;
+  });
 }
 
 const PLACEHOLDER_ACTION = Symbol.for("metis.placeholderAction");

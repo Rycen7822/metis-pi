@@ -1,4 +1,5 @@
-import type { CompletionQueryPayload, CompletionResultPayload, NativeViewKind } from "../protocol-types.ts";
+import type { ActionPayload, CompletionQueryPayload, CompletionResultPayload, NativeViewKind } from "../protocol-types.ts";
+import type { BridgeActionContext, MetisBridge, MetisBridgeHost } from "./types.ts";
 
 /** Coded bridge action error surfaced verbatim to the Rust client via protocol `response.error.code`. */
 export class BridgeActionError extends Error {
@@ -88,4 +89,45 @@ export class ManagedViewSlot<K extends NativeViewKind> {
 		this.openFlag = false;
 		host?.closeView(this.viewId, reason);
 	}
+}
+
+export abstract class SingleViewBridge<TController, K extends NativeViewKind> implements MetisBridge {
+	readonly id: string;
+	protected host: MetisBridgeHost | undefined;
+	protected controller: TController | undefined;
+	protected readonly view: ManagedViewSlot<K>;
+	private unregisterAction: (() => void) | undefined;
+
+	constructor(id: string, viewId: string, kind: K, title: string, controller?: TController) {
+		this.id = id;
+		this.view = new ManagedViewSlot(viewId, kind, title);
+		this.controller = controller;
+	}
+
+	attach(host: MetisBridgeHost): void {
+		this.host = host;
+		this.unregisterAction?.();
+		this.unregisterAction = host.registerActionHandler(this.view.viewId, (action, ctx) =>
+			this.handleAction(action, ctx),
+		);
+	}
+
+	setController(controller: TController | undefined): void {
+		this.controller = controller;
+	}
+
+	abstract close(reason?: string): void;
+
+	onSessionTransition(reason: string): void {
+		this.close(reason);
+	}
+
+	dispose(reason: string): void {
+		this.onSessionTransition(reason);
+		this.unregisterAction?.();
+		this.unregisterAction = undefined;
+		this.host = undefined;
+	}
+
+	protected abstract handleAction(action: ActionPayload, ctx: BridgeActionContext): unknown;
 }

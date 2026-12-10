@@ -69,10 +69,6 @@ impl GlyphPresenter {
         }
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
     pub fn glyphs(&self) -> &[char] {
         &self.glyphs
     }

@@ -99,21 +99,22 @@ export function projectSummaries(messages: AgentMessage[], manager: Manager): Ag
   }
   if (!timestamps.size) return messages;
   const sources = new Map<number, SummaryEntry[]>();
+  const recordSource = (ref: { id: string; timestamp: string }) => {
+    const time = Date.parse(ref.timestamp);
+    if (!timestamps.has(time)) return;
+    const entry = manager.getEntry(ref.id);
+    if (!isSummary(entry)) return;
+    const entries = sources.get(time) ?? [];
+    entries.push(entry);
+    sources.set(time, entries);
+  };
   let stopAtFirstKeptId: string | undefined;
   let sawCompaction = false;
   for (const ref of reverseBranchEntryReferences(manager)) {
     if (ref.type === "compaction") {
       if (!sawCompaction) {
         sawCompaction = true;
-        const time = Date.parse(ref.timestamp);
-        if (timestamps.has(time)) {
-          const entry = manager.getEntry(ref.id);
-          if (isSummary(entry)) {
-            const entries = sources.get(time) ?? [];
-            entries.push(entry);
-            sources.set(time, entries);
-          }
-        }
+        recordSource(ref);
         // Only walk past the active compaction if we still need kept branch_summary timestamps.
         if (sources.size >= timestamps.size || !ref.firstKeptEntryId) break;
         stopAtFirstKeptId = ref.firstKeptEntryId;
@@ -122,17 +123,7 @@ export function projectSummaries(messages: AgentMessage[], manager: Manager): Ag
       if (stopAtFirstKeptId && ref.id === stopAtFirstKeptId) break;
       continue;
     }
-    if (ref.type === "branch_summary") {
-      const time = Date.parse(ref.timestamp);
-      if (timestamps.has(time)) {
-        const entry = manager.getEntry(ref.id);
-        if (isSummary(entry)) {
-          const entries = sources.get(time) ?? [];
-          entries.push(entry);
-          sources.set(time, entries);
-        }
-      }
-    }
+    if (ref.type === "branch_summary") recordSource(ref);
     if (stopAtFirstKeptId && ref.id === stopAtFirstKeptId) break;
   }
   return messages.map(message => {

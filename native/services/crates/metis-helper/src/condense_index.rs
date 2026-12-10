@@ -59,96 +59,22 @@ pub(crate) fn parse_header(line: &[u8]) -> Result<Header> {
     Ok(serde_json::from_slice::<Header>(line)?)
 }
 
-#[inline]
-fn skip_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    i
-}
+use metis_session_idx::scanner::{scan_json_string_raw, skip_json_value as skip_json_val, skip_ws};
 
 fn scan_json_str(b: &[u8], open: usize) -> Option<(String, usize)> {
     if b.get(open) != Some(&b'"') {
         return None;
     }
-    let mut i = open + 1;
-    let mut has_escape = false;
-    while i < b.len() {
-        match b[i] {
-            b'"' => {
-                let raw = &b[open + 1..i];
-                let text = if !has_escape {
-                    std::str::from_utf8(raw).ok()?.to_owned()
-                } else {
-                    serde_json::from_slice::<String>(&b[open..=i]).ok()?
-                };
-                return Some((text, i + 1));
-            }
-            b'\\' => {
-                has_escape = true;
-                i = i.checked_add(2)?;
-            }
-            0..=0x1f => return None,
-            _ => i += 1,
-        }
+    let (raw, has_escape, end) = scan_json_string_raw(b, open)?;
+    if raw.iter().any(|&c| c <= 0x1f) {
+        return None;
     }
-    None
-}
-
-fn skip_json_val(b: &[u8], start: usize) -> Option<usize> {
-    let first = *b.get(start)?;
-    match first {
-        b'"' => {
-            let mut i = start + 1;
-            while i < b.len() {
-                match b[i] {
-                    b'"' => return Some(i + 1),
-                    b'\\' => i = i.checked_add(2)?,
-                    _ => i += 1,
-                }
-            }
-            None
-        }
-        b'{' | b'[' => {
-            let close = if first == b'{' { b'}' } else { b']' };
-            let mut depth = 1usize;
-            let mut i = start + 1;
-            while i < b.len() && depth > 0 {
-                match b[i] {
-                    b'"' => {
-                        i += 1;
-                        while i < b.len() {
-                            match b[i] {
-                                b'"' => {
-                                    i += 1;
-                                    break;
-                                }
-                                b'\\' => i = i.checked_add(2)?,
-                                _ => i += 1,
-                            }
-                        }
-                    }
-                    c if c == first => {
-                        depth += 1;
-                        i += 1;
-                    }
-                    c if c == close => {
-                        depth -= 1;
-                        i += 1;
-                    }
-                    _ => i += 1,
-                }
-            }
-            (depth == 0).then_some(i)
-        }
-        _ => {
-            let mut i = start + 1;
-            while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
-                i += 1;
-            }
-            Some(i)
-        }
-    }
+    let text = if !has_escape {
+        std::str::from_utf8(raw).ok()?.to_owned()
+    } else {
+        serde_json::from_slice::<String>(&b[open..end]).ok()?
+    };
+    Some((text, end))
 }
 
 pub(crate) fn parse_header_fast(line: &[u8], prefix_only: bool) -> Option<Header> {

@@ -402,10 +402,6 @@ impl CellBuffer {
         &self.hyperlinks
     }
 
-    pub fn hyperlinks_mut(&mut self) -> &mut HyperlinkTable {
-        &mut self.hyperlinks
-    }
-
     pub fn kitty_slots(&self) -> &[KittyImageSlot] {
         &self.kitty_slots
     }

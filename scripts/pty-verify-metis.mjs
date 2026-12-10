@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { sdkPatchCount, sdkVersion } from "../src/pi-sdk/artifact.mjs";
 import { ensureSDK } from "../src/pi-sdk/install.mjs";
 import { formatMetisVersion, metisVersion } from "../src/pi-sdk/metis-launcher.mjs";
+import { createMockOpenAIServer, createTmuxHarness, messageText, sgrMouse, toolCall } from "./lib/pty-harness.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const JOURNEYS = ["J1", "J2", "J3", "J4", "J5"];
@@ -189,90 +189,14 @@ for (const item of METIS_COPY_ITEMS) {
 }
 assertNoSymlinks(RELEASE_DIR);
 
-const toolCall = (id, name, args, index = 0) => ({
-	index, id, type: "function", function: { name, arguments: JSON.stringify(args) },
+const mock = createMockOpenAIServer({
+	models: ["metis-mock-model", "metis-mock-model-alt"],
+	defaultModel: "metis-mock-model",
+	completionId: "chatcmpl-metis-pty",
+	unexpectedMessage: "Unexpected metis PTY provider request",
 });
-const messageText = (msg) =>
-	typeof msg?.content === "string" ? msg.content : (msg?.content ?? []).map((p) => p?.text ?? "").join("\n");
-let lastRequest;
-const responses = [];
-const unexpectedRequests = [];
-const lastUserText = () => messageText(lastRequest?.messages?.findLast((m) => m?.role === "user"));
-const server = http.createServer((req, res) => {
-	if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
-		res.writeHead(200, { "content-type": "application/json" });
-		res.end(JSON.stringify({
-			object: "list",
-			data: [
-				{ id: "metis-mock-model", object: "model" },
-				{ id: "metis-mock-model-alt", object: "model" },
-			],
-		}));
-		return;
-	}
-	if (req.method !== "POST" || !req.url?.startsWith("/v1/chat/completions")) {
-		res.writeHead(404).end("{}");
-		return;
-	}
-	let body = "";
-	req.on("data", (chunk) => { body += chunk; });
-	req.on("end", async () => {
-		let parsed = {};
-		try { parsed = JSON.parse(body); } catch { }
-		lastRequest = parsed;
-		const planned = responses.shift();
-		if (!planned) {
-			unexpectedRequests.push(parsed);
-			res.writeHead(500, { "content-type": "application/json" });
-			res.end(JSON.stringify({ error: { message: "Unexpected metis PTY provider request" } }));
-			return;
-		}
-		let closed = false;
-		res.on("close", () => { if (!res.writableEnded) closed = true; });
-		res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-		const base = {
-			id: "chatcmpl-metis-pty", object: "chat.completion.chunk", created: 1,
-			model: parsed.model || "metis-mock-model",
-		};
-		const usage = {
-			prompt_tokens: 1200, completion_tokens: 80, total_tokens: 1280,
-			prompt_tokens_details: { cached_tokens: 1000 },
-		};
-		const send = (obj) => { if (!closed && !res.writableEnded) res.write(`data: ${JSON.stringify(obj)}\n\n`); };
-		const chunk = (delta, finish_reason = null) => send({ ...base, choices: [{ index: 0, delta, finish_reason }] });
-		const finish = (reason) => {
-			if (closed || res.writableEnded) return;
-			chunk({}, reason);
-			send({ ...base, choices: [], usage });
-			res.end("data: [DONE]\n\n");
-		};
-		const streamField = async (field, text, size, interval) => {
-			for (let off = 0; off < text.length; off += size) {
-				if (closed) return;
-				if (interval > 0) await delay(interval);
-				if (closed) return;
-				chunk({ [field]: text.slice(off, off + size) });
-			}
-		};
-		if (planned.reasoning) {
-			await streamField("reasoning_content", planned.reasoning, planned.reasoningChunkSize ?? 64, 40);
-		}
-		if (planned.calls) {
-			chunk({ role: "assistant", tool_calls: planned.calls });
-			await delay(100);
-			finish("tool_calls");
-			return;
-		}
-		chunk({ role: "assistant", content: "" });
-		const size = planned.chunkSize ?? (planned.streamed ? 4 : Math.max(1, planned.text.length));
-		const interval = planned.intervalMs ?? (planned.streamed ? 80 : 0);
-		await streamField("content", planned.text, size, interval);
-		await delay(80);
-		finish("stop");
-	});
-});
-await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-const PORT = server.address().port;
+const { server, responses, unexpectedRequests, lastUserText } = mock;
+const PORT = await mock.listen();
 
 const mockModelDef = (id, name) => ({
 	id, name, reasoning: true, input: ["text"], contextWindow: 1_000_000, maxTokens: 8192,
@@ -310,26 +234,17 @@ fs.writeFileSync(path.join(dirs.agent, "metis-pi.toml"), [
 ].join("\n"));
 
 const TMUX_ENV = { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: dirs.home, TMUX_TMPDIR: dirs.tmp };
-const tmux = (args, opts = {}) => execFileSync("tmux", ["-L", SESSION, ...args], { env: TMUX_ENV, ...opts });
-const capture = (styled = false) => {
-	try {
-		return tmux(["capture-pane", "-p", ...(styled ? ["-e"] : []), "-t", SESSION], { encoding: "utf8" });
-	} catch {
-		return "";
-	}
-};
+const { tmux, capture, sendKeys, type: typeText, sendRaw, waitUntil, waitFor, startSession } = createTmuxHarness({
+	session: SESSION,
+	env: TMUX_ENV,
+});
 const paneRows = (frame) => (frame.endsWith("\n") ? frame.slice(0, -1) : frame).split("\n");
-const sendKeys = (keys) => tmux(["send-keys", "-t", SESSION, ...keys]);
-const typeText = (text) => sendKeys(["-l", text]);
 // Pause past PasteBurst's 120ms unbracketed-paste window before Enter so fast send-keys submits.
 const submit = async (text) => {
 	typeText(text);
 	await delay(180);
 	sendKeys(["Enter"]);
 };
-const hexBytes = (str) => [...Buffer.from(str, "utf8")].map((b) => b.toString(16).padStart(2, "0"));
-const sendRaw = (seq) => sendKeys(["-H", ...hexBytes(seq)]);
-const sgrMouse = (button, x, y, release = false) => `\x1b[<${button};${x};${y}${release ? "m" : "M"}`;
 const wheelUp = (col, row1) => sendRaw(sgrMouse(64, col, row1, false));
 const cellOf = (rowText, needle, offset = 0) => {
 	const at = rowText.indexOf(needle);
@@ -337,18 +252,6 @@ const cellOf = (rowText, needle, offset = 0) => {
 	return displayWidth(rowText.slice(0, at + offset)) + 1;
 };
 
-const waitUntil = async (check, timeoutMs, label, intervalMs = 150) => {
-	const start = Date.now();
-	for (;;) {
-		const frame = capture();
-		const res = check(frame);
-		if (res !== undefined) return res;
-		if (Date.now() - start > timeoutMs) assert.fail(`timeout waiting for ${label}:\n${frame}`);
-		await delay(intervalMs);
-	}
-};
-const waitFor = (pattern, timeoutMs, label) =>
-	waitUntil((f) => (pattern.test(f) ? f : undefined), timeoutMs, label);
 const waitGone = (pattern, timeoutMs, label) =>
 	waitUntil((f) => (!pattern.test(f) ? f : undefined), timeoutMs, `${label} to disappear`);
 const waitForSink = async (timeoutMs = 10_000) => {
@@ -362,18 +265,8 @@ const waitForSink = async (timeoutMs = 10_000) => {
 
 const NODE_BIN_DIR = path.dirname(process.execPath);
 const shellQuote = (v) => `'${String(v).replaceAll("'", "'\\''")}'`;
-let sessionStarted = false;
 function launchMetis(workspace, extraArgs = []) {
-	if (sessionStarted) {
-		try { tmux(["kill-session", "-t", SESSION], { stdio: "pipe" }); } catch { }
-	}
-	tmux(["new-session", "-d", "-s", SESSION, "-x", "120", "-y", "35", "-c", workspace, "/bin/sh"]);
-	tmux(["set-option", "-s", "exit-empty", "off"]);
-	tmux(["set-option", "-g", "mouse", "on"]);
-	tmux(["set-option", "-g", "extended-keys", "on"]);
-	tmux(["set-option", "-g", "set-clipboard", "off"]);
-	tmux(["set-option", "-g", "allow-passthrough", "off"]);
-	sessionStarted = true;
+	startSession(workspace, "/bin/sh");
 	const envPairs = [
 		`PATH=${NODE_BIN_DIR}:/usr/local/bin:/usr/bin:/bin`,
 		"LC_ALL=C.UTF-8", "LANG=C.UTF-8", "TERM=xterm-256color", "COLORTERM=truecolor", "FORCE_COLOR=3",
@@ -534,7 +427,7 @@ export default function trustProbe(pi) {
 			30_000,
 			"J2 tool turn settle",
 		);
-		const toolMsg = lastRequest.messages.find((m) => m.role === "tool" && m.tool_call_id === "call_j2_bash");
+		const toolMsg = mock.getLastRequest().messages.find((m) => m.role === "tool" && m.tool_call_id === "call_j2_bash");
 		assert.equal(lastUserText(), "run J2 tool check");
 		assert.ok(messageText(toolMsg).includes("TOOL_LINE_01") && messageText(toolMsg).includes("TOOL_LINE_08"));
 		assert.match(settled, /↑/, "footer updates input usage");
@@ -749,7 +642,7 @@ export default function trustProbe(pi) {
 		await waitFor(/Choose verification lane\?/, 20_000, "J5 ask_user_question modal");
 		sendKeys(["Enter"]);
 		await waitFor(/J5_QUESTION_SETTLED_OK/, 20_000, "J5 questionnaire turn settled");
-		const askToolMsg = lastRequest.messages.find((m) => m.role === "tool" && m.tool_call_id === "call_j5_ask");
+		const askToolMsg = mock.getLastRequest().messages.find((m) => m.role === "tool" && m.tool_call_id === "call_j5_ask");
 		assert.ok(messageText(askToolMsg).includes("Rust TUI"), "provider received selected questionnaire option");
 
 		await submit("/btw");

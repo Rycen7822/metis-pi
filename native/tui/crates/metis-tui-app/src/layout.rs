@@ -20,7 +20,7 @@ use crate::store::{AppStore, ConnectionState};
 
 use composer_paint::{ComposerPaintCtx, paint_autocomplete_inline, paint_composer};
 use overlays::{
-    paint_boot_modal, paint_decision_modal, paint_login_modal, paint_metis_overlay, paint_selector,
+    paint_boot_modal, paint_decision_modal, paint_metis_overlay, paint_selector,
 };
 
 pub use selection::{MouseSelectionState, SelectionDragMode, scrollbar_thumb_metrics};
@@ -771,9 +771,6 @@ fn paint_active_overlays(
         };
         q.render(buf, q_area, theme);
         overlay_rects.push(q.modal_rect(q_area));
-    }
-    if let Some(login) = &ctx.modals.login {
-        overlay_rects.push(paint_login_modal(buf, content, login, theme));
     }
     if let Some(boot) = &mut ctx.modals.boot {
         overlay_rects.push(paint_boot_modal(buf, content, boot, theme));

@@ -397,10 +397,6 @@ fn build_questionnaire_reply_payload(request_id: String, result: QuestionnaireRe
     }
 }
 
-pub fn build_questionnaire_reply_cmd(request_id: String, result: QuestionnaireResult) -> AppCommand {
-    AppCommand::control(None, Message::DecisionReply(build_questionnaire_reply_payload(request_id, result)))
-}
-
 fn build_condense_decision_reply(
     app: &mut AppState,
     request_id: String,

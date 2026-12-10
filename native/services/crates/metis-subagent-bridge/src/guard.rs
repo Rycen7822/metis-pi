@@ -242,6 +242,68 @@ fn parse_spec(spec_path: &Path) -> Result<LaunchSpec, String> {
     })
 }
 
+fn build_initial_owner(my_pid: i32, generation: Value) -> Map<String, Value> {
+    let mut owner = Map::new();
+    owner.insert("guard_pid".to_string(), json!(my_pid));
+    owner.insert(
+        "guard_identity".to_string(),
+        process_identity(my_pid).map(Value::String).unwrap_or(Value::Null),
+    );
+    owner.insert("generation".to_string(), generation);
+    owner.insert("spawning".to_string(), Value::Bool(true));
+    owner.insert("descendants_cleanup".to_string(), Value::String("pending".to_string()));
+    owner
+}
+
+fn build_child_env(extra: BTreeMap<String, String>) -> BTreeMap<OsString, OsString> {
+    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    for (k, v) in extra {
+        env.insert(OsString::from(k), OsString::from(v));
+    }
+    env.insert(OsString::from("PI_AGENTS_MANAGED_CHILD"), OsString::from("1"));
+    env
+}
+
+fn spawn_managed_child(
+    spec: &LaunchSpec,
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<std::process::Child, String> {
+    Command::new(&spec.argv[0])
+        .args(&spec.argv[1..])
+        .current_dir(&spec.cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("Cannot spawn child {}: {e}", spec.argv[0]))
+}
+
+fn record_spawned_child(
+    owner: &mut Map<String, Value>,
+    owner_path: &Path,
+    child_pid: i32,
+    identity: Option<String>,
+) -> Result<(), String> {
+    owner.insert("pi_pid".to_string(), json!(child_pid));
+    owner.insert("pi_identity".to_string(), identity.map(Value::String).unwrap_or(Value::Null));
+    owner.insert("spawning".to_string(), Value::Bool(false));
+    atomic_json(owner_path, &Value::Object(owner.clone())).map_err(|e| e.to_string())
+}
+
+fn finalize_owner(
+    owner: &mut Map<String, Value>,
+    owner_path: &Path,
+    cleanup: &str,
+) -> Result<(), String> {
+    owner.insert("descendants_cleanup".to_string(), Value::String(cleanup.to_string()));
+    if cleanup == "verified" {
+        owner.insert("spawning".to_string(), Value::Bool(false));
+    }
+    atomic_json(owner_path, &Value::Object(owner.clone())).map_err(|e| e.to_string())
+}
+
 /// Entry point for `metis_subagent_bridge worker-guard <spec_path>`.
 /// Returns `Ok(exit_code)` for normal/signal child completion, or `Err(msg)` which exits 75.
 #[cfg(unix)]
@@ -268,34 +330,14 @@ pub fn run_worker_guard(spec_path: &Path) -> Result<i32, String> {
         return Err(format!("Cannot enable managed child reaping: {err}"));
     }
 
-    // 3. Validate previous owner record.
+    // 3. Validate previous owner record and write initial owner.json atomically before spawn.
     let owner_path = dir.join("owner.json");
     check_previous(&owner_path)?;
-
-    // 4. Write initial owner.json atomically before spawn.
-    let my_pid = std::process::id() as i32;
-    let mut owner = Map::new();
-    owner.insert("guard_pid".to_string(), json!(my_pid));
-    owner.insert(
-        "guard_identity".to_string(),
-        match process_identity(my_pid) {
-            Some(id) => Value::String(id),
-            None => Value::Null,
-        },
-    );
-    owner.insert("generation".to_string(), spec.generation);
-    owner.insert("spawning".to_string(), Value::Bool(true));
-    owner.insert("descendants_cleanup".to_string(), Value::String("pending".to_string()));
+    let mut owner = build_initial_owner(std::process::id() as i32, spec.generation.clone());
     atomic_json(&owner_path, &Value::Object(owner.clone())).map_err(|e| e.to_string())?;
+    let env = build_child_env(spec.env.clone());
 
-    // 5. Build child environment: current env + spec.env + PI_AGENTS_MANAGED_CHILD=1.
-    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    for (k, v) in spec.env {
-        env.insert(OsString::from(k), OsString::from(v));
-    }
-    env.insert(OsString::from("PI_AGENTS_MANAGED_CHILD"), OsString::from("1"));
-
-    // 6. Set up self-pipe & POSIX signal handlers before spawn.
+    // 4. Set up self-pipe & POSIX signal handlers before spawn.
     STOP_SIGNAL.store(0, Ordering::SeqCst);
     let (sig_rd, sig_wr) = create_signal_pipe().map_err(|e| format!("Cannot create signal pipe: {e}"))?;
     SIG_PIPE_WR.store(sig_wr.as_raw_fd(), Ordering::Release);
@@ -317,28 +359,9 @@ pub fn run_worker_guard(spec_path: &Path) -> Result<i32, String> {
             return Ok(128 + early_sig);
         }
 
-        let child = Command::new(&spec.argv[0])
-            .args(&spec.argv[1..])
-            .current_dir(&spec.cwd)
-            .env_clear()
-            .envs(&env)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("Cannot spawn child {}: {e}", spec.argv[0]))?;
-
+        let child = spawn_managed_child(&spec, &env)?;
         let child_pid = child.id() as libc::pid_t;
-        owner.insert("pi_pid".to_string(), json!(child_pid));
-        owner.insert(
-            "pi_identity".to_string(),
-            match process_identity(child_pid) {
-                Some(id) => Value::String(id),
-                None => Value::Null,
-            },
-        );
-        owner.insert("spawning".to_string(), Value::Bool(false));
-        atomic_json(&owner_path, &Value::Object(owner.clone())).map_err(|e| e.to_string())?;
+        record_spawned_child(&mut owner, &owner_path, child_pid, process_identity(child_pid))?;
 
         // Wait for direct child while forwarding SIGTERM/SIGINT/SIGHUP with 400ms SIGKILL escalation.
         let mut force_deadline: Option<Instant> = None;
@@ -410,14 +433,7 @@ pub fn run_worker_guard(spec_path: &Path) -> Result<i32, String> {
     drop(sig_wr);
 
     let cleanup = stop_children();
-    owner.insert(
-        "descendants_cleanup".to_string(),
-        Value::String(cleanup.to_string()),
-    );
-    if cleanup == "verified" {
-        owner.insert("spawning".to_string(), Value::Bool(false));
-    }
-    let write_res = atomic_json(&owner_path, &Value::Object(owner)).map_err(|e| e.to_string());
+    let write_res = finalize_owner(&mut owner, &owner_path, cleanup);
 
     // Keep session.lock held until after final owner.json write completes.
     drop(lock_fd);
@@ -447,49 +463,22 @@ pub fn run_worker_guard(spec_path: &Path) -> Result<i32, String> {
     check_previous(&owner_path)?;
 
     let my_pid = std::process::id();
-    let mut owner = Map::new();
-    owner.insert("guard_pid".to_string(), json!(my_pid as i32));
-    owner.insert(
-        "guard_identity".to_string(),
-        process_identity(my_pid as i32)
-            .map(Value::String)
-            .unwrap_or(Value::Null),
-    );
-    owner.insert("generation".to_string(), spec.generation);
-    owner.insert("spawning".to_string(), Value::Bool(true));
-    owner.insert("descendants_cleanup".to_string(), Value::String("pending".to_string()));
+    let mut owner = build_initial_owner(my_pid as i32, spec.generation.clone());
     atomic_json(&owner_path, &Value::Object(owner.clone())).map_err(|e| e.to_string())?;
 
     let job = crate::win_os::JobObject::create_named_for_self(my_pid)
         .map_err(|e| format!("Cannot enable managed child reaping: {e}"))?;
-
-    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    for (k, v) in spec.env {
-        env.insert(OsString::from(k), OsString::from(v));
-    }
-    env.insert(OsString::from("PI_AGENTS_MANAGED_CHILD"), OsString::from("1"));
+    let env = build_child_env(spec.env.clone());
 
     let run_result: Result<i32, String> = (|| {
-        let mut child = Command::new(&spec.argv[0])
-            .args(&spec.argv[1..])
-            .current_dir(&spec.cwd)
-            .env_clear()
-            .envs(&env)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("Cannot spawn child {}: {e}", spec.argv[0]))?;
+        let mut child = spawn_managed_child(&spec, &env)?;
         let child_pid = child.id() as i32;
-        owner.insert("pi_pid".to_string(), json!(child_pid));
-        owner.insert(
-            "pi_identity".to_string(),
-            crate::win_os::handle_identity(child.as_raw_handle().cast())
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-        );
-        owner.insert("spawning".to_string(), Value::Bool(false));
-        atomic_json(&owner_path, &Value::Object(owner.clone())).map_err(|e| e.to_string())?;
+        record_spawned_child(
+            &mut owner,
+            &owner_path,
+            child_pid,
+            crate::win_os::handle_identity(child.as_raw_handle().cast()),
+        )?;
         let status = child.wait().map_err(|e| format!("wait failed: {e}"))?;
         Ok(status.code().unwrap_or(1))
     })();
@@ -498,11 +487,7 @@ pub fn run_worker_guard(spec_path: &Path) -> Result<i32, String> {
         Ok(pids) if pids.iter().all(|&p| p == my_pid) => "verified",
         _ => "pending",
     };
-    owner.insert("descendants_cleanup".to_string(), Value::String(cleanup.to_string()));
-    if cleanup == "verified" {
-        owner.insert("spawning".to_string(), Value::Bool(false));
-    }
-    let write_res = atomic_json(&owner_path, &Value::Object(owner)).map_err(|e| e.to_string());
+    let write_res = finalize_owner(&mut owner, &owner_path, cleanup);
     drop(lock_file);
 
     match (run_result, write_res) {

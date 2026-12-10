@@ -7,7 +7,7 @@ use metis_tui_visual::VisualMarkdownHooks;
 use metis_tui_widgets::centered_rect;
 
 use crate::modals::{
-    ActiveSelector, BootDecisionModal, DecisionModal, ExtCustomOverlay, LoginModal,
+    ActiveSelector, BootDecisionModal, DecisionModal, ExtCustomOverlay,
     NativeOverlayView,
 };
 use crate::panels::{ActiveMetisPanel, MetisOverlayEntry};
@@ -98,55 +98,6 @@ pub(super) fn paint_boot_modal(
         box_h - 2,
         box_w - 2,
         &truncate_to_width("↑/↓ select · Enter confirm · Esc cancel (fail-closed)", inner_w),
-        theme.fg(ThemeToken::Dim),
-        None,
-    );
-    buf.composite(&ov, dest, buf.bounds());
-    dest
-}
-
-pub(super) fn paint_login_modal(
-    buf: &mut CellBuffer,
-    content: Rect,
-    modal: &LoginModal,
-    theme: &Theme,
-) -> Rect {
-    let box_w = content.width.clamp(36, 72);
-    let box_h = 8u16.min(content.height.saturating_sub(2)).max(6);
-    let dest = centered_rect(content, box_w, box_h);
-    let title = format!("Restricted Login ({})", modal.provider);
-    let mut ov = build_box_buffer(box_w, box_h, &title, theme, ThemeToken::Warning);
-    let inner_w = usize::from(box_w.saturating_sub(4));
-
-    ov.write_str(
-        2,
-        1,
-        box_w - 2,
-        &truncate_to_width(&modal.prompt, inner_w),
-        theme.fg(ThemeToken::Muted),
-        None,
-    );
-    let masked = modal.masked_display();
-    let display = if masked.is_empty() {
-        "[secret input hidden]".to_string()
-    } else {
-        masked
-    };
-    let input_bg = theme.color(ThemeToken::UserMessageBg);
-    ov.fill_rect(Rect::new(2, 3, box_w - 4, 1), ' ', theme.fg(ThemeToken::Text).bg(input_bg));
-    ov.write_str(
-        3,
-        3,
-        box_w - 3,
-        &truncate_to_width(&display, inner_w.saturating_sub(2)),
-        theme.fg(ThemeToken::Text).bg(input_bg),
-        None,
-    );
-    ov.write_str(
-        2,
-        box_h - 2,
-        box_w - 2,
-        &truncate_to_width("Secret is never echoed or logged · Enter submit · Esc dismiss", inner_w),
         theme.fg(ThemeToken::Dim),
         None,
     );

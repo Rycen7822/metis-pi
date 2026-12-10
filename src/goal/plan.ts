@@ -1,5 +1,5 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type, type Static } from "typebox";
+import type { Static } from "typebox";
 
 export const GOAL_PLAN_ENTRY = "goal-plan";
 export const UPDATE_PLAN_TOOL_NAME = "update_plan";
@@ -35,28 +35,8 @@ export interface GoalPlanJournalEntry {
   readonly plan?: GoalPlan;
 }
 
-const StepStatusSchema = Type.Union([
-  Type.Literal("pending"),
-  Type.Literal("in_progress"),
-  Type.Literal("completed"),
-]);
-
-const StepSchema = Type.Object({
-  id: Type.Optional(Type.String({ description: "Optional short step identifier" })),
-  step: Type.String({ description: "Concise step description" }),
-  status: StepStatusSchema,
-});
-
-const PhaseSchema = Type.Object({
-  name: Type.String({ description: "Phase title (1-level grouping only)" }),
-  steps: Type.Array(StepSchema),
-});
-
-export const UpdatePlanParameters = Type.Object({
-  explanation: Type.Optional(Type.String({ description: "Optional short explanation for why the plan changed" })),
-  steps: Type.Optional(Type.Array(StepSchema, { description: "Flat ordered step list (mutually exclusive with phases)" })),
-  phases: Type.Optional(Type.Array(PhaseSchema, { description: "1-level phase groups (mutually exclusive with steps)" })),
-});
+export { UpdatePlanParameters } from "./descriptors.ts";
+import { UpdatePlanParameters } from "./descriptors.ts";
 
 export type UpdatePlanInput = Static<typeof UpdatePlanParameters>;
 

@@ -175,10 +175,6 @@ impl PasteBurst {
         self.burst_window_until.is_some_and(|until| now <= until)
     }
 
-    pub fn direct_insert_newline_should_insert(&self, now: Instant) -> bool {
-        self.newline_should_insert_instead_of_submit(now) || self.recent_plain_char_count(now) > 0
-    }
-
     pub fn recent_plain_char_count(&self, now: Instant) -> u16 {
         if self.last_plain_char_time.is_some_and(|t| now.duration_since(t) <= PASTE_BURST_CHAR_INTERVAL) {
             self.consecutive_plain_char_burst
@@ -211,15 +207,6 @@ impl PasteBurst {
     pub fn append_char_to_buffer(&mut self, ch: char, now: Instant) {
         self.buffer.push(ch);
         self.burst_window_until = Some(now + PASTE_ENTER_SUPPRESS_WINDOW);
-    }
-
-    pub fn try_append_char_if_active(&mut self, ch: char, now: Instant) -> bool {
-        if self.is_active_internal() {
-            self.append_char_to_buffer(ch, now);
-            true
-        } else {
-            false
-        }
     }
 
     /// Retroactively capture recent chars before cursor if the prefix looks paste-like

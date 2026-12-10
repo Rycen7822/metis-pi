@@ -568,8 +568,7 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         if matches!(
             self.state.store.connection,
             ConnectionState::Ready { needs_login: true, .. }
-        ) || self.state.modals.login.is_some()
-        {
+        ) {
             return;
         }
         let Some(ipc) = &self.ipc else {

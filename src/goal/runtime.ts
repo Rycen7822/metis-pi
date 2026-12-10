@@ -7,9 +7,11 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { StringEnum, type Api, type Model } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import {
+  GOAL_SIMPLE_MESSAGE_RENDERERS, GOAL_TOOL_DESCRIPTOR,
+} from "./descriptors.ts";
 import {
   METIS_EVENTS, METIS_STATUS_IDS, isGoalJudgeOpenRequest, isGoalProjectRequest, isGoalSnapshotRequest,
   isOccFinished, type ExecutionStatusRequest, type OccStatusRequest, type SubagentsStatusRequest,
@@ -88,27 +90,8 @@ export interface GoalRuntimeOptions {
   readonly agentDir?: string;
 }
 
-const GoalParams = Type.Object({
-  action: StringEnum(["get", "create", "edit", "update", "resume"] as const),
-  objective: Type.Optional(Type.String({ description: "Required for create/edit. The full objective to pursue." })),
-  edit_token: Type.Optional(Type.String({ description: "For edit: use agentEditToken from get after /goal agent-edit." })),
-  resume_token: Type.Optional(Type.String({ description: "For resume: use agentResumeToken from get after /goal agent-resume." })),
-  token_budget: Type.Optional(
-    Type.Number({ description: "Positive integer token budget for create; set only when explicitly requested." }),
-  ),
-  status: Type.Optional(StringEnum(["complete", "blocked"] as const, { description: "Required for action=update." })),
-  reason: Type.Optional(Type.String({ description: "Optional factual reason for action=update or action=resume." })),
-});
-
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 const isInteractiveGoalUi = (ctx: ExtensionContext): boolean => ctx.mode === "tui" || isNativeUiMode(ctx);
-
-const SIMPLE_MESSAGE_RENDERERS = [
-  [CONTINUATION_MESSAGE_TYPE, "muted", "Goal continue"],
-  [EDIT_AUTHORIZATION_MESSAGE_TYPE, "muted", "Goal agent edit authorized (once)"],
-  [RESUME_AUTHORIZATION_MESSAGE_TYPE, "muted", "Goal agent resume authorized (this turn only)"],
-  [SAFETY_RECOVERY_MESSAGE_TYPE, "warning", "Goal OpenAI safety recovery"],
-] as const;
 
 export function createGoalExtension(options: GoalRuntimeOptions = {}) {
   return function goalExtension(pi: ExtensionAPI) {
@@ -120,7 +103,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       judge: { ...baseConfig.judge, ...(options.configOverride?.judge ?? {}) },
     };
 
-    for (const [customType, role, label] of SIMPLE_MESSAGE_RENDERERS) {
+    for (const [customType, role, label] of GOAL_SIMPLE_MESSAGE_RENDERERS) {
       pi.registerMessageRenderer(customType, (_message, { outputPad }, theme) => {
         const { Text } = loadGoalPiTuiSync();
         return new Text(theme.fg(role, label), outputPad, 0);
@@ -376,73 +359,78 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       void openJudgeViewer(goalCtx, request.turnId);
     });
 
+    async function openGoalOverlay(
+      ctx: ExtensionContext,
+      kind: "goal" | "judge",
+      errorPrefix: string,
+      build: (
+        viewMod: typeof import("./view.ts"),
+        controller: AbortController,
+        tui: Parameters<Parameters<ExtensionContext["ui"]["custom"]>[0]>[0],
+        theme: Parameters<Parameters<ExtensionContext["ui"]["custom"]>[0]>[1],
+        done: () => void,
+      ) => ReturnType<Parameters<ExtensionContext["ui"]["custom"]>[0]>,
+      guardStale?: () => boolean,
+    ): Promise<void> {
+      const activeAbort = kind === "goal" ? viewAbort : judgeViewAbort;
+      if (ctx.mode !== "tui" || activeAbort) return;
+      const controller = new AbortController();
+      if (kind === "goal") viewAbort = controller;
+      else judgeViewAbort = controller;
+      try {
+        const viewMod = await import("./view.ts");
+        if (controller.signal.aborted || guardStale?.()) return;
+        await ctx.ui.custom<void>(
+          (tui, theme, _keys, done) => build(viewMod, controller, tui, theme, () => done(undefined)),
+          { overlay: true, overlayOptions: { anchor: "center", width: "90%", maxHeight: "70%" } },
+        );
+      } catch (error) {
+        if (!controller.signal.aborted) ctx.ui.notify(`${errorPrefix}: ${errorMessage(error)}`, "error");
+      } finally {
+        if (kind === "goal" && viewAbort === controller) { popup = undefined; viewAbort = undefined; }
+        if (kind === "judge" && judgeViewAbort === controller) judgeViewAbort = undefined;
+      }
+    }
+
     async function openGoalPopup(ctx = goalCtx): Promise<void> {
       if (!ctx || !ctx.hasUI || !state.current) return;
-      if (isNativeUiMode(ctx)) {
-        ensureNativeGoalBridge(ctx)?.openGoalView();
-        return;
-      }
-      if (ctx.mode !== "tui" || viewAbort) return;
-      const controller = new AbortController();
-      viewAbort = controller;
+      if (isNativeUiMode(ctx)) { ensureNativeGoalBridge(ctx)?.openGoalView(); return; }
       const goalId = state.current.id;
-      try {
-        const { GoalPopup: PopupClass, goalPopupControls } = await import("./view.ts");
-        if (controller.signal.aborted || state.current?.id !== goalId) return;
-        await ctx.ui.custom<void>((tui, theme, _keys, done) => {
-          popup = new PopupClass(tui, theme, state.snapshot()!, {
-            done: () => done(undefined),
-            signal: controller.signal,
-            control: action => {
-              if (controller.signal.aborted || state.current?.id !== goalId || !goalPopupControls(state.current.status).includes(action)) {
-                throw new Error("The goal changed. Reopen the popup to use its current controls.");
-              }
-              controlGoal(action, ctx);
-            },
-            save: (objective, original) => {
-              if (controller.signal.aborted || state.current?.id !== goalId || state.current.objective !== original) {
-                throw new Error("The goal changed while editing. Cancel and reopen Edit to load the current goal.");
-              }
-              editGoal(objective, ctx);
-            },
-          });
-          return popup;
-        }, { overlay: true, overlayOptions: { anchor: "center", width: "90%", maxHeight: "70%" } });
-      } catch (error) {
-        if (!controller.signal.aborted) ctx.ui.notify(`Failed to open goal: ${errorMessage(error)}`, "error");
-      } finally {
-        if (viewAbort === controller) { popup = undefined; viewAbort = undefined; }
-      }
+      await openGoalOverlay(ctx, "goal", "Failed to open goal", ({ GoalPopup: PopupClass, goalPopupControls }, controller, tui, theme, done) => {
+        popup = new PopupClass(tui, theme, state.snapshot()!, {
+          done,
+          signal: controller.signal,
+          control: action => {
+            if (controller.signal.aborted || state.current?.id !== goalId || !goalPopupControls(state.current.status).includes(action)) {
+              throw new Error("The goal changed. Reopen the popup to use its current controls.");
+            }
+            controlGoal(action, ctx);
+          },
+          save: (objective, original) => {
+            if (controller.signal.aborted || state.current?.id !== goalId || state.current.objective !== original) {
+              throw new Error("The goal changed while editing. Cancel and reopen Edit to load the current goal.");
+            }
+            editGoal(objective, ctx);
+          },
+        });
+        return popup;
+      }, () => state.current?.id !== goalId);
     }
 
     async function openJudgeViewer(ctx = goalCtx, selectedTurnId?: string): Promise<void> {
       if (!ctx || !ctx.hasUI) return;
-      if (isNativeUiMode(ctx)) {
-        ensureNativeGoalBridge(ctx)?.openJudgeView(selectedTurnId);
-        return;
-      }
-      if (ctx.mode !== "tui" || judgeViewAbort) return;
-      const controller = new AbortController();
-      judgeViewAbort = controller;
-      try {
-        const { GoalJudgeViewer: ViewerClass } = await import("./view.ts");
-        if (controller.signal.aborted) return;
+      if (isNativeUiMode(ctx)) { ensureNativeGoalBridge(ctx)?.openJudgeView(selectedTurnId); return; }
+      await openGoalOverlay(ctx, "judge", "Failed to open Judge viewer", ({ GoalJudgeViewer: ViewerClass }, controller, tui, theme, done) => {
         const goal = state.current;
         const archive = goal ? judgeArchivePath(getAgentDir(), ctx.sessionManager.getSessionId(), goal.id) : undefined;
-        await ctx.ui.custom<void>((tui, theme, _keys, done) => new ViewerClass(tui, theme, {
+        return new ViewerClass(tui, theme, {
           turns: judgeStream.allTurns,
           selectedTurnId,
           archivePath: archive,
-          done: () => done(undefined),
+          done,
           signal: controller.signal,
-        }), { overlay: true, overlayOptions: { anchor: "center", width: "90%", maxHeight: "70%" } });
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          ctx.ui.notify(`Failed to open Judge viewer: ${errorMessage(error)}`, "error");
-        }
-      } finally {
-        if (judgeViewAbort === controller) judgeViewAbort = undefined;
-      }
+        });
+      });
     }
 
     function editGoal(objective: string, ctx: ExtensionContext): void {
@@ -1005,6 +993,23 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       }
     }
 
+    async function completeWithGatesChecked(
+      ctx: ExtensionContext,
+      cwd: string,
+      expectedGoalId: string,
+      expectedRevision: number,
+      expectedInput: number,
+      everyTurnCheckedVersion: number,
+      externalAbortSignal: AbortSignal | undefined,
+    ): Promise<void> {
+      const check = await runCompletionGatesChecked(
+        ctx, cwd, expectedGoalId, expectedRevision, expectedInput, everyTurnCheckedVersion, externalAbortSignal,
+      );
+      if (check.status === "stale") return;
+      if (check.status === "failed") { handleGateFailure(ctx, check.mode, check.results); return; }
+      finalizeComplete(ctx);
+    }
+
     function handleGateFailure(
       ctx: ExtensionContext,
       mode: GoalGateMode,
@@ -1196,12 +1201,9 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       if (!config.judge.enabled || !runner || (!judgeModel && !options.judgeRunner)) {
         const proposal = state.current?.pendingProposal;
         if (proposal?.status === "complete") {
-          const check = await runCompletionGatesChecked(
+          await completeWithGatesChecked(
             ctx, cwd, expectedGoalId, expectedRevision, expectedInput, everyTurnCheckedVersion, externalAbortSignal,
           );
-          if (check.status === "stale") return;
-          if (check.status === "failed") { handleGateFailure(ctx, check.mode, check.results); return; }
-          finalizeComplete(ctx);
           return;
         }
         if (proposal?.status === "blocked") {
@@ -1365,12 +1367,9 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       state.recordJudgeOutcome(verdict, reason, nextStep);
 
       if (verdict === "done") {
-        const check = await runCompletionGatesChecked(
+        await completeWithGatesChecked(
           ctx, cwd, expectedGoalId, expectedRevision, expectedInput, everyTurnCheckedVersion, externalAbortSignal,
         );
-        if (check.status === "stale") return;
-        if (check.status === "failed") { handleGateFailure(ctx, check.mode, check.results); return; }
-        finalizeComplete(ctx);
         return;
       }
       if (verdict === "blocked" || verdict === "paused") {
@@ -1843,23 +1842,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     }
 
     pi.registerTool({
-      name: "goal",
-      label: "Goal",
-      description:
-        "Manage the current thread goal. get reads status, contract, gates, usage and one-shot tokens. "
-        + "create requires an explicit user request and fails if an unfinished goal exists. "
-        + "edit requires /goal agent-edit authorization and edit_token; changes only objective. "
-        + "resume requires one-turn /goal agent-resume authorization and resume_token; expires automatically if unused by turn end. "
-        + "update accepts complete or blocked (with optional reason): proposes terminal status for "
-        + "Quality Gates and read-only Judge ruling at turn end.",
-      promptSnippet: "Read, create, edit/resume (with user authorization), or propose complete/blocked for a goal",
-      promptGuidelines: [
-        "Use goal action=edit only after /goal agent-edit; read agentEditToken via get and pass edit_token.",
-        "Use goal action=resume only after /goal agent-resume; read agentResumeToken via get and pass resume_token before the turn ends.",
-        "Use goal action=create only when the user explicitly requests a long-running goal.",
-        "Use goal action=update with status=complete or blocked (and reason) only with verified evidence; final status is ruled at turn end.",
-      ],
-      parameters: GoalParams,
+      ...GOAL_TOOL_DESCRIPTOR,
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         switch (params.action) {
           case "get":

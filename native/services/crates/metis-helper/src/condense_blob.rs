@@ -12,9 +12,7 @@ use serde_json::Value;
 use crate::result_hash::hash_tool_result;
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-#[cfg(not(unix))]
-use std::io::{Seek, SeekFrom};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(all(not(unix), not(windows)))]
 use std::time::UNIX_EPOCH;
 
@@ -291,26 +289,11 @@ fn read_retry<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 fn read_at_portable(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-    #[cfg(unix)]
-    {
-        loop {
-            match file.read_at(buf, offset) {
-                Ok(n) => return Ok(n),
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let mut handle = file;
-        handle.seek(SeekFrom::Start(offset))?;
-        loop {
-            match handle.read(buf) {
-                Ok(n) => return Ok(n),
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
+    loop {
+        match metis_session_idx::io_ext::read_at(file, buf, offset) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
 }

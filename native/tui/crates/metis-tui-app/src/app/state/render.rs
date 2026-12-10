@@ -198,19 +198,21 @@ impl AppState {
             }
         }
 
-        let mut ctx = FrameRenderCtx {
-            store: &mut self.store,
-            composer: &self.composer,
-            modals: &mut self.modals,
-            selection: &self.selection,
-            kitty_cache: &mut self.kitty_cache,
-            theme: &self.theme,
-            cfg: &self.layout_cfg,
-            keybindings: &self.keybindings,
-            cwd_display: &self.cwd_display,
-            show_hardware_cursor: self.show_hardware_cursor,
+        let (meta, _) = {
+            let mut ctx = FrameRenderCtx {
+                store: &mut self.store,
+                composer: &self.composer,
+                modals: &mut self.modals,
+                selection: &self.selection,
+                kitty_cache: &mut self.kitty_cache,
+                theme: &self.theme,
+                cfg: &self.layout_cfg,
+                keybindings: &self.keybindings,
+                cwd_display: &self.cwd_display,
+                show_hardware_cursor: self.show_hardware_cursor,
+            };
+            render_fullscreen_frame_into(cols, rows, &mut ctx, &mut self.back_buf, false)
         };
-        let (meta, _) = render_fullscreen_frame_into(cols, rows, &mut ctx, &mut self.back_buf, false);
         let (cursor, kitty_deletions) = self.apply_frame_meta(meta, true);
 
         self.ansi_buf.clear();

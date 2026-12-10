@@ -1,10 +1,10 @@
-import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { fetchWithCredentialRedirects, resolveApiBaseUrl, withTimeout } from "./utils.ts";
+import { webCredentialsPath } from "./config.ts";
+import { resolveApiBaseUrl, withTimeout } from "./utils.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { activityMonitor } from "./activity.ts";
 import type { ExtractedContent } from "./content.ts";
 import { SearchHttpError, type SearchOptions, type SearchResponse } from "./search-types.ts";
-import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
+import { createProviderCredential, fetchProviderJson } from "./search-http.ts";
 
 const EXA_API_BASE_URL = "https://api.exa.ai";
 const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
@@ -13,6 +13,7 @@ const EXA_MCP_ADVANCED_TOOL = "web_search_advanced_exa";
 const EXA_MCP_BASIC_TOOL = "web_search_exa";
 
 interface WebSearchConfig {
+	[key: string]: unknown;
 	exaApiKey?: unknown;
 	exaBaseUrl?: unknown;
 }
@@ -50,25 +51,16 @@ export interface ExaSearchOptions extends SearchOptions {
 
 type McpParsedResult = { title: string; url: string; content: string };
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-async function getApiKey(signal?: AbortSignal): Promise<string | null> {
-	return resolveCredential({
-		provider: "Exa",
-		configuredValue: loadConfig().exaApiKey,
-		environmentValue: process.env.EXA_API_KEY,
-		signal,
-	});
-}
+const credentials = createProviderCredential<WebSearchConfig>({
+	provider: "Exa",
+	configKey: "exaApiKey",
+	envVar: "EXA_API_KEY",
+});
 
 function getApiBaseUrl(): string {
 	return resolveApiBaseUrl({
 		configKey: "exaBaseUrl",
-		configuredValue: loadConfig().exaBaseUrl,
+		configuredValue: credentials.loadConfig().exaBaseUrl,
 		defaultValue: EXA_API_BASE_URL,
 		environmentKey: "EXA_BASE_URL",
 		environmentValue: process.env.EXA_BASE_URL,
@@ -425,24 +417,20 @@ export function isExaAvailable(): boolean {
 }
 
 export function hasExaApiKey(): boolean {
-	return hasCredentialSource({
-		provider: "Exa",
-		configuredValue: loadConfig().exaApiKey,
-		environmentValue: process.env.EXA_API_KEY,
-	});
+	return credentials.hasKey();
 }
 
 export async function searchWithExa(query: string, options: ExaSearchOptions = {}): Promise<ExaSearchResult> {
-	const apiKey = await getApiKey(options.signal);
+	const apiKey = await credentials.resolveKey(options.signal);
 	if (!apiKey) {
 		return searchWithExaMcp(query, options);
 	}
 
 	const apiBaseUrl = getApiBaseUrl();
-	const activityId = activityMonitor.logStart({ type: "api", query });
-
-	try {
-		const response = await fetchWithCredentialRedirects(`${apiBaseUrl}/search`, {
+	return fetchProviderJson({
+		query,
+		url: `${apiBaseUrl}/search`,
+		init: {
 			method: "POST",
 			headers: exaApiHeaders(apiKey),
 			body: JSON.stringify({
@@ -451,36 +439,20 @@ export async function searchWithExa(query: string, options: ExaSearchOptions = {
 					? { text: true, highlights: true }
 					: { highlights: true },
 			}),
-			signal: withTimeout(options.signal, 60000),
-		}, ["x-api-key"]);
-
-		if (!response.ok) {
-			const errorText = redactCredential(await response.text(), apiKey);
-			throw new SearchHttpError(response.status, `Exa API error ${response.status}: ${errorText.slice(0, 300)}`);
-		}
-
-		let data: ExaSearchResponse;
-		try { data = await response.json() as ExaSearchResponse; }
-		catch (err) {
-			if (!(err instanceof SyntaxError)) throw err;
-			throw new Error("Exa API returned invalid JSON");
-		}
-		activityMonitor.logComplete(activityId, response.status);
-
-		return toSearchResponse(
-			buildAnswerFromSearchResults(data.results),
-			mapResults(data.results),
-			options.includeContent ? mapInlineContent(data.results) : null,
-		);
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		const redactedMessage = redactCredential(message, apiKey);
-		if (isAbortMessage(redactedMessage)) {
-			activityMonitor.logComplete(activityId, 0);
-		} else {
-			activityMonitor.logError(activityId, redactedMessage);
-		}
-		if (redactedMessage === message) throw err;
-		throw new Error(redactedMessage);
-	}
+		},
+		timeoutMs: 60_000,
+		signal: options.signal,
+		apiKey,
+		credentialRedirects: { headers: ["x-api-key"] },
+		errorLabel: "Exa API",
+		redactParseErrors: true,
+		parse: (raw) => {
+			const data = raw as ExaSearchResponse;
+			return toSearchResponse(
+				buildAnswerFromSearchResults(data.results),
+				mapResults(data.results),
+				options.includeContent ? mapInlineContent(data.results) : null,
+			);
+		},
+	});
 }

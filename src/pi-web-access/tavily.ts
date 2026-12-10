@@ -1,4 +1,4 @@
-import { errorMessage } from "./search-error-redaction.ts";
+import { errorMessage, redactSearchFailure } from "./search-error-redaction.ts";
 import { SearchHttpError } from "./search-types.ts";
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { fetchWithCredentialRedirects, resolveApiBaseUrl, withTimeout } from "./utils.ts";
@@ -176,14 +176,7 @@ async function tavilyRequest(apiUrl: string, apiKey: string, body: Record<string
 			signal,
 		}, ["Authorization"]);
 	} catch (err) {
-		const message = errorMessage(err);
-		const redactedMessage = redactCredential(message, apiKey);
-		if (redactedMessage === message) throw err;
-		const redactedError = err instanceof SearchHttpError
-			? new SearchHttpError(err.status, redactedMessage)
-			: new Error(redactedMessage);
-		if (err instanceof Error) redactedError.name = err.name;
-		throw redactedError;
+		throw redactSearchFailure(err, apiKey).error;
 	}
 
 	if (!response.ok) {

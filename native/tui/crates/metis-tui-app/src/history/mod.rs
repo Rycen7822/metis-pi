@@ -269,8 +269,8 @@ pub struct ThinkingRunRenderMeta {
     pub displayed_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
-pub struct RenderedEntryCache {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryRenderKey {
     pub width: u16,
     pub tools_expanded: bool,
     pub thinking_state_hash: u64,
@@ -281,6 +281,11 @@ pub struct RenderedEntryCache {
     pub local_expanded: bool,
     pub exploration_hash: u64,
     pub color_cap: ColorCapability,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderedEntryCache {
+    pub key: EntryRenderKey,
     pub thinking_runs: Vec<ThinkingRunRenderMeta>,
     pub rows: Vec<StyledRow>,
     pub images: Vec<RenderedImagePlacement>,
@@ -288,65 +293,20 @@ pub struct RenderedEntryCache {
 }
 
 impl RenderedEntryCache {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        width: u16,
-        tools_expanded: bool,
-        thinking_state_hash: u64,
-        kitty_graphics: bool,
-        cell_dims: CellDimensions,
-        is_live: bool,
-        separator_before: bool,
-        local_expanded: bool,
-        exploration_hash: u64,
-        color_cap: ColorCapability,
+        key: EntryRenderKey,
         thinking_runs: Vec<ThinkingRunRenderMeta>,
         rows: Vec<StyledRow>,
         images: Vec<RenderedImagePlacement>,
     ) -> Self {
         let accounted_bytes = render::estimate_rows_bytes(&rows) + images.len() * 96 + thinking_runs.len() * 48;
         Self {
-            width,
-            tools_expanded,
-            thinking_state_hash,
-            kitty_graphics,
-            cell_dims,
-            is_live,
-            separator_before,
-            local_expanded,
-            exploration_hash,
-            color_cap,
+            key,
             thinking_runs,
             rows,
             images,
             accounted_bytes,
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn matches(
-        &self,
-        width: u16,
-        tools_expanded: bool,
-        thinking_state_hash: u64,
-        kitty_graphics: bool,
-        cell_dims: CellDimensions,
-        is_live: bool,
-        separator_before: bool,
-        local_expanded: bool,
-        exploration_hash: u64,
-        color_cap: ColorCapability,
-    ) -> bool {
-        self.width == width
-            && self.tools_expanded == tools_expanded
-            && self.thinking_state_hash == thinking_state_hash
-            && self.kitty_graphics == kitty_graphics
-            && self.cell_dims == cell_dims
-            && self.is_live == is_live
-            && self.separator_before == separator_before
-            && self.local_expanded == local_expanded
-            && self.exploration_hash == exploration_hash
-            && self.color_cap == color_cap
     }
 }
 

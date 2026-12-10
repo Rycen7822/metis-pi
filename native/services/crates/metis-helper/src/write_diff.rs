@@ -3,7 +3,6 @@ use std::fs::{self, File};
 use std::io::Read;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
@@ -500,7 +499,7 @@ fn unavailable(reason: impl Into<String>) -> WriteDiffResult {
     }
 }
 
-fn handle_write_diff_rows_req(req: DiffRowsRequest) -> BuildDiffRowsResult {
+pub(crate) fn handle_write_diff_rows_req(req: DiffRowsRequest) -> BuildDiffRowsResult {
     match build_diff_rows(&req.before, &req.after) {
         Some((rows, added, removed)) => BuildDiffRowsResult {
             ok: true,
@@ -517,13 +516,7 @@ fn handle_write_diff_rows_req(req: DiffRowsRequest) -> BuildDiffRowsResult {
     }
 }
 
-pub fn handle_write_diff_rows(payload: Value) -> Result<Value, String> {
-    let req: DiffRowsRequest =
-        serde_json::from_value(payload).map_err(|e| format!("invalid write_diff_rows params: {e}"))?;
-    serde_json::to_value(handle_write_diff_rows_req(req)).map_err(|e| e.to_string())
-}
-
-fn handle_write_diff_file_req(req: WriteDiffFileRequest) -> Result<WriteDiffResult, String> {
+pub(crate) fn handle_write_diff_file_req(req: WriteDiffFileRequest) -> Result<WriteDiffResult, String> {
     let post = snapshot_file(&req.path);
     if req.oversized_expected
         && post.error.is_none()
@@ -596,13 +589,6 @@ fn handle_write_diff_file_req(req: WriteDiffFileRequest) -> Result<WriteDiffResu
     };
 
     Ok(result)
-}
-
-pub fn handle_write_diff_file(payload: Value) -> Result<Value, String> {
-    let req: WriteDiffFileRequest =
-        serde_json::from_value(payload).map_err(|e| format!("invalid write_diff_file params: {e}"))?;
-    let result = handle_write_diff_file_req(req)?;
-    serde_json::to_value(result).map_err(|e| e.to_string())
 }
 
 pub fn dispatch_op_raw(op: &str, raw: &str) -> Option<Result<Box<serde_json::value::RawValue>, String>> {

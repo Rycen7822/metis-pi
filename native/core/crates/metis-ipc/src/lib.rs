@@ -1,8 +1,8 @@
 mod server;
 #[cfg(windows)]
-mod windows_pipe;
+pub mod windows_pipe;
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -49,10 +49,6 @@ impl IdleTracker {
 
     pub fn active_conns(&self) -> usize {
         self.active_conns.load(Ordering::SeqCst)
-    }
-
-    pub fn is_idle_expired(&self, idle_ms: u64) -> bool {
-        self.is_idle_expired_when(idle_ms, || true)
     }
 
     pub fn is_idle_expired_when<F: Fn() -> bool>(&self, idle_ms: u64, is_quiescent: F) -> bool {
@@ -172,15 +168,10 @@ pub fn is_local_named_pipe(endpoint: &str) -> bool {
     !rest.is_empty() && !rest.contains(&b'\\') && !rest.contains(&b'/')
 }
 
-pub fn write_all_and_flush<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
-    writer.write_all(bytes)?;
-    writer.flush()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::io::{Cursor, Write};
 
     #[test]
     fn read_bounded_line_handles_exact_overflow_and_eof() {

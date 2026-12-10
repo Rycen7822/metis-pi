@@ -1,8 +1,8 @@
 import type { WorkbenchDispatchAction, WorkbenchViewState } from "../../custom-providers/types.ts";
 import type { CustomProvidersWorkbench } from "../../custom-providers/workbench.ts";
 import type { ActionPayload } from "../protocol-types.ts";
-import { BridgeActionError, ManagedViewSlot, asPayloadRecord } from "./bridge-helpers.ts";
-import type { BridgeActionContext, MetisBridge, MetisBridgeHost } from "./types.ts";
+import { BridgeActionError, SingleViewBridge, asPayloadRecord } from "./bridge-helpers.ts";
+import type { BridgeActionContext } from "./types.ts";
 
 export const CUSTOM_PROVIDERS_BRIDGE_ID = "custom_providers";
 export const CUSTOM_PROVIDERS_VIEW_ID = "custom_providers";
@@ -38,28 +38,12 @@ function parseAction(action: ActionPayload): WorkbenchDispatchAction {
   }
 }
 
-export class CustomProvidersBridge implements MetisBridge {
-  readonly id = CUSTOM_PROVIDERS_BRIDGE_ID;
-
-  private host?: MetisBridgeHost;
-  private controller?: CustomProvidersController;
+export class CustomProvidersBridge extends SingleViewBridge<CustomProvidersController, "custom_providers"> {
   private workbench?: CustomProvidersWorkbench;
-  private unregisterAction?: () => void;
   private activeAbort?: AbortController;
-  private readonly view = new ManagedViewSlot(CUSTOM_PROVIDERS_VIEW_ID, "custom_providers", "Custom providers");
 
   constructor(controller?: CustomProvidersController) {
-    this.controller = controller;
-  }
-
-  attach(host: MetisBridgeHost): void {
-    this.host = host;
-    this.unregisterAction?.();
-    this.unregisterAction = host.registerActionHandler(CUSTOM_PROVIDERS_VIEW_ID, (action, ctx) => this.handleAction(action, ctx));
-  }
-
-  setController(controller?: CustomProvidersController): void {
-    this.controller = controller;
+    super(CUSTOM_PROVIDERS_BRIDGE_ID, CUSTOM_PROVIDERS_VIEW_ID, "custom_providers", "Custom providers", controller);
   }
 
   open(): WorkbenchViewState {
@@ -86,23 +70,12 @@ export class CustomProvidersBridge implements MetisBridge {
     this.view.close(this.host, reason);
   }
 
-  onSessionTransition(reason: string): void {
-    this.close(reason);
-  }
-
-  dispose(reason: string): void {
-    this.close(reason);
-    this.unregisterAction?.();
-    this.unregisterAction = undefined;
-    this.host = undefined;
-  }
-
   private cancelInFlight(): void {
     this.activeAbort?.abort();
     this.activeAbort = undefined;
   }
 
-  private async handleAction(action: ActionPayload, ctx: BridgeActionContext): Promise<unknown> {
+  protected async handleAction(action: ActionPayload, ctx: BridgeActionContext): Promise<unknown> {
     if (action.kind === "open") return this.open();
     if (action.kind === "close") {
       this.close("user_closed");

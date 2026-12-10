@@ -252,35 +252,40 @@ export function loadEffectivePiKeybindings(agentDir?: string): Record<string, st
 	return loadEffectivePiKeybindingsWithDiagnostic(agentDir).bindings;
 }
 
+const VT_KEY_SEQUENCES: Record<string, readonly string[]> = {
+	escape: ["\x1b"],
+	enter: ["\r", "\n"],
+	"shift+enter": ["\x1b[13;2u"],
+	"alt+enter": ["\x1b\r", "\x1b\n"],
+	tab: ["\t"],
+	"shift+tab": ["\x1b[Z", "\x1b[1;2Z", "\x1b[9;2u"],
+	backspace: ["\x7f", "\x08"],
+	"ctrl+backspace": ["\x08", "\x1b[127;5u"],
+	"alt+backspace": ["\x1b\x7f"],
+	delete: ["\x1b[3~"],
+	up: ["\x1b[A"],
+	down: ["\x1b[B"],
+	right: ["\x1b[C"],
+	left: ["\x1b[D"],
+	"shift+up": ["\x1b[1;2A"],
+	"shift+down": ["\x1b[1;2B"],
+	"ctrl+left": ["\x1b[1;5D"],
+	"ctrl+right": ["\x1b[1;5C"],
+	"alt+left": ["\x1b[1;3D", "\x1bb"],
+	"alt+right": ["\x1b[1;3C", "\x1bf"],
+	home: ["\x1b[H", "\x1b[1~"],
+	end: ["\x1b[F", "\x1b[4~"],
+	pageup: ["\x1b[5~"],
+	pagedown: ["\x1b[6~"],
+	space: [" "],
+	"ctrl+]": ["\x1d"],
+};
+
 export function matchVtDataToKeyId(data: string, keyId: string): boolean {
 	const norm = normalizeKeyId(keyId);
 	if (!norm) return false;
-	if (norm === "escape") return data === "\x1b";
-	if (norm === "enter") return data === "\r" || data === "\n";
-	if (norm === "shift+enter") return data === "\x1b[13;2u";
-	if (norm === "alt+enter") return data === "\x1b\r" || data === "\x1b\n";
-	if (norm === "tab") return data === "\t";
-	if (norm === "shift+tab") return data === "\x1b[Z" || data === "\x1b[1;2Z" || data === "\x1b[9;2u";
-	if (norm === "backspace") return data === "\x7f" || data === "\x08";
-	if (norm === "ctrl+backspace") return data === "\x08" || data === "\x1b[127;5u";
-	if (norm === "alt+backspace") return data === "\x1b\x7f";
-	if (norm === "delete") return data === "\x1b[3~";
-	if (norm === "up") return data === "\x1b[A";
-	if (norm === "down") return data === "\x1b[B";
-	if (norm === "right") return data === "\x1b[C";
-	if (norm === "left") return data === "\x1b[D";
-	if (norm === "shift+up") return data === "\x1b[1;2A";
-	if (norm === "shift+down") return data === "\x1b[1;2B";
-	if (norm === "ctrl+left") return data === "\x1b[1;5D";
-	if (norm === "ctrl+right") return data === "\x1b[1;5C";
-	if (norm === "alt+left") return data === "\x1b[1;3D" || data === "\x1bb";
-	if (norm === "alt+right") return data === "\x1b[1;3C" || data === "\x1bf";
-	if (norm === "home") return data === "\x1b[H" || data === "\x1b[1~";
-	if (norm === "end") return data === "\x1b[F" || data === "\x1b[4~";
-	if (norm === "pageup") return data === "\x1b[5~";
-	if (norm === "pagedown") return data === "\x1b[6~";
-	if (norm === "space") return data === " ";
-	if (norm === "ctrl+]") return data === "\x1d";
+	const exact = VT_KEY_SEQUENCES[norm];
+	if (exact) return exact.includes(data);
 	if (norm.startsWith("ctrl+shift+") && norm.length === 12) {
 		const code = norm.charCodeAt(11);
 		if (code >= 97 && code <= 122) return data === `\x1b[${code};6u`;
@@ -289,9 +294,6 @@ export function matchVtDataToKeyId(data: string, keyId: string): boolean {
 		const code = norm.charCodeAt(5);
 		if (code >= 97 && code <= 122) return data === String.fromCharCode(code - 96);
 	}
-	if (norm.startsWith("alt+") && norm.length === 5) {
-		return data === `\x1b${norm[4]}`;
-	}
-	if (norm.length === 1) return data === norm;
-	return false;
+	if (norm.startsWith("alt+") && norm.length === 5) return data === `\x1b${norm[4]}`;
+	return norm.length === 1 && data === norm;
 }

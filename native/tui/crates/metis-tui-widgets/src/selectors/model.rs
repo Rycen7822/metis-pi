@@ -6,7 +6,7 @@ use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
 use crate::ui::{
     FilterListKey, HitTarget, SelectorOutcome, centered_rect, draw_panel_box,
     format_tokens_compact, handle_filterable_list_key, handle_wheel_scroll, hit_test,
-    move_list_selection, paint_clipped, paint_scrollbar, paint_selectable_row, scroll_window,
+    paint_clipped, paint_scrollbar, paint_selectable_row, scroll_window,
 };
 
 use super::fuzzy::{fuzzy_filter_indices_into, fuzzy_filter_indices_into_with_penalty};
@@ -402,21 +402,14 @@ impl ThinkingSelector {
         if key.code == KeyCode::Enter && key.modifiers.is_empty() {
             return self.confirm(false);
         }
-        if matches!(key.code, KeyCode::Home | KeyCode::End)
-            && key.modifiers.is_empty()
-            && !self.query.text().is_empty()
-            && self.query.handle_key(key)
-        {
-            return SelectorOutcome::Handled;
+        match handle_filterable_list_key(key, &mut self.query, self.filtered.len(), &mut self.selected, 5) {
+            FilterListKey::Navigated => SelectorOutcome::Handled,
+            FilterListKey::QueryChanged => {
+                self.refilter();
+                SelectorOutcome::Handled
+            }
+            FilterListKey::Ignored => SelectorOutcome::Ignored,
         }
-        if move_list_selection(key, self.filtered.len(), &mut self.selected, 5) {
-            return SelectorOutcome::Handled;
-        }
-        if self.query.handle_key(key) {
-            self.refilter();
-            return SelectorOutcome::Handled;
-        }
-        SelectorOutcome::Ignored
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<ThinkingSelectorAction> {

@@ -1,15 +1,12 @@
 import { errorMessage } from "./search-error-redaction.ts";
-import { webPreferencesPath, loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { webFetch as fetch } from "./proxy-transport.ts";
-import { activityMonitor } from "./activity.ts";
+import { webPreferencesPath } from "./config.ts";
 import { normalizeDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
 import { filterSearchResponseByDomain } from "./search-response-policy.ts";
-import { SearchHttpError, type SearchOptions, type SearchResponse, type SearchResult } from "./search-types.ts";
-import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
+import { type SearchOptions, type SearchResponse, type SearchResult } from "./search-types.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
+import { createProviderCredential, fetchProviderJson, parseHttpUrl } from "./search-http.ts";
 
 const MISTRAL_CONVERSATIONS_URL = "https://api.mistral.ai/v1/conversations";
-const CONFIG_PATH = webCredentialsPath();
 const SEARCH_TIMEOUT_MS = 60_000;
 const DEFAULT_SEARCH_MODEL = "mistral-small-latest";
 const DEFAULT_SEARCH_TOOL = "web_search";
@@ -17,16 +14,18 @@ const DEFAULT_SEARCH_TOOL = "web_search";
 type MistralSearchTool = "web_search" | "web_search_premium";
 
 interface WebSearchConfig {
+	[key: string]: unknown;
 	mistralApiKey?: unknown;
 	mistralSearchModel?: unknown;
 	mistralSearchTool?: unknown;
 }
 
-let cachedConfig: WebSearchConfig | null = null;
-
-function loadConfig(): WebSearchConfig {
-	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
+const credentials = createProviderCredential<WebSearchConfig>({
+	provider: "Mistral",
+	configKey: "mistralApiKey",
+	envVar: "MISTRAL_API_KEY",
+	keyInstructions: "Get a key at https://console.mistral.ai/api-keys",
+});
 
 function resolveSearchModel(value: unknown): string {
 	if (value === undefined) return DEFAULT_SEARCH_MODEL;
@@ -45,16 +44,8 @@ function resolveSearchTool(value: unknown): MistralSearchTool {
 }
 
 function normalizeResultUrl(value: unknown): string | null {
-	if (typeof value !== "string") return null;
-	const url = value.trim();
-	if (!url) return null;
-	try {
-		const parsed = new URL(url);
-		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-	} catch {
-		return null;
-	}
-	return url;
+	const trimmed = typeof value === "string" ? value.trim() : "";
+	return parseHttpUrl(trimmed) ? trimmed : null;
 }
 
 function buildSearchPrompt(query: string, options: SearchOptions, numResults: number): string {
@@ -128,52 +119,28 @@ function parseConversationResponse(value: unknown, options: SearchOptions, numRe
 	return filterSearchResponseByDomain({ answer, results }, options.domainFilter);
 }
 
-async function getApiKey(signal?: AbortSignal): Promise<string> {
-	const apiKey = await resolveCredential({
-		provider: "Mistral",
-		configuredValue: loadConfig().mistralApiKey,
-		environmentValue: process.env.MISTRAL_API_KEY,
-		signal,
-	});
-	if (!apiKey) {
-		throw new Error(
-			"Mistral API key not found. Either:\n" +
-			`  1. Create ${CONFIG_PATH} with { "mistralApiKey": "your-key" }\n` +
-			"  2. Set MISTRAL_API_KEY environment variable\n" +
-			"Get a key at https://console.mistral.ai/api-keys",
-		);
-	}
-	return apiKey;
-}
-
 export function isMistralAvailable(): boolean {
 	try {
-		const config = loadConfig();
+		const config = credentials.loadConfig();
 		resolveSearchModel(config.mistralSearchModel);
 		resolveSearchTool(config.mistralSearchTool);
-		return hasCredentialSource({
-			provider: "Mistral",
-			configuredValue: config.mistralApiKey,
-			environmentValue: process.env.MISTRAL_API_KEY,
-		});
+		return credentials.hasKey();
 	} catch {
 		return false;
 	}
 }
 
 export async function searchWithMistral(query: string, options: SearchOptions = {}): Promise<SearchResponse> {
-	const config = loadConfig();
+	const config = credentials.loadConfig();
 	const model = resolveSearchModel(config.mistralSearchModel);
 	const tool = resolveSearchTool(config.mistralSearchTool);
 	const numResults = normalizeSearchResultCount(options.numResults);
-	const apiKey = await getApiKey(options.signal);
-	const requestSignal = options.signal
-		? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS), options.signal])
-		: AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-	const activityId = activityMonitor.logStart({ type: "api", query });
+	const apiKey = await credentials.requireKey(options.signal);
 
-	try {
-		const response = await fetch(MISTRAL_CONVERSATIONS_URL, {
+	return fetchProviderJson({
+		query,
+		url: MISTRAL_CONVERSATIONS_URL,
+		init: {
 			method: "POST",
 			headers: {
 				Authorization: `Bearer ${apiKey}`,
@@ -185,34 +152,13 @@ export async function searchWithMistral(query: string, options: SearchOptions = 
 				model,
 				tools: [{ type: tool }],
 			}),
-			signal: requestSignal,
-		});
-
-		if (!response.ok) {
-			const errorText = redactCredential(await response.text(), apiKey);
-			throw new SearchHttpError(response.status, `Mistral API error ${response.status}: ${errorText.slice(0, 300)}`);
-		}
-
-		let parsed: unknown;
-		try {
-			parsed = await response.json();
-		} catch (err) {
-			throw new Error(`Mistral API returned invalid JSON: ${errorMessage(err)}`);
-		}
-		const result = parseConversationResponse(parsed, options, numResults);
-		activityMonitor.logComplete(activityId, response.status);
-		return result;
-	} catch (err) {
-		const message = errorMessage(err);
-		const redactedMessage = redactCredential(message, apiKey);
-		if (redactedMessage.toLowerCase().includes("abort")) {
-			activityMonitor.logComplete(activityId, 0);
-		} else {
-			activityMonitor.logError(activityId, redactedMessage);
-		}
-		if (redactedMessage === message) throw err;
-		const redactedError = new Error(redactedMessage);
-		if (err instanceof Error) redactedError.name = err.name;
-		throw redactedError;
-	}
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "Mistral API",
+		invalidJsonError: (err) => new Error(`Mistral API returned invalid JSON: ${errorMessage(err)}`),
+		redactParseErrors: true,
+		parse: (raw) => parseConversationResponse(raw, options, numResults),
+	});
 }

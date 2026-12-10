@@ -1,16 +1,10 @@
-import { redactSearchFailure } from "./search-error-redaction.ts";
-import { withTimeout } from "./utils.ts";
-import { SearchHttpError } from "./search-types.ts";
-import { webFetch as fetch } from "./proxy-transport.ts";
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { webCredentialsPath } from "./config.ts";
-import { activityMonitor } from "./activity.ts";
-import { redactCredential } from "./credential-source.ts";
 import type { ExtractedContent, ExtractOptions } from "./content.ts";
 import type { SearchOptions, SearchResponse } from "./search-types.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
-import { createProviderCredential } from "./search-http.ts";
+import { createProviderCredential, fetchProviderJson } from "./search-http.ts";
 
 const SEARCH1API_SEARCH_URL = "https://api.search1api.com/search";
 const SEARCH1API_CRAWL_URL = "https://api.search1api.com/crawl";
@@ -83,38 +77,34 @@ function buildSearchBody(query: string, options: Search1APISearchOptions): Recor
 	};
 }
 
-async function search1APIJsonRequest<T>(
+function search1APIRequest<T>(
 	label: "Search" | "Crawl",
+	activity: { type: "api"; query: string } | { type: "fetch"; url: string },
 	url: string,
 	apiKey: string,
 	body: Record<string, unknown>,
 	timeoutMs: number,
-	signal?: AbortSignal,
+	signal: AbortSignal | undefined,
+	parse: (raw: unknown) => T,
 ): Promise<T> {
-	let response: Response;
-	try {
-		response = await fetch(url, {
+	return fetchProviderJson({
+		activity,
+		url,
+		init: {
 			method: "POST",
 			headers: {
 				Authorization: `Bearer ${apiKey}`,
 				"Content-Type": "application/json",
 			},
 			body: JSON.stringify(body),
-			signal: withTimeout(signal, timeoutMs),
-		});
-	} catch (err) {
-		throw redactSearchFailure(err, apiKey).error;
-	}
-
-	const raw = await response.text();
-	if (!response.ok) {
-		throw new SearchHttpError(response.status, `Search1API ${label} API error ${response.status}: ${redactCredential(raw, apiKey).slice(0, 300)}`);
-	}
-	try {
-		return JSON.parse(raw) as T;
-	} catch {
-		throw new Error(`Search1API ${label} API returned invalid JSON`);
-	}
+		},
+		timeoutMs,
+		signal,
+		apiKey,
+		errorLabel: `Search1API ${label} API`,
+		redactParseErrors: true,
+		parse,
+	});
 }
 
 function mapSearchResults(results: Search1APISearchResult[] | undefined): SearchResponse["results"] {
@@ -151,30 +141,25 @@ export async function searchWithSearch1API(
 	options: Search1APISearchOptions = {},
 ): Promise<SearchResponse> {
 	const apiKey = await getApiKey(options.signal);
-	const activityId = activityMonitor.logStart({ type: "api", query });
-	try {
-		const data = await search1APIJsonRequest<Search1APISearchResponse>(
-			"Search",
-			SEARCH1API_SEARCH_URL,
-			apiKey,
-			buildSearchBody(query, options),
-			SEARCH_TIMEOUT_MS,
-			options.signal,
-		);
-		const results = mapSearchResults(data.results);
-		const response: SearchResponse = { answer: formatSearchResultsAsAnswer(results), results };
-		if (options.includeContent) {
-			const inlineContent = mapInlineContent(data.results);
-			if (inlineContent.length > 0) response.inlineContent = inlineContent;
-		}
-		activityMonitor.logComplete(activityId, 200);
-		return response;
-	} catch (err) {
-		const failure = redactSearchFailure(err, apiKey);
-		if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, failure.message);
-		throw failure.error;
-	}
+	return search1APIRequest(
+		"Search",
+		{ type: "api", query },
+		SEARCH1API_SEARCH_URL,
+		apiKey,
+		buildSearchBody(query, options),
+		SEARCH_TIMEOUT_MS,
+		options.signal,
+		(raw) => {
+			const data = raw as Search1APISearchResponse;
+			const results = mapSearchResults(data.results);
+			const response: SearchResponse = { answer: formatSearchResultsAsAnswer(results), results };
+			if (options.includeContent) {
+				const inlineContent = mapInlineContent(data.results);
+				if (inlineContent.length > 0) response.inlineContent = inlineContent;
+			}
+			return response;
+		},
+	);
 }
 
 export async function extractWithSearch1API(
@@ -183,38 +168,30 @@ export async function extractWithSearch1API(
 	options: ExtractOptions = {},
 ): Promise<ExtractedContent | null> {
 	const apiKey = await getApiKey(signal);
-	const activityId = activityMonitor.logStart({ type: "fetch", url });
-	try {
-		const data = await search1APIJsonRequest<Search1APICrawlResponse>(
-			"Crawl",
-			SEARCH1API_CRAWL_URL,
-			apiKey,
-			{ url },
-			typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs)
-				? Math.max(1, Math.floor(options.timeoutMs))
-				: CRAWL_TIMEOUT_MS,
-			signal,
-		);
-		const result = data.results;
-		if (!result || typeof result !== "object") {
-			throw new Error("Search1API Crawl API returned an unexpected response shape");
-		}
-		const content = typeof result.content === "string" ? result.content.trim() : "";
-		if (!content) {
-			activityMonitor.logComplete(activityId, 200);
-			return null;
-		}
-		activityMonitor.logComplete(activityId, 200);
-		return {
-			url,
-			title: typeof result.title === "string" ? result.title.trim() : "",
-			content,
-			error: null,
-		};
-	} catch (err) {
-		const failure = redactSearchFailure(err, apiKey);
-		if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, failure.message);
-		throw failure.error;
-	}
+	const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs)
+		? Math.max(1, Math.floor(options.timeoutMs))
+		: CRAWL_TIMEOUT_MS;
+	return search1APIRequest(
+		"Crawl",
+		{ type: "fetch", url },
+		SEARCH1API_CRAWL_URL,
+		apiKey,
+		{ url },
+		timeoutMs,
+		signal,
+		(raw) => {
+			const result = (raw as Search1APICrawlResponse).results;
+			if (!result || typeof result !== "object") {
+				throw new Error("Search1API Crawl API returned an unexpected response shape");
+			}
+			const content = typeof result.content === "string" ? result.content.trim() : "";
+			if (!content) return null;
+			return {
+				url,
+				title: typeof result.title === "string" ? result.title.trim() : "",
+				content,
+				error: null,
+			};
+		},
+	);
 }

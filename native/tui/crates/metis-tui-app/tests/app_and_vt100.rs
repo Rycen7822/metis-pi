@@ -254,12 +254,14 @@ fn disconnected_state_is_read_only_wipes_secrets_and_double_ctrl_c_exits() {
     let ctx = KeyContext::new(false, false);
     let now = Instant::now();
 
-    app.modals.login = Some(metis_tui_app::modals::LoginModal::restricted_default());
+    app.modals.open_selector(metis_tui_app::modals::ActiveSelector::AuthLogin(
+        metis_tui_widgets::AuthLoginModal::api_key("openai", "Enter API key"),
+    ));
     app.composer.set_text("pending prompt".into());
     app.handle_host_disconnected("peer_eof".into(), "node crashed".into());
 
     assert!(app.store.connection.is_disconnected());
-    assert!(app.modals.login.is_none(), "secret modal must close on disconnect");
+    assert!(app.modals.selector.is_none(), "secret modal must close on disconnect");
 
     let submit_cmds = app.handle_key_sequence("\r", ctx, now);
     assert!(submit_cmds.is_empty());
@@ -372,19 +374,17 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
     let screen2 = vt.screen().contents();
     assert!(screen2.contains("Secret internal reasoning chain"));
 
-    let mut login = metis_tui_app::modals::LoginModal::restricted_default();
-    for ch in "sk-live-TOPSECRET-999".chars() {
-        login.push_char(ch);
-    }
-    app.modals.login = Some(login);
+    let mut auth = metis_tui_widgets::AuthLoginModal::api_key("openai", "Enter API key");
+    let _ = auth.handle_paste("sk-live-TOPSECRET-999");
+    app.modals.open_selector(metis_tui_app::modals::ActiveSelector::AuthLogin(auth));
     let (buf3, ansi3) = app.render_ansi(Some(&buf2), 90, 26, &emitter);
     vt.process(ansi3.as_bytes());
     let screen3 = vt.screen().contents();
-    assert!(screen3.contains("Restricted Login"));
+    assert!(screen3.contains("API key"));
     assert!(screen3.contains("•••••"));
     assert!(!screen3.contains("sk-live-TOPSECRET-999"));
 
-    app.modals.login = None;
+    app.modals.close_selector();
     app.modals.decisions.push(metis_tui_app::modals::DecisionModal::new(DecisionOpenPayload {
         request_id: "form-1".into(),
         kind: DecisionKind::Form,
@@ -1855,7 +1855,6 @@ fn needs_login_starts_real_host_auth_transaction_and_never_fakes_success() {
             diagnostics: vec![],
         }),
     ));
-    assert!(app.modals.login.is_none());
     let prov_req_id = ready_cmds
         .iter()
         .find_map(|c| match c {

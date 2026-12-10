@@ -284,10 +284,6 @@ impl QuestionnaireModal {
         self.is_multi_question() && self.current_tab == self.params.questions.len()
     }
 
-    pub fn is_closed(&self) -> bool {
-        self.closed
-    }
-
     /// Canonical screen footprint of this modal (collapsed bottom bar or centered panel).
     pub fn modal_rect(&self, area: Rect) -> Rect {
         if self.collapsed {
@@ -576,14 +572,6 @@ impl QuestionnaireModal {
         }
         if key.code == KeyCode::Down && key.modifiers.is_empty() {
             self.navigate_row(1);
-            return QuestionnaireOutcome::Handled;
-        }
-        if key.code == KeyCode::PageUp && key.modifiers.is_empty() {
-            self.preview_scroll = self.preview_scroll.saturating_sub(4);
-            return QuestionnaireOutcome::Handled;
-        }
-        if key.code == KeyCode::PageDown && key.modifiers.is_empty() {
-            self.preview_scroll = self.preview_scroll.saturating_add(4);
             return QuestionnaireOutcome::Handled;
         }
         if key.is_plain_char(' ') {

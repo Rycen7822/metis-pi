@@ -12,6 +12,7 @@ import {
 } from "../src/deferred-action-tool.ts";
 import {
   createEventProxy,
+  createLazySessionController,
   forwardEvents,
   lazyModule,
   loadHostPackageSync,
@@ -90,74 +91,40 @@ export default function webAccess(pi: ExtensionAPI): void {
       innerShortcuts.set(key, options);
     },
   });
-  let initialized = false;
-  let initPromise: Promise<void> | undefined;
   let toolParameters: object | undefined;
-  let generation = 0;
-  let pendingSession: { type: "session_start" | "session_tree"; event: unknown; ctx: ExtensionContext } | undefined;
   const pendingToolCalls: Array<{ event: unknown; ctx: ExtensionContext }> = [];
-
   const runHandlers = proxy.run;
-
-  const ensureInitialized = async (): Promise<void> => {
-    if (initialized) return;
-    if (initPromise) return initPromise;
-    const startEpoch = generation;
-    initPromise = loadWebAccessModule()
-      .then(async ({ default: initialize }) => {
-        const loadedActions = new Map<string, ActionTool>();
-        initialize(proxy.pi, {
-          registerTool: (action: string, tool: ActionTool) => { loadedActions.set(action, tool); },
-          toolName: "web_access",
-          formatStoredContentCall: (args: string) => `tools.web_access({ action: "content", params: { ${args} } })`,
-          loadPiTui: loadHostWebPiTui,
-          loadToolLayout: loadHostWebToolLayout,
-        });
-        actions.clear();
-        for (const [key, value] of loadedActions) actions.set(key, value);
-        updateDeferredActionSignatures("web_access", actions, toolParameters);
-        try {
-          if (pendingSession && generation === startEpoch) {
-            const session = pendingSession;
-            pendingSession = undefined;
-            await runHandlers(session.type, session.event, session.ctx);
-          }
-          if (generation === startEpoch) {
-            while (pendingToolCalls.length > 0) {
-              const calls = pendingToolCalls.splice(0);
-              for (const call of calls) await runHandlers("tool_call", call.event, call.ctx);
-            }
-          }
-        } finally {
-          initialized = true;
-        }
-      })
-      .catch((error) => {
-        initPromise = undefined;
-        throw error;
+  const lazy = createLazySessionController(pi, {
+    proxy,
+    forwardShutdown: true,
+    onBeforeSession: () => { pendingToolCalls.length = 0; },
+    onShutdown: () => { pendingToolCalls.length = 0; },
+    load: async () => {
+      const { default: initialize } = await loadWebAccessModule();
+      const loadedActions = new Map<string, ActionTool>();
+      initialize(proxy.pi, {
+        registerTool: (action: string, tool: ActionTool) => { loadedActions.set(action, tool); },
+        toolName: "web_access",
+        formatStoredContentCall: (args: string) => `tools.web_access({ action: "content", params: { ${args} } })`,
+        loadPiTui: loadHostWebPiTui,
+        loadToolLayout: loadHostWebToolLayout,
       });
-    return initPromise;
-  };
-
-  forwardEvents(pi, ["before_agent_start", "agent_settled"], () => initialized, runHandlers);
-  const onSession = async (type: "session_start" | "session_tree", event: unknown, ctx: ExtensionContext): Promise<void> => {
-    pendingToolCalls.length = 0;
-    if (initPromise) await initPromise.catch(() => {});
-    if (initialized) await runHandlers(type, event, ctx);
-    else pendingSession = { type, event, ctx };
-  };
-  pi.on("session_start", (event, ctx) => onSession("session_start", event, ctx));
-  pi.on("session_tree", (event, ctx) => onSession("session_tree", event, ctx));
-  pi.on("session_shutdown", async (event, ctx) => {
-    generation++;
-    pendingSession = undefined;
-    pendingToolCalls.length = 0;
-    if (initPromise) await initPromise.catch(() => {});
-    if (initialized) await runHandlers("session_shutdown", event, ctx);
+      actions.clear();
+      for (const [key, value] of loadedActions) actions.set(key, value);
+      updateDeferredActionSignatures("web_access", actions, toolParameters);
+    },
+    afterSessionReplay: async () => {
+      while (pendingToolCalls.length > 0) {
+        const calls = pendingToolCalls.splice(0);
+        for (const call of calls) await runHandlers("tool_call", call.event, call.ctx);
+      }
+    },
   });
+
+  forwardEvents(pi, ["before_agent_start", "agent_settled"], lazy.isInitialized, runHandlers);
   if (webSearchEnabled) {
     pi.on("tool_call", async (event, ctx) => {
-      if (initialized) {
+      if (lazy.isInitialized()) {
         await runHandlers("tool_call", event, ctx);
         return;
       }
@@ -178,14 +145,14 @@ export default function webAccess(pi: ExtensionAPI): void {
   pi.registerShortcut(curateKey, {
     description: "Review search results",
     handler: async (ctx) => {
-      if (!initialized) return;
+      if (!lazy.isInitialized()) return;
       await innerShortcuts.get(curateKey)?.handler(ctx);
     },
   });
   pi.registerShortcut(activityKey, {
     description: "Toggle web search activity",
     handler: async (ctx) => {
-      await ensureInitialized();
+      await lazy.ensureInitialized();
       await innerShortcuts.get(activityKey)?.handler(ctx);
     },
   });
@@ -206,7 +173,7 @@ export default function webAccess(pi: ExtensionAPI): void {
       description,
       ...(getArgumentCompletions ? { getArgumentCompletions } : {}),
       handler: async (args, ctx) => {
-        await ensureInitialized();
+        await lazy.ensureInitialized();
         await innerCommands.get(name)?.handler(args, ctx);
       },
     });
@@ -224,7 +191,7 @@ export default function webAccess(pi: ExtensionAPI): void {
     pi.registerTool({
       ...definition,
       async execute(id, input, signal, onUpdate, ctx) {
-        await ensureInitialized();
+        await lazy.ensureInitialized();
         return definition.execute(id, input, signal, onUpdate, ctx);
       },
     });

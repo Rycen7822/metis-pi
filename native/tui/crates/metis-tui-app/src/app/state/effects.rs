@@ -90,7 +90,7 @@ impl AppState {
                 self.modals.boot = Some(BootDecisionModal::new(payload));
             }
             StoreEffect::OpenRestrictedLogin => {
-                if self.modals.login.is_none() && self.modals.selector.is_none() {
+                if self.modals.selector.is_none() {
                     cmds.extend(commands::open_login_flow(self, ""));
                 }
             }

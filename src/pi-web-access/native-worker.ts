@@ -1,9 +1,9 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
-import { accessSync, constants as fsConstants, existsSync, statSync, unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { accessSync, constants as fsConstants, existsSync, unlinkSync } from "node:fs";
 import { unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
-import { tmpdir, userInfo } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { resolveNativeBinary } from "../native-bin/resolve.mjs";
@@ -810,23 +810,6 @@ export async function fetchAndExtractWithNativeWorker(
 		if (err instanceof Error && err.message.startsWith("Blocked internal ")) throw err;
 		return null;
 	}
-}
-
-export function resolveSharedWebWorkerEndpoint(binPath: string): string {
-	let fingerprint = binPath;
-	try {
-		const st = statSync(binPath);
-		fingerprint = `${binPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
-	} catch {
-		// fall back to path hash
-	}
-	const hash = createHash("sha256").update(fingerprint).digest("hex").slice(0, 12);
-	if (process.platform === "win32") {
-		const user = (process.env.USERNAME || "user").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24);
-		return `\\\\.\\pipe\\metis-web-${user}-${hash}`;
-	}
-	const uid = typeof process.getuid === "function" ? String(process.getuid()) : userInfo().username;
-	return join(tmpdir(), `metis-web-${uid}`, `worker-${hash}.sock`);
 }
 
 export async function pingSharedWebWorker(endpoint: string, timeoutMs = 1_500): Promise<{ pid: number } | null> {

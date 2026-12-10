@@ -1,8 +1,7 @@
 import type { ContextViewController } from "../../context-view/controller.ts";
 import type { ContextViewPanelState, ContextViewTab } from "../../context-view/types.ts";
 import type { ActionPayload } from "../protocol-types.ts";
-import { BridgeActionError, ManagedViewSlot, asPayloadRecord } from "./bridge-helpers.ts";
-import type { MetisBridge, MetisBridgeHost } from "./types.ts";
+import { BridgeActionError, SingleViewBridge, asPayloadRecord } from "./bridge-helpers.ts";
 
 export const CONTEXT_VIEW_BRIDGE_ID = "context_view";
 export const CONTEXT_VIEW_ID = "context_view";
@@ -33,60 +32,37 @@ const SUPPORTED_ACTIONS = new Set([
   "refresh",
 ]);
 
-export class ContextViewBridge implements MetisBridge {
-  readonly id = CONTEXT_VIEW_BRIDGE_ID;
-
-  private host?: MetisBridgeHost;
-  private factory?: ContextViewBridgeController;
-  private controller?: ContextViewController;
-  private unregisterAction?: () => void;
-  private readonly view = new ManagedViewSlot(CONTEXT_VIEW_ID, "context_view", "Context");
+export class ContextViewBridge extends SingleViewBridge<ContextViewBridgeController, "context_view"> {
+  private activeController?: ContextViewController;
 
   constructor(factory?: ContextViewBridgeController) {
-    this.factory = factory;
-  }
-
-  attach(host: MetisBridgeHost): void {
-    this.host = host;
-    this.unregisterAction?.();
-    this.unregisterAction = host.registerActionHandler(CONTEXT_VIEW_ID, (action) => this.handleAction(action));
-  }
-
-  setController(factory?: ContextViewBridgeController): void {
-    this.factory = factory;
+    super(CONTEXT_VIEW_BRIDGE_ID, CONTEXT_VIEW_ID, "context_view", "Context", factory);
   }
 
   open(initialTab?: ContextViewTab): ContextViewPanelState {
-    if (!this.factory) throw new BridgeActionError("CONTEXT_VIEW_UNAVAILABLE", "Context view controller is unavailable");
-    this.controller?.dispose();
-    const ctrl = this.factory.createController({
+    if (!this.controller) throw new BridgeActionError("CONTEXT_VIEW_UNAVAILABLE", "Context view controller is unavailable");
+    this.activeController?.dispose();
+    const ctrl = this.controller.createController({
       initialTab,
       onChange: (state) => this.view.patchIfOpen(this.host, () => state),
     });
-    this.controller = ctrl;
+    this.activeController = ctrl;
     const initial = ctrl.getState();
     return this.view.openOrPatch(this.host, () => initial);
   }
 
   close(reason = "user_closed"): void {
-    this.controller?.dispose();
-    this.controller = undefined;
+    this.activeController?.dispose();
+    this.activeController = undefined;
     this.view.close(this.host, reason);
   }
 
-  onSessionTransition(reason: string): void {
-    this.close(reason);
-    this.factory = undefined;
+  override onSessionTransition(reason: string): void {
+    super.onSessionTransition(reason);
+    this.controller = undefined;
   }
 
-  dispose(reason: string): void {
-    this.close(reason);
-    this.unregisterAction?.();
-    this.unregisterAction = undefined;
-    this.host = undefined;
-  }
-
-  private handleAction(action: ActionPayload): unknown {
+  protected handleAction(action: ActionPayload): unknown {
     if (action.kind === "open") {
       const p = asPayloadRecord(action.payload);
       const tab = p.tab === "injections" ? "injections" : p.tab === "usage" ? "usage" : undefined;
@@ -99,10 +75,10 @@ export class ContextViewBridge implements MetisBridge {
     if (!SUPPORTED_ACTIONS.has(action.kind)) {
       throw new BridgeActionError("UNKNOWN_CONTEXT_VIEW_ACTION", `Unsupported context view action "${action.kind}"`);
     }
-    if (!this.controller) return this.open();
-    const res = this.controller.handleAction(action.kind, asPayloadRecord(action.payload));
+    if (!this.activeController) return this.open();
+    const res = this.activeController.handleAction(action.kind, asPayloadRecord(action.payload));
     if (res.copyText) {
-      const state = this.controller.getState();
+      const state = this.activeController.getState();
       this.view.patchIfOpen(this.host, () => ({ ...state, copyText: res.copyText }));
     }
     return { ok: true };

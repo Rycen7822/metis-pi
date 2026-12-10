@@ -326,10 +326,6 @@ pub struct AuthLoginModal {
 }
 
 impl AuthLoginModal {
-    pub fn pick_provider(providers: Vec<String>) -> Self {
-        Self::pick_provider_choices(providers.into_iter().map(AuthProviderChoice::from_id).collect())
-    }
-
     pub fn pick_provider_choices(providers: Vec<AuthProviderChoice>) -> Self {
         Self {
             phase: AuthLoginPhase::PickProvider {

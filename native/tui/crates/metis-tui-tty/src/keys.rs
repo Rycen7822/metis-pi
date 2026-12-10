@@ -1,4 +1,4 @@
-use crate::writer::{EnvLookup, ProcessEnv};
+use crate::writer::EnvLookup;
 
 pub const MOD_SHIFT: u32 = 1;
 pub const MOD_ALT: u32 = 2;
@@ -59,10 +59,6 @@ impl KeyContext {
             kitty_active,
             is_windows_terminal: is_windows_terminal_session(env),
         }
-    }
-
-    pub fn from_process_env(kitty_active: bool) -> Self {
-        Self::from_env(kitty_active, &ProcessEnv)
     }
 }
 

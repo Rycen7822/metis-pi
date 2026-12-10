@@ -1,4 +1,4 @@
-import { errorMessage } from "./search-error-redaction.ts";
+import { errorMessage, redactSearchFailure } from "./search-error-redaction.ts";
 import { withTimeout } from "./utils.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { activityMonitor } from "./activity.ts";
@@ -153,11 +153,7 @@ async function queritJsonRequest<T>(
 			timeoutError.name = "TimeoutError";
 			throw timeoutError;
 		}
-		const redactedMessage = redactCredential(message, apiKey);
-		if (redactedMessage === message) throw err;
-		const redactedError = new Error(redactedMessage);
-		if (err instanceof Error) redactedError.name = err.name;
-		throw redactedError;
+		throw redactSearchFailure(err, apiKey).error;
 	}
 
 	const raw = await response.text();
@@ -294,14 +290,10 @@ export async function searchWithQuerit(
 		activityMonitor.logComplete(activityId, 200);
 		return response;
 	} catch (err) {
-		const message = errorMessage(err);
-		const redactedMessage = redactCredential(message, apiKey);
+		const failure = redactSearchFailure(err, apiKey);
 		if (options.signal?.aborted) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, redactedMessage);
-		if (redactedMessage === message) throw err;
-		const redactedError = new Error(redactedMessage);
-		if (err instanceof Error) redactedError.name = err.name;
-		throw redactedError;
+		else activityMonitor.logError(activityId, failure.message);
+		throw failure.error;
 	}
 }
 
@@ -326,13 +318,9 @@ export async function extractWithQuerit(
 		activityMonitor.logComplete(activityId, 200);
 		return null;
 	} catch (err) {
-		const message = errorMessage(err);
-		const redactedMessage = redactCredential(message, apiKey);
+		const failure = redactSearchFailure(err, apiKey);
 		if (signal?.aborted) activityMonitor.logComplete(activityId, 0);
-		else activityMonitor.logError(activityId, redactedMessage);
-		if (redactedMessage === message) throw err;
-		const redactedError = new Error(redactedMessage);
-		if (err instanceof Error) redactedError.name = err.name;
-		throw redactedError;
+		else activityMonitor.logError(activityId, failure.message);
+		throw failure.error;
 	}
 }

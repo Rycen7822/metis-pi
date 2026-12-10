@@ -61,86 +61,77 @@ def stop_children():
     return 'unknown'
 
 
-def posix_main():
+def _prepare_guard_lease(guard_identity, before_owner=None):
     spec_path = Path(sys.argv[1])
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    lock = os.open(spec_path.parent/'session.lock',os.O_RDWR|os.O_CREAT,0o600)
+    lock = os.open(spec_path.parent / 'session.lock', os.O_RDWR | os.O_CREAT, 0o600)
     if not locks.try_lock(lock):
         raise RuntimeError('Session lease is already owned')
-    libc=ctypes.CDLL(None,use_errno=True)
-    if libc.prctl(36,ctypes.c_ulong(1),0,0,0)!=0:  # PR_SET_CHILD_SUBREAPER, Linux 3.4+
-        raise OSError(ctypes.get_errno(),'Cannot enable managed child reaping')
-    owner_path = spec_path.parent/'owner.json'
+    if before_owner is not None:
+        before_owner()
+    owner_path = spec_path.parent / 'owner.json'
     check_previous(owner_path)
     owner = {
         "guard_pid": os.getpid(),
-        "guard_identity": process_identity(os.getpid()),
+        "guard_identity": guard_identity,
         "generation": spec["generation"],
         "spawning": True,
         "descendants_cleanup": "pending",
     }
-    atomic_json(owner_path,owner)
+    atomic_json(owner_path, owner)
     env = os.environ.copy()
-    env.update(spec.get('env',{}))
-    env['PI_AGENTS_MANAGED_CHILD']='1'
-    proc=None; stopping=None
-    def force_stop(sig,frame):
+    env.update(spec.get('env', {}))
+    env['PI_AGENTS_MANAGED_CHILD'] = '1'
+    return spec, lock, owner_path, owner, env
+
+
+def posix_main():
+    def enable_subreaper():
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(36, ctypes.c_ulong(1), 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER, Linux 3.4+
+            raise OSError(ctypes.get_errno(), 'Cannot enable managed child reaping')
+
+    spec, _lock, owner_path, owner, env = _prepare_guard_lease(process_identity(os.getpid()), enable_subreaper)
+    proc = None; stopping = None
+    def force_stop(sig, frame):
         if proc and proc.poll() is None:
             with contextlib.suppress(ProcessLookupError): proc.kill()
-    def stop(sig,frame):
+    def stop(sig, frame):
         nonlocal stopping
-        if stopping is None: signal.setitimer(signal.ITIMER_REAL,.4)
-        stopping=sig
+        if stopping is None: signal.setitimer(signal.ITIMER_REAL, .4)
+        stopping = sig
         if proc and proc.poll() is None:
             with contextlib.suppress(ProcessLookupError): proc.send_signal(sig)
-    signal.signal(signal.SIGALRM,force_stop)
-    for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP): signal.signal(sig,stop)
+    signal.signal(signal.SIGALRM, force_stop)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(sig, stop)
     try:
-        if stopping: raise SystemExit(128+stopping)
+        if stopping: raise SystemExit(128 + stopping)
         # Pi shares the guard's group; tools may create independent groups.
-        proc = subprocess.Popen(spec['argv'],cwd=spec['cwd'],env=env,stdin=0,stdout=1,stderr=2,close_fds=True)
-        owner.update(pi_pid=proc.pid,pi_identity=process_identity(proc.pid),spawning=False)
-        atomic_json(owner_path,owner)
-        if stopping: stop(stopping,None)
+        proc = subprocess.Popen(spec['argv'], cwd=spec['cwd'], env=env, stdin=0, stdout=1, stderr=2, close_fds=True)
+        owner.update(pi_pid=proc.pid, pi_identity=process_identity(proc.pid), spawning=False)
+        atomic_json(owner_path, owner)
+        if stopping: stop(stopping, None)
         rc = proc.wait()
     finally:
-        signal.setitimer(signal.ITIMER_REAL,0)
-        owner['descendants_cleanup']=stop_children()
-        if owner['descendants_cleanup']=='verified': owner['spawning']=False
-        atomic_json(owner_path,owner)
-    sys.exit(rc if rc >= 0 else 128-rc)
-
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        owner['descendants_cleanup'] = stop_children()
+        if owner['descendants_cleanup'] == 'verified': owner['spawning'] = False
+        atomic_json(owner_path, owner)
+    sys.exit(rc if rc >= 0 else 128 - rc)
 
 
 def windows_main():
     """Own a job object, prove self-membership, then start Pi inside it."""
     from metis_subagent import windows
 
-    spec_path = Path(sys.argv[1])
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    lock = os.open(spec_path.parent/'session.lock',os.O_RDWR|os.O_CREAT,0o600)
-    if not locks.try_lock(lock):
-        raise RuntimeError('Session lease is already owned')
-    owner_path = spec_path.parent/'owner.json'
-    check_previous(owner_path)
-    owner = {
-        "guard_pid": os.getpid(),
-        "guard_identity": windows.process_identity(os.getpid()),
-        "generation": spec["generation"],
-        "spawning": True,
-        "descendants_cleanup": "pending",
-    }
-    atomic_json(owner_path,owner)
+    spec, _lock, owner_path, owner, env = _prepare_guard_lease(windows.process_identity(os.getpid()))
     windows.create_job(os.getpid())  # joined and self-verified, or this raises
-    env = os.environ.copy()
-    env.update(spec.get('env',{}))
-    env['PI_AGENTS_MANAGED_CHILD']='1'
     proc = subprocess.Popen(
         spec['argv'], cwd=spec['cwd'], env=env, stdin=0, stdout=1, stderr=2, close_fds=True,
     )
     # Identity from the handle we hold, never a fresh PID lookup.
     owner.update(pi_pid=proc.pid, pi_identity=windows.handle_identity(proc._handle), spawning=False)
-    atomic_json(owner_path,owner)
+    atomic_json(owner_path, owner)
     rc = proc.wait()
     # Pi is gone. The job is the kernel's own record of the rest: when nothing but
     # this guard remains, cleanup is proved and can be published before the job is

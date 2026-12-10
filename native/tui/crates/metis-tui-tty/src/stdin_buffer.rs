@@ -454,10 +454,6 @@ impl StdinBuffer {
         &self.buffer
     }
 
-    pub fn in_paste_mode(&self) -> bool {
-        self.paste_mode
-    }
-
     /// Earliest instant at which [`Self::flush_if_due`] should be invoked, or `None` when idle or
     /// waiting indefinitely on a recognized terminal reply header or bracketed paste end marker.
     pub fn next_deadline(&self) -> Option<Instant> {

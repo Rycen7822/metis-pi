@@ -5,7 +5,7 @@ import { matchSkillContext } from "../skills/input.ts";
 import type { NativeAuthController } from "./auth-ops.ts";
 import { resolveAvailableModels } from "./control-ops.ts";
 import { emptyCompletionResult } from "./metis-bridges/bridge-helpers.ts";
-import { utf16ToUtf8ByteOffset, utf8ByteOffsetToUtf16 } from "./metis-bridges/completions.ts";
+import { buildCompletionResult, formatSkillCompletionItems, toUtf16Cursor } from "./metis-bridges/completions.ts";
 import type { PiAgentSessionLike, PiModelRuntimeLike, PiRegisteredCommandLike } from "./pi-runtime-types.ts";
 import type { CompletionItem, CompletionQueryPayload, CompletionResultPayload } from "./protocol-types.ts";
 
@@ -310,33 +310,15 @@ export class HostCompletionEngine {
 		const rawLimit = req.limit ?? (req.trigger === "slash" || req.trigger === "argument" ? 200 : 20);
 		const limit = Math.max(1, Math.min(500, rawLimit));
 		const line = req.lineText ?? "";
-		const cursorUtf16 =
-			req.coordUnit === "utf8_byte"
-				? utf8ByteOffsetToUtf16(line, req.cursor)
-				: Math.max(0, Math.min(line.length, req.cursor));
-		const buildResult = (startUtf16: number, items: CompletionItem[]): CompletionResultPayload => ({
-			draftRev: req.draftRev,
-			coordUnit: req.coordUnit,
-			replaceStart: req.coordUnit === "utf8_byte" ? utf16ToUtf8ByteOffset(line, startUtf16) : startUtf16,
-			replaceEnd: req.coordUnit === "utf8_byte" ? utf16ToUtf8ByteOffset(line, cursorUtf16) : cursorUtf16,
-			items,
-		});
+		const cursorUtf16 = toUtf16Cursor(line, req.cursor, req.coordUnit);
+		const buildResult = (startUtf16: number, items: CompletionItem[]): CompletionResultPayload =>
+			buildCompletionResult(req, line, startUtf16, cursorUtf16, items);
 
 		const beforeCursor = line.slice(0, cursorUtf16);
 		const skillCtx = matchSkillContext(beforeCursor);
 		if (skillCtx) {
 			const skills = session.resourceLoader?.getSkills?.().skills ?? [];
-			const needle = skillCtx.needle.toLowerCase();
-			const prefix = skillCtx.trigger === "/" ? "/skill:" : "￥";
-			const items: CompletionItem[] = skills
-				.filter((s) => needle.length === 0 || s.name.toLowerCase().includes(needle))
-				.slice(0, 20)
-				.map((s) => ({
-					value: `${prefix}${s.name} `,
-					label: `skill:${s.name}`,
-					...(s.description ? { description: s.description } : {}),
-					kind: "skill",
-				}));
+			const items = formatSkillCompletionItems(skills, skillCtx.trigger, skillCtx.needle, 20);
 			return buildResult(cursorUtf16 - skillCtx.partial.length, items);
 		}
 

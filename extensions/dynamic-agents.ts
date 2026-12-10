@@ -1,7 +1,9 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { commandChoices } from "../src/command-completions.ts";
 import { isMetisConfigTable, readMetisConfigSection } from "../src/configuration/store.ts";
-import { createEventProxy, lazyModule, type CapturedCommand } from "../src/lazy-extension.ts";
+import {
+  createEventProxy, createLazySessionController, lazyModule, type CapturedCommand,
+} from "../src/lazy-extension.ts";
 import { hasMetisHostSDK } from "../src/pi-sdk/host.ts";
 import { reverseBranchEntryReferences } from "../src/session-history.ts";
 
@@ -52,76 +54,41 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
       innerCommands.set(name, options);
     },
   });
-  let initialized = false;
-  let initPromise: Promise<void> | undefined;
-  let generation = 0;
   let branchHasState: boolean | undefined;
-  let pendingSession: { type: "session_start" | "session_tree"; event: unknown; ctx: ExtensionContext } | undefined;
-
   const runHandlers = proxy.run;
+  const lazy = createLazySessionController(pi, {
+    proxy,
+    load: async () => {
+      const { default: initDynamicAgents } = await loadDynamicAgentsModule();
+      initDynamicAgents(proxy.pi);
+    },
+    shouldInitOnSession: (ctx) => isConfigured() || (branchHasState = hasBranchState(ctx)),
+    onShutdown: () => { branchHasState = undefined; },
+  });
 
-  const ensureInitialized = async (): Promise<void> => {
-    if (initialized) return;
-    if (initPromise) return initPromise;
-    const startEpoch = generation;
-    initPromise = loadDynamicAgentsModule()
-      .then(async ({ default: initDynamicAgents }) => {
-        initDynamicAgents(proxy.pi);
-        initialized = true;
-        if (pendingSession && generation === startEpoch) {
-          const session = pendingSession;
-          pendingSession = undefined;
-          await runHandlers(session.type, session.event, session.ctx);
-        }
-      })
-      .catch((error) => {
-        initPromise = undefined;
-        throw error;
-      });
-    return initPromise;
-  };
-
-  const onSession = async (type: "session_start" | "session_tree", event: unknown, ctx: ExtensionContext): Promise<void> => {
-    if (initPromise) await initPromise.catch(() => {});
-    if (initialized) {
-      await runHandlers(type, event, ctx);
-      return;
-    }
-    pendingSession = { type, event, ctx };
-    if (isConfigured() || (branchHasState = hasBranchState(ctx))) {
-      await ensureInitialized();
-    }
-  };
-  pi.on("session_start", (event, ctx) => onSession("session_start", event, ctx));
-  pi.on("session_tree", (event, ctx) => onSession("session_tree", event, ctx));
   pi.on("before_agent_start", async (event, ctx) => {
-    if (!initialized) {
+    if (!lazy.isInitialized()) {
       const hasState = branchHasState ?? (branchHasState = hasBranchState(ctx));
       if (!isConfigured() && !hasState) return;
-      await ensureInitialized();
+      await lazy.ensureInitialized();
     }
     await runHandlers("before_agent_start", event, ctx);
   });
   pi.on("agent_start", async (event, ctx) => {
-    if (initialized) await runHandlers("agent_start", event, ctx);
+    if (lazy.isInitialized()) await runHandlers("agent_start", event, ctx);
   });
   pi.on("context_with_system", async (event, ctx) => {
-    if (!initialized) return undefined;
+    if (!lazy.isInitialized()) return undefined;
     return (await runHandlers("context_with_system", event, ctx)) as { messages: typeof event.messages } | undefined;
-  });
-  pi.on("session_shutdown", () => {
-    generation++;
-    branchHasState = undefined;
-    pendingSession = undefined;
   });
 
   pi.registerCommand("dynamic-agents", {
     description: "Show active global policy; reload schedules a refresh for the next agent run",
     getArgumentCompletions: commandChoices(["reload"]),
     handler: async (args, ctx) => {
-      const epoch = generation;
-      await ensureInitialized();
-      if (epoch !== generation) return;
+      const epoch = lazy.generation();
+      await lazy.ensureInitialized();
+      if (epoch !== lazy.generation()) return;
       await innerCommands.get("dynamic-agents")?.handler(args, ctx);
     },
   });

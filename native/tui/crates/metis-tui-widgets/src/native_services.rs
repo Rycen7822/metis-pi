@@ -146,10 +146,7 @@ fn current_uid() -> Option<u32> {
     None
 }
 
-/// Verify a Windows named pipe endpoint strictly targets the local machine (`\\.\pipe\...`).
-pub fn is_local_named_pipe(endpoint: &str) -> bool {
-    metis_ipc::is_local_named_pipe(endpoint)
-}
+pub use metis_ipc::is_local_named_pipe;
 
 /// Walk upward from `cwd` to find a `.git` repo root and parse `.git/HEAD` branch name
 /// without spawning any external git subprocess.
@@ -276,7 +273,7 @@ struct SearchFilesData {
 struct CancelSignal {
     stopped: Arc<AtomicBool>,
     #[cfg(windows)]
-    event: Arc<windows_pipe::WinEvent>,
+    event: Arc<metis_ipc::windows_pipe::WinEvent>,
 }
 
 impl CancelSignal {
@@ -284,7 +281,7 @@ impl CancelSignal {
         Self {
             stopped: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
-            event: Arc::new(windows_pipe::WinEvent::new_or_null()),
+            event: Arc::new(metis_ipc::windows_pipe::WinEvent::new_or_null()),
         }
     }
 
@@ -297,384 +294,13 @@ impl CancelSignal {
     fn is_signaled(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
-
-    #[cfg(windows)]
-    fn event_handle(&self) -> isize {
-        self.event.handle()
-    }
-}
-
-#[cfg(windows)]
-mod windows_pipe {
-    use super::{CancelSignal, is_local_named_pipe};
-    use std::ffi::{OsStr, c_void};
-    use std::io::{self, Read, Write};
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr;
-    use std::time::{Duration, Instant};
-
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const OPEN_EXISTING: u32 = 3;
-    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
-    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
-    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
-    const INVALID_HANDLE_VALUE: isize = -1;
-    const ERROR_BROKEN_PIPE: u32 = 109;
-    const ERROR_PIPE_BUSY: u32 = 231;
-    const ERROR_IO_PENDING: u32 = 997;
-    const WAIT_OBJECT_0: u32 = 0;
-
-    #[repr(C)]
-    struct Overlapped {
-        internal: usize,
-        internal_high: usize,
-        offset: u32,
-        offset_high: u32,
-        h_event: isize,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateFileW(
-            lp_file_name: *const u16,
-            dw_desired_access: u32,
-            dw_share_mode: u32,
-            lp_security_attributes: *mut c_void,
-            dw_creation_disposition: u32,
-            dw_flags_and_attributes: u32,
-            h_template_file: isize,
-        ) -> isize;
-        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
-        fn SetNamedPipeHandleState(
-            h_named_pipe: isize,
-            lp_mode: *const u32,
-            lp_max_collection_count: *const u32,
-            lp_collect_data_timeout: *const u32,
-        ) -> i32;
-        fn CreateEventW(
-            lp_event_attributes: *mut c_void,
-            b_manual_reset: i32,
-            b_initial_state: i32,
-            lp_name: *const u16,
-        ) -> isize;
-        fn ResetEvent(h_event: isize) -> i32;
-        fn SetEvent(h_event: isize) -> i32;
-        fn WaitForMultipleObjects(
-            n_count: u32,
-            lp_handles: *const isize,
-            b_wait_all: i32,
-            dw_milliseconds: u32,
-        ) -> u32;
-        fn GetOverlappedResult(
-            h_file: isize,
-            lp_overlapped: *mut Overlapped,
-            lp_number_of_bytes_transferred: *mut u32,
-            b_wait: i32,
-        ) -> i32;
-        fn CancelIoEx(h_file: isize, lp_overlapped: *mut Overlapped) -> i32;
-        fn ReadFile(
-            h_file: isize,
-            lp_buffer: *mut u8,
-            n_number_of_bytes_to_read: u32,
-            lp_number_of_bytes_read: *mut u32,
-            lp_overlapped: *mut Overlapped,
-        ) -> i32;
-        fn WriteFile(
-            h_file: isize,
-            lp_buffer: *const u8,
-            n_number_of_bytes_to_write: u32,
-            lp_number_of_bytes_written: *mut u32,
-            lp_overlapped: *mut Overlapped,
-        ) -> i32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
-        fn GetLastError() -> u32;
-    }
-
-    pub(super) struct WinEvent {
-        handle: isize,
-    }
-
-    // SAFETY: Win32 event handles are thread-safe kernel objects closed once on drop.
-    unsafe impl Send for WinEvent {}
-    unsafe impl Sync for WinEvent {}
-
-    impl WinEvent {
-        fn new() -> io::Result<Self> {
-            // SAFETY: creates an anonymous manual-reset non-signaled Win32 event.
-            let handle = unsafe { CreateEventW(ptr::null_mut(), 1, 0, ptr::null()) };
-            if handle == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self { handle })
-        }
-
-        pub(super) fn new_or_null() -> Self {
-            Self::new().unwrap_or(Self { handle: 0 })
-        }
-
-        pub(super) fn handle(&self) -> isize {
-            self.handle
-        }
-
-        pub(super) fn signal(&self) {
-            if self.handle != 0 {
-                // SAFETY: `self.handle` is a live Win32 event owned by `self`.
-                unsafe {
-                    let _ = SetEvent(self.handle);
-                }
-            }
-        }
-    }
-
-    impl Drop for WinEvent {
-        fn drop(&mut self) {
-            if self.handle != 0 {
-                // SAFETY: `self.handle` is owned by `self` and closed once on drop.
-                unsafe {
-                    let _ = CloseHandle(self.handle as *mut c_void);
-                }
-            }
-        }
-    }
-
-    pub(super) struct OverlappedPipe {
-        handle: isize,
-        io_event: WinEvent,
-        cancel: CancelSignal,
-        timeout: Duration,
-        deadline: Option<Instant>,
-    }
-
-    // SAFETY: `OverlappedPipe` owns its Win32 pipe and event handles exclusively.
-    unsafe impl Send for OverlappedPipe {}
-
-    impl Drop for OverlappedPipe {
-        fn drop(&mut self) {
-            // SAFETY: cancel any remaining I/O and close the owned Win32 pipe handle once.
-            unsafe {
-                let _ = CancelIoEx(self.handle, ptr::null_mut());
-                let _ = CloseHandle(self.handle as *mut c_void);
-            }
-        }
-    }
-
-    fn cancel_error(msg: &'static str) -> io::Error {
-        io::Error::new(io::ErrorKind::ConnectionAborted, msg)
-    }
-
-    fn timeout_error(msg: &'static str) -> io::Error {
-        io::Error::new(io::ErrorKind::TimedOut, msg)
-    }
-
-    impl OverlappedPipe {
-        pub(super) fn connect(endpoint: &str, timeout: Duration, cancel: CancelSignal) -> io::Result<Self> {
-            if !is_local_named_pipe(endpoint) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "refusing non-local Windows named pipe endpoint",
-                ));
-            }
-            let wide: Vec<u16> = OsStr::new(endpoint).encode_wide().chain(Some(0)).collect();
-            let connect_deadline = Instant::now() + timeout;
-            let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
-            loop {
-                if cancel.is_signaled() {
-                    return Err(cancel_error("named pipe connect cancelled"));
-                }
-                // SAFETY: `wide` is NUL-terminated UTF-16 and flags request an overlapped local pipe.
-                let handle = unsafe {
-                    CreateFileW(
-                        wide.as_ptr(),
-                        GENERIC_READ | GENERIC_WRITE,
-                        0,
-                        ptr::null_mut(),
-                        OPEN_EXISTING,
-                        flags,
-                        0,
-                    )
-                };
-                if handle != INVALID_HANDLE_VALUE {
-                    let mode = PIPE_READMODE_BYTE;
-                    // SAFETY: `handle` is a valid opened named pipe handle.
-                    unsafe {
-                        let _ = SetNamedPipeHandleState(handle, &mode, ptr::null(), ptr::null());
-                    }
-                    let io_event = match WinEvent::new() {
-                        Ok(ev) => ev,
-                        Err(err) => {
-                            // SAFETY: close the newly opened pipe handle on event creation failure.
-                            unsafe {
-                                let _ = CloseHandle(handle as *mut c_void);
-                            }
-                            return Err(err);
-                        }
-                    };
-                    return Ok(Self {
-                        handle,
-                        io_event,
-                        cancel,
-                        timeout,
-                        deadline: None,
-                    });
-                }
-                // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
-                let err = unsafe { GetLastError() };
-                if err == ERROR_PIPE_BUSY {
-                    let rem = connect_deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return Err(timeout_error("named pipe busy timeout"));
-                    }
-                    let wait_ms = rem.min(Duration::from_millis(50)).as_millis().max(1) as u32;
-                    // SAFETY: `wide` is NUL-terminated UTF-16 and `wait_ms` is a bounded timeout.
-                    unsafe {
-                        let _ = WaitNamedPipeW(wide.as_ptr(), wait_ms);
-                    }
-                    continue;
-                }
-                return Err(io::Error::from_raw_os_error(err as i32));
-            }
-        }
-
-        pub(super) fn set_deadline(&mut self, deadline: Instant) {
-            self.deadline = Some(deadline);
-        }
-
-        fn new_overlapped(&self) -> Overlapped {
-            Overlapped {
-                internal: 0,
-                internal_high: 0,
-                offset: 0,
-                offset_high: 0,
-                h_event: self.io_event.handle(),
-            }
-        }
-
-        fn remaining_timeout(&self) -> io::Result<Duration> {
-            if self.cancel.is_signaled() {
-                return Err(cancel_error("named pipe I/O cancelled"));
-            }
-            let Some(deadline) = self.deadline else {
-                return Ok(self.timeout);
-            };
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(timeout_error("named pipe I/O timed out"));
-            }
-            Ok(rem)
-        }
-
-        fn finish_overlapped(
-            &self,
-            ov: &mut Overlapped,
-            wait_limit: Duration,
-            broken_pipe_is_eof: bool,
-        ) -> io::Result<usize> {
-            let wait_ms = wait_limit.as_millis().min((u32::MAX - 1) as u128) as u32;
-            let cancel_handle = self.cancel.event_handle();
-            let handles = [self.io_event.handle(), cancel_handle];
-            let count = if cancel_handle != 0 { 2 } else { 1 };
-            // SAFETY: `handles[..count]` are valid live Win32 event handles owned for this call.
-            let wait_rc = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_ms) };
-            let mut transferred = 0u32;
-            if wait_rc == WAIT_OBJECT_0 {
-                // SAFETY: `ov` is live on stack and its event was just signaled by the kernel.
-                let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, 1) };
-                if ok != 0 {
-                    return Ok(transferred as usize);
-                }
-                // SAFETY: `GetLastError` reads the error for the failed `GetOverlappedResult`.
-                let gerr = unsafe { GetLastError() };
-                return if broken_pipe_is_eof && gerr == ERROR_BROKEN_PIPE {
-                    Ok(0)
-                } else {
-                    Err(io::Error::from_raw_os_error(gerr as i32))
-                };
-            }
-            let cancelled = wait_rc == WAIT_OBJECT_0 + 1 || self.cancel.is_signaled();
-            // SAFETY: cancel and await IRP completion before releasing stack `ov` and caller buffer.
-            let completed = unsafe {
-                let _ = CancelIoEx(self.handle, ov);
-                GetOverlappedResult(self.handle, ov, &mut transferred, 1) != 0
-            };
-            if completed && !cancelled {
-                return Ok(transferred as usize);
-            }
-            Err(if cancelled {
-                cancel_error("named pipe I/O cancelled")
-            } else {
-                timeout_error("named pipe I/O timed out")
-            })
-        }
-
-        fn complete_io(
-            &self,
-            ok: i32,
-            err: u32,
-            transferred: u32,
-            ov: &mut Overlapped,
-            wait_limit: Duration,
-            broken_pipe_is_eof: bool,
-        ) -> io::Result<usize> {
-            if ok != 0 {
-                return Ok(transferred as usize);
-            }
-            if err != ERROR_IO_PENDING {
-                return if broken_pipe_is_eof && err == ERROR_BROKEN_PIPE {
-                    Ok(0)
-                } else {
-                    Err(io::Error::from_raw_os_error(err as i32))
-                };
-            }
-            self.finish_overlapped(ov, wait_limit, broken_pipe_is_eof)
-        }
-    }
-
-    impl Read for OverlappedPipe {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let wait_limit = self.remaining_timeout()?;
-            let to_read = buf.len().min(u32::MAX as usize) as u32;
-            let mut ov = self.new_overlapped();
-            let mut transferred = 0u32;
-            // SAFETY: `self.handle`, `buf`, and `ov` stay live until `finish_overlapped` completes.
-            let (ok, err) = unsafe {
-                let _ = ResetEvent(self.io_event.handle());
-                let ok = ReadFile(self.handle, buf.as_mut_ptr(), to_read, &mut transferred, &mut ov);
-                let err = if ok == 0 { GetLastError() } else { 0 };
-                (ok, err)
-            };
-            self.complete_io(ok, err, transferred, &mut ov, wait_limit, true)
-        }
-    }
-
-    impl Write for OverlappedPipe {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let wait_limit = self.remaining_timeout()?;
-            let to_write = buf.len().min(u32::MAX as usize) as u32;
-            let mut ov = self.new_overlapped();
-            let mut transferred = 0u32;
-            // SAFETY: `self.handle`, `buf`, and `ov` stay live until `finish_overlapped` completes.
-            let (ok, err) = unsafe {
-                let _ = ResetEvent(self.io_event.handle());
-                let ok = WriteFile(self.handle, buf.as_ptr(), to_write, &mut transferred, &mut ov);
-                let err = if ok == 0 { GetLastError() } else { 0 };
-                (ok, err)
-            };
-            self.complete_io(ok, err, transferred, &mut ov, wait_limit, false)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 }
 
 enum IpcStream {
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
     #[cfg(windows)]
-    Pipe(windows_pipe::OverlappedPipe),
+    Pipe(metis_ipc::windows_pipe::CancellablePipe),
 }
 
 impl IpcStream {
@@ -689,7 +315,12 @@ impl IpcStream {
         }
         #[cfg(windows)]
         {
-            Ok(Self::Pipe(windows_pipe::OverlappedPipe::connect(endpoint, timeout, cancel)?))
+            Ok(Self::Pipe(metis_ipc::windows_pipe::CancellablePipe::connect(
+                endpoint,
+                timeout,
+                cancel.stopped,
+                cancel.event,
+            )?))
         }
         #[cfg(not(any(unix, windows)))]
         {

@@ -1,4 +1,4 @@
-import { errorMessage } from "./search-error-redaction.ts";
+import { redactSearchFailure } from "./search-error-redaction.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { activityMonitor } from "./activity.ts";
 import { redactCredential } from "./credential-source.ts";
@@ -106,14 +106,10 @@ function rethrowRequestError(
 		activityMonitor.logComplete(activityId, 408);
 		throw new SearchHttpError(408, "Jina Search API error 408: request timed out");
 	}
-	const message = errorMessage(err);
-	const redactedMessage = redactCredential(message, apiKey);
-	if (redactedMessage.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
-	else activityMonitor.logError(activityId, redactedMessage);
-	if (redactedMessage === message) throw err;
-	const redactedError = new Error(redactedMessage);
-	if (err instanceof Error) redactedError.name = err.name;
-	throw redactedError;
+	const failure = redactSearchFailure(err, apiKey);
+	if (failure.message.toLowerCase().includes("abort")) activityMonitor.logComplete(activityId, 0);
+	else activityMonitor.logError(activityId, failure.message);
+	throw failure.error;
 }
 
 export function isJinaSearchAvailable(): boolean {
@@ -168,13 +164,9 @@ export async function searchWithJina(query: string, options: JinaSearchOptions =
 	try {
 		mapped = mapItems(parseItems(raw), numResults, filters, options.includeContent);
 	} catch (err) {
-		const message = errorMessage(err);
-		const redactedMessage = redactCredential(message, apiKey);
-		activityMonitor.logError(activityId, redactedMessage);
-		if (redactedMessage === message) throw err;
-		const redactedError = new Error(redactedMessage);
-		if (err instanceof Error) redactedError.name = err.name;
-		throw redactedError;
+		const failure = redactSearchFailure(err, apiKey);
+		activityMonitor.logError(activityId, failure.message);
+		throw failure.error;
 	}
 	activityMonitor.logComplete(activityId, response.status);
 	const result: SearchResponse = {

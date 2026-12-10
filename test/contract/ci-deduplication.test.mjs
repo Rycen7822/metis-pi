@@ -61,17 +61,22 @@ function fixture() {
 
 test("PR matrix validation retires only the exact older internal feature push", async t => {
   const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
-  const validationName = /^  validation:\r?\n    name: (.+)$/m.exec(workflow)?.[1];
-  assert.ok(validationName?.includes("${{ matrix.os }}"), "CI declares a platform matrix for validation");
-  for (const os of ["ubuntu-latest", "windows-latest"]) await t.test(os, async () => {
-    const f = fixture();
-    f.sourceJobs[0].name = f.pushJobs[0].name = validationName.replace("${{ matrix.os }}", os)
-      .replace("${{ matrix.lane.name }}", "Root 1");
-    assert.equal(await f.run(), true);
-    assert.deepEqual(f.writes(), [{ method: "POST", path: `${pushPath}/cancel`, query: undefined }]);
-    assert.deepEqual(f.sleeps, []);
-    assert.equal(f.calls.find(c => c.path.endsWith("/runs")).query.head_sha, head);
-  });
+  const platforms = [
+    ["validation-linux", "ubuntu-latest"],
+    ["validation-win32", "windows-latest"],
+  ];
+  for (const [jobId, os] of platforms) {
+    const validationName = new RegExp(`^  ${jobId}:\\r?\\n    name: (.+)$`, "m").exec(workflow)?.[1];
+    assert.ok(validationName?.includes(os), `CI declares ${jobId} validation for ${os}`);
+    await t.test(os, async () => {
+      const f = fixture();
+      f.sourceJobs[0].name = f.pushJobs[0].name = validationName.replace("${{ matrix.lane.name }}", "Root 1");
+      assert.equal(await f.run(), true);
+      assert.deepEqual(f.writes(), [{ method: "POST", path: `${pushPath}/cancel`, query: undefined }]);
+      assert.deepEqual(f.sleeps, []);
+      assert.equal(f.calls.find(c => c.path.endsWith("/runs")).query.head_sha, head);
+    });
+  }
 });
 
 test("workflow CLI binds its PR event, merge snapshot and token at the HTTP boundary", async t => {

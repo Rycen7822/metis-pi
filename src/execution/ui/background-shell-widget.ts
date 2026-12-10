@@ -122,37 +122,24 @@ export function registerBackgroundBashWidgetShortcuts(
       toggleBackgroundBashWidget(ctx, state, sessions);
     },
   });
+  const stepSession = (ctx: ExtensionContext, delta: number) => {
+    if (!isEnabled()) return;
+    const snapshots = sessions.listSessions();
+    const count = snapshots.length;
+    if (count > 0) {
+      const activeIndex = Math.max(0, snapshots.findIndex((session) => session.id === state.activeSessionId));
+      state.activeSessionId = snapshots[(activeIndex + count + delta) % count]!.id;
+    }
+    rerender(ctx);
+  };
+
   pi.registerShortcut(config.backgroundShellPrevShortcut as "alt+q", {
     description: "Previous Background shell",
-    handler: async (ctx) => {
-      if (!isEnabled()) return;
-      const snapshots = sessions.listSessions();
-      const count = snapshots.length;
-      if (count > 0) {
-        const activeIndex = Math.max(
-          0,
-          snapshots.findIndex((session) => session.id === state.activeSessionId),
-        );
-        state.activeSessionId = snapshots[(activeIndex + count - 1) % count]!.id;
-      }
-      rerender(ctx);
-    },
+    handler: async (ctx) => stepSession(ctx, -1),
   });
   pi.registerShortcut(config.backgroundShellNextShortcut as "alt+e", {
     description: "Next Background shell",
-    handler: async (ctx) => {
-      if (!isEnabled()) return;
-      const snapshots = sessions.listSessions();
-      const count = snapshots.length;
-      if (count > 0) {
-        const activeIndex = Math.max(
-          0,
-          snapshots.findIndex((session) => session.id === state.activeSessionId),
-        );
-        state.activeSessionId = snapshots[(activeIndex + 1) % count]!.id;
-      }
-      rerender(ctx);
-    },
+    handler: async (ctx) => stepSession(ctx, 1),
   });
   pi.registerShortcut(config.backgroundShellCloseShortcut as "alt+r", {
     description: "Close active Background shell",

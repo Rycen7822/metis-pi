@@ -2,7 +2,6 @@ use std::time::{Duration, Instant};
 
 use crate::writer::{EnvLookup, PROGRAM_STATUS_QUERY, ProgramStatus, ProgramStatusState, format_program_status};
 
-pub const DESIRED_KITTY_KEYBOARD_FLAGS: u32 = 7;
 pub const KITTY_KEYBOARD_PROTOCOL_QUERY: &str = "\x1b[>7u\x1b[?u";
 pub const KITTY_KEYBOARD_PROTOCOL_POP: &str = "\x1b[<u";
 pub const MODIFY_OTHER_KEYS_ENABLE: &str = "\x1b[>4;2m";

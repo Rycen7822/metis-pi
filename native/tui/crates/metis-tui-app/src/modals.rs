@@ -28,7 +28,6 @@ pub enum FocusTarget {
     OverlayView,
     SelectorModal,
     DecisionModal,
-    LoginModal,
     BootModal,
 }
 
@@ -213,82 +212,6 @@ fn build_boot_resume_selector(payload: &BootDecisionPayload) -> ResumeSelector {
     selector.local_loaded = scope == ResumeScope::Local;
     selector.global_loaded = scope == ResumeScope::Global;
     selector
-}
-
-/// Restricted login modal for secret API key / OAuth code entry when no model is configured.
-///
-/// Redacts its secret buffer in `Debug` output and clears memory on drop or close.
-pub struct LoginModal {
-    pub provider: String,
-    pub login_id: Option<String>,
-    pub prompt: String,
-    secret_buf: String,
-}
-
-impl fmt::Debug for LoginModal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LoginModal")
-            .field("provider", &self.provider)
-            .field("login_id", &self.login_id)
-            .field("prompt", &self.prompt)
-            .field("secret_len", &self.secret_buf.len())
-            .field("secret_buf", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl Drop for LoginModal {
-    fn drop(&mut self) {
-        self.wipe_secret();
-    }
-}
-
-impl LoginModal {
-    pub fn restricted_default() -> Self {
-        Self {
-            provider: "default".to_string(),
-            login_id: None,
-            prompt: "No model configured. Enter API key or login token (Esc to dismiss):".to_string(),
-            secret_buf: String::new(),
-        }
-    }
-
-    pub fn push_char(&mut self, ch: char) {
-        if !ch.is_control() {
-            self.secret_buf.push(ch);
-        }
-    }
-
-    pub fn push_str(&mut self, text: &str) {
-        if text.bytes().all(|b| (0x20..=0x7E).contains(&b))
-            || (!text.is_ascii() && text.chars().all(|c| !c.is_control()))
-        {
-            self.secret_buf.push_str(text);
-        } else {
-            self.secret_buf.extend(text.chars().filter(|c| !c.is_control()));
-        }
-    }
-
-    pub fn backspace(&mut self) {
-        self.secret_buf.pop();
-    }
-
-    /// Masked bullet string for rendering — NEVER echoes raw secret characters.
-    pub fn masked_display(&self) -> String {
-        "•".repeat(self.secret_buf.chars().count())
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.secret_buf.is_empty()
-    }
-
-    pub fn take_secret(&mut self) -> String {
-        std::mem::take(&mut self.secret_buf)
-    }
-
-    pub fn wipe_secret(&mut self) {
-        wipe_string(&mut self.secret_buf);
-    }
 }
 
 #[derive(Clone)]
@@ -906,7 +829,6 @@ impl NativeOverlayView {
 #[derive(Debug, Default)]
 pub struct ModalStack {
     pub boot: Option<BootDecisionModal>,
-    pub login: Option<LoginModal>,
     pub questionnaire: Option<QuestionnaireModal>,
     pub questionnaire_queue: VecDeque<QuestionnaireModal>,
     pub decisions: Vec<DecisionModal>,
@@ -920,8 +842,6 @@ impl ModalStack {
     pub fn active_focus(&self, autocomplete_open: bool) -> FocusTarget {
         if self.boot.is_some() {
             FocusTarget::BootModal
-        } else if self.login.is_some() {
-            FocusTarget::LoginModal
         } else if self.questionnaire.as_ref().is_some_and(|q| !q.collapsed)
             || !self.decisions.is_empty()
         {
@@ -959,7 +879,6 @@ impl ModalStack {
 
     pub fn has_blocking_modal(&self) -> bool {
         self.boot.is_some()
-            || self.login.is_some()
             || self.questionnaire.as_ref().is_some_and(|q| !q.collapsed)
             || !self.decisions.is_empty()
             || self.selector.is_some()
@@ -974,10 +893,6 @@ impl ModalStack {
     pub fn close_selector(&mut self) {
         self.selector_gen = self.selector_gen.saturating_add(1);
         self.selector = None;
-    }
-
-    pub fn active_decision(&self) -> Option<&DecisionModal> {
-        self.decisions.last()
     }
 
     pub fn active_decision_mut(&mut self) -> Option<&mut DecisionModal> {
@@ -1058,12 +973,8 @@ impl ModalStack {
         self.overlays.len() != before
     }
 
-    /// Clear all interactive modals & wipe secrets immediately on backend disconnect.
     pub fn clear_on_disconnect(&mut self) {
         self.boot = None;
-        if let Some(mut login) = self.login.take() {
-            login.wipe_secret();
-        }
         self.questionnaire = None;
         self.questionnaire_queue.clear();
         self.decisions.clear();
@@ -1110,9 +1021,6 @@ mod tests {
         }));
         assert_eq!(stack.active_focus(true), FocusTarget::DecisionModal);
 
-        stack.login = Some(LoginModal::restricted_default());
-        assert_eq!(stack.active_focus(true), FocusTarget::LoginModal);
-
         stack.boot = Some(BootDecisionModal::new(BootDecisionPayload {
             request_id: "b1".into(),
             boot_id: "boot-1".into(),
@@ -1141,18 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn login_modal_masks_secret_and_redacts_debug_and_boot_trust_enforces_allowlist() {
-        let mut login = LoginModal::restricted_default();
-        for ch in "sk-secret-123".chars() {
-            login.push_char(ch);
-        }
-        assert_eq!(login.masked_display(), "•••••••••••••");
-        let dbg = format!("{login:?}");
-        assert!(!dbg.contains("sk-secret-123"));
-        assert!(dbg.contains("[REDACTED]"));
-        assert_eq!(login.take_secret(), "sk-secret-123");
-        assert!(login.is_empty());
-
+    fn boot_trust_enforces_allowlist() {
         let mut boot = BootDecisionModal::new(BootDecisionPayload {
             request_id: "r1".into(),
             boot_id: "b1".into(),
@@ -1281,7 +1178,6 @@ mod tests {
         stack.clear_on_disconnect();
         assert!(stack.decisions.is_empty());
         assert!(stack.boot.is_none());
-        assert!(stack.login.is_none());
         assert!(stack.selector.is_none());
         assert!(stack.overlays.is_empty());
         assert!(stack.search.is_some());

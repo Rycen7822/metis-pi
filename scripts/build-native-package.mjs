@@ -2,7 +2,9 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileHash } from "./lib/native-assets.mjs";
-import { ROOT, STATIC_RUST_FLAGS, windowsPeAbi, wslCargoOverride } from "./lib/native-build.mjs";
+import {
+  ROOT, STATIC_RUST_FLAGS, nativeBuilderScripts, runNodeScript, windowsPeAbi, wslCargoOverride,
+} from "./lib/native-build.mjs";
 
 const args = process.argv.slice(2);
 const platIdx = args.indexOf("--platform");
@@ -16,12 +18,6 @@ const target = platform === "win32" ? "x86_64-pc-windows-msvc" : "x86_64-unknown
 const pkgDir = join(ROOT, `packages/metis-native-${platform}-x64`);
 const binDir = join(pkgDir, "bin");
 mkdirSync(binDir, { recursive: true });
-
-function runNode(script, extraArgs = []) {
-  const res = spawnSync(process.execPath, [script, ...extraArgs], { cwd: ROOT, stdio: "inherit" });
-  if (res.error) throw res.error;
-  if (res.status !== 0) process.exit(res.status ?? 1);
-}
 
 function hasZig() {
   if (process.env.ZIG && existsSync(process.env.ZIG)) return true;
@@ -76,16 +72,8 @@ function buildStandaloneCrate({
   if (platform === "linux") chmodSync(dest, 0o755);
 }
 
-for (const script of [
-  `native/tools/build-${platform}-x64.mjs`,
-  `native/tools/build-addon-${platform}-x64.mjs`,
-  `native/tools/build-subagent-${platform}-x64.mjs`,
-  `native/tui/build-${platform}-x64.mjs`,
-]) {
-  runNode(script, ["build"]);
-}
-if (platform === "linux") {
-  runNode("scripts/build-session-recall.mjs");
+for (const script of nativeBuilderScripts(platform)) {
+  runNodeScript(script, script === "scripts/build-session-recall.mjs" ? [] : ["build"]);
 }
 
 buildStandaloneCrate({

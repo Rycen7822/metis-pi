@@ -1,5 +1,4 @@
 import { createRequire } from "node:module";
-import { StringEnum } from "@earendil-works/pi-ai";
 import {
   getAgentDir,
   type ExtensionAPI,
@@ -7,90 +6,30 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
 import {
   METIS_EVENTS,
   isGoalProjectRequest,
   isGoalSnapshotRequest,
 } from "../src/collaboration.ts";
-import { createEventProxy, forwardEvents, lazyModule, type CapturedCommand } from "../src/lazy-extension.ts";
+import {
+  GOAL_COMMAND_COMPLETIONS,
+  GOAL_CUSTOM_ENTRY_TYPES,
+  GOAL_PROJECTED_MESSAGE_TYPES,
+  GOAL_SIMPLE_MESSAGE_RENDERERS,
+  GOAL_TOOL_DESCRIPTOR,
+  NO_GOAL_SYSTEM_PROMPT,
+  UpdatePlanParameters,
+} from "../src/goal/descriptors.ts";
+import {
+  createEventProxy,
+  createLazySessionController,
+  forwardEvents,
+  lazyModule,
+  type CapturedCommand,
+} from "../src/lazy-extension.ts";
 import { hasMetisHostSDK } from "../src/pi-sdk/host.ts";
 
 const loadGoalModule = lazyModule(() => import("../src/goal/runtime.ts"));
-
-const GOAL_CUSTOM_ENTRY_TYPES = new Set([
-  "goal",
-  "goal-plan",
-  "goal-judge-turn",
-  "goal-judge-fold",
-]);
-
-const GOAL_PROJECTED_MESSAGE_TYPES = new Set([
-  "goal-ui",
-  "goal-judge-summary",
-  "goal-live-context",
-  "goal-agent-edit",
-  "goal-agent-resume",
-]);
-
-const NO_GOAL_SYSTEM_PROMPT =
-  "Thread goal status: none. There is no active thread goal.\n"
-  + "Earlier goal continuations are historical snapshots. Do not resume them unless a goal is explicitly activated again.\n"
-  + "A later goal tool reply is authoritative about the current objective, status and usage.";
-
-const GoalParams = Type.Object({
-  action: StringEnum(["get", "create", "edit", "update", "resume"] as const),
-  objective: Type.Optional(Type.String({ description: "Required for create/edit. The full objective to pursue." })),
-  edit_token: Type.Optional(Type.String({ description: "For edit: use agentEditToken from get after /goal agent-edit." })),
-  resume_token: Type.Optional(Type.String({ description: "For resume: use agentResumeToken from get after /goal agent-resume." })),
-  token_budget: Type.Optional(
-    Type.Number({ description: "Positive integer token budget for create; set only when explicitly requested." }),
-  ),
-  status: Type.Optional(StringEnum(["complete", "blocked"] as const, { description: "Required for action=update." })),
-  reason: Type.Optional(Type.String({ description: "Optional factual reason for action=update or action=resume." })),
-});
-
-const StepStatusSchema = Type.Union([
-  Type.Literal("pending"),
-  Type.Literal("in_progress"),
-  Type.Literal("completed"),
-]);
-
-const StepSchema = Type.Object({
-  id: Type.Optional(Type.String({ description: "Optional short step identifier" })),
-  step: Type.String({ description: "Concise step description" }),
-  status: StepStatusSchema,
-});
-
-const PhaseSchema = Type.Object({
-  name: Type.String({ description: "Phase title (1-level grouping only)" }),
-  steps: Type.Array(StepSchema),
-});
-
-const UpdatePlanParams = Type.Object({
-  explanation: Type.Optional(Type.String({ description: "Optional short explanation for why the plan changed" })),
-  steps: Type.Optional(Type.Array(StepSchema, { description: "Flat ordered step list (mutually exclusive with phases)" })),
-  phases: Type.Optional(Type.Array(PhaseSchema, { description: "1-level phase groups (mutually exclusive with steps)" })),
-});
-
-const GOAL_COMMAND_COMPLETIONS = [
-  { value: "show", label: "show", description: "show full goal status, contract, plan, gates, and last Judge" },
-  { value: "draft", label: "draft", description: "draft a structured GoalContract from rough text" },
-  { value: "clear", label: "clear", description: "clear the current goal and archive its plan" },
-  { value: "edit", label: "edit", description: "edit the current goal objective" },
-  { value: "agent-edit", label: "agent-edit", description: "authorize one agent edit; optionally add instructions" },
-  { value: "agent-edit off", label: "agent-edit off", description: "revoke unused agent editing authorization" },
-  { value: "agent-resume", label: "agent-resume", description: "authorize agent to resume a paused/blocked goal this turn" },
-  { value: "agent-resume off", label: "agent-resume off", description: "revoke unused agent resume authorization" },
-  { value: "gate add", label: "gate add", description: "add a quality gate (--every-turn optional) <command>" },
-  { value: "gate list", label: "gate list", description: "list configured quality gates" },
-  { value: "gate remove", label: "gate remove", description: "remove a quality gate by index" },
-  { value: "gate clear", label: "gate clear", description: "remove all quality gates" },
-  { value: "judge", label: "judge", description: "inspect Judge evaluations in popup viewer" },
-  { value: "unwait", label: "unwait", description: "cancel active wait barrier and continue immediately" },
-  { value: "pause", label: "pause", description: "pause the current goal" },
-  { value: "resume", label: "resume", description: "resume the current goal" },
-];
 
 let cachedPiTui: Pick<typeof import("@earendil-works/pi-tui"), "Text" | "truncateToWidth"> | undefined;
 function loadPiTuiSync() {
@@ -201,11 +140,7 @@ export default function goal(pi: ExtensionAPI): void {
   const initialAgentDir = getAgentDir();
   let innerGoalTool: ToolDefinition | undefined;
   let innerGoalCommand: CapturedCommand | undefined;
-  let initialized = false;
-  let initPromise: Promise<void> | undefined;
-  let generation = 0;
   let inTurn = false;
-  let pendingSession: { type: "session_start" | "session_tree"; event: unknown; ctx: ExtensionContext } | undefined;
 
   const proxy = createEventProxy(pi, {
     registerTool: (tool: ToolDefinition) => {
@@ -220,10 +155,10 @@ export default function goal(pi: ExtensionAPI): void {
   });
 
   const stopPreSnapshot = pi.events.on(METIS_EVENTS.goalSnapshot, (request) => {
-    if (!initialized && isGoalSnapshotRequest(request)) request.snapshot = null;
+    if (!lazy.isInitialized() && isGoalSnapshotRequest(request)) request.snapshot = null;
   });
   const stopPreProject = pi.events.on(METIS_EVENTS.goalProject, (request) => {
-    if (!initialized && isGoalProjectRequest(request)) {
+    if (!lazy.isInitialized() && isGoalProjectRequest(request)) {
       request.messages = filterProjectedMessages(request.messages);
     }
   });
@@ -232,47 +167,27 @@ export default function goal(pi: ExtensionAPI): void {
     stopPreProject();
   };
 
-  const ensureInitialized = async (): Promise<void> => {
-    if (initialized) return;
-    if (initPromise) return initPromise;
-    const startEpoch = generation;
-    const pending = loadGoalModule()
-      .then(async ({ createGoalExtension }) => {
-        if (generation !== startEpoch) {
-          if (initPromise === pending) initPromise = undefined;
-          return;
-        }
-        unsubscribePreEvents();
-        createGoalExtension({ agentDir: initialAgentDir })(proxy.pi);
-        if (pendingSession && generation === startEpoch) {
-          const session = pendingSession;
-          pendingSession = undefined;
-          await proxy.run(session.type, session.event, session.ctx);
-        }
-        if (inTurn && generation === startEpoch) {
-          await proxy.run("agent_start", {}, undefined);
-        }
-        if (generation === startEpoch) {
-          initialized = true;
-        } else if (initPromise === pending) {
-          initPromise = undefined;
-        }
-      })
-      .catch((error) => {
-        if (initPromise === pending) initPromise = undefined;
-        throw error;
-      });
-    initPromise = pending;
-    return pending;
-  };
+  const lazy = createLazySessionController(pi, {
+    proxy,
+    forwardShutdown: true,
+    requireMatchingEpoch: true,
+    shouldInitOnSession: branchHasGoalHistory,
+    load: async (startEpoch) => {
+      const { createGoalExtension } = await loadGoalModule();
+      if (lazy.generation() !== startEpoch) return false;
+      unsubscribePreEvents();
+      createGoalExtension({ agentDir: initialAgentDir })(proxy.pi);
+    },
+    afterSessionReplay: async () => {
+      if (inTurn) await proxy.run("agent_start", {}, undefined);
+    },
+    onShutdown: () => {
+      inTurn = false;
+      unsubscribePreEvents();
+    },
+  });
 
-  const simpleRenderers = [
-    ["goal-continuation", "muted", "Goal continuation"],
-    ["goal-agent-edit", "muted", "Goal edit authorized"],
-    ["goal-agent-resume", "muted", "Goal resume authorized"],
-    ["goal-openai-safety-recovery", "warning", "Goal OpenAI safety recovery"],
-  ] as const;
-  for (const [customType, color, label] of simpleRenderers) {
+  for (const [customType, color, label] of GOAL_SIMPLE_MESSAGE_RENDERERS) {
     pi.registerMessageRenderer(customType, (_message, { outputPad }, theme) => {
       const { Text } = loadPiTuiSync();
       return new Text(theme.fg(color, label), outputPad, 0);
@@ -285,10 +200,10 @@ export default function goal(pi: ExtensionAPI): void {
       : details.verdict === "blocked" || details.verdict === "paused" ? "warning"
         : "muted";
     return new LazyClickableJudgeSummary(theme.fg(color, line), outputPad, () => {
-      if (initialized) {
+      if (lazy.isInitialized()) {
         pi.events.emit(METIS_EVENTS.goalJudgeOpen, { turnId: details.turnId });
       } else {
-        void ensureInitialized().then(() => {
+        void lazy.ensureInitialized().then(() => {
           pi.events.emit(METIS_EVENTS.goalJudgeOpen, { turnId: details.turnId });
         });
       }
@@ -300,7 +215,7 @@ export default function goal(pi: ExtensionAPI): void {
     label: "Update Plan",
     description: "Replace the current active Goal's lightweight execution plan (flat steps or 1-level phases). "
       + "Available only while a Goal is active; automatically archived when the Goal completes or clears.",
-    parameters: UpdatePlanParams,
+    parameters: UpdatePlanParameters,
     exposure: "hidden",
     async execute() {
       return {
@@ -312,29 +227,13 @@ export default function goal(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
-    name: "goal",
-    label: "Goal",
-    description:
-      "Manage the current thread goal. get reads status, contract, gates, usage and one-shot tokens. "
-      + "create requires an explicit user request and fails if an unfinished goal exists. "
-      + "edit requires /goal agent-edit authorization and edit_token; changes only objective. "
-      + "resume requires one-turn /goal agent-resume authorization and resume_token; expires automatically if unused by turn end. "
-      + "update accepts complete or blocked (with optional reason): proposes terminal status for "
-      + "Quality Gates and read-only Judge ruling at turn end.",
-    promptSnippet: "Read, create, edit/resume (with user authorization), or propose complete/blocked for a goal",
-    promptGuidelines: [
-      "Use goal action=edit only after /goal agent-edit; read agentEditToken via get and pass edit_token.",
-      "Use goal action=resume only after /goal agent-resume; read agentResumeToken via get and pass resume_token before the turn ends.",
-      "Use goal action=create only when the user explicitly requests a long-running goal.",
-      "Use goal action=update with status=complete or blocked (and reason) only with verified evidence; final status is ruled at turn end.",
-    ],
-    parameters: GoalParams,
+    ...GOAL_TOOL_DESCRIPTOR,
     execute(toolCallId, params, signal, onUpdate, ctx) {
-      if (initialized) {
+      if (lazy.isInitialized()) {
         if (!innerGoalTool) return Promise.reject(new Error("Goal runtime failed to register tool"));
         return innerGoalTool.execute(toolCallId, params, signal, onUpdate, ctx);
       }
-      return ensureInitialized().then(() => {
+      return lazy.ensureInitialized().then(() => {
         if (!innerGoalTool) throw new Error("Goal runtime failed to register tool");
         return innerGoalTool.execute(toolCallId, params, signal, onUpdate, ctx);
       });
@@ -348,38 +247,17 @@ export default function goal(pi: ExtensionAPI): void {
       return filtered.length > 0 ? filtered : null;
     },
     handler: (args, ctx) => {
-      if (initialized) return Promise.resolve(innerGoalCommand?.handler(args, ctx));
-      const epoch = generation;
-      return ensureInitialized().then(() => {
-        if (epoch !== generation) return;
+      if (lazy.isInitialized()) return Promise.resolve(innerGoalCommand?.handler(args, ctx));
+      const epoch = lazy.generation();
+      return lazy.ensureInitialized().then(() => {
+        if (epoch !== lazy.generation()) return;
         return innerGoalCommand?.handler(args, ctx);
       });
     },
   });
 
-  const onSession = async (type: "session_start" | "session_tree", event: unknown, ctx: ExtensionContext): Promise<void> => {
-    if (initPromise) await initPromise.catch(() => {});
-    if (initialized) {
-      await proxy.run(type, event, ctx);
-      return;
-    }
-    pendingSession = { type, event, ctx };
-    if (branchHasGoalHistory(ctx)) await ensureInitialized();
-  };
-  pi.on("session_start", (event, ctx) => onSession("session_start", event, ctx));
-  pi.on("session_tree", (event, ctx) => onSession("session_tree", event, ctx));
-
-  pi.on("session_shutdown", async (event, ctx) => {
-    generation++;
-    inTurn = false;
-    pendingSession = undefined;
-    unsubscribePreEvents();
-    if (initPromise) await initPromise.catch(() => {});
-    if (initialized) await proxy.run("session_shutdown", event, ctx);
-  });
-
   pi.on("before_agent_start", async (event, ctx) => {
-    if (initialized) return proxy.run("before_agent_start", event, ctx) as never;
+    if (lazy.isInitialized()) return proxy.run("before_agent_start", event, ctx) as never;
     const opts = event.systemPromptOptions;
     if (opts.forceSystemPrompt !== undefined) {
       opts.forceSystemPrompt += `\n\n${NO_GOAL_SYSTEM_PROMPT}`;
@@ -389,18 +267,18 @@ export default function goal(pi: ExtensionAPI): void {
   });
 
   pi.on("context", async (event, ctx) => {
-    if (initialized) return proxy.run("context", event, ctx) as never;
+    if (lazy.isInitialized()) return proxy.run("context", event, ctx) as never;
     return { messages: filterProjectedMessages(event.messages) };
   });
 
   pi.on("agent_start", async (event, ctx) => {
     inTurn = true;
-    if (initialized) await proxy.run("agent_start", event, ctx);
+    if (lazy.isInitialized()) await proxy.run("agent_start", event, ctx);
   });
 
   pi.on("agent_end", async (event, ctx) => {
     inTurn = false;
-    if (initialized) await proxy.run("agent_end", event, ctx);
+    if (lazy.isInitialized()) await proxy.run("agent_end", event, ctx);
   });
 
   forwardEvents(
@@ -409,7 +287,7 @@ export default function goal(pi: ExtensionAPI): void {
       "input", "session_before_tree", "session_compact", "session_compact_failed",
       "message_start", "message_end", "tool_execution_start", "tool_call", "tool_result", "agent_settled",
     ],
-    () => initialized,
+    lazy.isInitialized,
     proxy.run,
   );
 }

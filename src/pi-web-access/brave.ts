@@ -1,15 +1,11 @@
-import { redactSearchFailure } from "./search-error-redaction.ts";
-import { SearchHttpError } from "./search-types.ts";
 import { normalizeDomainFilters, matchesDomainFilter, type DomainFilters } from "./domain-filter-normalization.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { webCredentialsPath } from "./config.ts";
 import { fetchWithCredentialRedirects, resolveApiBaseUrl } from "./utils.ts";
-import { activityMonitor } from "./activity.ts";
 import { BraveRateLimitCoordinator } from "./brave-rate-limit.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import type { SearchOptions, SearchResult, SearchResponse } from "./search-types.ts";
-import { redactCredential } from "./credential-source.ts";
-import { createProviderCredential } from "./search-http.ts";
+import { createProviderCredential, fetchProviderJson } from "./search-http.ts";
 
 const BRAVE_API_BASE_URL = "https://api.search.brave.com/res/v1";
 const CONFIG_PATH = webCredentialsPath();
@@ -70,7 +66,6 @@ export async function searchWithBrave(
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const domainFilters = normalizeDomainFilters(options.domainFilter);
 	const searchQuery = buildBraveQuery(query, domainFilters);
-	const activityId = activityMonitor.logStart({ type: "api", query: searchQuery });
 	const params = new URLSearchParams({
 		q: searchQuery,
 		count: String(options.domainFilter?.length ? 20 : numResults),
@@ -87,73 +82,50 @@ export async function searchWithBrave(
 		if (freshness) params.set("freshness", freshness);
 	}
 
-	try {
-		const searchDeadline = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-		const searchSignal = options.signal
-			? AbortSignal.any([searchDeadline, options.signal])
-			: searchDeadline;
-		const response = await braveRateLimit.run(async () => {
+	return fetchProviderJson({
+		query: searchQuery,
+		url: `${apiUrl}?${params.toString()}`,
+		init: {
+			method: "GET",
+			headers: {
+				"X-Subscription-Token": apiKey,
+				"Accept": "application/json",
+				"Accept-Encoding": "gzip",
+			},
+		},
+		timeoutMs: SEARCH_TIMEOUT_MS,
+		signal: options.signal,
+		apiKey,
+		errorLabel: "Brave Search API",
+		redactParseErrors: true,
+		fetchFn: (url, init) => braveRateLimit.run(async () => {
 			for (let attempt = 0; attempt < 2; attempt++) {
-				const current = await fetchWithCredentialRedirects(`${apiUrl}?${params.toString()}`, {
-					method: "GET",
-					headers: {
-						"X-Subscription-Token": apiKey,
-						"Accept": "application/json",
-						"Accept-Encoding": "gzip",
-					},
-					signal: searchSignal,
-				}, ["X-Subscription-Token"]);
-
+				const current = await fetchWithCredentialRedirects(url, init, ["X-Subscription-Token"]);
 				braveRateLimit.observe(current.headers);
 				if (current.status !== 429 || attempt === 1) return current;
 				const retryDelay = braveRateLimit.retryDelay(current.headers);
 				if (retryDelay === null) return current;
 				braveRateLimit.recordRetryDelay(retryDelay);
 				await current.body?.cancel().catch(() => undefined);
-				await braveRateLimit.waitForRecordedCooldown(searchSignal);
+				await braveRateLimit.waitForRecordedCooldown(init.signal ?? undefined);
 			}
 			throw new Error("Brave Search retry loop exited unexpectedly");
-		}, searchSignal);
-
-		if (!response.ok) {
-			activityMonitor.logError(activityId, `HTTP ${response.status}`);
-			const errorText = redactCredential(await response.text(), apiKey);
-			throw new SearchHttpError(response.status, `Brave Search API error ${response.status}: ${errorText.slice(0, 300)}`);
-		}
-
-		let rawData: unknown;
-		try {
-			rawData = await response.json();
-		} catch (err) {
-			if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
-			throw new Error("Brave Search API returned invalid JSON");
-		}
-		const data = rawData as {
-			web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
-		};
-		activityMonitor.logComplete(activityId, response.status);
-
-		const results: SearchResult[] = [];
-		for (const item of data.web?.results ?? []) {
-			if (!item.url || !matchesDomainFilter(item.url, domainFilters)) continue;
-			results.push({
-				title: item.title || item.url,
-				url: item.url,
-				snippet: item.description || "",
-			});
-			if (results.length >= numResults) break;
-		}
-
-		const answer = formatSearchResultsAsAnswer(results);
-
-		return { answer, results };
-	} catch (err) {
-		const failure = redactSearchFailure(err, apiKey);
-		if (failure.message.toLowerCase().includes("abort")) {
-			activityMonitor.logComplete(activityId, 0);
-		} else {
-			activityMonitor.logError(activityId, failure.message);
-		}
-		throw failure.error;
-	}
+		}, init.signal ?? undefined),
+		parse: (rawData) => {
+			const data = rawData as {
+				web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
+			};
+			const results: SearchResult[] = [];
+			for (const item of data.web?.results ?? []) {
+				if (!item.url || !matchesDomainFilter(item.url, domainFilters)) continue;
+				results.push({
+					title: item.title || item.url,
+					url: item.url,
+					snippet: item.description || "",
+				});
+				if (results.length >= numResults) break;
+			}
+			return { answer: formatSearchResultsAsAnswer(results), results };
+		},
+	});
 }

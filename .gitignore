@@ -8,6 +8,7 @@ coverage/
 
 # Local agent instructions and state (not part of the repo).
 /AGENTS.md
+/CLAUDE.md
 /BITTER_LESSONS.md
 CODEX_STATE.md
 /references/
@@ -19,6 +20,7 @@ CODEX_STATE.md
 
 # Project-local third-party skills installed by the skills CLI (bundled skills live in skills/).
 .agents/
+.claude/
 skills-lock.json
 
 .worktree/

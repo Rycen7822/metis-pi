@@ -521,16 +521,6 @@ impl ClipboardSession {
         }
     }
 
-    pub fn with_image_store(mut self, store: PastedImageStore) -> Self {
-        self.pasted_images = store;
-        self
-    }
-
-    pub fn with_decode_limits(mut self, limits: ImageDecodeLimits) -> Self {
-        self.limits = limits;
-        self
-    }
-
     pub fn pasted_images(&self) -> &PastedImageStore {
         &self.pasted_images
     }

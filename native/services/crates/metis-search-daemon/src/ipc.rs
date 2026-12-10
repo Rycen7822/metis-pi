@@ -1,18 +1,14 @@
-use std::io::{self, BufRead, Write};
+use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
 use metis_ipc::{AlreadyRunningPolicy, IdleTracker, IpcListener, IpcServerConfig};
 use parking_lot::Mutex;
 
-use crate::protocol::{MAX_LINE_BYTES, Request, Response};
-use crate::{
-    ConnContext, DaemonState, ReadLineStatus, SharedWriter, WorkQueue, dispatch_request,
-    read_bounded_line, send_response, spawn_workers,
-};
+use crate::{ConnContext, DaemonState, SharedWriter, WorkQueue, serve_ndjson_reader, spawn_workers};
 
 fn serve_ipc_connection<R, W>(
-    mut reader: R,
+    reader: R,
     writer: W,
     state: Arc<DaemonState>,
     queue: Arc<WorkQueue>,
@@ -23,54 +19,9 @@ fn serve_ipc_connection<R, W>(
 {
     let shared_writer: SharedWriter = Arc::new(Mutex::new(Box::new(writer)));
     let conn_ctx = Arc::new(ConnContext::new_ipc());
-
-    loop {
-        match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
-            Ok(ReadLineStatus::Eof) => break,
-            Ok(ReadLineStatus::TooLong) => {
-                send_response(
-                    &shared_writer,
-                    &state,
-                    &Response::err(0, "Request exceeds maximum frame size"),
-                    false,
-                );
-            }
-            Ok(ReadLineStatus::Line(line)) => {
-                tracker.touch();
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match Request::parse(trimmed) {
-                    Ok(req) => {
-                        if !dispatch_request(req, &state, &queue, &shared_writer, Some(&conn_ctx)) {
-                            break;
-                        }
-                    }
-                    Err((request_id, error)) => {
-                        send_response(
-                            &shared_writer,
-                            &state,
-                            &Response::err(request_id, error),
-                            false,
-                        );
-                    }
-                }
-            }
-            Err(error) => {
-                if error.kind() == io::ErrorKind::InvalidData {
-                    send_response(
-                        &shared_writer,
-                        &state,
-                        &Response::err(0, error.to_string()),
-                        false,
-                    );
-                    continue;
-                }
-                break;
-            }
-        }
-    }
+    serve_ndjson_reader(reader, &state, &queue, &shared_writer, Some(&conn_ctx), || {
+        tracker.touch();
+    });
 
     let leaked = conn_ctx.close_and_drain();
     for handle in leaked {

@@ -2,24 +2,7 @@ import type { OpenAISafetyMessage } from "../openai-safety.ts";
 import type { JudgeTurnRecord } from "./judge.ts";
 import { formatElapsedSeconds, formatGoalContract, type Goal, type GoalStatus } from "./state.ts";
 
-export const GOAL_COMMAND_COMPLETIONS = [
-  { value: "show", label: "show", description: "show full goal status, contract, plan, gates, and last Judge" },
-  { value: "draft", label: "draft", description: "draft a structured GoalContract from rough text" },
-  { value: "clear", label: "clear", description: "clear the current goal and archive its plan" },
-  { value: "edit", label: "edit", description: "edit the current goal objective" },
-  { value: "agent-edit", label: "agent-edit", description: "authorize one agent edit; optionally add instructions" },
-  { value: "agent-edit off", label: "agent-edit off", description: "revoke unused agent editing authorization" },
-  { value: "agent-resume", label: "agent-resume", description: "authorize agent to resume a paused/blocked goal this turn" },
-  { value: "agent-resume off", label: "agent-resume off", description: "revoke unused agent resume authorization" },
-  { value: "gate add", label: "gate add", description: "add a quality gate (--every-turn optional) <command>" },
-  { value: "gate list", label: "gate list", description: "list configured quality gates" },
-  { value: "gate remove", label: "gate remove", description: "remove a quality gate by index" },
-  { value: "gate clear", label: "gate clear", description: "remove all quality gates" },
-  { value: "judge", label: "judge", description: "inspect Judge evaluations in popup viewer" },
-  { value: "unwait", label: "unwait", description: "cancel active wait barrier and continue immediately" },
-  { value: "pause", label: "pause", description: "pause the current goal" },
-  { value: "resume", label: "resume", description: "resume the current goal" },
-] as const;
+export { GOAL_COMMAND_COMPLETIONS } from "./descriptors.ts";
 
 export function escapeXmlText(input: string): string {
   return input.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");

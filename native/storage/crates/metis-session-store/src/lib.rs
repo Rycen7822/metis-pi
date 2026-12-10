@@ -28,8 +28,6 @@ pub use safety::{
 pub use store::{
     DEFAULT_COLD_BLOCK_LRU_BYTES, DEFAULT_COLD_LEVEL, DEFAULT_COLD_MAX_RAW_BYTES,
     DEFAULT_COLD_MAX_ROWS, DEFAULT_COLD_SKIP_RAW_BYTES, DEFAULT_DICT_MAX_BYTES,
-    DEFAULT_HOT_TAIL_KEEP, DEFAULT_QUICK_CHECK_BUDGET_MS, DEFAULT_WAL_CAP_BYTES,
-    DEFAULT_WAL_IDLE_BYTES, DbDepthRow, DbStatReport, DbStatRow, EntryRowMeta, ImportStats,
-    MigrateStats, STORAGE_COLD_BLOCK, STORAGE_HOT_SINGLE, SealStats, SessionStore,
-    SessionSummary, StoreOptions, UsageScanBatch,
+    DEFAULT_HOT_TAIL_KEEP, DEFAULT_QUICK_CHECK_BUDGET_MS, EntryRowMeta, ImportStats, MigrateStats,
+    STORAGE_HOT_SINGLE, SealStats, SessionStore, SessionSummary, StoreOptions, UsageScanBatch,
 };

@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createSign } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { redactCredential, CredentialResolutionError } from "./credential-source.ts";
+import { CredentialResolutionError } from "./credential-source.ts";
 
 const DEFAULT_ADC_PATH = join(homedir(), ".config", "gcloud", "application_default_credentials.json");
 const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
@@ -167,14 +167,13 @@ function throwOnTokenExchangeFailure(detail: string, status: number): never {
 	throw new Error(`Gemini ADC token exchange failed (${status}): ${detail.slice(0, 300)}`);
 }
 
-async function exchangeRefreshToken(cfg: AdcFile, signal?: AbortSignal): Promise<CachedToken> {
-	const body = new URLSearchParams({
-		client_id: cfg.client_id ?? "",
-		client_secret: cfg.client_secret ?? "",
-		refresh_token: cfg.refresh_token ?? "",
-		grant_type: "refresh_token",
-	});
-	const res = await fetch(TOKEN_ENDPOINT, {
+async function postTokenExchange(
+	endpoint: string,
+	body: URLSearchParams,
+	label: string,
+	signal?: AbortSignal,
+): Promise<CachedToken> {
+	const res = await fetch(endpoint, {
 		method: "POST",
 		redirect: "error",
 		headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -182,10 +181,18 @@ async function exchangeRefreshToken(cfg: AdcFile, signal?: AbortSignal): Promise
 		signal,
 	});
 	const text = await res.text();
-	if (!res.ok) {
-		throwOnTokenExchangeFailure(text, res.status);
-	}
-	return parseTokenExchangeResponse(text, "Gemini ADC token exchange");
+	if (!res.ok) throwOnTokenExchangeFailure(text, res.status);
+	return parseTokenExchangeResponse(text, label);
+}
+
+async function exchangeRefreshToken(cfg: AdcFile, signal?: AbortSignal): Promise<CachedToken> {
+	const body = new URLSearchParams({
+		client_id: cfg.client_id ?? "",
+		client_secret: cfg.client_secret ?? "",
+		refresh_token: cfg.refresh_token ?? "",
+		grant_type: "refresh_token",
+	});
+	return postTokenExchange(TOKEN_ENDPOINT, body, "Gemini ADC token exchange", signal);
 }
 
 async function exchangeServiceAccountJwt(cfg: AdcFile, signal?: AbortSignal): Promise<CachedToken> {
@@ -214,18 +221,7 @@ async function exchangeServiceAccountJwt(cfg: AdcFile, signal?: AbortSignal): Pr
 		grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
 		assertion: jwt,
 	});
-	const res = await fetch(cfg.token_uri || TOKEN_ENDPOINT, {
-		method: "POST",
-		redirect: "error",
-		headers: { "Content-Type": "application/x-www-form-urlencoded" },
-		body,
-		signal,
-	});
-	const text = await res.text();
-	if (!res.ok) {
-		throwOnTokenExchangeFailure(text, res.status);
-	}
-	return parseTokenExchangeResponse(text, "Gemini ADC service account token exchange");
+	return postTokenExchange(cfg.token_uri || TOKEN_ENDPOINT, body, "Gemini ADC service account token exchange", signal);
 }
 
 export async function getAdcAccessToken(signal?: AbortSignal): Promise<string> {

@@ -384,12 +384,6 @@ pub struct GitChangeSummary {
     pub modified_files: usize,
 }
 
-impl GitChangeSummary {
-    pub fn has_changes(&self) -> bool {
-        self.additions > 0 || self.deletions > 0 || self.modified_files > 0
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ContextUsageSource {
     #[default]
