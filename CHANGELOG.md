@@ -2,6 +2,30 @@
 
 仅保留版本差异摘要。当前行为见 [功能手册](docs/README.md)。此前的详细发布/排查记录可用 `git show 4b1319a:CHANGELOG.md` 查看。
 
+## 1.1.0
+
+### Pi 1.9.0 升级与交互对齐
+
+- 仅支持 Pi 1.9.0，要求 Node.js 22.19.0 或更新版本。随包更新至 36 个 [SDK 补丁](sdk-patches/pi-1.9.0/README.md)（原 `0008`/`0017` 因上游原生提供 `getAllTools().outputSchema` 与脚本内 `api(...)` 而退役）。
+- `tool_search`、Codemode 观察器与 MCP 适配对齐 Pi 1.9.0（脚本外 model-only `tool_search`、脚本内原生 `api()`、MCP `isMcpInputSchemaDeclarable` / `mcpServerSummary` / `getScriptReach`）。
+- 原生 Rust TUI（`metis`）与无头宿主同步支持 Pi 1.9.0 模型 `label`/`rank`、OAuth `loginLabel`/`signedInLabel`、`/login` 冷加载目录以及损坏 `keybindings.json` 的启动告警。
+
+### 原生 Rust SQLite 会话存储引擎与双格式支持
+
+- 新增独立 Rust SQLite 会话存储引擎（`native/storage/crates/metis-session-store`，经 `metis_native.node` 与 SDK 补丁 `0045` 接入 `SessionEntryStore` / `SessionManager`），支持在 `metis-pi.toml` `[sessionStorage]` 下灰度切换 `.db` / `.jsonl` 后端并双格式透明发现与读取。
+- 将 SQLite `PASSIVE`/`TRUNCATE` checkpoint 移出写入热路径，支持压缩后异步冷区 Zstd 合块压缩与二进制资产外置去 base64 落盘，并通过紧凑 `meta_extra` 列消除冷打开时的 payload 解码开销。
+
+### Rust TUI（`metis`）与无头宿主稳定性加固
+
+- 针对 `metis`、`metis-tui-host`、SQLite 存储、扩展桥接与启动器完成多轮深度审计与修复，解决多处并发竞态、panic、死锁、资源/桥接泄漏与非 CLI 会话切换/重载的清理缺口。
+- 严格保持 `metis` 无头宿主零 `@earendil-works/pi-tui` 加载，同时继续保留传统 `pi` 前端与双模式共存。
+
+### 平台原生包拆分、架构模块化与维护
+
+- 将 Linux x64 / Windows x64 预编译原生二进制拆分至独立平台可选包（`@rycen7822/metis-native-linux-x64`、`@rycen7822/metis-native-win32-x64`），停止在仓库内跟踪构建生成的 JS `dist` 产物并改由 `prepack`、CI 与发版流水线按需生成。
+- 抽出 `native/core`（统一跨平台系统原语与 Win32 重叠命名管道 IPC）与 `native/storage` 模块层级，全面重构并精简 Rust、TypeScript、Python 与构建脚本中的重复实现；同步优化双平台 CI 缓存与构建流水线。
+- 补充 [README](README.md) / [中文 README](README.zh-CN.md) 原生 Rust TUI 使用指引与系统架构图。
+
 ## 1.0.0
 
 ### Pi 1.8.0 与 SDK 补丁

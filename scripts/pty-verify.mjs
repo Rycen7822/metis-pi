@@ -382,9 +382,9 @@ try {
     // Drag to the end of the END marker row (past its last cell → boundary).
     const endX = cellOf(endLine, "SELECT_END_MARK", "SELECT_END_MARK".length);
     const copiesBeforeDrag = copiedTexts().length;
-    sendKeys(["-H", ...sgrSeq(0, pressX, beginRow + 1)]);
-    sendKeys(["-H", ...sgrSeq(32, endX, endRow + 1)]);
-    sendKeys(["-H", ...sgrSeq(0, endX, endRow + 1, true)]);
+    sendRaw(sgrMouse(0, pressX, beginRow + 1));
+    sendRaw(sgrMouse(32, endX, endRow + 1));
+    sendRaw(sgrMouse(0, endX, endRow + 1, true));
     // Reverse video proves the one drag selected visible reply cells.
     await waitUntil(() => capture(true).split("\n").some((line) =>
       line.includes("\u001b[7m") && /SELECT_|alpha beta gamma/.test(line)) ? true : undefined,
