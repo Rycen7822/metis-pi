@@ -35,9 +35,11 @@ export default function systemPrompt(pi: ExtensionAPI): void {
       if (readToolSummaryConfig(agentDir).enabled) {
         codemodeLines.push(
           "Provide a concrete, purpose-oriented `toolSummary` naming the goal and target/module (avoid generic labels like 'Run tests'). " +
-            "For multi-phase codemode scripts, group each distinct purpose with `await toolSummary(\"阶段目的与模块\", async (s) => { ... })`; " +
-            "when running sibling `toolSummary` blocks concurrently in Promise.all, call tools and nested groups via `s.*` " +
-            "(e.g. `s.bash`, `s.read`, `s.toolSummary`).",
+            "In codemode, keep grouping light: skip `toolSummary(...)` wrappers for single-purpose scripts (the top-level `toolSummary` " +
+            "suffices), and only use `await toolSummary(\"阶段目的与模块\", async (s) => { ... })` to separate genuinely distinct phases—avoid " +
+            "wrapping trivial single calls, pure JS steps, or nesting unnecessarily. Inside a `toolSummary(...)` block, omit per-call " +
+            "`toolSummary` args on child calls unless a command has an independent non-obvious intent; when running sibling blocks " +
+            "concurrently in Promise.all, invoke tools and nested groups via `s.*` (`s.bash`, `s.read`, `s.toolSummary`).",
         );
       }
       options.sections.metis_codemode = codemodeLines.join("\n");
