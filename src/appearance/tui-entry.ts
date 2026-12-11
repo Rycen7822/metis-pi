@@ -17,6 +17,11 @@ import {
 	ThinkingClickableComponent,
 	ThinkingHeaderComponent,
 } from "../presentation/components/transcript-components.ts";
+import * as toolLayout from "../presentation/components/tool-layout.ts";
+import * as rowsComponents from "../presentation/components/rows.ts";
+
+(globalThis as Record<symbol, unknown>)[Symbol.for("metis-pi.tool-layout.v1")] = toolLayout;
+(globalThis as Record<symbol, unknown>)[Symbol.for("metis-pi.rows.v1")] = rowsComponents;
 
 let cachedColorLevel: ReturnType<typeof resolveColorContext> | undefined;
 function colorLevelOnce(): ReturnType<typeof resolveColorContext> {

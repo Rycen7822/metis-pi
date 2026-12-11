@@ -48,7 +48,7 @@
     "check:condense": "node node_modules/tsc-native/bin/tsc -p config/typescript/condense.json",
     "prepare:subagents": "node --experimental-strip-types scripts/python.mjs scripts/prepare-subagents.py",
     "prepare": "npm run prepare:subagents",
-    "postinstall": "node src/pi-sdk/hydrate-release-assets.mjs && node src/pi-sdk/install.mjs && node src/neural-search/runtime/install.mjs && node src/condense/refresh-prices.mjs",
+    "postinstall": "node src/pi-sdk/hydrate-release-assets.mjs && node src/pi-sdk/build-install-bundles.mjs --phase=pre-sdk && node src/pi-sdk/install.mjs && node src/pi-sdk/build-install-bundles.mjs --phase=post-sdk && node src/neural-search/runtime/install.mjs && node src/condense/refresh-prices.mjs",
     "build:pi-sdk": "node scripts/pi-sdk.mjs package",
     "verify:pi-sdk": "node scripts/pi-sdk.mjs verify",
     "prepare:pi-sdk": "node scripts/pi-sdk.mjs prepare",
@@ -72,6 +72,7 @@
   "dependencies": {
     "@earendil-works/pi-codemode": "1.9.0",
     "@earendil-works/pi-mcp": "1.9.0",
+    "esbuild": "0.28.2",
     "marked": "18.0.11",
     "marked-cjk-friendly": "0.1.2",
     "proper-lockfile": "4.1.2",
@@ -99,7 +100,6 @@
     "tsrs": "7.1.0-beta.tsrs3",
     "typebox": "1.3.27",
     "typescript": "5.9.3",
-    "esbuild": "0.28.2",
     "vitest": "4.1.12"
   },
   "overrides": {

@@ -170,6 +170,124 @@ jobs:
         env:
           VALIDATION: ${{ needs.validation-win32.result }}
         run: test "$VALIDATION" = success
+  native-main-plan:
+    name: Plan rolling native-main publish
+    if: github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: plan
+        name: Compare native source fingerprints with the published native-main manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p .work/native-main
+          gh release download native-main -p metis-native.json -D .work/native-main --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          node scripts/native-release-manifest.mjs plan --previous .work/native-main/metis-native.json
+  build-native-release:
+    name: Build release native binaries · ${{ matrix.pkg }}
+    needs: native-main-plan
+    if: needs.native-main-plan.outputs.publish == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-24.04, platform: linux, pkg: metis-native-linux-x64 }
+          - { os: windows-latest, platform: win32, pkg: metis-native-win32-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-native-platform
+        with:
+          platform: ${{ matrix.platform }}
+          pkg: ${{ matrix.pkg }}
+          mode: release
+          artifact-name: ${{ matrix.pkg }}-release
+          retention-days: '1'
+  publish-native-main:
+    name: Publish rolling native-main pre-release
+    needs: [native-main-plan, build-native-release, test-linux, test-win32]
+    if: >-
+      always() && !cancelled() &&
+      needs.native-main-plan.outputs.publish == 'true' &&
+      needs.build-native-release.result == 'success' &&
+      needs.test-linux.result == 'success' &&
+      needs.test-win32.result == 'success'
+    concurrency:
+      group: native-main-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: metis-native-linux-x64-release
+          path: packages/metis-native-linux-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: metis-native-win32-x64-release
+          path: packages/metis-native-win32-x64
+      - name: Restore Linux executable permissions
+        run: chmod +x packages/metis-native-linux-x64/bin/*
+      - name: Upload archives, then switch the metis-native.json pointer, then prune stale archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$DEFAULT_BRANCH" --jq .sha)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "$DEFAULT_BRANCH moved to $head; the newer run owns native-main."
+            exit 0
+          fi
+          out=.work/native-main
+          mkdir -p "$out"
+          for key in linux-x64 win32-x64; do
+            npm pack --ignore-scripts --pack-destination "$out" "./packages/metis-native-$key"
+            mv "$out"/rycen7822-metis-native-$key-*.tgz "$out/rycen7822-metis-native-$key-main-${GITHUB_SHA::12}.tgz"
+          done
+          node scripts/native-release-manifest.mjs write --dir "$out" --out "$out/metis-native.json" --commit "$GITHUB_SHA"
+          has_release=0
+          can_prune=0
+          if gh release view native-main --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            has_release=1
+            if gh release download native-main -p metis-native.json -O "$out/previous.json" --repo "$GITHUB_REPOSITORY" 2>/dev/null \
+              && jq -e '.platforms | type == "object"' "$out/previous.json" >/dev/null 2>&1; then
+              can_prune=1
+            else
+              echo "::warning::Could not download previous metis-native.json; skipping stale archive pruning."
+            fi
+          fi
+          NOTES="Rolling release-mode native binaries from \`main\` (\`${GITHUB_SHA}\`). metis-native.json binds each archive to its native sources."
+          if [ "$has_release" = 0 ]; then
+            gh release create native-main --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Metis Native (rolling main)" \
+              --notes "$NOTES" --prerelease --latest=false
+          fi
+          gh release upload native-main "$out"/rycen7822-metis-native-*.tgz --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload native-main "$out/metis-native.json" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit native-main --repo "$GITHUB_REPOSITORY" --notes "$NOTES" --prerelease --latest=false
+          if [ "$can_prune" = 1 ]; then
+            keep=$(jq -r '.platforms[]?.archive // empty' "$out/metis-native.json" "$out/previous.json")
+            gh release view native-main --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | while read -r name; do
+              case "$name" in
+                rycen7822-metis-native-*.tgz)
+                  grep -qxF "$name" <<<"$keep" || gh release delete-asset native-main "$name" --repo "$GITHUB_REPOSITORY" --yes
+                  ;;
+              esac
+            done
+          fi
   neural-engine:
     name: Owned Rust search · Linux x64
     needs: admission

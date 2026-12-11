@@ -1,4 +1,3 @@
-import { createRequire } from "node:module";
 import type { ExtensionAPI, ToolDefinition, ToolInfo } from "@earendil-works/pi-coding-agent";
 import type {
   renderToolSignature as RenderToolSignature,
@@ -6,7 +5,7 @@ import type {
 } from "@earendil-works/pi-codemode/declarations";
 import type { isMcpInputSchemaDeclarable as IsMcpInputSchemaDeclarable } from "@earendil-works/pi-mcp";
 import { Type, type Static } from "typebox";
-import { loadHostPackageSync } from "../lazy-extension.ts";
+import { loadHostPackageSync, loadSharedModuleSync } from "../lazy-extension.ts";
 import { safeText, toolBullet } from "../presentation/terminal-text.ts";
 
 type CodemodeDeclarations = {
@@ -46,9 +45,19 @@ let cachedToolSearchUi:
   | undefined;
 function loadToolSearchUiSync() {
   if (!cachedToolSearchUi) {
-    const req = typeof require === "function" ? require : createRequire(import.meta.url);
-    const rows = req("../presentation/components/rows.ts") as typeof import("../presentation/components/rows.ts");
-    const layout = req("../presentation/components/tool-layout.ts") as typeof import("../presentation/components/tool-layout.ts");
+    const hostReq = typeof require === "function" ? require : undefined;
+    const rows = loadSharedModuleSync<typeof import("../presentation/components/rows.ts")>(
+      "metis-pi.rows.v1",
+      import.meta.url,
+      "../presentation/components/rows.ts",
+      hostReq,
+    );
+    const layout = loadSharedModuleSync<typeof import("../presentation/components/tool-layout.ts")>(
+      "metis-pi.tool-layout.v1",
+      import.meta.url,
+      "../presentation/components/tool-layout.ts",
+      hostReq,
+    );
     cachedToolSearchUi = { createHangingText: rows.createHangingText, toolResultBody: layout.toolResultBody };
   }
   return cachedToolSearchUi;

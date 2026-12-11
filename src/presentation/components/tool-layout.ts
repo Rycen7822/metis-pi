@@ -1,7 +1,16 @@
-import { Text, TruncatedText, Container, type Component } from "@earendil-works/pi-tui";
+import type { Component } from "@earendil-works/pi-tui";
+import { loadHostPackageSync } from "../../lazy-extension.ts";
 import { copySourceFor, publishRows, registerProduct, releaseCopyCache } from "../../selection-copy/model.ts";
 import { COMMAND_CONTINUATION_PREFIX, OUTPUT_INITIAL_PREFIX, OUTPUT_SUBSEQUENT_PREFIX,
   toolBullet, type Foreground, type ToolState } from "../terminal-text.ts";
+
+let cachedPiTui: typeof import("@earendil-works/pi-tui") | undefined;
+const loadPiTui = () =>
+  (cachedPiTui ??= loadHostPackageSync<typeof import("@earendil-works/pi-tui")>(
+    import.meta.url,
+    "@earendil-works/pi-tui",
+    typeof require === "function" ? require : undefined,
+  ));
 
 /** Reserve the gutter before wrapping, and keep it out of exact selection copy. */
 export function toolGutter(child: Component, theme: Foreground, kind: "args" | "result" = "result"): Component {
@@ -38,6 +47,7 @@ export function toolGutter(child: Component, theme: Foreground, kind: "args" | "
 }
 
 export function toolCall(title: string, details: readonly string[], theme: Foreground, context?: ToolState): Component {
+  const { Container, Text, TruncatedText } = loadPiTui();
   const heading = new TruncatedText(`${toolBullet(context, theme)} ${title}`, 0, 0);
   if (!details.length) return heading;
   const call = new Container();
@@ -47,5 +57,6 @@ export function toolCall(title: string, details: readonly string[], theme: Foreg
 }
 
 export function toolResultBody(text: string, theme: Foreground): Component {
+  const { Text } = loadPiTui();
   return toolGutter(new Text(text, 0, 0), theme);
 }

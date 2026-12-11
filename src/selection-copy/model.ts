@@ -49,10 +49,20 @@ export function decorationRow(cols: number): CopyRow {
   return { spans: [{ colStart: 0, colEnd: cols, kind: "decoration" }], breakBefore: "hard" };
 }
 
-const byArray = new WeakMap<object, CopySource>();
-const cacheReleasers = new WeakMap<object, () => void>();
-let hits = 0;
-let misses = 0;
+const STATE_KEY = Symbol.for("Rycen7822.metis-pi.selection-copy-state.v1");
+interface SelectionCopyState {
+  byArray: WeakMap<object, CopySource>;
+  cacheReleasers: WeakMap<object, () => void>;
+  hits: number;
+  misses: number;
+}
+const state = ((globalThis as Record<symbol, SelectionCopyState | undefined>)[STATE_KEY] ??= {
+  byArray: new WeakMap<object, CopySource>(),
+  cacheReleasers: new WeakMap<object, () => void>(),
+  hits: 0,
+  misses: 0,
+});
+const { byArray, cacheReleasers } = state;
 
 export function registerProduct(lines: readonly string[], source: CopySource): void {
   byArray.set(lines, source);
@@ -145,11 +155,11 @@ export function copySourceFor(lines: unknown): CopySource | undefined {
 
 export function productFor(lines: unknown): CopyProduct | undefined {
   const found = resolveCopyProduct(copySourceFor(lines));
-  if (found) hits += 1;
-  else misses += 1;
+  if (found) state.hits += 1;
+  else state.misses += 1;
   return found;
 }
 
 export function cacheStats(): { hits: number; misses: number } {
-  return { hits, misses };
+  return { hits: state.hits, misses: state.misses };
 }

@@ -11,6 +11,9 @@ inputs:
   retention-days:
     required: false
     default: '1'
+  artifact-name:
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
@@ -161,7 +164,7 @@ runs:
       run: npm run verify:native-assets
     - uses: actions/upload-artifact@v4
       with:
-        name: ${{ inputs.pkg }}
+        name: ${{ inputs.artifact-name || inputs.pkg }}
         path: |
           packages/${{ inputs.pkg }}/bin/
           packages/${{ inputs.pkg }}/manifest.json

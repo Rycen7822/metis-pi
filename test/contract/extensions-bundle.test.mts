@@ -344,3 +344,95 @@ test("lazy facade tools omit renderCall/renderResult/renderShell until hydrated 
   assert.equal(stub.renderResult, realRenderResult);
   assert.equal(stub.renderShell, "self");
 });
+
+test("bundled web-access resolves typebox and Pi host modules via pi.host-modules.v1 when absent from node_modules", (t) => {
+  const agentDir = temporaryDirectory(t, "metis-web-host-bridge-");
+  const webDist = readFileSync(join(rootDir, "src/pi-web-access/dist/index.js"), "utf8");
+  assert.doesNotMatch(
+    webDist,
+    /^\s*import\b[^;]*from\s+["'](?:typebox(?:\/[^"']*)?|@earendil-works\/pi-(?:coding-agent|ai|tui|agent-core)(?:\/[^"']*)?)["']/m,
+    "pi-web-access/dist/index.js must not retain bare static imports of Pi host modules",
+  );
+  assert.doesNotMatch(
+    webDist,
+    /^\s*import\b[^;]*from\s+["'][^"']+\.ts["']/m,
+    "pi-web-access/dist/index.js must not retain static .ts imports",
+  );
+
+  const res = runIsolatedProbe<{
+    fetchModes: string[];
+    renderedLines: string[];
+  }>(
+    `
+    const codingAgent = await import("@earendil-works/pi-coding-agent");
+    const piAi = await import("@earendil-works/pi-ai");
+    const piAgentCore = await import("@earendil-works/pi-agent-core");
+    const piTui = await import("@earendil-works/pi-tui");
+    const typebox = await import("typebox");
+    const { sdkVersion } = await import(new URL("src/pi-sdk/artifact.mjs", rootUrl).href);
+    const compatCodingAgent = { ...codingAgent, VERSION: sdkVersion };
+    if (typeof codingAgent.SessionManager?.prototype?.getBranchMetadata !== "function") {
+      codingAgent.SessionManager.prototype.getBranchMetadata = function () { return []; };
+    }
+    globalThis[Symbol.for("pi.host-modules.v1")] = {
+      "@earendil-works/pi-coding-agent": compatCodingAgent,
+      "@earendil-works/pi-coding-agent/headless": compatCodingAgent,
+      "@earendil-works/pi-agent-core": piAgentCore,
+      "@earendil-works/pi-ai": { ...piAi, Type: typebox.Type },
+      "@earendil-works/pi-ai/compat": { ...piAi, Type: typebox.Type },
+      "@earendil-works/pi-tui": piTui,
+      typebox,
+    };
+
+    const blockedRe = /^(?:typebox(?:\\/.*)?|@earendil-works\\/pi-(?:coding-agent|ai|tui|agent-core)(?:\\/.*)?)$/;
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (blockedRe.test(specifier)) {
+          const err = new Error("Cannot find package '" + specifier + "' imported from " + (context.parentURL ?? ""));
+          err.code = "ERR_MODULE_NOT_FOUND";
+          throw err;
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+
+    const mod = await import(new URL("src/extensions-bundle/dist/metis-extensions.mjs", rootUrl).href);
+    const webEntry = mod.bundledExtensions.find((e) => e.relativePath === "extensions/web-access.ts");
+    const tools = new Map();
+    const handlers = new Map();
+    const pi = {
+      on(ev, fn) {
+        handlers.set(ev, [...(handlers.get(ev) ?? []), fn]);
+        return () => {};
+      },
+      registerTool(tool) { tools.set(tool.name, tool); },
+      registerCommand() {},
+      registerShortcut() {},
+      registerMessageRenderer() {},
+      appendEntry() {},
+      sendMessage() {},
+    };
+    webEntry.factory(pi);
+    const ctx = {
+      cwd: ${JSON.stringify(agentDir)},
+      hasUI: true,
+      sessionManager: { getBranchMetadata: () => [], getSessionId: () => "prod-sim" },
+      ui: { notify() {}, setStatus() {}, setWidget() {} },
+    };
+    const webTool = tools.get("web_access");
+    const described = await webTool.execute("w-desc", { action: "describe", target: "fetch" }, undefined, undefined, ctx);
+    const theme = { fg: (_c, s) => s, bold: (s) => s };
+    const rendered = webTool.renderCall({ action: "describe", target: "fetch" }, theme, {});
+    const renderedLines = rendered.render(80);
+    for (const fn of handlers.get("session_shutdown") ?? []) await fn({ type: "session_shutdown" }, ctx);
+    return {
+      fetchModes: described.structuredContent.parameters.properties.mode.enum,
+      renderedLines,
+    };
+  `,
+    { PI_CODING_AGENT_DIR: agentDir },
+  );
+
+  assert.deepEqual(res.data.fetchModes, ["readable", "raw", "answer"]);
+  assert.ok(res.data.renderedLines.length > 0);
+});

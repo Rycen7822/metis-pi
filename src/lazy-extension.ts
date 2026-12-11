@@ -128,6 +128,17 @@ export function loadHostPackageSync<T>(
   }
 }
 
+export function loadSharedModuleSync<T>(
+  symbolKey: string,
+  metaUrl: string,
+  specifier: string,
+  hostRequire?: (id: string) => unknown,
+): T {
+  const shared = (globalThis as Record<symbol, T | undefined>)[Symbol.for(symbolKey)];
+  if (shared !== undefined) return shared;
+  return (hostRequire ?? createRequire(metaUrl))(specifier) as T;
+}
+
 export function lazyRequireSync<T>(
   metaUrl: string,
   specifier: string,
