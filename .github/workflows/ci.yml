@@ -170,6 +170,77 @@ jobs:
         env:
           VALIDATION: ${{ needs.validation-win32.result }}
         run: test "$VALIDATION" = success
+  publish-native-main:
+    name: Publish rolling native-main pre-release
+    needs: [build-native-linux, build-native-win32, test-linux, test-win32]
+    if: >-
+      github.event_name == 'push' &&
+      github.ref_type == 'branch' &&
+      github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: metis-native-linux-x64
+          path: packages/metis-native-linux-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: metis-native-win32-x64
+          path: packages/metis-native-win32-x64
+      - name: Restore Linux executable permissions
+        run: chmod +x packages/metis-native-linux-x64/bin/*
+      - name: Pack and publish rolling native-main tarballs when binaries change
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p .work/native-main
+          node -e '
+            const fs = require("node:fs");
+            const out = {};
+            for (const key of ["linux-x64", "win32-x64"]) {
+              const m = JSON.parse(fs.readFileSync(`packages/metis-native-${key}/manifest.json`, "utf8"));
+              out[key] = Object.fromEntries(
+                Object.entries(m.binaries ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, v.sha256])
+              );
+            }
+            fs.writeFileSync(".work/native-main/NATIVE_FINGERPRINT", JSON.stringify(out, null, 2) + "\n");
+          '
+          if gh release download native-main -p NATIVE_FINGERPRINT -O .work/native-main/PREV_FINGERPRINT --repo "$GITHUB_REPOSITORY" 2>/dev/null; then
+            if cmp -s .work/native-main/NATIVE_FINGERPRINT .work/native-main/PREV_FINGERPRINT; then
+              echo "native-main binaries unchanged; skipping release upload."
+              exit 0
+            fi
+          fi
+          rm -f .work/native-main/PREV_FINGERPRINT
+          npm pack --ignore-scripts --pack-destination .work/native-main ./packages/metis-native-linux-x64
+          npm pack --ignore-scripts --pack-destination .work/native-main ./packages/metis-native-win32-x64
+          mv .work/native-main/rycen7822-metis-native-linux-x64-*.tgz .work/native-main/rycen7822-metis-native-linux-x64.tgz
+          mv .work/native-main/rycen7822-metis-native-win32-x64-*.tgz .work/native-main/rycen7822-metis-native-win32-x64.tgz
+          (cd .work/native-main && LC_ALL=C sha256sum rycen7822-metis-native-*.tgz > SHA256SUMS && cat SHA256SUMS)
+          NOTES="Rolling prebuilt native binaries from \`main\` (\`${GITHUB_SHA}\`). Updated automatically by CI when native assets change."
+          if ! gh release view native-main --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create native-main --repo "$GITHUB_REPOSITORY" \
+              --title "Metis Native (rolling main)" \
+              --notes "$NOTES" \
+              --prerelease --latest=false
+          else
+            gh release edit native-main --repo "$GITHUB_REPOSITORY" \
+              --notes "$NOTES" \
+              --prerelease --latest=false
+          fi
+          gh release upload native-main \
+            .work/native-main/rycen7822-metis-native-linux-x64.tgz \
+            .work/native-main/rycen7822-metis-native-win32-x64.tgz \
+            .work/native-main/SHA256SUMS \
+            .work/native-main/NATIVE_FINGERPRINT \
+            --repo "$GITHUB_REPOSITORY" --clobber
   neural-engine:
     name: Owned Rust search · Linux x64
     needs: admission
