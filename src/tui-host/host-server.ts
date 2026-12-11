@@ -802,12 +802,14 @@ export class NativeHostServer {
 
 	private handleEntryAppended(info: SessionAppendNotification): void {
 		if (!this.historyView || this.disposed) return;
-		if (info.entryType === "compaction" || info.entryType === "context_edit") {
+		if (info.entryType === "compaction") {
 			this.historyView.bumpBranchViewEpoch();
 			this.emit("control", "view.invalidated", {
 				snapshot: this.historyView.currentSnapshotKey("chat"),
-				reason: info.entryType === "compaction" ? "compaction" : "context_edit",
+				reason: "compaction",
 			});
+		} else if (info.entryType === "context_edit") {
+			this.historyView.absorbChatContextEditEpoch();
 		}
 		const payload: EntryLinkPayload = {
 			...(info.liveId !== undefined ? { liveId: info.liveId } : {}),

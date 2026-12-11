@@ -1936,4 +1936,223 @@ mod tests {
             "trailing BlockBoundary blank row must not be clickable"
         );
     }
+
+    #[test]
+    fn initial_history_reload_preserves_live_codemode_nested_outputs_diffs_and_thinking_duration() {
+        let mut store = DocStore::new(2 * 1024 * 1024);
+        let theme = metis_tui_render::Theme::metis_default();
+        let snap = sample_snapshot("init");
+        store.set_snapshot(snap.clone());
+
+        let t0 = Instant::now();
+        store.apply_block_delta_at(
+            BlockDeltaPayload {
+                run_id: "r1".into(),
+                live_id: "r1:msg:1".into(),
+                part_id: "0".into(),
+                block_kind: "thinking".into(),
+                offset: 0,
+                delta: "Planning the voxel town".into(),
+            },
+            true,
+            t0,
+        );
+        store.apply_block_delta_at(
+            BlockDeltaPayload {
+                run_id: "r1".into(),
+                live_id: "r1:msg:1".into(),
+                part_id: "1".into(),
+                block_kind: "text".into(),
+                offset: 0,
+                delta: "Building files".into(),
+            },
+            true,
+            t0 + std::time::Duration::from_secs(43),
+        );
+        store.apply_entry_link(EntryLinkPayload {
+            live_id: Some("r1:msg:1".into()),
+            entry_id: "a1".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            durability: Durability::Written,
+            snapshot_leaf_id: Some("a1".into()),
+            store_generation: 1,
+        });
+
+        store.apply_tool_started(ToolStartedPayload {
+            run_id: "r1".into(),
+            live_id: "cm1".into(),
+            tool_call_id: "cm1".into(),
+            parent_tool_call_id: None,
+            group_id: None,
+            tool_name: "codemode".into(),
+            phase: ToolPhase::Executing,
+            args_summary: None,
+            tool_summary: Some("Build engine".into()),
+            rendered_lines: None,
+            rendered_width: None,
+        });
+        store.apply_tool_preview(ToolPreviewPayload {
+            run_id: "r1".into(),
+            live_id: "cm1".into(),
+            tool_call_id: "cm1".into(),
+            parent_tool_call_id: None,
+            preview_text: "await tools.write({ path: 'src/voxel.js', content: 'export const x = 1;' });".into(),
+            replace: false,
+            truncated: false,
+            body_ref: None,
+            rendered_lines: None,
+            rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
+        });
+        store.apply_tool_started(ToolStartedPayload {
+            run_id: "r1".into(),
+            live_id: "cm1/1".into(),
+            tool_call_id: "cm1/1".into(),
+            parent_tool_call_id: Some("cm1".into()),
+            group_id: Some("g1".into()),
+            tool_name: "write".into(),
+            phase: ToolPhase::Executing,
+            args_summary: Some("src/voxel.js".into()),
+            tool_summary: None,
+            rendered_lines: None,
+            rendered_width: None,
+        });
+        store.apply_tool_finished(metis_tui_protocol::ToolFinishedPayload {
+            run_id: "r1".into(),
+            live_id: "cm1/1".into(),
+            tool_call_id: "cm1/1".into(),
+            parent_tool_call_id: Some("cm1".into()),
+            tool_name: "write".into(),
+            is_error: false,
+            duration_ms: Some(12),
+            preview_text: "Successfully wrote 20 bytes to src/voxel.js".into(),
+            truncated: false,
+            body_ref: None,
+            images: Vec::new(),
+            diff: Some("@@ -0,0 +1 @@\n+export const x = 1;".into()),
+            rendered_lines: None,
+            rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
+        });
+        store.apply_tool_finished(metis_tui_protocol::ToolFinishedPayload {
+            run_id: "r1".into(),
+            live_id: "cm1".into(),
+            tool_call_id: "cm1".into(),
+            parent_tool_call_id: None,
+            tool_name: "codemode".into(),
+            is_error: false,
+            duration_ms: Some(250),
+            preview_text: "Script completed\nWall time 0.25 seconds\nOutput:\n{}".into(),
+            truncated: false,
+            body_ref: None,
+            images: Vec::new(),
+            diff: None,
+            rendered_lines: None,
+            rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
+        });
+        store.apply_entry_link(EntryLinkPayload {
+            live_id: Some("cm1".into()),
+            entry_id: "t1".into(),
+            parent_id: Some("a1".into()),
+            entry_type: "message".into(),
+            durability: Durability::Written,
+            snapshot_leaf_id: Some("t1".into()),
+            store_generation: 1,
+        });
+
+        let reload_req = "reload-initial".to_string();
+        let generation = store.register_page_request(reload_req.clone(), PageDirection::Initial);
+        store.apply_history_page(
+            Some(&reload_req),
+            HistoryPagePayload {
+                snapshot: sample_snapshot("t1"),
+                items: vec![
+                    HistoryItem {
+                        entry_id: "a1".into(),
+                        parent_id: None,
+                        entry_type: "message".into(),
+                        role: Some("assistant".into()),
+                        timestamp: "2026-12-11T15:00:00Z".into(),
+                        custom_type: None,
+                        tool_call_id: None,
+                        parent_tool_call_id: None,
+                        group_key: None,
+                        preview_text: Some("Building files".into()),
+                        truncated: false,
+                        oversized: false,
+                        raw_bytes: 256,
+                        body_ref: None,
+                        body: Some(serde_json::json!({
+                            "type": "message",
+                            "message": {
+                                "role": "assistant",
+                                "content": [
+                                    { "type": "thinking", "thinking": "Planning the voxel town" },
+                                    { "type": "text", "text": "Building files" }
+                                ]
+                            }
+                        })),
+                    },
+                    HistoryItem {
+                        entry_id: "t1".into(),
+                        parent_id: Some("a1".into()),
+                        entry_type: "message".into(),
+                        role: Some("toolResult".into()),
+                        timestamp: "2026-12-11T15:00:01Z".into(),
+                        custom_type: None,
+                        tool_call_id: Some("cm1".into()),
+                        parent_tool_call_id: None,
+                        group_key: None,
+                        preview_text: Some("Script completed".into()),
+                        truncated: false,
+                        oversized: false,
+                        raw_bytes: 512,
+                        body_ref: None,
+                        body: Some(serde_json::json!({
+                            "type": "message",
+                            "message": {
+                                "role": "toolResult",
+                                "toolCallId": "cm1",
+                                "toolName": "codemode",
+                                "content": [{ "type": "text", "text": "Script completed\nWall time 0.25 seconds\nOutput:\n{}" }],
+                                "details": {
+                                    "calls": [{
+                                        "id": "cm1/1",
+                                        "name": "write",
+                                        "args": "{\"path\":\"src/voxel.js\",\"content\":\"export const x = 1;",
+                                        "status": "ok",
+                                        "sequence": 1
+                                    }]
+                                }
+                            }
+                        })),
+                    },
+                ],
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 10,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: generation,
+            },
+        );
+
+        let view = store.build_viewport(100, 40, &theme, false, ThinkingDisplayMode::Hidden);
+        let text: String = view.rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Thought for 43s"), "thinking duration should survive reload:\n{text}");
+        assert!(text.contains("export const x = 1;"), "nested write diff should survive reload:\n{text}");
+        assert!(
+            !text.contains("Nested results unavailable"),
+            "live nested results must not regress to unavailable after reload:\n{text}"
+        );
+    }
 }

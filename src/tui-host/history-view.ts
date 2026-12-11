@@ -412,6 +412,8 @@ export class HistoryViewService {
 	private storeGeneration = 1;
 	private branchViewEpoch = 1;
 	private projectionRev = 1;
+	private lastSourceBranchEpoch = 0;
+	private chatIgnoredSourceBranchEpoch = 0;
 	private cachedChatSnapshotKey: SnapshotKey | undefined;
 	private projectedCache = new Map<string, HistoryEntryMetadata[]>();
 	private treeIndex:
@@ -439,6 +441,7 @@ export class HistoryViewService {
 		this.getHighWaterSeq = options.getHighWaterSeq ?? (() => 0);
 		this.getActiveRunIds = options.getActiveRunIds ?? (() => []);
 		this.enrichHistoryItem = options.enrichHistoryItem;
+		this.lastSourceBranchEpoch = this.sourceBranchEpoch();
 	}
 
 	setEnrichHistoryItem(
@@ -452,6 +455,8 @@ export class HistoryViewService {
 		this.storeGeneration++;
 		this.branchViewEpoch++;
 		this.projectionRev++;
+		this.chatIgnoredSourceBranchEpoch = 0;
+		this.lastSourceBranchEpoch = this.sourceBranchEpoch();
 		this.projectedCache.clear();
 		this.treeIndex = undefined;
 		return this.currentSnapshotKey("chat");
@@ -472,18 +477,35 @@ export class HistoryViewService {
 		this.projectionRev++;
 	}
 
+	absorbChatContextEditEpoch(): void {
+		const sourceEpoch = this.sourceBranchEpoch();
+		if (sourceEpoch > this.lastSourceBranchEpoch) {
+			this.chatIgnoredSourceBranchEpoch += 1;
+			this.lastSourceBranchEpoch = sourceEpoch;
+		}
+	}
+
+	private sourceBranchEpoch(): number {
+		return this.source.getBranchViewEpoch?.() ?? 0;
+	}
+
 	private effectiveStoreGeneration(): number {
 		return this.source.getStoreGeneration ? this.source.getStoreGeneration() + this.storeGeneration : this.storeGeneration;
 	}
 
-	private effectiveBranchViewEpoch(): number {
-		return this.source.getBranchViewEpoch ? this.source.getBranchViewEpoch() + this.branchViewEpoch : this.branchViewEpoch;
+	private effectiveBranchViewEpoch(viewKind: HistoryViewKind = "chat"): number {
+		const sourceEpoch = this.sourceBranchEpoch();
+		if (sourceEpoch > this.lastSourceBranchEpoch) {
+			this.lastSourceBranchEpoch = sourceEpoch;
+		}
+		const ignored = viewKind === "chat" ? this.chatIgnoredSourceBranchEpoch : 0;
+		return sourceEpoch + this.branchViewEpoch - ignored;
 	}
 
 	currentSnapshotKey(viewKind: HistoryViewKind = "chat", leafOverride?: string | null): SnapshotKey {
 		const sessionId = this.source.getSessionId();
 		const storeGeneration = this.effectiveStoreGeneration();
-		const branchViewEpoch = this.effectiveBranchViewEpoch();
+		const branchViewEpoch = this.effectiveBranchViewEpoch(viewKind);
 		const snapshotLeafId = leafOverride !== undefined ? leafOverride : this.source.getLeafId();
 		const cacheable = viewKind === "chat" && leafOverride === undefined;
 		const prev = cacheable ? this.cachedChatSnapshotKey : undefined;
@@ -515,7 +537,7 @@ export class HistoryViewService {
 		if (key.connectionId !== this.connectionId) return false;
 		if (key.sessionId !== this.source.getSessionId()) return false;
 		if (key.storeGeneration !== this.effectiveStoreGeneration()) return false;
-		if (key.branchViewEpoch !== this.effectiveBranchViewEpoch()) return false;
+		if (key.branchViewEpoch !== this.effectiveBranchViewEpoch(key.viewKind)) return false;
 		if (key.projectionRev !== this.projectionRev) return false;
 		if (key.snapshotLeafId !== null && !this.source.getEntryMetadata(key.snapshotLeafId)) return false;
 		return true;
@@ -525,7 +547,7 @@ export class HistoryViewService {
 		const cacheKey = [
 			this.source.getSessionId(),
 			this.effectiveStoreGeneration(),
-			this.effectiveBranchViewEpoch(),
+			this.effectiveBranchViewEpoch(viewKind),
 			viewKind,
 			snapshotLeafId ?? "",
 		].join("\0");
@@ -858,7 +880,7 @@ export class HistoryViewService {
 	private getTreeChildrenIndex(): Map<string | null, HistoryEntryMetadata[]> {
 		const sessionId = this.source.getSessionId();
 		const storeGeneration = this.effectiveStoreGeneration();
-		const branchViewEpoch = this.effectiveBranchViewEpoch();
+		const branchViewEpoch = this.effectiveBranchViewEpoch("tree");
 		const leafId = this.source.getLeafId();
 		const idx = this.treeIndex;
 		if (

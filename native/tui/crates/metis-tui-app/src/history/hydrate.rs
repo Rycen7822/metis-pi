@@ -429,9 +429,11 @@ fn hydrate_codemode_nested_calls(
         let parsed_args: Option<Value> = if historical_args.contains_key(&id) {
             None
         } else {
-            call.get("args")
-                .and_then(Value::as_str)
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            call.get("args").and_then(Value::as_str).and_then(|s| {
+                serde_json::from_str::<Value>(s)
+                    .ok()
+                    .or_else(|| parse_truncated_json_object(s))
+            })
         };
         let args_val = historical_args.get(&id).copied().or(parsed_args.as_ref());
         let args_summary = args_val
@@ -793,6 +795,167 @@ fn format_tool_args_summary(tool_name: &str, args: &Value) -> Option<String> {
     str_field(args, &["path", "file_path", "command", "cmd", "pattern", "query", "url"])
 }
 
+const TRUNCATED_ARG_KEYS: &[&str] = &[
+    "path",
+    "file_path",
+    "command",
+    "cmd",
+    "pattern",
+    "query",
+    "url",
+    "toolSummary",
+    "tool_summary",
+];
+
+fn skip_json_ws(s: &str, mut i: usize) -> usize {
+    let bytes = s.as_bytes();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn unescape_partial_json_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn scan_json_string(s: &str, start: usize) -> Option<(String, usize, bool)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if escaped {
+            escaped = false;
+        } else if bytes[i] == b'\\' {
+            escaped = true;
+        } else if bytes[i] == b'"' {
+            let val = serde_json::from_str::<String>(&s[start..=i]).ok()?;
+            return Some((val, i + 1, true));
+        }
+        i += 1;
+    }
+    let mut end = s.len().min(start + 2048);
+    while end > start + 1 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some((unescape_partial_json_str(&s[start + 1..end]), s.len(), false))
+}
+
+fn scan_json_balanced(s: &str, start: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let (mut depth, mut in_str, mut escaped, mut i) = (0usize, false, false, start);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == open {
+            depth += 1;
+        } else if b == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_truncated_json_object(raw: &str) -> Option<Value> {
+    let s = raw.trim_start();
+    if !s.starts_with('{') {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    let bytes = s.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        i = skip_json_ws(s, i);
+        if i >= bytes.len() || bytes[i] == b'}' {
+            break;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let (key, after_key, key_closed) = scan_json_string(s, i)?;
+        if !key_closed {
+            break;
+        }
+        i = skip_json_ws(s, after_key);
+        if bytes.get(i) != Some(&b':') {
+            break;
+        }
+        i = skip_json_ws(s, i + 1);
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'"' => {
+                let Some((val, next_i, closed)) = scan_json_string(s, i) else {
+                    break;
+                };
+                if closed || TRUNCATED_ARG_KEYS.contains(&key.as_str()) {
+                    map.insert(key, Value::String(val));
+                }
+                if !closed {
+                    break;
+                }
+                i = next_i;
+            }
+            b'{' | b'[' => {
+                let close = if bytes[i] == b'{' { b'}' } else { b']' };
+                let Some(next_i) = scan_json_balanced(s, i, bytes[i], close) else {
+                    break;
+                };
+                if let Ok(val) = serde_json::from_str::<Value>(&s[i..next_i]) {
+                    map.insert(key, val);
+                }
+                i = next_i;
+            }
+            _ => {
+                let mut end = i;
+                while end < bytes.len() && !matches!(bytes[end], b',' | b'}') && !bytes[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(&s[i..end]) {
+                    map.insert(key, val);
+                }
+                i = end;
+            }
+        }
+    }
+    (!map.is_empty()).then_some(Value::Object(map))
+}
+
 pub(super) fn infer_language_from_summary(summary: &str) -> Option<String> {
     let raw_token = summary.split_whitespace().next()?;
     let token = strip_line_range_suffix(raw_token);
@@ -1096,5 +1259,86 @@ mod tests {
         );
         let f_body = hydrate_from_history_item(&fallback, &EntryKind::Compaction, &mut ids).unwrap();
         assert_eq!(f_body.blocks[0].text, truncated_preview);
+    }
+
+    #[test]
+    fn hydrates_truncated_codemode_nested_json_args_without_raw_json_fallback() {
+        let mut ids = KittyIdAllocator::default();
+        let item = HistoryItem {
+            entry_id: "cm-trunc".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            role: Some("toolResult".into()),
+            timestamp: "2026-12-11T15:00:00Z".into(),
+            custom_type: None,
+            tool_call_id: Some("call_cm".into()),
+            parent_tool_call_id: None,
+            group_key: None,
+            preview_text: Some("Script completed".into()),
+            truncated: false,
+            oversized: false,
+            raw_bytes: 1024,
+            body_ref: None,
+            body: Some(json!({
+                "type": "message",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call_cm",
+                    "toolName": "codemode",
+                    "content": [{ "type": "text", "text": "Script completed\nWall time 0.2 seconds\nOutput:\n{}" }],
+                    "nestedCalls": {
+                        "calls": [
+                            { "id": "call_cm/1", "name": "write", "status": "ok", "argumentsBytes": 14876 },
+                            { "id": "call_cm/2", "name": "edit", "status": "ok", "argumentsBytes": 9200 },
+                            { "id": "call_cm/3", "name": "bash", "status": "ok", "argumentsBytes": 3000 }
+                        ],
+                        "complete": true
+                    },
+                    "details": {
+                        "calls": [
+                            {
+                                "id": "call_cm/1",
+                                "name": "write",
+                                "args": concat!(
+                                    "{\"path\":\"santa-voxel-town/src/engine/voxelBuilder.js\",",
+                                    "\"content\":\"import * as THREE from 'three';\\n/**\\n * truncated"
+                                ),
+                                "status": "ok",
+                                "sequence": 1
+                            },
+                            {
+                                "id": "call_cm/2",
+                                "name": "edit",
+                                "args": "{\"path\":\"santa-voxel-town/src/world/props.js\",\"edits\":[{\"oldText\":\"abc",
+                                "status": "ok",
+                                "sequence": 2
+                            },
+                            {
+                                "id": "call_cm/3",
+                                "name": "bash",
+                                "args": "{\"command\":\"node --check santa-voxel-town/src/world/props.js && echo ok",
+                                "status": "ok",
+                                "sequence": 3
+                            }
+                        ]
+                    }
+                }
+            })),
+        };
+        let body = hydrate_from_history_item(&item, &EntryKind::ToolResult, &mut ids).unwrap();
+        assert_eq!(body.child_tools.len(), 3);
+        assert_eq!(
+            body.child_tools[0].card.args_summary.as_deref(),
+            Some("santa-voxel-town/src/engine/voxelBuilder.js")
+        );
+        assert_eq!(body.child_tools[0].card.language.as_deref(), Some("js"));
+        assert_eq!(
+            body.child_tools[1].card.args_summary.as_deref(),
+            Some("santa-voxel-town/src/world/props.js")
+        );
+        assert_eq!(
+            body.child_tools[2].card.args_summary.as_deref(),
+            Some("node --check santa-voxel-town/src/world/props.js && echo ok")
+        );
     }
 }

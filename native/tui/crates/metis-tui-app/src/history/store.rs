@@ -15,7 +15,8 @@ use metis_tui_protocol::{
 use metis_tui_render::{ColorCapability, MarkdownOptions, StreamingMarkdown};
 use metis_tui_visual::{CellDimensions, KittyIdAllocator};
 use metis_tui_widgets::{
-    CodemodeExpansionState, THINKING_PEEK_LINES, ThinkingDisplayMode, ToolDiffPayload,
+    CodemodeExpansionState, KnownToolKind, THINKING_PEEK_LINES, ThinkingDisplayMode, ToolCardStatus,
+    ToolDiffPayload,
 };
 
 use crate::appearance_config::{
@@ -25,7 +26,7 @@ use crate::appearance_config::{
 use super::hydrate::{classify_entry_kind, hydrate_from_history_item};
 use super::{
     DEFAULT_DOC_BUDGET_BYTES, DocEntry, EntryKind, HydratedBody, InflightPageRequest,
-    MAX_CONCURRENT_PAGE_REQUESTS, PageApplyOutcome, PageDirection, ScrollAnchor,
+    MAX_CONCURRENT_PAGE_REQUESTS, PageApplyOutcome, PageDirection, ScrollAnchor, ToolCardData,
 };
 
 const MAX_PENDING_LIVE_BUFFER: usize = 512;
@@ -650,11 +651,23 @@ impl DocStore {
         let mut added_entries = 0usize;
         match direction {
             PageDirection::Initial => {
-                let surviving_live: Vec<DocEntry> = self
-                    .entries
-                    .drain(..)
-                    .filter(|e| e.is_live && e.durability.is_none())
-                    .collect();
+                let same_session = self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|cur| cur.session_id == page.snapshot.session_id);
+                let mut surviving_live: Vec<DocEntry> = Vec::new();
+                let mut preserved_by_id: HashMap<String, DocEntry> = HashMap::new();
+                let mut preserved_by_tool_id: HashMap<String, String> = HashMap::new();
+                for entry in self.entries.drain(..) {
+                    if entry.is_live && entry.durability.is_none() {
+                        surviving_live.push(entry);
+                    } else if same_session && entry.hydrated.is_some() {
+                        if let Some(tc_id) = entry_tool_call_id(&entry) {
+                            preserved_by_tool_id.insert(tc_id.to_string(), entry.id.clone());
+                        }
+                        preserved_by_id.insert(entry.id.clone(), entry);
+                    }
+                }
                 self.cached_bytes = 0;
                 self.entries.clear();
                 self.snapshot = Some(page.snapshot);
@@ -666,7 +679,16 @@ impl DocStore {
                 self.awaiting_initial_open = false;
 
                 for item in page.items {
-                    let entry = self.entry_from_history_item(item);
+                    let mut entry = self.entry_from_history_item(item);
+                    if same_session {
+                        let prev = preserved_by_id.remove(&entry.id).or_else(|| {
+                            let key = preserved_by_tool_id.remove(entry_tool_call_id(&entry)?)?;
+                            preserved_by_id.remove(&key)
+                        });
+                        if let Some(prev) = prev {
+                            merge_preserved_live_display(prev, &mut entry);
+                        }
+                    }
                     self.cached_bytes += entry.cached_bytes();
                     self.entries.push(entry);
                     added_entries += 1;
@@ -1232,4 +1254,125 @@ fn upsert_max_index(map: &mut HashMap<String, usize>, key: &str, idx: usize) {
     } else {
         map.insert(key.to_string(), idx);
     }
+}
+
+fn entry_tool_call_id(entry: &DocEntry) -> Option<&str> {
+    entry
+        .hydrated
+        .as_ref()
+        .and_then(|b| b.tool_card.as_ref())
+        .map(|c| c.card.tool_call_id.as_str())
+        .filter(|id| !id.is_empty())
+}
+
+fn entry_kinds_compatible(a: &EntryKind, b: &EntryKind) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (
+                EntryKind::ToolCall | EntryKind::ToolResult,
+                EntryKind::ToolCall | EntryKind::ToolResult
+            )
+        )
+}
+
+fn merge_tool_card_display(old: ToolCardData, new: &mut ToolCardData, is_child: bool) {
+    new.card.codemode_script = new.card.codemode_script.take().or(old.card.codemode_script);
+    if new.card.codemode_groups.is_empty() && !old.card.codemode_groups.is_empty() {
+        new.card.codemode_groups = old.card.codemode_groups;
+    }
+    new.card.diff = new.card.diff.take().or(old.card.diff);
+    let restored_missing = new.card.history_missing_result && !old.card.history_missing_result;
+    if restored_missing || (new.card.output_preview.is_empty() && !old.card.output_preview.is_empty()) {
+        new.card.output_preview = old.card.output_preview;
+        new.card.truncated = old.card.truncated;
+        new.card.total_lines = old.card.total_lines;
+        if !old.card.history_missing_result {
+            new.card.history_missing_result = false;
+        }
+    }
+    if restored_missing {
+        new.card.args_summary = old.card.args_summary.or(new.card.args_summary.take());
+        new.card.language = old.card.language.or(new.card.language.take());
+    } else {
+        new.card.args_summary = new.card.args_summary.take().or(old.card.args_summary);
+        new.card.language = new.card.language.take().or(old.card.language);
+    }
+    new.card.tool_summary = new.card.tool_summary.take().or(old.card.tool_summary);
+    if new.card.diff.is_some() && !old.card.history_missing_result {
+        new.card.history_missing_result = false;
+    }
+    match (&mut new.card.status, old.card.status) {
+        (ToolCardStatus::Succeeded { duration_ms }, ToolCardStatus::Succeeded { duration_ms: old_dur }) => {
+            *duration_ms = (*duration_ms).or(old_dur);
+        }
+        (
+            ToolCardStatus::Failed { duration_ms, exit_code },
+            ToolCardStatus::Failed { duration_ms: old_dur, exit_code: old_code },
+        ) => {
+            *duration_ms = (*duration_ms).or(old_dur);
+            *exit_code = (*exit_code).or(old_code);
+        }
+        _ => {}
+    }
+    new.fetched_text = new.fetched_text.take().or(old.fetched_text);
+    if is_child {
+        new.card.custom_rendered_lines = new.card.custom_rendered_lines.take().or(old.card.custom_rendered_lines);
+    }
+}
+
+fn merge_preserved_live_display(prev: DocEntry, next: &mut DocEntry) {
+    if !entry_kinds_compatible(&prev.kind, &next.kind) {
+        return;
+    }
+    let Some(old_body) = prev.hydrated else {
+        return;
+    };
+    let Some(new_body) = next.hydrated.as_mut() else {
+        next.hydrated = Some(old_body);
+        next.image_rehydration_exhausted = prev.image_rehydration_exhausted;
+        return;
+    };
+    if next.kind == EntryKind::Assistant
+        && prev.kind == EntryKind::Assistant
+        && new_body.thinking_runs.is_empty()
+        && !old_body.thinking_runs.is_empty()
+    {
+        new_body.thinking_runs = old_body.thinking_runs;
+    }
+    if let (Some(old_card), Some(new_card)) = (old_body.tool_card, new_body.tool_card.as_mut())
+        && old_card.card.tool_call_id == new_card.card.tool_call_id
+    {
+        merge_tool_card_display(old_card, new_card, false);
+    }
+    if !old_body.child_tools.is_empty() {
+        if new_body.child_tools.is_empty()
+            && new_body
+                .tool_card
+                .as_ref()
+                .is_some_and(|c| c.card.kind() == KnownToolKind::Codemode)
+        {
+            new_body.child_tools = old_body.child_tools;
+        } else if !new_body.child_tools.is_empty() {
+            let mut old_children: HashMap<String, ToolCardData> = old_body
+                .child_tools
+                .into_iter()
+                .map(|c| (c.card.tool_call_id.clone(), c))
+                .collect();
+            for new_child in &mut new_body.child_tools {
+                if let Some(old_child) = old_children.remove(&new_child.card.tool_call_id) {
+                    merge_tool_card_display(old_child, new_child, true);
+                }
+            }
+        }
+    }
+    if !old_body.images.is_empty()
+        && old_body.images.len() == new_body.images.len()
+        && new_body.images.iter().any(|img| img.png_bytes.is_none())
+        && old_body.images.iter().all(|img| img.png_bytes.is_some())
+    {
+        new_body.images = old_body.images;
+        next.image_rehydration_exhausted = prev.image_rehydration_exhausted;
+    }
+    new_body.recompute_bytes();
 }

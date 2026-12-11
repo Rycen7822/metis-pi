@@ -1039,7 +1039,51 @@ test("single-owner UDS rejects second client and abrupt disconnect fails closed 
 	});
 	assert.equal(secondClosed, true);
 
-	sm.append({ id: "cmp-live", type: "compaction", firstKeptEntryId: "cmp-live", summary: "sum" });
+	sm.append({ id: "u-err-1", type: "message", message: { role: "user", content: "hello" } });
+	sm.append({ id: "a-err-1", parentId: "u-err-1", type: "message", message: { role: "assistant", content: "hi" } });
+	sm.append({ id: "u-err-2", parentId: "a-err-1", type: "message", message: { role: "user", content: "next" } });
+	sm.append({
+		id: "a-err-2",
+		parentId: "u-err-2",
+		type: "message",
+		message: { role: "assistant", stopReason: "error", errorMessage: "high demand", content: [] },
+	});
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "open-chat-ce",
+		type: "history.open",
+		payload: { viewKind: "chat", maxItems: 2, maxBytes: 64 * 1024, viewportGeneration: 1 },
+	});
+	const pageBeforeCe = await harness.nextFrame((f) => f.type === "history.page" && f.id === "open-chat-ce");
+	assert.equal(pageBeforeCe.payload.stale, false);
+	assert.ok(pageBeforeCe.payload.olderCursor);
+
+	sm.append({ id: "ce-retry", parentId: "a-err-2", type: "context_edit", targetId: "a-err-2", replacement: null });
+	const ceLink = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "ce-retry");
+	assert.equal(ceLink.payload.entryType, "context_edit");
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "before-after-ce",
+		type: "history.before",
+		payload: {
+			snapshot: pageBeforeCe.payload.snapshot,
+			cursor: pageBeforeCe.payload.olderCursor,
+			maxItems: 2,
+			maxBytes: 64 * 1024,
+			viewportGeneration: 1,
+		},
+	});
+	const olderAfterCe = await harness.nextFrame((f) => f.type === "history.page" && f.id === "before-after-ce");
+	assert.equal(olderAfterCe.payload.stale, false, "chat pagination snapshot must stay valid across context_edit");
+	assert.deepEqual(
+		olderAfterCe.payload.items.map((it) => it.entryId),
+		["u-err-1", "a-err-1"],
+	);
+
+	sm.append({ id: "cmp-live", parentId: "ce-retry", type: "compaction", firstKeptEntryId: "cmp-live", summary: "sum" });
 	const inv = await harness.nextFrame((f) => f.type === "view.invalidated");
 	assert.equal(inv.payload.reason, "compaction");
 
