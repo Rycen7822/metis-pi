@@ -6566,3 +6566,146 @@ fn codemode_mouse_clicks_toggle_script_child_and_output_independently_and_ignore
     let reset_text = lines(&app).join("\n");
     assert!(!reset_text.contains("const x = await") && !reset_text.contains("Script output"), "Ctrl+O resets sub-overrides");
 }
+
+#[test]
+fn streaming_thinking_peeks_and_auto_folds_even_with_hide_thinking_block_and_ctrl_t() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let t0 = Instant::now();
+    let thinking_lines = (1..=10)
+        .map(|i| format!("- step {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::Response(metis_tui_protocol::ResponsePayload {
+            request_id: "sync-settings".into(),
+            ok: true,
+            result: Some(serde_json::json!({ "hideThinkingBlock": true })),
+            error: None,
+        }),
+    ));
+    app.apply_hide_thinking_block(true);
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(2),
+        Message::RunStarted(RunStartedPayload {
+            run_id: "run-peek-1".into(),
+            session_id: "sess-1".into(),
+            stream_kind: metis_tui_protocol::StreamKind::Main,
+        }),
+    ));
+    app.store.doc.apply_block_delta_at(
+        BlockDeltaPayload {
+            run_id: "run-peek-1".into(),
+            live_id: "run-peek-1:msg:1".into(),
+            part_id: "0".into(),
+            block_kind: "thinking".into(),
+            offset: 0,
+            delta: thinking_lines.clone(),
+        },
+        true,
+        t0,
+    );
+    app.mark_full_dirty();
+
+    let f_live = app.render_frame(100, 32);
+    let live_text: Vec<String> = f_live.transcript_rows.iter().map(|r| r.plain_text()).collect();
+    assert!(
+        live_text.iter().any(|l| l.contains("│ … 4 above of 10 lines")),
+        "streaming thinking must still show rolling peek window when hideThinkingBlock=true: {live_text:?}"
+    );
+    assert!(live_text.iter().any(|l| l.contains("step 10")));
+
+    app.store.doc.apply_block_delta_at(
+        BlockDeltaPayload {
+            run_id: "run-peek-1".into(),
+            live_id: "run-peek-1:msg:1".into(),
+            part_id: "1".into(),
+            block_kind: "text".into(),
+            offset: 0,
+            delta: "Done.".into(),
+        },
+        true,
+        t0 + Duration::from_secs(3),
+    );
+    app.mark_full_dirty();
+    let f_done = app.render_frame(100, 32);
+    let done_text: Vec<String> = f_done.transcript_rows.iter().map(|r| r.plain_text()).collect();
+    assert!(
+        done_text.iter().any(|l| l.trim() == "Thought for 3s"),
+        "completed thinking must auto-fold after streaming: {done_text:?}"
+    );
+    assert!(!done_text.iter().any(|l| l.contains("step 10")));
+
+    let _ = app.handle_key_sequence("\x14", ctx, t0 + Duration::from_secs(4));
+    assert_eq!(app.store.thinking_mode, metis_tui_widgets::ThinkingDisplayMode::Expanded);
+    let hide_cmds = app.handle_key_sequence("\x14", ctx, t0 + Duration::from_secs(5));
+    assert_eq!(app.store.thinking_mode, metis_tui_widgets::ThinkingDisplayMode::Hidden);
+    assert!(
+        hide_cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(e)
+                if matches!(
+                    &e.message,
+                    Message::SettingsUpdate(p)
+                        if p.patch.get("hideThinkingBlock") == Some(&serde_json::json!(true))
+                            && p.patch.get("ui.thinkingMode").is_none()
+                )
+        )),
+        "Ctrl+T hide must persist hideThinkingBlock without clobbering ui.thinkingMode"
+    );
+
+    app.store.doc.apply_block_delta_at(
+        BlockDeltaPayload {
+            run_id: "run-peek-1".into(),
+            live_id: "run-peek-1:msg:2".into(),
+            part_id: "0".into(),
+            block_kind: "thinking".into(),
+            offset: 0,
+            delta: thinking_lines.clone(),
+        },
+        true,
+        t0 + Duration::from_secs(6),
+    );
+    app.mark_full_dirty();
+    let f_next = app.render_frame(100, 32);
+    let next_text: Vec<String> = f_next.transcript_rows.iter().map(|r| r.plain_text()).collect();
+    assert!(
+        next_text.iter().any(|l| l.contains("│ … 4 above of 10 lines")),
+        "next streaming thought after Ctrl+T hide must still peek: {next_text:?}"
+    );
+
+    let _ = app.handle_key_sequence("\x14", ctx, t0 + Duration::from_secs(7));
+    let _ = app.handle_key_sequence("\x14", ctx, t0 + Duration::from_secs(8));
+    let f_mid_hide = app.render_frame(100, 32);
+    let mid_hide_text: Vec<String> = f_mid_hide.transcript_rows.iter().map(|r| r.plain_text()).collect();
+    assert!(
+        !mid_hide_text.iter().any(|l| l.contains("│ … 4 above of 10 lines")),
+        "Ctrl+T hide mid-thought must collapse active streaming thought immediately: {mid_hide_text:?}"
+    );
+
+    app.set_thinking_mode(metis_tui_widgets::ThinkingDisplayMode::Hidden);
+    app.store.doc.apply_block_delta_at(
+        BlockDeltaPayload {
+            run_id: "run-peek-1".into(),
+            live_id: "run-peek-1:msg:3".into(),
+            part_id: "0".into(),
+            block_kind: "thinking".into(),
+            offset: 0,
+            delta: thinking_lines,
+        },
+        true,
+        t0 + Duration::from_secs(9),
+    );
+    app.mark_full_dirty();
+    let f_explicit = app.render_frame(100, 32);
+    let explicit_text: Vec<String> = f_explicit.transcript_rows.iter().map(|r| r.plain_text()).collect();
+    assert!(
+        !explicit_text.iter().any(|l| l.contains("│ … 4 above of 10 lines")),
+        "explicit ui.thinkingMode=hidden must keep streaming thinking collapsed: {explicit_text:?}"
+    );
+}

@@ -186,6 +186,28 @@ impl DocStore {
         }
     }
 
+    pub fn hide_active_thinking_runs(&mut self) {
+        let mut changed = false;
+        for &idx in &self.live_indices {
+            let Some(entry) = self.entries.get(idx).filter(|e| e.kind == EntryKind::Assistant && e.is_live) else {
+                continue;
+            };
+            let Some(body) = &entry.hydrated else {
+                continue;
+            };
+            for (run_idx, clock) in body.thinking_runs.iter().enumerate() {
+                if clock.is_open() {
+                    self.thinking_overrides
+                        .insert((entry.id.clone(), run_idx), ThinkingDisplayMode::Hidden);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.invalidate_all_renders();
+        }
+    }
+
     pub fn set_thinking_policies(
         &mut self,
         streaming: ThinkingDisplayMode,

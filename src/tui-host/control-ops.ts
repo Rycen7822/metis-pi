@@ -201,11 +201,11 @@ function readMetisAppearanceOverlay(
 	if (thinking) {
 		const streaming = typeof thinking.streaming === "string" ? thinking.streaming.trim().toLowerCase() : undefined;
 		const completed = typeof thinking.completed === "string" ? thinking.completed.trim().toLowerCase() : undefined;
-		if (completed === "full" || streaming === "full") {
+		if (completed === "full") {
 			out["ui.thinkingMode"] = "expanded";
 		} else if (streaming === "peek") {
-			out["ui.thinkingMode"] = out.hideThinkingBlock === true ? "hidden" : "peek";
-		} else if (streaming === "collapsed" || completed === "collapsed") {
+			out["ui.thinkingMode"] = "peek";
+		} else if (streaming === "collapsed") {
 			out["ui.thinkingMode"] = "hidden";
 		}
 	}
@@ -258,8 +258,6 @@ function buildMetisAppearancePatch(patch: Record<string, unknown>): MetisConfig 
 			if (val === "expanded") setThinking("full", "full");
 			else if (val === "peek") setThinking("peek", "collapsed");
 			else setThinking("collapsed", "collapsed");
-		} else if (key === "hideThinkingBlock" && typeof val === "boolean" && patch["ui.thinkingMode"] === undefined) {
-			setThinking(val ? "collapsed" : "full", val ? "collapsed" : "full");
 		}
 	}
 	return Object.keys(appearance).length > 0 ? { appearance } : undefined;

@@ -4203,6 +4203,23 @@ test("cutover host contracts: fail-closed metis-pi.toml, live-leaf /tree, auth l
 	assert.equal(readBack["footer.details"], false);
 	assert.match(readFileSync(tomlPath, "utf8"), /\[mcp\]/);
 
+	const smHidden = {
+		...sm,
+		getHideThinkingBlock: () => true,
+		setHideThinkingBlock: () => {},
+	};
+	assert.equal(
+		readHostSettings(smHidden, dir)["ui.thinkingMode"],
+		"peek",
+		"hideThinkingBlock=true must not override metis-pi.toml streaming=peek",
+	);
+	await applyHostSettingsPatch(smHidden, { hideThinkingBlock: true }, dir);
+	assert.equal(
+		readHostSettings(smHidden, dir)["ui.thinkingMode"],
+		"peek",
+		"Ctrl+T hideThinkingBlock patch must not overwrite metis-pi.toml streaming=peek",
+	);
+
 	const bootSm = new FakeSessionManager("sess-live-tree");
 	const hv = new HistoryViewService(bootSm, { connectionId: "conn-tree" });
 	const emptyOpen = hv.open({ viewKind: "chat", maxItems: 20, maxBytes: 64 * 1024, viewportGeneration: 1 });

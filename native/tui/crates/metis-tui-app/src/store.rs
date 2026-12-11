@@ -412,15 +412,22 @@ impl AppStore {
         self.working_indicator.snapshot.thinking_open = false;
     }
 
+    pub fn apply_hide_thinking_block(&mut self, hide: bool) {
+        self.thinking_mode = if hide {
+            ThinkingDisplayMode::Hidden
+        } else {
+            ThinkingDisplayMode::Expanded
+        };
+        self.doc.set_thinking_explicitly_hidden(false);
+        self.doc.clear_thinking_overrides();
+        if hide {
+            self.doc.hide_active_thinking_runs();
+        }
+    }
+
     pub fn toggle_thinking_visible(&mut self) -> bool {
         let expanded = self.thinking_mode != ThinkingDisplayMode::Expanded;
-        self.thinking_mode = if expanded {
-            ThinkingDisplayMode::Expanded
-        } else {
-            ThinkingDisplayMode::Hidden
-        };
-        self.doc.set_thinking_explicitly_hidden(!expanded);
-        self.doc.clear_thinking_overrides();
+        self.apply_hide_thinking_block(!expanded);
         expanded
     }
 

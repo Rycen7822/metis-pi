@@ -335,6 +335,12 @@ impl AppState {
         self.mark_full_dirty();
     }
 
+    pub fn apply_hide_thinking_block(&mut self, hide: bool) {
+        self.store.apply_hide_thinking_block(hide);
+        self.store.doc.invalidate_all_renders();
+        self.mark_full_dirty();
+    }
+
     pub fn set_tools_expanded(&mut self, expanded: bool) -> Vec<AppCommand> {
         self.store.tools_expanded = expanded;
         self.store.doc.clear_local_expanded_overrides();

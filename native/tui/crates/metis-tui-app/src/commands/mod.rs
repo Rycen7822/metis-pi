@@ -1787,12 +1787,7 @@ fn apply_local_setting(app: &mut AppState, id: &str, value: &Value) -> Vec<AppCo
         }
         "hideThinkingBlock" => {
             if let Some(b) = value.as_bool() {
-                let mode = if b {
-                    ThinkingDisplayMode::Hidden
-                } else {
-                    ThinkingDisplayMode::Expanded
-                };
-                app.set_thinking_mode(mode);
+                app.apply_hide_thinking_block(b);
             }
         }
         "fullscreenCopyOnSelect" => {

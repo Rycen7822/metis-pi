@@ -991,21 +991,20 @@ fn apply_host_display_settings(app: &mut AppState, result: &Value) {
     if let Some(mode_str) = settings.get("ui.thinkingMode").and_then(Value::as_str) {
         app.set_thinking_mode(super::parse_thinking_display_mode(mode_str));
     } else if let Some(hide_thinking) = settings.get("hideThinkingBlock").and_then(Value::as_bool) {
-        let mode = if hide_thinking {
-            metis_tui_widgets::ThinkingDisplayMode::Hidden
+        if hide_thinking {
+            app.apply_hide_thinking_block(true);
         } else {
-            match (app.appearance.thinking_streaming, app.appearance.thinking_completed) {
-                (_, crate::appearance_config::ThinkingCompletedPolicy::Full)
-                | (crate::appearance_config::ThinkingStreamingPolicy::Full, _) => {
-                    metis_tui_widgets::ThinkingDisplayMode::Expanded
-                }
-                (crate::appearance_config::ThinkingStreamingPolicy::Peek, _) => {
-                    metis_tui_widgets::ThinkingDisplayMode::Peek
-                }
-                _ => metis_tui_widgets::ThinkingDisplayMode::Hidden,
-            }
-        };
-        app.set_thinking_mode(mode);
+            use crate::appearance_config::{ThinkingCompletedPolicy, ThinkingStreamingPolicy};
+            use metis_tui_widgets::ThinkingDisplayMode;
+            app.store.thinking_mode = match (app.appearance.thinking_streaming, app.appearance.thinking_completed) {
+                (_, ThinkingCompletedPolicy::Full) => ThinkingDisplayMode::Expanded,
+                (ThinkingStreamingPolicy::Peek, _) => ThinkingDisplayMode::Peek,
+                _ => ThinkingDisplayMode::Hidden,
+            };
+            app.store.doc.set_thinking_explicitly_hidden(false);
+            app.store.doc.invalidate_all_renders();
+            app.mark_full_dirty();
+        }
     }
     if let Some(tools_exp) = settings.get("ui.toolsExpanded").and_then(Value::as_bool) {
         app.store.tools_expanded = tools_exp;

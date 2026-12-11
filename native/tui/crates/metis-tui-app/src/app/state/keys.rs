@@ -445,12 +445,7 @@ impl AppState {
                 self.store.thinking_mode,
                 metis_tui_widgets::ThinkingDisplayMode::Expanded
             );
-            let next_mode = if expanded {
-                metis_tui_widgets::ThinkingDisplayMode::Expanded
-            } else {
-                metis_tui_widgets::ThinkingDisplayMode::Hidden
-            };
-            self.set_thinking_mode(next_mode);
+            self.apply_hide_thinking_block(!expanded);
             self.store.push_notification(
                 NotifyLevel::Info,
                 if expanded { "Thinking blocks: visible" } else { "Thinking blocks: hidden" },
@@ -458,13 +453,11 @@ impl AppState {
             let mut cmds = Vec::new();
             if self.store.connection.is_ready() {
                 let req_id = self.next_req_id("setthink");
-                let mode_str = if expanded { "expanded" } else { "hidden" };
                 cmds.push(AppCommand::control(
                     Some(req_id),
                     Message::SettingsUpdate(SettingsUpdatePayload {
                         patch: serde_json::json!({
                             "hideThinkingBlock": !expanded,
-                            "ui.thinkingMode": mode_str,
                         }),
                     }),
                 ));
