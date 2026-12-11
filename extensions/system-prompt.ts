@@ -36,7 +36,8 @@ export default function systemPrompt(pi: ExtensionAPI): void {
         codemodeLines.push(
           "Provide a concrete, purpose-oriented `toolSummary` naming the goal and target/module (avoid generic labels like 'Run tests'). " +
             "For multi-phase codemode scripts, group each distinct purpose with `await toolSummary(\"阶段目的与模块\", async (s) => { ... })`; " +
-            "when running sibling `toolSummary` blocks concurrently in Promise.all, call tools via `s.*` (e.g. `s.bash`, `s.read`).",
+            "when running sibling `toolSummary` blocks concurrently in Promise.all, call tools and nested groups via `s.*` " +
+            "(e.g. `s.bash`, `s.read`, `s.toolSummary`).",
         );
       }
       options.sections.metis_codemode = codemodeLines.join("\n");

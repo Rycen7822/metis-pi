@@ -226,6 +226,87 @@ test("QuickJS toolSummary(label, fn) isolates concurrent groups, propagates retu
     assert.equal(exitRes.ok, true);
     assert.equal(exitStarted.length, 1);
     assert.deepEqual(exitEnded, [{ id: exitStarted[0]!.id, ok: true }]);
+
+    const nestedStarted: Array<{ id: string; summary: string; parentGroupId?: string }> = [];
+    const nestedCalls: Array<{ label: string; groupId?: string }> = [];
+    const prevLen = callAttribution.length;
+    const nestedRes = await sandbox.execute(
+      `
+      await toolSummary("Outer Mixed", async (outer) => {
+        await Promise.all([
+          toolSummary("Inner Par 1", async (s) => s.echo({ label: "ip-1", delayMs: 5 })),
+          toolSummary("Inner Par 2", async (s) => s.echo({ label: "ip-2", delayMs: 2 })),
+        ]);
+        await toolSummary("Inner Ser 3 Pure", async () => 123);
+        await toolSummary("Inner Ser 4 Tool", async (s) => s.echo({ label: "is-4", delayMs: 2 }));
+        await outer.echo({ label: "outer-tail" });
+      });
+      await toolSummary("Outer Post-Await Par", async (outer) => {
+        await outer.echo({ label: "pre-par", delayMs: 2 });
+        await Promise.all([
+          toolSummary("Post Par 1", async (s) => s.echo({ label: "pp-1", delayMs: 5 })),
+          toolSummary("Post Par 2", async (s) => s.echo({ label: "pp-2", delayMs: 2 })),
+        ]);
+        await tools.echo({ label: "unscoped-after-par" });
+      });
+      await toolSummary("Outer Microtask", async () => {
+        await Promise.resolve();
+        await toolSummary("Microtask Child", async () => 1);
+      });
+      await toolSummary("Deep L1", async () => {
+        await tools.echo({ label: "l1", delayMs: 1 });
+        await toolSummary("Deep L2", async () => {
+          await tools.echo({ label: "l2", delayMs: 1 });
+          await toolSummary("Deep L3", async () => tools.echo({ label: "l3" }));
+        });
+      });
+      await Promise.all([
+        toolSummary("Sync Sibling A", () => "a"),
+        toolSummary("Sync Sibling B", () => "b"),
+      ]);
+      await Promise.all([
+        toolSummary("Par With Ungrouped", async (s) => s.echo({ label: "pwu", delayMs: 5 })),
+        tools.echo({ label: "parallel-ungrouped", delayMs: 1 }),
+      ]);
+      await Promise.all([
+        toolSummary("Conc A", async (sA) => {
+          await sA.echo({ label: "ca-1", delayMs: 2 });
+          await sA.toolSummary("Conc A Sub", async (sub) => sub.echo({ label: "ca-sub", delayMs: 2 }));
+        }),
+        toolSummary("Conc B", async (sB) => sB.echo({ label: "cb-1", delayMs: 15 })),
+      ]);
+      `,
+      { onGroupStart: (ev) => nestedStarted.push(ev) },
+    );
+    assert.equal(nestedRes.ok, true);
+    nestedCalls.push(...callAttribution.slice(prevLen));
+    const nByLabel = new Map(nestedStarted.map((g) => [g.summary, g]));
+    const nAttr = new Map(nestedCalls.map((c) => [c.label, c.groupId]));
+
+    const outerMixedId = nByLabel.get("Outer Mixed")?.id;
+    assert.equal(nByLabel.get("Outer Mixed")?.parentGroupId, undefined);
+    assert.equal(nByLabel.get("Inner Par 1")?.parentGroupId, outerMixedId);
+    assert.equal(nByLabel.get("Inner Par 2")?.parentGroupId, outerMixedId);
+    assert.equal(nByLabel.get("Inner Ser 3 Pure")?.parentGroupId, outerMixedId);
+    assert.equal(nByLabel.get("Inner Ser 4 Tool")?.parentGroupId, outerMixedId);
+    assert.equal(nAttr.get("is-4"), nByLabel.get("Inner Ser 4 Tool")?.id);
+    assert.equal(nAttr.get("outer-tail"), outerMixedId);
+
+    const outerPostId = nByLabel.get("Outer Post-Await Par")?.id;
+    assert.equal(nByLabel.get("Post Par 1")?.parentGroupId, outerPostId);
+    assert.equal(nByLabel.get("Post Par 2")?.parentGroupId, outerPostId);
+    assert.equal(nAttr.get("unscoped-after-par"), outerPostId);
+
+    assert.equal(nByLabel.get("Microtask Child")?.parentGroupId, nByLabel.get("Outer Microtask")?.id);
+    assert.equal(nByLabel.get("Deep L2")?.parentGroupId, nByLabel.get("Deep L1")?.id);
+    assert.equal(nByLabel.get("Deep L3")?.parentGroupId, nByLabel.get("Deep L2")?.id);
+    assert.equal(nByLabel.get("Sync Sibling A")?.parentGroupId, undefined);
+    assert.equal(nByLabel.get("Sync Sibling B")?.parentGroupId, undefined);
+    assert.equal(nAttr.get("parallel-ungrouped"), undefined);
+    assert.equal(nByLabel.get("Conc A")?.parentGroupId, undefined);
+    assert.equal(nByLabel.get("Conc B")?.parentGroupId, undefined);
+    assert.equal(nByLabel.get("Conc A Sub")?.parentGroupId, nByLabel.get("Conc A")?.id);
+    assert.equal(nAttr.get("ca-sub"), nByLabel.get("Conc A Sub")?.id);
   } finally {
     await sandbox.close();
   }

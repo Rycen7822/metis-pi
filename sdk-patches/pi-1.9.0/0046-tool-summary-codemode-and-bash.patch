@@ -105,11 +105,12 @@ diff --git a/packages/codemode/src/runtime/prelude-source.ts b/packages/codemode
 index 4347d8d..e0d30a6 100644
 --- a/packages/codemode/src/runtime/prelude-source.ts
 +++ b/packages/codemode/src/runtime/prelude-source.ts
-@@ -142,15 +142,30 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -142,15 +142,43 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  	})();
  	const stringify = JSON.stringify;
  	const parse = JSON.parse;
 +	const PromiseCtor = Promise;
++	const resolvedPromise = PromiseCtor.resolve();
  	const promiseThen = Promise.prototype.then;
  	const ErrorCtor = Error;
  	const TypeErrorCtor = TypeError;
@@ -118,25 +119,37 @@ index 4347d8d..e0d30a6 100644
 +	const syncGroupStack = [];
 +	const liveGroupStack = [];
 +	const liveGroupParents = new Map();
++	const justYieldedThisTurn = new Set();
 +	const closedGroups = new Set();
  	const limits = limitsJson === undefined ? null : parse(limitsJson);
  	let inputChars = 0;
  	let nextId = 1;
 +	let nextGroupId = 1;
  	let finished = false;
-+	const singleLinearLiveGroup = () => {
-+		if (liveGroupStack.length === 0) return undefined;
-+		for (let i = 1; i < liveGroupStack.length; i++) {
-+			if (liveGroupParents.get(liveGroupStack[i]) !== liveGroupStack[i - 1]) return undefined;
++	const singleLinearLiveGroup = (excludeSet) => {
++		let prev;
++		for (let i = 0; i < liveGroupStack.length; i++) {
++			const id = liveGroupStack[i];
++			if (excludeSet && excludeSet.has(id)) continue;
++			if (prev !== undefined && liveGroupParents.get(id) !== prev) return undefined;
++			prev = id;
 +		}
-+		return liveGroupStack[liveGroupStack.length - 1];
++		if (excludeSet && excludeSet.size > 0) {
++			for (let i = 0; i < liveGroupStack.length; i++) {
++				const id = liveGroupStack[i];
++				if (!excludeSet.has(id)) continue;
++				const parent = liveGroupParents.get(id);
++				if (parent !== prev && !excludeSet.has(parent)) return undefined;
++			}
++		}
++		return prev;
 +	};
 +	const activeToolGroupId = () =>
-+		syncGroupStack.length > 0 ? syncGroupStack[syncGroupStack.length - 1] : singleLinearLiveGroup();
++		syncGroupStack.length > 0 ? syncGroupStack[syncGroupStack.length - 1] : singleLinearLiveGroup(justYieldedThisTurn);
  	// Thrown by exit() to unwind the script after it already reported success.
  	const EXIT = Object.freeze({});
  
-@@ -211,9 +226,9 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -211,9 +239,9 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  		}
  	}
  
@@ -148,7 +161,7 @@ index 4347d8d..e0d30a6 100644
  				let json;
  				try {
  					json = serialize(spread ? args : args[0]);
-@@ -230,22 +245,19 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -230,22 +258,19 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  				const id = nextId++;
  				inputChars += chars;
  				pending.set(id, { resolve, reject, chars });
@@ -177,7 +190,7 @@ index 4347d8d..e0d30a6 100644
  	Object.freeze(allTools);
  
  	// A member spelled like exactly one member but for case and punctuation is that member: models trained on other
-@@ -282,39 +294,52 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -282,39 +307,52 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  
  	// Models often write a namespace as a member: tools.a__b.c (or tools.a.b.c) calls tools.a__b__c. A namespace is a
  	// frozen function holding the tools below it, never listed in tools; calling it, as models also do, says what to call.
@@ -262,13 +275,14 @@ index 4347d8d..e0d30a6 100644
  
  	const globalNamespaces = new Map();
  	for (const { name, spread } of parse(globalsJson)) {
-@@ -500,6 +525,14 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -500,6 +538,15 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  			done(false, describeError(error));
  			throw EXIT;
  		}
 +		while (liveGroupStack.length > 0) {
 +			const gid = liveGroupStack.pop();
 +			liveGroupParents.delete(gid);
++			justYieldedThisTurn.delete(gid);
 +			if (!closedGroups.has(gid)) {
 +				closedGroups.add(gid);
 +				bridge("group_end", gid, true, undefined);
@@ -277,7 +291,7 @@ index 4347d8d..e0d30a6 100644
  		done(true, undefined, writesJson);
  		throw EXIT;
  	}
-@@ -512,12 +545,84 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -512,12 +559,84 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  	}
  	Object.freeze(console);
  
@@ -299,21 +313,20 @@ index 4347d8d..e0d30a6 100644
 +		}
 +		const id = "g" + nextGroupId++;
 +		const summary = label.trim().slice(0, 200);
-+		const parentGroupId =
-+			explicitParentId !== undefined
-+				? explicitParentId
-+				: syncGroupStack.length > 0
-+					? syncGroupStack[syncGroupStack.length - 1]
-+					: undefined;
++		const parentGroupId = explicitParentId !== undefined ? explicitParentId : activeToolGroupId();
 +		bridge("group_start", id, summary, parentGroupId);
 +		liveGroupStack.push(id);
 +		liveGroupParents.set(id, parentGroupId);
 +		syncGroupStack.push(id);
++		promiseThen.call(resolvedPromise, () => {
++			justYieldedThisTurn.delete(id);
++		});
 +		const scopedTools = createToolsView(id);
 +		const finishGroup = (ok, errText) => {
 +			const idx = liveGroupStack.lastIndexOf(id);
 +			if (idx !== -1) liveGroupStack.splice(idx, 1);
 +			liveGroupParents.delete(id);
++			justYieldedThisTurn.delete(id);
 +			if (closedGroups.has(id)) return;
 +			closedGroups.add(id);
 +			bridge("group_end", id, ok, errText);
@@ -332,6 +345,7 @@ index 4347d8d..e0d30a6 100644
 +			const idx = syncGroupStack.lastIndexOf(id);
 +			if (idx !== -1) syncGroupStack.splice(idx, 1);
 +		}
++		if (!closedGroups.has(id)) justYieldedThisTurn.add(id);
 +		return promiseThen.call(
 +			PromiseCtor.resolve(result),
 +			(value) => {
