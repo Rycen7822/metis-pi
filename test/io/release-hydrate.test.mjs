@@ -19,6 +19,7 @@ import {
 	resolveReleaseBaseUrl,
 } from "../../src/pi-sdk/hydrate-release-assets.mjs";
 import { buildLocalNativeGroups, selectChangedGroups } from "../../src/pi-sdk/local-native-build.mjs";
+import { buildNativeManifest } from "../../scripts/native-release-manifest.mjs";
 import { nativeExeName, nativePlatformKey } from "../../src/native-bin/resolve.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -234,11 +235,28 @@ test("rejects SHA-256 mismatch, symlinks in native archives, unsafe URLs, and un
 	assert.throws(() => parseSha256Sums("not-a-hash  file.tgz\n"), /Invalid SHA256SUMS/);
 });
 
-test("rolling native-main channel refreshes binaries when SHA256SUMS changes, skips when unchanged, and keeps local on network error", async (t) => {
-	const dir = await makeTempDir(t, "hydrate-rolling-");
+async function makeGitCheckout(dir) {
 	const pkgRoot = await makeBareCheckout(dir);
 	await mkdir(path.join(pkgRoot, "scripts"), { recursive: true });
 	await writeFile(path.join(pkgRoot, "scripts/build-native-package.mjs"), "// git checkout marker\n");
+	await mkdir(path.join(pkgRoot, "native/tui/src"), { recursive: true });
+	await writeFile(path.join(pkgRoot, "native/tui/src/main.rs"), "fn main() {}\n");
+	return pkgRoot;
+}
+
+// Serves the same metis-native.json the CI publish job writes, so the writer/reader contract stays covered.
+async function publishRollingRelease(pkgRoot, releaseDir, archiveName, body) {
+	await rm(releaseDir, { recursive: true, force: true });
+	await mkdir(releaseDir, { recursive: true });
+	for (const key of ["linux-x64", "win32-x64"]) {
+		await writeFile(path.join(releaseDir, archiveName.replace(PLATFORM_KEY, key)), body);
+	}
+	return JSON.stringify(buildNativeManifest({ root: pkgRoot, dir: releaseDir, commit: "0123456789ab" }));
+}
+
+test("rolling native-main installs source-matched binaries, switches on manifest updates, and keeps local on failures", async (t) => {
+	const dir = await makeTempDir(t, "hydrate-rolling-");
+	const pkgRoot = await makeGitCheckout(dir);
 	assert.equal(resolveNativeChannel({ packageRoot: pkgRoot, env: {} }), "main");
 	assert.equal(resolveNativeChannel({ packageRoot: dir, env: {} }), "release");
 	assert.equal(
@@ -246,105 +264,118 @@ test("rolling native-main channel refreshes binaries when SHA256SUMS changes, sk
 		"https://github.com/Rycen7822/metis-pi/releases/download/native-main",
 	);
 
-	const cacheDir = path.join(dir, "cache-main");
-	const rollingName = `rycen7822-metis-native-${PLATFORM_KEY}.tgz`;
-	const bufV1 = await createTarball(dir, "rolling-v1.tgz", {
-		...NATIVE_ENTRIES,
-		[`package/bin/${METIS_BIN}`]: "#!/bin/sh\necho metis-v1\n",
-	});
-	const bufV2 = await createTarball(dir, "rolling-v2.tgz", {
-		...NATIVE_ENTRIES,
-		[`package/bin/${METIS_BIN}`]: "#!/bin/sh\necho metis-v2\n",
-	});
-	let activeBuf = bufV1;
-	let failSums = false;
+	const cacheDir = path.join(dir, "cache");
+	const nameV1 = `rycen7822-metis-native-${PLATFORM_KEY}-main-aaaaaaaaaaaa.tgz`;
+	const nameV2 = `rycen7822-metis-native-${PLATFORM_KEY}-main-bbbbbbbbbbbb.tgz`;
+	const bufV1 = await createTarball(dir, "rolling-v1.tgz", { ...NATIVE_ENTRIES, [`package/bin/${METIS_BIN}`]: "echo metis-v1\n" });
+	const bufV2 = await createTarball(dir, "rolling-v2.tgz", { ...NATIVE_ENTRIES, [`package/bin/${METIS_BIN}`]: "echo metis-v2\n" });
+	const assets = new Map();
+	let manifestStatus = 200;
 	const server = createServer((req, res) => {
 		const name = (req.url ?? "/").replace(/^\/+/, "");
-		if (name === "SHA256SUMS") {
-			if (failSums) { res.writeHead(500); res.end("err"); return; }
-			res.writeHead(200, { "content-type": "text/plain" });
-			res.end(`${sha256(activeBuf)}  ${rollingName}\n`);
-			return;
-		}
-		if (name === rollingName) {
-			res.writeHead(200, { "content-type": "application/gzip" });
-			res.end(activeBuf);
-			return;
-		}
-		res.writeHead(404);
-		res.end("not found");
+		const body = name === "metis-native.json" && manifestStatus !== 200 ? undefined : assets.get(name);
+		res.writeHead(body ? 200 : name === "metis-native.json" ? manifestStatus : 404);
+		res.end(body ?? "unavailable");
 	});
 	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 	t.after(() => new Promise((resolve) => server.close(resolve)));
 	const baseUrl = `http://127.0.0.1:${server.address().port}`;
 	const binPath = path.join(pkgRoot, "packages", `metis-native-${PLATFORM_KEY}`, "bin", METIS_BIN);
-
-	const first = await hydrateReleaseAssets({
-		packageRoot: pkgRoot, platform: PLATFORM, arch: ARCH, cacheDir, baseUrl, channel: "main", env: {}, logger: { log() {}, warn() {} },
+	const warnings = [];
+	const run = () => hydrateReleaseAssets({
+		packageRoot: pkgRoot, platform: PLATFORM, arch: ARCH, cacheDir, baseUrl, channel: "main", env: {},
+		logger: { log() {}, warn: (message) => warnings.push(message) },
 	});
+
+	assets.set("metis-native.json", await publishRollingRelease(pkgRoot, path.join(dir, "rel"), nameV1, bufV1));
+	assets.set(nameV1, bufV1);
+	const first = await run();
 	assert.equal(first.status, "hydrated");
 	assert.equal(first.channel, "main");
 	assert.match(await readFile(binPath, "utf8"), /metis-v1/);
+	assert.equal((await run()).status, "present", "unchanged manifest must not re-download");
 
-	// Same SHA256SUMS: returns present without re-downloading.
-	const same = await hydrateReleaseAssets({
-		packageRoot: pkgRoot, platform: PLATFORM, arch: ARCH, cacheDir, baseUrl, channel: "main", env: {}, logger: { log() {}, warn() {} },
-	});
-	assert.equal(same.status, "present");
+	// Pointer switch to a uniquely named v2 archive re-hydrates and prunes the superseded cached archive.
+	assets.set("metis-native.json", await publishRollingRelease(pkgRoot, path.join(dir, "rel"), nameV2, bufV2));
+	assets.set(nameV2, bufV2);
+	assert.equal((await run()).status, "hydrated");
+	assert.match(await readFile(binPath, "utf8"), /metis-v2/);
+	assert.equal(existsSync(path.join(cacheDir, "native-main", nameV1)), false);
 
-	// Remote native-main updates to v2: automatically re-hydrates new binary.
-	activeBuf = bufV2;
-	const updated = await hydrateReleaseAssets({
-		packageRoot: pkgRoot, platform: PLATFORM, arch: ARCH, cacheDir, baseUrl, channel: "main", env: {}, logger: { log() {}, warn() {} },
-	});
-	assert.equal(updated.status, "hydrated");
+	// Manifest unavailable, or manifest ahead of a not-yet-uploaded archive: keep working local binaries.
+	manifestStatus = 500;
+	assert.equal((await run()).status, "present");
+	manifestStatus = 200;
+	assets.set("metis-native.json", await publishRollingRelease(pkgRoot, path.join(dir, "rel"), nameV1, bufV1));
+	assets.delete(nameV1);
+	assert.equal((await run()).status, "present");
+	assert.match(warnings.at(-1), /unable to download native-main/);
 	assert.match(await readFile(binPath, "utf8"), /metis-v2/);
 
-	// Flaky network when valid binaries are already installed: keeps existing binaries instead of failing.
-	failSums = true;
-	const degraded = await hydrateReleaseAssets({
-		packageRoot: pkgRoot, platform: PLATFORM, arch: ARCH, cacheDir, baseUrl, channel: "main", env: {}, logger: { log() {}, warn() {} },
-	});
-	assert.equal(degraded.status, "present");
+	// Checkout native sources moved past native-main: keep local binaries instead of installing mismatched ones.
+	assets.set(nameV1, bufV1);
+	await writeFile(path.join(pkgRoot, "native/tui/src/main.rs"), "fn main() { println!(\"next\"); }\n");
+	assert.equal((await run()).status, "present");
+	assert.match(warnings.at(-1), /different native sources.*METIS_BUILD_NATIVE=auto/);
 	assert.match(await readFile(binPath, "utf8"), /metis-v2/);
 });
 
-test("rolling native-main falls back to versioned release when native-main tag returns 404", async (t) => {
+test("rolling native-main falls back to the versioned release on 404 or source mismatch, and never replaces local builds", async (t) => {
 	const dir = await makeTempDir(t, "hydrate-fallback-main-");
-	const pkgRoot = await makeBareCheckout(dir);
-	await mkdir(path.join(pkgRoot, "scripts"), { recursive: true });
-	await writeFile(path.join(pkgRoot, "scripts/build-native-package.mjs"), "// git checkout\n");
 	const versionedName = `rycen7822-metis-native-${PLATFORM_KEY}-${VERSION}.tgz`;
 	const nativeBuf = await createTarball(dir, versionedName, NATIVE_ENTRIES);
 	const sums = `${sha256(nativeBuf)}  ${versionedName}\n`;
 	const requested = [];
+	let mainManifest;
+	let versionedManifest;
 	const mockFetch = async (url) => {
 		requested.push(url);
-		if (url.includes("/native-main/")) {
-			return new Response("not found", { status: 404 });
-		}
-		if (url.endsWith(`/v${VERSION}/SHA256SUMS`)) {
-			return new Response(sums, { status: 200 });
-		}
-		if (url.endsWith(`/v${VERSION}/${versionedName}`)) {
-			return new Response(nativeBuf, { status: 200 });
-		}
-		return new Response("not found", { status: 404 });
+		const routes = new Map([
+			["/native-main/metis-native.json", mainManifest],
+			[`/v${VERSION}/metis-native.json`, versionedManifest],
+			[`/v${VERSION}/SHA256SUMS`, sums],
+			[`/v${VERSION}/${versionedName}`, nativeBuf],
+		]);
+		const hit = [...routes].find(([suffix, body]) => body !== undefined && url.endsWith(suffix));
+		return hit ? new Response(hit[1], { status: 200 }) : new Response("not found", { status: 404 });
 	};
-
-	const res = await hydrateReleaseAssets({
-		packageRoot: pkgRoot,
-		platform: PLATFORM,
-		arch: ARCH,
-		cacheDir: path.join(dir, "cache"),
-		env: {},
-		fetchFn: mockFetch,
+	const hydrate = (pkgRoot, env = {}) => hydrateReleaseAssets({
+		packageRoot: pkgRoot, platform: PLATFORM, arch: ARCH, cacheDir: path.join(dir, "cache"), env, fetchFn: mockFetch,
 		logger: { log() {}, warn() {} },
 	});
+
+	// native-main absent: legacy versioned SHA256SUMS release.
+	const fresh = await makeGitCheckout(path.join(dir, "a"));
+	const res = await hydrate(fresh);
 	assert.equal(res.status, "hydrated");
 	assert.equal(res.channel, "release");
-	assert.ok(requested.some((u) => u.includes("/native-main/SHA256SUMS")));
-	assert.ok(requested.some((u) => u.includes(`/v${VERSION}/${versionedName}`)));
+	assert.ok(requested.some((u) => u.includes("/native-main/metis-native.json")));
+
+	// native-main built from other sources, tagged release built from these: prefer the exact match.
+	const tagged = await makeGitCheckout(path.join(dir, "b"));
+	const releaseDir = path.join(dir, "versioned");
+	await mkdir(releaseDir, { recursive: true });
+	for (const key of ["linux-x64", "win32-x64"]) {
+		await writeFile(path.join(releaseDir, versionedName.replace(PLATFORM_KEY, key)), nativeBuf);
+	}
+	versionedManifest = JSON.stringify(buildNativeManifest({ root: tagged, dir: releaseDir }));
+	const stale = JSON.parse(versionedManifest);
+	stale.platforms[PLATFORM_KEY] = { ...stale.platforms[PLATFORM_KEY], sources: { tui: "f".repeat(64) } };
+	mainManifest = JSON.stringify(stale);
+	const matched = await hydrate(tagged);
+	assert.equal(matched.status, "hydrated");
+	assert.equal(matched.channel, "release");
+
+	// Locally compiled bin/ (per-group build manifests) is never replaced unless METIS_NATIVE_REFRESH is set.
+	const manifests = path.join(tagged, "packages", `metis-native-${PLATFORM_KEY}`, "bin", ".manifests");
+	await writeFile(path.join(manifests, "tui.json"), "{}\n");
+	await writeFile(path.join(tagged, "packages", `metis-native-${PLATFORM_KEY}`, "bin", METIS_BIN), "LOCAL-DEV-BUILD");
+	requested.length = 0;
+	assert.equal((await hydrate(tagged)).status, "present");
+	assert.deepEqual(requested, []);
+	assert.equal((await hydrate(tagged, { METIS_NATIVE_REFRESH: "1" })).status, "hydrated");
+	const replaced = await readFile(path.join(tagged, "packages", `metis-native-${PLATFORM_KEY}`, "bin", METIS_BIN), "utf8");
+	assert.notEqual(replaced, "LOCAL-DEV-BUILD");
 });
 
 test("METIS_BUILD_NATIVE rebuilds only changed Rust groups and falls back cleanly in auto mode when toolchains are missing", async (t) => {

@@ -100,6 +100,12 @@ export function computeGroupFingerprints(packageRoot, platform) {
   return result;
 }
 
+export function nativeSourcesMatch(remote, local) {
+  if (!remote || typeof remote !== "object" || !local) return false;
+  const groups = Object.keys(local);
+  return groups.length === Object.keys(remote).length && groups.every((group) => remote[group] === local[group]);
+}
+
 function groupStampPath(packageRoot, platformKey) {
   return path.join(packageRoot, "packages", `metis-native-${platformKey}`, "bin", ".manifests", "local-groups.json");
 }

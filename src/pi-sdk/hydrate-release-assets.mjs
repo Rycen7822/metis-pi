@@ -7,7 +7,12 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as tar from "tar";
 import { nativePlatformKey, resolveNativeManifestPath } from "../native-bin/resolve.mjs";
-import { buildLocalNativeGroups, parseLocalNativeBuildMode } from "./local-native-build.mjs";
+import {
+	buildLocalNativeGroups,
+	computeGroupFingerprints,
+	nativeSourcesMatch,
+	parseLocalNativeBuildMode,
+} from "./local-native-build.mjs";
 
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 const SUMS_TIMEOUT_MS = 30_000;
@@ -16,6 +21,7 @@ const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
 const MAX_NATIVE_UNPACKED_BYTES = 128 * 1024 * 1024;
 const DEFAULT_REPO = "Rycen7822/metis-pi";
 const ROLLING_TAG = "native-main";
+const NATIVE_MANIFEST = "metis-native.json";
 
 const REQUIRED_BUNDLE_FILES = [
 	"src/tui-host/dist/metis-tui-host.mjs",
@@ -362,58 +368,116 @@ async function hydrateNativePackage({ packageRoot, archivePath, platformKey, pla
 	}
 }
 
-function selectNativeArchiveName(sums, platformKey, version) {
-	const rolling = `rycen7822-metis-native-${platformKey}.tgz`;
-	if (sums.has(rolling)) return rolling;
-	const versioned = `rycen7822-metis-native-${platformKey}-${version}.tgz`;
-	if (sums.has(versioned)) return versioned;
-	return undefined;
+export function parseNativeManifest(text, platformKey) {
+	let manifest;
+	try {
+		manifest = JSON.parse(text);
+	} catch {
+		throw new Error(`Invalid ${NATIVE_MANIFEST}: not JSON`);
+	}
+	if (manifest?.schemaVersion !== 1 || !manifest.platforms || typeof manifest.platforms !== "object") {
+		throw new Error(`Invalid ${NATIVE_MANIFEST}: unsupported schema`);
+	}
+	const entry = manifest.platforms[platformKey];
+	if (!entry) throw new Error(`${NATIVE_MANIFEST} does not list native archive for ${platformKey}`);
+	const { archive, sha256, sources } = entry;
+	if (
+		typeof archive !== "string" ||
+		!archive.startsWith(`rycen7822-metis-native-${platformKey}-`) ||
+		!/^[A-Za-z0-9._+-]+\.tgz$/.test(archive)
+	) {
+		throw new Error(`Invalid ${NATIVE_MANIFEST} archive name for ${platformKey}`);
+	}
+	if (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) {
+		throw new Error(`Invalid ${NATIVE_MANIFEST} sha256 for ${platformKey}`);
+	}
+	const validSources =
+		sources && typeof sources === "object" && Object.values(sources).every((v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v));
+	return { archive, sha256, sources: validSources ? sources : undefined };
 }
 
-async function fetchChannelSums({ fetcher, packageJson, channel, baseUrl, cacheDir, env, allowFallback }) {
-	const tryChannel = async (currentChannel, currentBaseUrl, currentCacheDir) => {
-		const sumsCachePath = path.join(currentCacheDir, "SHA256SUMS");
-		if (isOffline(env)) {
-			try {
-				return {
-					channel: currentChannel,
-					baseUrl: currentBaseUrl,
-					cacheDir: currentCacheDir,
-					sums: parseSha256Sums(await readFile(sumsCachePath, "utf8")),
-				};
-			} catch {
-				const err = new Error("Missing prebuilt Metis release assets and PI_OFFLINE prohibits downloading from GitHub Releases");
-				err.offlineMiss = true;
-				throw err;
-			}
+async function readChannelAsset({ fetcher, env, spec, name, optional }) {
+	const cachePath = path.join(spec.cacheDir, name);
+	if (isOffline(env)) {
+		try {
+			return await readFile(cachePath, "utf8");
+		} catch {
+			if (optional) return undefined;
+			const err = new Error("Missing prebuilt Metis release assets and PI_OFFLINE prohibits downloading from GitHub Releases");
+			err.offlineMiss = true;
+			throw err;
 		}
-		const sumsText = await fetchText(fetcher, `${currentBaseUrl}/SHA256SUMS`, MAX_SUMS_BYTES, SUMS_TIMEOUT_MS);
-		await mkdir(currentCacheDir, { recursive: true });
-		const tmpSums = `${sumsCachePath}.${randomUUID()}.tmp`;
-		await writeFile(tmpSums, sumsText, { mode: 0o600 });
-		await rename(tmpSums, sumsCachePath);
-		return {
-			channel: currentChannel,
-			baseUrl: currentBaseUrl,
-			cacheDir: currentCacheDir,
-			sums: parseSha256Sums(sumsText),
-		};
-	};
-
-	const agentDir = agentDirectory(env);
-	const primaryBase = baseUrl ? baseUrl.replace(/\/+$/, "") : resolveReleaseBaseUrl({ packageJson, channel, env });
-	const primaryCache = cacheDir ?? path.join(agentDir, "cache", "metis-release", channel === "main" ? ROLLING_TAG : `v${packageJson.version}`);
+	}
+	let text;
 	try {
-		return await tryChannel(channel, primaryBase, primaryCache);
+		text = await fetchText(fetcher, `${spec.baseUrl}/${name}`, MAX_SUMS_BYTES, SUMS_TIMEOUT_MS);
 	} catch (error) {
-		if (allowFallback && channel === "main" && (error.httpStatus === 404 || error.offlineMiss)) {
-			const fallbackBase = resolveReleaseBaseUrl({ packageJson, channel: "release", env });
-			const fallbackCache = cacheDir ?? path.join(agentDir, "cache", "metis-release", `v${packageJson.version}`);
-			return await tryChannel("release", fallbackBase, fallbackCache);
+		if (optional && error.httpStatus === 404) {
+			await rm(cachePath, { force: true });
+			return undefined;
 		}
 		throw error;
 	}
+	await mkdir(spec.cacheDir, { recursive: true });
+	const tmpPath = `${cachePath}.${randomUUID()}.tmp`;
+	await writeFile(tmpPath, text, { mode: 0o600 });
+	await rename(tmpPath, cachePath);
+	return text;
 }
+
+// The rolling channel must publish metis-native.json; tagged releases fall back to SHA256SUMS for older tags.
+async function loadChannelEntry({ spec, fetcher, env, platformKey, version }) {
+	const manifestText = await readChannelAsset({ fetcher, env, spec, name: NATIVE_MANIFEST, optional: spec.channel !== "main" });
+	if (manifestText !== undefined) return { ...spec, ...parseNativeManifest(manifestText, platformKey) };
+	const sums = parseSha256Sums(await readChannelAsset({ fetcher, env, spec, name: "SHA256SUMS", optional: false }));
+	const archive = `rycen7822-metis-native-${platformKey}-${version}.tgz`;
+	if (!sums.has(archive)) throw new Error(`SHA256SUMS (${spec.channel}) does not list native archive for ${platformKey}`);
+	return { ...spec, archive, sha256: sums.get(archive), sources: undefined };
+}
+
+function channelSpecs({ resolvedChannel, baseUrl, cacheDir, packageJson, env, allowFallback }) {
+	const cacheRoot = cacheDir ?? path.join(agentDirectory(env), "cache", "metis-release");
+	const versionedLabel = `v${packageJson.version}`;
+	const primaryKind = resolvedChannel === "main" ? "main" : "release";
+	const specs = [
+		{
+			channel: resolvedChannel,
+			baseUrl: baseUrl ? baseUrl.replace(/\/+$/, "") : resolveReleaseBaseUrl({ packageJson, channel: primaryKind, env }),
+			cacheDir: path.join(cacheRoot, primaryKind === "main" ? ROLLING_TAG : versionedLabel),
+		},
+	];
+	if (resolvedChannel === "main" && allowFallback) {
+		specs.push({
+			channel: "release",
+			baseUrl: resolveReleaseBaseUrl({ packageJson, channel: "release", env }),
+			cacheDir: path.join(cacheRoot, versionedLabel),
+		});
+	}
+	return specs;
+}
+
+// Any per-group build manifest means bin/ was compiled locally, possibly over hydrated binaries.
+async function localNativeProvenance(packageRoot, platformKey) {
+	let names;
+	try {
+		names = await readdir(path.join(packageRoot, "packages", `metis-native-${platformKey}`, "bin", ".manifests"));
+	} catch {
+		return "unknown";
+	}
+	if (names.some((name) => name.endsWith(".json") && name !== "hydrated.json")) return "local-build";
+	return names.includes("hydrated.json") ? "hydrated" : "unknown";
+}
+
+async function pruneRollingCache(cacheDir, platformKey, keep) {
+	const prefix = `rycen7822-metis-native-${platformKey}-`;
+	for (const name of await readdir(cacheDir).catch(() => [])) {
+		if (name !== keep && name.startsWith(prefix) && name.endsWith(".tgz")) {
+			await rm(path.join(cacheDir, name), { force: true });
+		}
+	}
+}
+
+const channelLabel = (entry, version) => (entry.channel === "main" ? ROLLING_TAG : `v${version}`);
 
 export async function hydrateReleaseAssets({
 	packageRoot = fileURLToPath(new URL("../..", import.meta.url)),
@@ -428,13 +492,12 @@ export async function hydrateReleaseAssets({
 	logger = console,
 	localBuildOptions,
 } = {}) {
+	const present = (extra = {}) => ({ status: "present", hydrated: [], fromCache: [], ...extra });
 	if (isTruthy(env.METIS_SKIP_RELEASE_HYDRATE)) {
 		return { status: "skipped", hydrated: [], fromCache: [] };
 	}
 	const platformKey = nativePlatformKey(platform, arch);
-	if (!platformKey) {
-		return { status: "present", hydrated: [], fromCache: [] };
-	}
+	if (!platformKey) return present();
 
 	const localMode = parseLocalNativeBuildMode(env);
 	if (localMode !== "off") {
@@ -448,9 +511,7 @@ export async function hydrateReleaseAssets({
 			logger,
 			...localBuildOptions,
 		});
-		if (local.status === "present") {
-			return { status: "present", hydrated: [], fromCache: [] };
-		}
+		if (local.status === "present") return present();
 		if (local.status === "built") {
 			return { status: "built", hydrated: [`native:${platformKey}`], builtGroups: local.builtGroups, fromCache: [] };
 		}
@@ -458,77 +519,103 @@ export async function hydrateReleaseAssets({
 
 	const resolvedChannel = channel ?? resolveNativeChannel({ packageRoot, baseUrl, env });
 	const hasLocal = await hasPlatformNativeAssets(packageRoot, { platform, arch });
-	const shouldCheckRemote = refresh ?? resolvedChannel === "main";
-	if (hasLocal && (!shouldCheckRemote || isOffline(env))) {
-		return { status: "present", hydrated: [], fromCache: [] };
+	const forceRefresh = refresh === true || isTruthy(env.METIS_NATIVE_REFRESH);
+	const provenance = hasLocal ? await localNativeProvenance(packageRoot, platformKey) : "none";
+	if (hasLocal && (isOffline(env) || (!forceRefresh && (refresh === false || resolvedChannel !== "main")))) {
+		return present();
 	}
+	if (hasLocal && provenance === "local-build" && !forceRefresh) {
+		logger?.log?.("Metis release assets: keeping locally built native binaries (set METIS_NATIVE_REFRESH=1 to replace them).");
+		return present();
+	}
+	const keepLocal = (reason) => {
+		logger?.warn?.(`Metis release assets: ${reason}; keeping existing native binaries.`);
+		return present();
+	};
 
 	const packageJson = JSON.parse(await readFile(path.join(packageRoot, "package.json"), "utf8"));
 	const version = packageJson.version;
 	const fetcher = isOffline(env) ? undefined : await createHttpFetcher(fetchFn);
 	const allowFallback = !baseUrl && !(env.METIS_RELEASE_BASE_URL ?? "").trim() && !(env.METIS_NATIVE_CHANNEL ?? "").trim();
+	const specs = channelSpecs({ resolvedChannel, baseUrl, cacheDir, packageJson, env, allowFallback });
+	// Git checkouts only accept rolling binaries built from the same native sources as the checkout.
+	const localSources = resolvedChannel === "main" ? computeGroupFingerprints(packageRoot, platform) : undefined;
+	const matches = (entry) => !localSources || nativeSourcesMatch(entry.sources, localSources);
 
-	let resolved;
-	try {
-		resolved = await fetchChannelSums({
-			fetcher,
-			packageJson,
-			channel: resolvedChannel,
-			baseUrl,
-			cacheDir,
-			env,
-			allowFallback,
-		});
-	} catch (error) {
-		if (hasLocal && resolvedChannel === "main") {
-			logger?.warn?.(`Metis release assets: unable to check ${ROLLING_TAG} (${error.message}); keeping existing native binaries.`);
-			return { status: "present", hydrated: [], fromCache: [] };
+	const loaded = [];
+	const loadErrors = [];
+	for (const spec of specs) {
+		try {
+			const entry = await loadChannelEntry({ spec, fetcher, env, platformKey, version });
+			loaded.push(entry);
+			if (matches(entry)) break;
+		} catch (error) {
+			loadErrors.push(error);
 		}
-		throw error;
 	}
+	if (loaded.length === 0) {
+		if (hasLocal) return keepLocal(`unable to check prebuilt native binaries (${loadErrors[0].message})`);
+		throw loadErrors[0];
+	}
+	const matched = loaded.find(matches);
+	const mismatch = "prebuilt native binaries were built from different native sources than this checkout";
+	const localBuildHint = "set METIS_BUILD_NATIVE=auto to compile them locally";
+	if (!matched && hasLocal && !forceRefresh) return keepLocal(`${mismatch} (${localBuildHint})`);
 
-	const nativeName = selectNativeArchiveName(resolved.sums, platformKey, version);
-	if (!nativeName) {
-		throw new Error(`SHA256SUMS (${resolved.channel}) does not list native archive for ${platformKey}`);
-	}
-	const expectedSha256 = resolved.sums.get(nativeName);
-	if (hasLocal) {
+	const ordered = matched ? [matched, ...loaded.filter((entry) => entry !== matched)] : loaded;
+	if (provenance === "hydrated") {
 		const stamp = await readHydratedStamp(packageRoot, platformKey);
-		if (stamp?.archiveSha256 === expectedSha256) {
-			return { status: "present", channel: resolved.channel, hydrated: [], fromCache: [] };
+		if (stamp?.archiveSha256 === ordered[0].sha256) return present({ channel: ordered[0].channel });
+	}
+	if (!matched) logger?.warn?.(`Metis release assets: ${mismatch}; ${localBuildHint}.`);
+
+	let hydratedEntry;
+	let fetched;
+	const downloadErrors = [];
+	for (const entry of ordered) {
+		try {
+			fetched = await obtainTarball({
+				filename: entry.archive,
+				expectedSha256: entry.sha256,
+				cacheDir: entry.cacheDir,
+				baseUrl: entry.baseUrl,
+				fetcher,
+				env,
+			});
+			await hydrateNativePackage({
+				packageRoot,
+				archivePath: fetched.filePath,
+				platformKey,
+				platform,
+				stamp: {
+					schemaVersion: 2,
+					channel: entry.channel,
+					filename: entry.archive,
+					archiveSha256: entry.sha256,
+					...(entry.sources ? { sources: entry.sources } : {}),
+				},
+			});
+			hydratedEntry = entry;
+			break;
+		} catch (error) {
+			downloadErrors.push(error);
 		}
 	}
-
-	const fetched = await obtainTarball({
-		filename: nativeName,
-		expectedSha256,
-		cacheDir: resolved.cacheDir,
-		baseUrl: resolved.baseUrl,
-		fetcher,
-		env,
-	});
-	await hydrateNativePackage({
-		packageRoot,
-		archivePath: fetched.filePath,
-		platformKey,
-		platform,
-		stamp: {
-			schemaVersion: 1,
-			channel: resolved.channel,
-			filename: nativeName,
-			archiveSha256: expectedSha256,
-		},
-	});
+	if (!hydratedEntry) {
+		if (hasLocal) return keepLocal(`unable to download ${channelLabel(ordered[0], version)} (${downloadErrors[0].message})`);
+		throw downloadErrors[0];
+	}
 	if (!(await hasPlatformNativeAssets(packageRoot, { platform, arch }))) {
 		throw new Error(`Hydrated native package for ${platformKey} failed verification`);
 	}
-	const label = resolved.channel === "main" ? ROLLING_TAG : `v${version}`;
+	if (hydratedEntry.channel === "main") await pruneRollingCache(hydratedEntry.cacheDir, platformKey, hydratedEntry.archive);
 	logger?.log?.(
-		`Metis release assets: hydrated ${platformKey} native binaries (${label}, ${fetched.fromCache ? "cache" : nativeName}).`,
+		`Metis release assets: hydrated ${platformKey} native binaries ` +
+			`(${channelLabel(hydratedEntry, version)}, ${fetched.fromCache ? "cache" : hydratedEntry.archive}).`,
 	);
 	return {
 		status: "hydrated",
-		channel: resolved.channel,
+		channel: hydratedEntry.channel,
 		hydrated: [`native:${platformKey}`],
 		fromCache: fetched.fromCache ? [`native:${platformKey}`] : [],
 	};

@@ -108,6 +108,8 @@ jobs:
           mkdir -p .work/release-assets
           npm pack --ignore-scripts --pack-destination .work/release-assets ./packages/metis-native-linux-x64
           npm pack --ignore-scripts --pack-destination .work/release-assets ./packages/metis-native-win32-x64
+          node scripts/native-release-manifest.mjs write --dir .work/release-assets \
+            --out .work/release-assets/metis-native.json --commit "$GITHUB_SHA"
           cp package.json package.json.release-bak
           trap 'mv -f package.json.release-bak package.json' EXIT
           node -e '
