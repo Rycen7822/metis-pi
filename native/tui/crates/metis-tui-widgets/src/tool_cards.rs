@@ -219,6 +219,56 @@ pub struct CodemodeSummaryGroup {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodemodeExpansionState {
+    pub script: Option<bool>,
+    pub output: Option<bool>,
+    pub all_calls: Option<bool>,
+    pub children: HashMap<String, bool>,
+}
+
+impl CodemodeExpansionState {
+    pub fn is_empty(&self) -> bool {
+        self.script.is_none()
+            && self.output.is_none()
+            && self.all_calls.is_none()
+            && self.children.is_empty()
+    }
+
+    pub fn script_expanded(&self, default: bool) -> bool {
+        self.script.unwrap_or(default)
+    }
+
+    pub fn output_expanded(&self, default: bool) -> bool {
+        self.output.unwrap_or(default)
+    }
+
+    pub fn all_calls_expanded(&self, default: bool) -> bool {
+        self.all_calls.unwrap_or(default)
+    }
+
+    pub fn child_expanded(&self, child_id: &str, default: bool) -> bool {
+        self.children.get(child_id).copied().unwrap_or(default)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolCardClickTarget {
+    ToggleCard,
+    ExplorationMember(String),
+    CodemodeScript,
+    CodemodeOutput,
+    CodemodeEarlierCalls,
+    CodemodeChild(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCardClickRegion {
+    pub start_row: usize,
+    pub end_row: usize,
+    pub target: ToolCardClickTarget,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactToolCard {
     pub tool_call_id: String,

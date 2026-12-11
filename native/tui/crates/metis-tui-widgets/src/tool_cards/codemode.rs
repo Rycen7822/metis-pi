@@ -9,13 +9,14 @@ use metis_tui_render::{
 
 use crate::ui::paint_rows_clamped;
 
-use super::cache::{cache_key_tree, cached_rows_or_build};
+use super::cache::{cache_key_tree, cached_rows_and_regions_or_build};
 use super::compact::is_exploration_tool_name;
 use super::{
     CODEMODE_NESTED_CAP, CODEMODE_ORANGE, COLLAPSED_PREVIEW_LINES, CardRenderCtx,
-    CodemodeGroupStatus, CodemodeSummaryGroup, CodemodeTreeCard, EXPANDED_MAX_LINES,
-    ExplorationGroupCard, ExplorationMember, KnownToolKind, ToolCardStatus,
-    append_rail_output_rows, rail_notice_row, wrapped_header_rows,
+    CodemodeExpansionState, CodemodeGroupStatus, CodemodeSummaryGroup, CodemodeTreeCard,
+    EXPANDED_MAX_LINES, ExplorationGroupCard, ExplorationMember, KnownToolKind,
+    ToolCardClickRegion, ToolCardClickTarget, ToolCardStatus, append_rail_output_rows,
+    rail_notice_row, wrapped_header_rows,
 };
 
 impl CodemodeTreeCard {
@@ -36,42 +37,95 @@ impl CodemodeTreeCard {
         global_expanded: bool,
         color_cap: ColorCapability,
     ) -> Arc<[StyledRow]> {
+        self.render_rows_arc_with_regions(width, theme, global_expanded, None, color_cap).0
+    }
+
+    pub fn render_rows_with_regions(
+        &self,
+        width: usize,
+        theme: &Theme,
+        global_expanded: bool,
+        expansion: Option<&CodemodeExpansionState>,
+        color_cap: ColorCapability,
+    ) -> (Vec<StyledRow>, Vec<ToolCardClickRegion>) {
+        let (rows, regions) =
+            self.render_rows_arc_with_regions(width, theme, global_expanded, expansion, color_cap);
+        (rows.to_vec(), regions.to_vec())
+    }
+
+    pub fn render_rows_arc_with_regions(
+        &self,
+        width: usize,
+        theme: &Theme,
+        global_expanded: bool,
+        expansion: Option<&CodemodeExpansionState>,
+        color_cap: ColorCapability,
+    ) -> (Arc<[StyledRow]>, Arc<[ToolCardClickRegion]>) {
         if width == 0 {
-            return Arc::from([]);
+            return (Arc::from([]), Arc::from([]));
         }
-        let key = cache_key_tree(self, width, theme, global_expanded, color_cap);
-        cached_rows_or_build(key, || {
+        let key = cache_key_tree(self, width, theme, global_expanded, expansion, color_cap);
+        cached_rows_and_regions_or_build(key, || {
             let ctx = CardRenderCtx { width, theme, global_expanded, color_cap };
             let mut out = Vec::new();
-            self.render_recursive(&ctx, "", "", &mut out, 0);
-            out
+            let mut regions = Vec::new();
+            self.render_recursive(&ctx, "", "", expansion, &mut out, &mut regions, 0);
+            (out, regions)
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_recursive(
         &self,
         ctx: &CardRenderCtx<'_>,
         header_prefix: &str,
         body_prefix: &str,
+        expansion: Option<&CodemodeExpansionState>,
         out: &mut Vec<StyledRow>,
+        regions: &mut Vec<ToolCardClickRegion>,
         depth: usize,
     ) {
         if ctx.width == 0 || depth > 16 {
             return;
         }
-        out.extend(self.root.render_rows_prefixed(ctx, header_prefix, body_prefix));
         if self.root.kind() != KnownToolKind::Codemode {
+            let start = out.len();
+            out.extend(self.root.render_rows_prefixed(ctx, header_prefix, body_prefix));
+            let has_toggleable_body = !matches!(self.root.status, ToolCardStatus::Pending)
+                || !self.root.output_preview.trim().is_empty()
+                || self.root.diff.is_some();
+            if has_toggleable_body && out.len() > start {
+                regions.push(ToolCardClickRegion {
+                    start_row: start,
+                    end_row: out.len(),
+                    target: ToolCardClickTarget::ToggleCard,
+                });
+            }
             let count = self.children.len();
             for (idx, child) in self.children.iter().enumerate() {
                 let is_last = idx + 1 == count;
                 let child_header = format!("{body_prefix}{}", if is_last { "└─ " } else { "├─ " });
                 let child_body = format!("{body_prefix}{}", if is_last { "   " } else { "│  " });
-                child.render_recursive(ctx, &child_header, &child_body, out, depth + 1);
+                child.render_recursive(ctx, &child_header, &child_body, None, out, regions, depth + 1);
             }
             return;
         }
 
-        let expanded = self.root.is_expanded(ctx.global_expanded);
+        let base_expanded = self.root.is_expanded(ctx.global_expanded);
+        let script_expanded = expansion.map_or(base_expanded, |e| e.script_expanded(base_expanded));
+        let output_expanded = expansion.map_or(base_expanded, |e| e.output_expanded(base_expanded));
+        let all_calls = expansion.map_or(base_expanded, |e| e.all_calls_expanded(base_expanded));
+        let script_start = out.len();
+        let script_ctx = CardRenderCtx { global_expanded: script_expanded, ..*ctx };
+        out.extend(self.root.render_rows_prefixed(&script_ctx, header_prefix, body_prefix));
+        if out.len() > script_start {
+            regions.push(ToolCardClickRegion {
+                start_row: script_start,
+                end_row: out.len(),
+                target: ToolCardClickTarget::CodemodeScript,
+            });
+        }
+
         let running = self.root.status.is_running();
         let is_err = self.root.status.is_error();
         let dim = ctx.theme.fg(ThemeToken::Dim);
@@ -99,16 +153,42 @@ impl CodemodeTreeCard {
                 ));
             }
         } else {
-            let start = if has_groups {
-                self.render_grouped_children(ctx, body_prefix, expanded, out, depth);
-                0
+            let shown_missing = if has_groups {
+                self.render_grouped_children(
+                    ctx,
+                    body_prefix,
+                    base_expanded,
+                    all_calls,
+                    expansion,
+                    out,
+                    regions,
+                    depth,
+                );
+                self.children.iter().any(|c| c.root.history_missing_result)
             } else {
-                let start = push_earlier_calls_notice(count, body_prefix, expanded, ctx, out);
-                let refs: Vec<&CodemodeTreeCard> = self.children[start..].iter().collect();
-                render_children_refs(&refs, ctx, body_prefix, expanded, out, depth);
-                start
+                let all_refs: Vec<&CodemodeTreeCard> = self.children.iter().collect();
+                let visible = select_visible_calls(
+                    &all_refs,
+                    body_prefix,
+                    all_calls,
+                    expansion,
+                    ctx,
+                    out,
+                    regions,
+                );
+                render_children_refs(
+                    &visible,
+                    ctx,
+                    body_prefix,
+                    base_expanded,
+                    expansion,
+                    out,
+                    regions,
+                    depth,
+                );
+                visible.iter().any(|c| c.root.history_missing_result)
             };
-            if self.children[start..].iter().any(|c| c.root.history_missing_result) {
+            if shown_missing {
                 out.push(StyledRow::decoration(
                     vec![StyledSpan::new(
                         truncate_to_width(
@@ -123,9 +203,15 @@ impl CodemodeTreeCard {
             }
         }
 
-        if !running && !self.root.output_preview.trim().is_empty() {
-            let stripped = strip_codemode_output_header(&self.root.output_preview);
-            if expanded && !stripped.trim().is_empty() {
+        let stripped_output = if !running && !self.root.output_preview.trim().is_empty() {
+            let s = strip_codemode_output_header(&self.root.output_preview);
+            (!s.trim().is_empty()).then_some(s)
+        } else {
+            None
+        };
+        if let Some(stripped) = stripped_output {
+            let output_start = out.len();
+            if output_expanded {
                 out.push(StyledRow::decoration(
                     vec![StyledSpan::new(
                         truncate_to_width(&format!("{body_prefix}Script output"), ctx.width, "…"),
@@ -139,7 +225,7 @@ impl CodemodeTreeCard {
                     ctx.theme.fg(ThemeToken::ToolOutput).dim()
                 };
                 append_rail_output_rows(stripped, body_prefix, ctx.width, ctx.theme, style, EXPANDED_MAX_LINES, out);
-            } else if !expanded && is_err && !self.children.iter().any(|c| c.root.status.is_error()) {
+            } else if is_err && !self.children.iter().any(|c| c.root.status.is_error()) {
                 let err_snippet = extract_codemode_error_snippet(stripped);
                 if !err_snippet.is_empty() {
                     append_rail_output_rows(
@@ -153,6 +239,13 @@ impl CodemodeTreeCard {
                     );
                 }
             }
+            if out.len() > output_start {
+                regions.push(ToolCardClickRegion {
+                    start_row: output_start,
+                    end_row: out.len(),
+                    target: ToolCardClickTarget::CodemodeOutput,
+                });
+            }
         }
 
         let effective_ms = self
@@ -161,6 +254,7 @@ impl CodemodeTreeCard {
             .duration_ms()
             .or_else(|| parse_codemode_wall_time_ms(&self.root.output_preview));
         if !running || effective_ms.is_some() {
+            let footer_start = out.len();
             let orange = Style::new().fg(CODEMODE_ORANGE.downgrade(ctx.color_cap));
             let time_text = match effective_ms {
                 Some(ms) if running => format!("Elapsed {}", format_codemode_duration(ms)),
@@ -179,15 +273,26 @@ impl CodemodeTreeCard {
                 clip_styled_spans(&footer_spans, ctx.width),
                 RowBreakKind::HardNewline,
             ));
+            if stripped_output.is_some() {
+                regions.push(ToolCardClickRegion {
+                    start_row: footer_start,
+                    end_row: out.len(),
+                    target: ToolCardClickTarget::CodemodeOutput,
+                });
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_grouped_children(
         &self,
         ctx: &CardRenderCtx<'_>,
         body_prefix: &str,
-        expanded: bool,
+        base_expanded: bool,
+        all_calls: bool,
+        expansion: Option<&CodemodeExpansionState>,
         out: &mut Vec<StyledRow>,
+        regions: &mut Vec<ToolCardClickRegion>,
         depth: usize,
     ) {
         let mut group_by_id: HashMap<&str, &CodemodeSummaryGroup> = HashMap::new();
@@ -286,9 +391,10 @@ impl CodemodeTreeCard {
             !ungrouped_indexed.is_empty() && ungrouped_indexed.iter().all(|(_, c)| c.root.call_sequence.is_some());
         let mut ungrouped_pos = 0usize;
         let flush_ungrouped = |limit_idx: Option<usize>,
-                               limit_seq: Option<u64>,
-                               pos: &mut usize,
-                               out: &mut Vec<StyledRow>| {
+                                   limit_seq: Option<u64>,
+                                   pos: &mut usize,
+                                   out: &mut Vec<StyledRow>,
+                                   regions: &mut Vec<ToolCardClickRegion>| {
             let start = *pos;
             while *pos < ungrouped_indexed.len() {
                 let (child_idx, child) = ungrouped_indexed[*pos];
@@ -302,21 +408,31 @@ impl CodemodeTreeCard {
             }
             if *pos > start {
                 let run: Vec<&CodemodeTreeCard> = ungrouped_indexed[start..*pos].iter().map(|(_, c)| *c).collect();
-                let skip = push_earlier_calls_notice(run.len(), body_prefix, expanded, ctx, out);
-                render_children_refs(&run[skip..], ctx, body_prefix, expanded, out, depth);
+                let visible = select_visible_calls(&run, body_prefix, all_calls, expansion, ctx, out, regions);
+                render_children_refs(&visible, ctx, body_prefix, base_expanded, expansion, out, regions, depth);
             }
         };
 
         for group in top_groups {
             let gid = group.id.as_str();
             if has_call_sequences {
-                flush_ungrouped(None, Some(group.sequence), &mut ungrouped_pos, out);
+                flush_ungrouped(None, Some(group.sequence), &mut ungrouped_pos, out, regions);
             } else if let Some(&first_idx) = index.first_child_idx.get(gid) {
-                flush_ungrouped(Some(first_idx), None, &mut ungrouped_pos, out);
+                flush_ungrouped(Some(first_idx), None, &mut ungrouped_pos, out, regions);
             }
-            index.render_group(group, ctx, body_prefix, expanded, out, depth);
+            index.render_group(
+                group,
+                ctx,
+                body_prefix,
+                base_expanded,
+                all_calls,
+                expansion,
+                out,
+                regions,
+                depth,
+            );
         }
-        flush_ungrouped(None, None, &mut ungrouped_pos, out);
+        flush_ungrouped(None, None, &mut ungrouped_pos, out, regions);
     }
 
     pub fn render(
@@ -335,37 +451,76 @@ impl CodemodeTreeCard {
     }
 }
 
-fn push_earlier_calls_notice(
-    count: usize,
+fn select_visible_calls<'a>(
+    run: &[&'a CodemodeTreeCard],
     prefix: &str,
-    expanded: bool,
+    all_calls: bool,
+    expansion: Option<&CodemodeExpansionState>,
     ctx: &CardRenderCtx<'_>,
     out: &mut Vec<StyledRow>,
-) -> usize {
-    if expanded || count <= CODEMODE_NESTED_CAP {
-        return 0;
+    regions: &mut Vec<ToolCardClickRegion>,
+) -> Vec<&'a CodemodeTreeCard> {
+    if run.len() <= CODEMODE_NESTED_CAP {
+        return run.to_vec();
     }
-    let hidden = count - CODEMODE_NESTED_CAP;
-    out.push(StyledRow::decoration(
-        vec![StyledSpan::new(
-            truncate_to_width(
-                &format!("{prefix}… {hidden} earlier calls (Ctrl+O to expand)"),
-                ctx.width,
-                "…",
-            ),
-            ctx.theme.fg(ThemeToken::Dim),
-        )],
-        RowBreakKind::HardNewline,
-    ));
-    hidden
+    if all_calls {
+        let notice_row = out.len();
+        out.push(StyledRow::decoration(
+            vec![StyledSpan::new(
+                truncate_to_width(&format!("{prefix}Show fewer calls"), ctx.width, "…"),
+                ctx.theme.fg(ThemeToken::Dim),
+            )],
+            RowBreakKind::HardNewline,
+        ));
+        regions.push(ToolCardClickRegion {
+            start_row: notice_row,
+            end_row: notice_row + 1,
+            target: ToolCardClickTarget::CodemodeEarlierCalls,
+        });
+        return run.to_vec();
+    }
+    let tail_start = run.len() - CODEMODE_NESTED_CAP;
+    let shown: Vec<&'a CodemodeTreeCard> = run
+        .iter()
+        .enumerate()
+        .filter(|&(idx, c)| {
+            idx >= tail_start
+                || expansion.is_some_and(|e| e.children.get(&c.root.tool_call_id) == Some(&true))
+        })
+        .map(|(_, &c)| c)
+        .collect();
+    let hidden = run.len().saturating_sub(shown.len());
+    if hidden > 0 {
+        let notice_row = out.len();
+        out.push(StyledRow::decoration(
+            vec![StyledSpan::new(
+                truncate_to_width(
+                    &format!("{prefix}… {hidden} earlier calls (Ctrl+O to expand)"),
+                    ctx.width,
+                    "…",
+                ),
+                ctx.theme.fg(ThemeToken::Dim),
+            )],
+            RowBreakKind::HardNewline,
+        ));
+        regions.push(ToolCardClickRegion {
+            start_row: notice_row,
+            end_row: notice_row + 1,
+            target: ToolCardClickTarget::CodemodeEarlierCalls,
+        });
+    }
+    shown
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_children_refs(
     visible: &[&CodemodeTreeCard],
     ctx: &CardRenderCtx<'_>,
     body_prefix: &str,
-    expanded: bool,
+    base_expanded: bool,
+    expansion: Option<&CodemodeExpansionState>,
     out: &mut Vec<StyledRow>,
+    regions: &mut Vec<ToolCardClickRegion>,
     depth: usize,
 ) {
     let dim = ctx.theme.fg(ThemeToken::Dim);
@@ -386,16 +541,52 @@ fn render_children_refs(
                 i += 1;
             }
             let inner_w = ctx.width.saturating_sub(display_width(body_prefix)).max(1);
-            let mut group_rows =
-                ExplorationGroupCard { members }.render_rows(inner_w, ctx.theme, expanded, ctx.color_cap);
+            let row_offset = out.len();
+            let (mut group_rows, group_regions) = ExplorationGroupCard { members }.render_rows_with_regions(
+                inner_w,
+                ctx.theme,
+                base_expanded,
+                expansion.map(|e| &e.children),
+                ctx.color_cap,
+            );
             if !body_prefix.is_empty() {
                 for r in &mut group_rows {
                     r.prepend(&[(StyledSpan::new(body_prefix, dim), CopySpanKind::Decoration)]);
                 }
             }
             out.extend(group_rows);
+            for reg in group_regions {
+                if let ToolCardClickTarget::ExplorationMember(id) = reg.target
+                    && !id.ends_with("/?")
+                {
+                    regions.push(ToolCardClickRegion {
+                        start_row: row_offset + reg.start_row,
+                        end_row: row_offset + reg.end_row,
+                        target: ToolCardClickTarget::CodemodeChild(id),
+                    });
+                }
+            }
         } else {
-            visible[i].render_recursive(ctx, body_prefix, body_prefix, out, depth + 1);
+            let child = visible[i];
+            let is_preview = child.root.tool_call_id.ends_with("/?");
+            let child_expanded = if is_preview {
+                base_expanded
+            } else {
+                expansion.map_or(base_expanded, |e| {
+                    e.child_expanded(&child.root.tool_call_id, base_expanded)
+                })
+            };
+            let child_ctx = CardRenderCtx { global_expanded: child_expanded, ..*ctx };
+            let child_start = out.len();
+            let mut sub_regions = Vec::new();
+            child.render_recursive(&child_ctx, body_prefix, body_prefix, None, out, &mut sub_regions, depth + 1);
+            if !is_preview && out.len() > child_start {
+                regions.push(ToolCardClickRegion {
+                    start_row: child_start,
+                    end_row: out.len(),
+                    target: ToolCardClickTarget::CodemodeChild(child.root.tool_call_id.clone()),
+                });
+            }
             i += 1;
         }
     }
@@ -458,13 +649,17 @@ impl SummaryGroupIndex<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_group(
         &self,
         group: &CodemodeSummaryGroup,
         ctx: &CardRenderCtx<'_>,
         body_prefix: &str,
-        expanded: bool,
+        base_expanded: bool,
+        all_calls: bool,
+        expansion: Option<&CodemodeExpansionState>,
         out: &mut Vec<StyledRow>,
+        regions: &mut Vec<ToolCardClickRegion>,
         depth: usize,
     ) {
         if ctx.width == 0 || depth > 16 {
@@ -491,9 +686,10 @@ impl SummaryGroupIndex<'_> {
         let has_call_sequences = !calls.is_empty() && calls.iter().all(|(_, c)| c.root.call_sequence.is_some());
         let mut call_pos = 0usize;
         let flush_calls = |limit_idx: Option<usize>,
-                           limit_seq: Option<u64>,
-                           pos: &mut usize,
-                           out: &mut Vec<StyledRow>| {
+                               limit_seq: Option<u64>,
+                               pos: &mut usize,
+                               out: &mut Vec<StyledRow>,
+                               regions: &mut Vec<ToolCardClickRegion>| {
             let start = *pos;
             while *pos < calls.len() {
                 let (child_idx, child) = calls[*pos];
@@ -507,19 +703,38 @@ impl SummaryGroupIndex<'_> {
             }
             if *pos > start {
                 let run: Vec<&CodemodeTreeCard> = calls[start..*pos].iter().map(|(_, c)| *c).collect();
-                let skip = push_earlier_calls_notice(run.len(), &rail_prefix, expanded, ctx, out);
-                render_children_refs(&run[skip..], ctx, &rail_prefix, expanded, out, depth + 1);
+                let visible = select_visible_calls(&run, &rail_prefix, all_calls, expansion, ctx, out, regions);
+                render_children_refs(
+                    &visible,
+                    ctx,
+                    &rail_prefix,
+                    base_expanded,
+                    expansion,
+                    out,
+                    regions,
+                    depth + 1,
+                );
             }
         };
         for sub in subs {
             if has_call_sequences {
-                flush_calls(None, Some(sub.sequence), &mut call_pos, out);
+                flush_calls(None, Some(sub.sequence), &mut call_pos, out, regions);
             } else if let Some(&first_idx) = self.first_child_idx.get(sub.id.as_str()) {
-                flush_calls(Some(first_idx), None, &mut call_pos, out);
+                flush_calls(Some(first_idx), None, &mut call_pos, out, regions);
             }
-            self.render_group(sub, ctx, &rail_prefix, expanded, out, depth + 1);
+            self.render_group(
+                sub,
+                ctx,
+                &rail_prefix,
+                base_expanded,
+                all_calls,
+                expansion,
+                out,
+                regions,
+                depth + 1,
+            );
         }
-        flush_calls(None, None, &mut call_pos, out);
+        flush_calls(None, None, &mut call_pos, out, regions);
         let any_call_errored = calls.iter().any(|(_, c)| c.root.status.is_error());
         if group.status == CodemodeGroupStatus::Failed
             && !any_call_errored

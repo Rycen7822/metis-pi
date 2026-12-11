@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use metis_tui_render::{
@@ -18,10 +19,10 @@ use super::summarize::{
 use super::{
     CODEMODE_ORANGE, CODEMODE_SCRIPT_PREVIEW_ROWS, CODEX_CYAN, COLLAPSED_PREVIEW_LINES,
     CardRenderCtx, CompactToolCard, EXPANDED_MAX_LINES, ExplorationGroupCard,
-    GENERIC_FALLBACK_MAX_LINES, KnownToolKind, ToolCardStatus, ToolDiffPayload,
-    WRITE_PREVIEW_DEFAULT_ROWS, append_rail_output_rows, append_wrapped_highlighted_lines,
-    append_wrapped_plain_lines, build_mixed_row, header_row_with_decor, parse_safe_sgr_spans,
-    rail_notice_row, wrapped_header_rows,
+    GENERIC_FALLBACK_MAX_LINES, KnownToolKind, ToolCardClickRegion, ToolCardClickTarget,
+    ToolCardStatus, ToolDiffPayload, WRITE_PREVIEW_DEFAULT_ROWS, append_rail_output_rows,
+    append_wrapped_highlighted_lines, append_wrapped_plain_lines, build_mixed_row,
+    header_row_with_decor, parse_safe_sgr_spans, rail_notice_row, wrapped_header_rows,
 };
 
 pub fn is_exploration_tool_name(name: &str, args_summary: Option<&str>) -> bool {
@@ -100,8 +101,19 @@ impl ExplorationGroupCard {
         global_expanded: bool,
         color_cap: ColorCapability,
     ) -> Vec<StyledRow> {
+        self.render_rows_with_regions(width, theme, global_expanded, None, color_cap).0
+    }
+
+    pub fn render_rows_with_regions(
+        &self,
+        width: usize,
+        theme: &Theme,
+        global_expanded: bool,
+        member_overrides: Option<&HashMap<String, bool>>,
+        color_cap: ColorCapability,
+    ) -> (Vec<StyledRow>, Vec<ToolCardClickRegion>) {
         if width == 0 || self.members.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let dim = theme.fg(ThemeToken::Dim);
         let cyan = Style::new().fg(CODEX_CYAN.downgrade(color_cap));
@@ -126,9 +138,14 @@ impl ExplorationGroupCard {
             width,
             RowBreakKind::HardNewline,
         )];
+        let mut regions = Vec::with_capacity(self.members.len());
 
         let mut total_images = 0usize;
         for (idx, member) in self.members.iter().enumerate() {
+            let member_start = if idx == 0 { 0 } else { rows.len() };
+            let member_expanded = member_overrides
+                .and_then(|m| m.get(&member.tool_call_id).copied())
+                .unwrap_or(global_expanded);
             total_images = total_images.saturating_add(member.image_count);
             let gutter = if idx == 0 { "  └ " } else { "    " };
             let verb = exploration_verb(&member.tool_name, member.args_summary.as_deref());
@@ -165,14 +182,14 @@ impl ExplorationGroupCard {
             }
             rows.push(build_mixed_row(parts, width, RowBreakKind::HardNewline));
 
-            if (member.status.is_error() || global_expanded) && !member.output_preview.trim().is_empty() {
+            if (member.status.is_error() || member_expanded) && !member.output_preview.trim().is_empty() {
                 let clean = sanitize_untrusted(&member.output_preview, SanitizeMode::Multiline);
                 let out_style = if member.status.is_error() {
                     theme.fg(ThemeToken::Error)
                 } else {
                     theme.fg(ThemeToken::ToolOutput)
                 };
-                let cap = if global_expanded { EXPANDED_MAX_LINES } else { COLLAPSED_PREVIEW_LINES };
+                let cap = if member_expanded { EXPANDED_MAX_LINES } else { COLLAPSED_PREVIEW_LINES };
                 let lines: Vec<&str> = clean.lines().take(cap).collect();
                 let prefix = vec![(StyledSpan::new("      ", dim), CopySpanKind::Decoration)];
                 let opts = WrapOptions {
@@ -182,6 +199,13 @@ impl ExplorationGroupCard {
                     preserve_whitespace: true,
                 };
                 append_wrapped_plain_lines(&lines, out_style, width.max(8), &opts, &mut rows);
+            }
+            if !matches!(member.status, ToolCardStatus::Pending) || !member.output_preview.trim().is_empty() {
+                regions.push(ToolCardClickRegion {
+                    start_row: member_start,
+                    end_row: rows.len(),
+                    target: ToolCardClickTarget::ExplorationMember(member.tool_call_id.clone()),
+                });
             }
         }
 
@@ -193,7 +217,7 @@ impl ExplorationGroupCard {
             ));
         }
 
-        rows
+        (rows, regions)
     }
 }
 

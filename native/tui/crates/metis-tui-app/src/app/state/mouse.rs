@@ -635,6 +635,9 @@ impl AppState {
                     self.selection.clear();
                     return vec![AppCommand::OpenUrl(url)];
                 }
+                if !click_ev.is_plain_left() {
+                    return Vec::new();
+                }
                 let local_row = usize::from(event.y - transcript.y);
                 if let Some(card) = self
                     .last_clickable_cards
@@ -642,28 +645,79 @@ impl AppState {
                     .find(|c| local_row >= c.start_row_in_viewport && local_row < c.end_row_in_viewport)
                     .cloned()
                 {
-                    if card.custom_type == "thinking" {
-                        if event.x >= transcript.x.saturating_add(2)
-                            && self.store.doc.click_thinking_entry(&card.entry_id, card.run_index, false)
-                        {
+                    match card.target {
+                        crate::history::TranscriptClickTarget::Thinking { run_index } => {
+                            if self.store.doc.click_thinking_entry(&card.entry_id, run_index, false) {
+                                self.selection.clear();
+                            }
+                            return Vec::new();
+                        }
+                        crate::history::TranscriptClickTarget::GoalJudgeSummary => {
                             self.selection.clear();
+                            return panels::open_goal_judge_from_entry(self, &card.entry_id);
                         }
-                        return Vec::new();
-                    }
-                    self.selection.clear();
-                    if card.custom_type == "goal-judge-summary" {
-                        return panels::open_goal_judge_from_entry(self, &card.entry_id);
-                    }
-                    if card.custom_type == "collapsible" {
-                        let expanded = self
-                            .store
-                            .doc
-                            .toggle_entry_expanded(&card.entry_id, self.store.tools_expanded);
-                        let mut cmds = self.request_ext_render_entries_cmds(false);
-                        if expanded {
-                            cmds.extend(self.maybe_expand_truncated_tools_cmds());
+                        crate::history::TranscriptClickTarget::ToggleEntry => {
+                            self.selection.clear();
+                            let expanded = self
+                                .store
+                                .doc
+                                .toggle_entry_expanded(&card.entry_id, self.store.tools_expanded);
+                            let mut cmds = self.request_ext_render_entries_cmds(false);
+                            if expanded {
+                                cmds.extend(self.maybe_expand_truncated_tools_cmds());
+                            }
+                            return cmds;
                         }
-                        return cmds;
+                        crate::history::TranscriptClickTarget::ExplorationMember(member_id) => {
+                            self.selection.clear();
+                            let expanded = self.store.doc.toggle_exploration_member(
+                                &card.entry_id,
+                                &member_id,
+                                self.store.tools_expanded,
+                            );
+                            if expanded {
+                                return self.maybe_expand_truncated_tools_cmds();
+                            }
+                            return Vec::new();
+                        }
+                        crate::history::TranscriptClickTarget::CodemodeScript => {
+                            self.selection.clear();
+                            self.store
+                                .doc
+                                .toggle_codemode_script(&card.entry_id, self.store.tools_expanded);
+                            return Vec::new();
+                        }
+                        crate::history::TranscriptClickTarget::CodemodeOutput => {
+                            self.selection.clear();
+                            let expanded = self
+                                .store
+                                .doc
+                                .toggle_codemode_output(&card.entry_id, self.store.tools_expanded);
+                            if expanded {
+                                return self.maybe_expand_truncated_tools_cmds();
+                            }
+                            return Vec::new();
+                        }
+                        crate::history::TranscriptClickTarget::CodemodeEarlierCalls => {
+                            self.selection.clear();
+                            self.store.doc.toggle_codemode_earlier_calls(
+                                &card.entry_id,
+                                self.store.tools_expanded,
+                            );
+                            return Vec::new();
+                        }
+                        crate::history::TranscriptClickTarget::CodemodeChild(child_id) => {
+                            self.selection.clear();
+                            let expanded = self.store.doc.toggle_codemode_child(
+                                &card.entry_id,
+                                &child_id,
+                                self.store.tools_expanded,
+                            );
+                            if expanded {
+                                return self.maybe_expand_truncated_tools_cmds();
+                            }
+                            return Vec::new();
+                        }
                     }
                 }
             }

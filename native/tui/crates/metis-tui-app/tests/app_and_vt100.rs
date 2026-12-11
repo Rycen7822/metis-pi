@@ -6388,3 +6388,181 @@ fn compaction_invalidation_renders_context_compacted_divider_at_transcript_botto
         lines.join("\n")
     );
 }
+
+#[test]
+fn codemode_mouse_clicks_toggle_script_child_and_output_independently_and_ignore_modifiers() {
+    let mut app = AppState::new("/repo".into(), false);
+    app.store.connection = metis_tui_app::store::ConnectionState::Ready {
+        connection_id: "c1".into(),
+        has_model: true,
+        needs_login: false,
+        project_trusted: true,
+    };
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(1),
+        Message::ToolStarted(metis_tui_protocol::ToolStartedPayload {
+            run_id: "r1".into(),
+            live_id: "cm-1".into(),
+            tool_call_id: "cm-1".into(),
+            parent_tool_call_id: None,
+            group_id: None,
+            tool_name: "codemode".into(),
+            phase: metis_tui_protocol::ToolPhase::Executing,
+            args_summary: None,
+            tool_summary: Some("Granular click test".into()),
+            rendered_lines: None,
+            rendered_width: None,
+        }),
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(2),
+        Message::ToolPreview(metis_tui_protocol::ToolPreviewPayload {
+            run_id: "r1".into(),
+            live_id: "cm-1".into(),
+            tool_call_id: "cm-1".into(),
+            parent_tool_call_id: None,
+            preview_text: "const x = await tools.bash({ command: 'echo 1' });\nreturn x;".into(),
+            replace: true,
+            truncated: false,
+            body_ref: None,
+            rendered_lines: None,
+            rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
+        }),
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(3),
+        Message::ToolStarted(metis_tui_protocol::ToolStartedPayload {
+            run_id: "r1".into(),
+            live_id: "cm-1/1".into(),
+            tool_call_id: "cm-1/1".into(),
+            parent_tool_call_id: Some("cm-1".into()),
+            group_id: Some("g1".into()),
+            tool_name: "bash".into(),
+            phase: metis_tui_protocol::ToolPhase::Executing,
+            args_summary: Some("echo child1".into()),
+            tool_summary: None,
+            rendered_lines: None,
+            rendered_width: None,
+        }),
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(4),
+        Message::ToolFinished(metis_tui_protocol::ToolFinishedPayload {
+            run_id: "r1".into(),
+            live_id: "cm-1/1".into(),
+            tool_call_id: "cm-1/1".into(),
+            parent_tool_call_id: Some("cm-1".into()),
+            tool_name: "bash".into(),
+            is_error: false,
+            preview_text: (1..=8).map(|i| format!("c1-row-{i}")).collect::<Vec<_>>().join("\n"),
+            truncated: false,
+            body_ref: None,
+            duration_ms: Some(20),
+            images: Vec::new(),
+            diff: None,
+            rendered_lines: None,
+            rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
+        }),
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(5),
+        Message::ToolFinished(metis_tui_protocol::ToolFinishedPayload {
+            run_id: "r1".into(),
+            live_id: "cm-1".into(),
+            tool_call_id: "cm-1".into(),
+            parent_tool_call_id: None,
+            tool_name: "codemode".into(),
+            is_error: false,
+            preview_text: "Script completed\nWall time 0.4 seconds\nOutput:\n{\"done\":true}".into(),
+            truncated: false,
+            body_ref: None,
+            duration_ms: Some(400),
+            images: Vec::new(),
+            diff: None,
+            rendered_lines: None,
+            rendered_width: None,
+            codemode_groups: Some(vec![metis_tui_protocol::CodemodeGroupWire {
+                id: "g1".into(),
+                summary: "Stage A".into(),
+                parent_group_id: None,
+                status: "ok".into(),
+                sequence: 0,
+                error: None,
+            }]),
+            codemode_call_groups: Some(std::collections::BTreeMap::from([("cm-1/1".into(), "g1".into())])),
+        }),
+    ));
+
+    let mut wheel = WheelScrollAccelerator::default();
+    let mut now = Instant::now();
+    let mut click_row = |app: &mut AppState, tx_y: u16, rel_row: usize, mods: MouseModifiers| {
+        now += Duration::from_secs(1);
+        let y = tx_y + rel_row as u16;
+        let press = MouseEvent {
+            action: MouseAction::Press,
+            button: MouseButton::Left,
+            x: 4,
+            y,
+            modifiers: mods,
+            raw_button: 0,
+        };
+        let release = MouseEvent { action: MouseAction::Release, ..press };
+        let _ = app.handle_mouse(press, &mut wheel, now);
+        let _ = app.handle_mouse(release, &mut wheel, now);
+    };
+
+    let frame = app.render_frame(96, 30);
+    let tx_y = frame.geometry.transcript.y;
+    let lines = |app: &AppState| -> Vec<String> {
+        app.last_transcript_rows.iter().map(|r| r.plain_text()).collect()
+    };
+    let initial = lines(&app);
+    let header_row = initial.iter().position(|l| l.contains("Granular click test")).unwrap();
+    let group_row = initial.iter().position(|l| l.contains("Stage A")).unwrap();
+    let child_row = initial.iter().position(|l| l.contains("echo child1")).unwrap();
+    let footer_row = initial.iter().position(|l| l.contains("Took 0.4s")).unwrap();
+
+    click_row(&mut app, tx_y, header_row, MouseModifiers { shift: true, ..MouseModifiers::default() });
+    let _ = app.render_frame(96, 30);
+    assert!(!lines(&app).join("\n").contains("const x = await"), "Shift+Click must not expand script");
+
+    click_row(&mut app, tx_y, group_row, MouseModifiers::default());
+    let _ = app.render_frame(96, 30);
+    assert!(!lines(&app).join("\n").contains("const x = await"), "clicking group header must not expand script");
+
+    click_row(&mut app, tx_y, child_row, MouseModifiers::default());
+    let _ = app.render_frame(96, 30);
+    let after_child = lines(&app).join("\n");
+    assert!(after_child.contains("c1-row-4"), "clicking child must expand only that child");
+    assert!(!after_child.contains("const x = await"), "clicking child must not expand script");
+    assert!(!after_child.contains("Script output"), "clicking child must not expand script output");
+
+    click_row(&mut app, tx_y, child_row, MouseModifiers::default());
+    let _ = app.render_frame(96, 30);
+    assert!(!lines(&app).join("\n").contains("c1-row-4"), "second click on child collapses it");
+
+    click_row(&mut app, tx_y, footer_row, MouseModifiers::default());
+    let _ = app.render_frame(96, 30);
+    let after_footer = lines(&app).join("\n");
+    assert!(after_footer.contains("Script output") && after_footer.contains("{\"done\":true}"));
+    assert!(!after_footer.contains("const x = await"), "clicking Took footer must not expand script");
+
+    click_row(&mut app, tx_y, header_row, MouseModifiers::default());
+    let _ = app.render_frame(96, 30);
+    assert!(lines(&app).join("\n").contains("const x = await"), "clicking codemode header expands script");
+
+    app.set_tools_expanded(true);
+    app.set_tools_expanded(false);
+    let _ = app.render_frame(96, 30);
+    let reset_text = lines(&app).join("\n");
+    assert!(!reset_text.contains("const x = await") && !reset_text.contains("Script output"), "Ctrl+O resets sub-overrides");
+}

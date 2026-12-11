@@ -1018,8 +1018,9 @@ export class ExtensionRenderHost {
 				const id = typeof item.id === "string" ? item.id : "";
 				if (!id) continue;
 				const entryId = typeof item.entryId === "string" ? item.entryId : id;
+				const itemExpanded = typeof item.expanded === "boolean" ? item.expanded : expanded;
 				const entry = this.opts.getEntryById?.(entryId);
-				const lines = this.renderHistoryEntry(entry, entryId, { width, expanded });
+				const lines = this.renderHistoryEntry(entry, entryId, { width, expanded: itemExpanded });
 				if (lines && lines.length > 0) rendered[id] = lines;
 			}
 			return { rendered, width, expanded };

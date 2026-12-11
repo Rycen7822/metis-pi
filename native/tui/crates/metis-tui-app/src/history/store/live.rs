@@ -703,6 +703,12 @@ impl DocStore {
         if let Some(exp) = self.local_expanded_overrides.remove(&old_id) {
             self.local_expanded_overrides.insert(entry_id.clone(), exp);
         }
+        if let Some(cm) = self.codemode_expansions.remove(&old_id) {
+            self.codemode_expansions.insert(entry_id.clone(), cm);
+        }
+        if let Some(em) = self.exploration_member_overrides.remove(&old_id) {
+            self.exploration_member_overrides.insert(entry_id.clone(), em);
+        }
         if let Some(bref) = &mut self.entries[idx].body_ref {
             bref.entry_id = entry_id.clone();
         }

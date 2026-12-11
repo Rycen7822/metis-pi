@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,14 +11,15 @@ use metis_tui_visual::{
     CellDimensions, VisualMarkdownHooks, calculate_image_cell_size, image_fallback_row,
 };
 use metis_tui_widgets::{
-    CodemodeTreeCard, CompactToolCard, ExplorationGroupCard, ExplorationMember, ThinkingBlockCard,
-    ThinkingDisplayMode, ThinkingRenderOptions,
+    CodemodeExpansionState, CodemodeTreeCard, CompactToolCard, ExplorationGroupCard,
+    ExplorationMember, ThinkingBlockCard, ThinkingDisplayMode, ThinkingRenderOptions,
+    ToolCardClickTarget,
 };
 use serde_json::Value;
 
 use super::{
-    ContentBlock, DocEntry, EntryImage, EntryKind, HydratedBody, RenderedImagePlacement,
-    ThinkingRunRenderMeta, ToolCardData,
+    ContentBlock, DocEntry, EntryImage, EntryKind, HydratedBody, LocalClickRegion,
+    RenderedImagePlacement, ThinkingRunRenderMeta, ToolCardData, TranscriptClickTarget,
 };
 
 const OUTPUT_PAD: usize = 1;
@@ -44,6 +46,8 @@ pub(super) struct EntryRenderCtx<'a> {
     pub home_dir: Option<&'a str>,
     pub separator_before: bool,
     pub exploration_members: Option<Vec<ExplorationMember>>,
+    pub exploration_overrides: Option<&'a HashMap<String, bool>>,
+    pub codemode_expansion: Option<&'a CodemodeExpansionState>,
     pub absorbed_by_exploration: bool,
 }
 
@@ -381,25 +385,34 @@ pub(super) fn render_doc_entry(
     ctx: &EntryRenderCtx<'_>,
     streaming_md: &mut StreamingMarkdown,
     streaming_md_key: &mut Option<(String, String)>,
-) -> (Vec<StyledRow>, Vec<RenderedImagePlacement>, Vec<ThinkingRunRenderMeta>) {
+) -> (
+    Vec<StyledRow>,
+    Vec<RenderedImagePlacement>,
+    Vec<ThinkingRunRenderMeta>,
+    Vec<LocalClickRegion>,
+) {
     let width = ctx.width.max(8);
     let theme = ctx.theme;
     let mut rows = Vec::new();
     let mut images = Vec::new();
     let mut thinking_runs = Vec::new();
+    let mut click_regions = Vec::new();
 
     if ctx.absorbed_by_exploration {
-        return (rows, images, thinking_runs);
+        return (rows, images, thinking_runs, click_regions);
     }
 
     if let Some(members) = &ctx.exploration_members {
         let group = ExplorationGroupCard { members: members.clone() };
-        rows.extend(group.render_rows(
+        let (group_rows, group_regions) = group.render_rows_with_regions(
             width,
             theme,
             ctx.effective_expanded,
+            ctx.exploration_overrides,
             ctx.color_cap,
-        ));
+        );
+        rows.extend(group_rows);
+        push_widget_click_regions(0, group_regions, &mut click_regions);
         if ctx.kitty_graphics
             && let Some(body) = &entry.hydrated
         {
@@ -410,7 +423,7 @@ pub(super) fn render_doc_entry(
         if !rows.is_empty() {
             rows.push(StyledRow::empty_logical(RowBreakKind::BlockBoundary));
         }
-        return (rows, images, thinking_runs);
+        return (rows, images, thinking_runs, click_regions);
     }
 
     let Some(body) = &entry.hydrated else {
@@ -426,9 +439,14 @@ pub(super) fn render_doc_entry(
             ));
         }
         if is_compaction {
+            click_regions.push(LocalClickRegion {
+                local_start_row: 0,
+                local_end_row: rows.len(),
+                target: TranscriptClickTarget::ToggleEntry,
+            });
             rows.push(StyledRow::empty_logical(RowBreakKind::BlockBoundary));
         }
-        return (rows, images, thinking_runs);
+        return (rows, images, thinking_runs, click_regions);
     };
 
     let effective_expanded = ctx.effective_expanded;
@@ -437,6 +455,7 @@ pub(super) fn render_doc_entry(
         EntryKind::User => {
             let text = join_text_blocks(&body.blocks);
             let user_text = if let Some((skill_title, skill_body, remainder)) = parse_skill_blocks(&text) {
+                let skill_start = rows.len();
                 let hint = if effective_expanded {
                     format!("{skill_title} (Ctrl+O to collapse)")
                 } else {
@@ -467,6 +486,13 @@ pub(super) fn render_doc_entry(
                         OUTPUT_PAD,
                         None,
                     ));
+                }
+                if rows.len() > skill_start {
+                    click_regions.push(LocalClickRegion {
+                        local_start_row: skill_start,
+                        local_end_row: rows.len(),
+                        target: TranscriptClickTarget::ToggleEntry,
+                    });
                 }
                 remainder
             } else {
@@ -511,7 +537,7 @@ pub(super) fn render_doc_entry(
                 && body.fetched_body.as_deref().is_none_or(str::is_empty)
                 && !has_stop_notice
             {
-                return (rows, images, thinking_runs);
+                return (rows, images, thinking_runs, click_regions);
             }
 
             let md_opts = MarkdownOptions::default();
@@ -578,6 +604,11 @@ pub(super) fn render_doc_entry(
                                 is_active: run_input.is_active,
                                 displayed_secs: run_input.duration_ms.map(|ms| ms / 1000),
                             });
+                            click_regions.push(LocalClickRegion {
+                                local_start_row,
+                                local_end_row,
+                                target: TranscriptClickTarget::Thinking { run_index },
+                            });
                             prev_was_thinking = true;
                         }
                     }
@@ -637,7 +668,17 @@ pub(super) fn render_doc_entry(
                 }
             }
             if !body.child_tools.is_empty() {
-                rows.extend(render_tool_tree(&body.child_tools, width, theme, effective_expanded, ctx.color_cap));
+                let offset = rows.len();
+                let (tool_rows, tool_regions) = render_tool_tree_with_regions(
+                    &body.child_tools,
+                    width,
+                    theme,
+                    effective_expanded,
+                    ctx.codemode_expansion,
+                    ctx.color_cap,
+                );
+                rows.extend(tool_rows);
+                push_widget_click_regions(offset, tool_regions, &mut click_regions);
             }
         }
         EntryKind::ToolCall | EntryKind::ToolResult => {
@@ -646,24 +687,49 @@ pub(super) fn render_doc_entry(
                 flat.push(card.clone());
             }
             flat.extend(body.child_tools.iter().cloned());
-            rows.extend(render_tool_tree(&flat, width, theme, effective_expanded, ctx.color_cap));
+            let offset = rows.len();
+            let (tool_rows, tool_regions) = render_tool_tree_with_regions(
+                &flat,
+                width,
+                theme,
+                effective_expanded,
+                ctx.codemode_expansion,
+                ctx.color_cap,
+            );
+            rows.extend(tool_rows);
+            push_widget_click_regions(offset, tool_regions, &mut click_regions);
         }
         EntryKind::Bash => {
             if let Some(card) = &body.bash_card {
+                let start = rows.len();
                 let mut view_card = card.clone();
                 if effective_expanded {
                     view_card.expanded = true;
                 }
                 rows.extend(view_card.render_rows(width, theme));
+                if rows.len() > start {
+                    click_regions.push(LocalClickRegion {
+                        local_start_row: start,
+                        local_end_row: rows.len(),
+                        target: TranscriptClickTarget::ToggleEntry,
+                    });
+                }
             }
         }
         EntryKind::Compaction => {
+            let start = rows.len();
             rows.push(render_compaction_divider(width, theme));
             if effective_expanded {
                 push_expanded_compaction_details(&mut rows, body, width, theme);
             }
+            click_regions.push(LocalClickRegion {
+                local_start_row: start,
+                local_end_row: rows.len(),
+                target: TranscriptClickTarget::ToggleEntry,
+            });
         }
         EntryKind::BranchSummary => {
+            let start = rows.len();
             let custom_bg = {
                 let c = theme.color(ThemeToken::CustomMessageBg);
                 (c != Color::Default).then_some(c)
@@ -705,21 +771,40 @@ pub(super) fn render_doc_entry(
                 }
             }
             rows.extend(card_rows);
+            click_regions.push(LocalClickRegion {
+                local_start_row: start,
+                local_end_row: rows.len(),
+                target: TranscriptClickTarget::ToggleEntry,
+            });
         }
         EntryKind::Custom(label) if label == "metis-pi:interaction-summary:v1" || label == "metis-turn-summary" => {
             rows.extend(render_turn_summary_rows(body.custom_payload.as_ref(), &entry.timestamp, theme));
         }
-        EntryKind::Custom(_)
+        EntryKind::Custom(label)
             if body
                 .custom_rendered_lines
                 .as_deref()
                 .is_some_and(|l| !l.is_empty()) =>
         {
+            let start = rows.len();
             if let Some(lines) = body.custom_rendered_lines.as_deref() {
                 rows.extend(parse_ansi_lines(lines, width, theme.fg(ThemeToken::Text), true));
             }
+            if rows.len() > start {
+                let target = if label == "goal-judge-summary" {
+                    TranscriptClickTarget::GoalJudgeSummary
+                } else {
+                    TranscriptClickTarget::ToggleEntry
+                };
+                click_regions.push(LocalClickRegion {
+                    local_start_row: start,
+                    local_end_row: rows.len(),
+                    target,
+                });
+            }
         }
         EntryKind::Custom(label) if label == "context-prune-summary" => {
+            let start = rows.len();
             let details = body.custom_payload.as_ref().and_then(|v| v.get("details"));
             let summary = details
                 .and_then(|d| d.get("summaryLine"))
@@ -763,6 +848,11 @@ pub(super) fn render_doc_entry(
                     rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, None));
                 }
             }
+            click_regions.push(LocalClickRegion {
+                local_start_row: start,
+                local_end_row: rows.len(),
+                target: TranscriptClickTarget::ToggleEntry,
+            });
         }
         EntryKind::Custom(label)
             if matches!(
@@ -770,6 +860,7 @@ pub(super) fn render_doc_entry(
                 "goal-continuation" | "goal-agent-edit" | "goal-agent-resume" | "goal-openai-safety-recovery"
             ) =>
         {
+            let start = rows.len();
             let (summary, tok) = match label.as_str() {
                 "goal-continuation" => ("Goal continuation prompt injected", ThemeToken::Muted),
                 "goal-agent-edit" => ("Goal updated", ThemeToken::Muted),
@@ -788,8 +879,14 @@ pub(super) fn render_doc_entry(
                     rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, None));
                 }
             }
+            click_regions.push(LocalClickRegion {
+                local_start_row: start,
+                local_end_row: rows.len(),
+                target: TranscriptClickTarget::ToggleEntry,
+            });
         }
         EntryKind::Custom(label) if label == "metis-subagent-attention" => {
+            let start = rows.len();
             let text = body.fetched_body.clone().unwrap_or_else(|| join_text_blocks(&body.blocks));
             let status = summarize_subagent_attention(&text);
             let attn_hint = if effective_expanded {
@@ -815,8 +912,14 @@ pub(super) fn render_doc_entry(
                 let hooks = NoopMarkdownHooks;
                 rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, None));
             }
+            click_regions.push(LocalClickRegion {
+                local_start_row: start,
+                local_end_row: rows.len(),
+                target: TranscriptClickTarget::ToggleEntry,
+            });
         }
         EntryKind::Custom(label) if label == "goal-judge-summary" => {
+            let start = rows.len();
             let details = body.custom_payload.as_ref().and_then(|v| v.get("details"));
             let verdict = details.and_then(|d| d.get("verdict")).and_then(Value::as_str).unwrap_or("");
             let tok = match verdict {
@@ -843,6 +946,11 @@ pub(super) fn render_doc_entry(
                     rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, None));
                 }
             }
+            click_regions.push(LocalClickRegion {
+                local_start_row: start,
+                local_end_row: rows.len(),
+                target: TranscriptClickTarget::GoalJudgeSummary,
+            });
         }
         EntryKind::Custom(label) => {
             let custom_bg = {
@@ -949,26 +1057,61 @@ pub(super) fn render_doc_entry(
     if !rows.is_empty() {
         rows.push(StyledRow::empty_logical(RowBreakKind::BlockBoundary));
     }
-    (rows, images, thinking_runs)
+    (rows, images, thinking_runs, click_regions)
 }
 
-fn render_tool_tree(
+fn push_widget_click_regions(
+    offset: usize,
+    widget_regions: Vec<metis_tui_widgets::ToolCardClickRegion>,
+    out: &mut Vec<LocalClickRegion>,
+) {
+    for reg in widget_regions {
+        if reg.end_row <= reg.start_row {
+            continue;
+        }
+        let target = match reg.target {
+            ToolCardClickTarget::ToggleCard => TranscriptClickTarget::ToggleEntry,
+            ToolCardClickTarget::ExplorationMember(id) => TranscriptClickTarget::ExplorationMember(id),
+            ToolCardClickTarget::CodemodeScript => TranscriptClickTarget::CodemodeScript,
+            ToolCardClickTarget::CodemodeOutput => TranscriptClickTarget::CodemodeOutput,
+            ToolCardClickTarget::CodemodeEarlierCalls => TranscriptClickTarget::CodemodeEarlierCalls,
+            ToolCardClickTarget::CodemodeChild(id) => TranscriptClickTarget::CodemodeChild(id),
+        };
+        out.push(LocalClickRegion {
+            local_start_row: offset + reg.start_row,
+            local_end_row: offset + reg.end_row,
+            target,
+        });
+    }
+}
+
+fn render_tool_tree_with_regions(
     cards: &[ToolCardData],
     width: usize,
     theme: &Theme,
     expanded: bool,
+    codemode_expansion: Option<&CodemodeExpansionState>,
     color_cap: ColorCapability,
-) -> Vec<StyledRow> {
+) -> (Vec<StyledRow>, Vec<metis_tui_widgets::ToolCardClickRegion>) {
     if cards.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let compact: Vec<CompactToolCard> = cards.iter().map(ToolCardData::to_render_card).collect();
     let trees = CodemodeTreeCard::from_flat_calls(compact);
     let mut rows = Vec::new();
+    let mut regions = Vec::new();
     for tree in trees {
-        rows.extend(tree.render_rows(width, theme, expanded, color_cap));
+        let base = rows.len();
+        let (t_rows, t_regions) =
+            tree.render_rows_with_regions(width, theme, expanded, codemode_expansion, color_cap);
+        rows.extend(t_rows);
+        for mut reg in t_regions {
+            reg.start_row += base;
+            reg.end_row += base;
+            regions.push(reg);
+        }
     }
-    rows
+    (rows, regions)
 }
 
 pub(super) fn join_text_blocks(blocks: &[ContentBlock]) -> String {

@@ -278,6 +278,47 @@ pub struct ThinkingRunRenderMeta {
     pub displayed_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranscriptClickTarget {
+    Thinking { run_index: usize },
+    GoalJudgeSummary,
+    ToggleEntry,
+    ExplorationMember(String),
+    CodemodeScript,
+    CodemodeOutput,
+    CodemodeEarlierCalls,
+    CodemodeChild(String),
+}
+
+impl TranscriptClickTarget {
+    pub fn custom_type_label(&self) -> &'static str {
+        match self {
+            Self::Thinking { .. } => "thinking",
+            Self::GoalJudgeSummary => "goal-judge-summary",
+            Self::ToggleEntry => "collapsible",
+            Self::ExplorationMember(_) => "exploration-member",
+            Self::CodemodeScript => "codemode-script",
+            Self::CodemodeOutput => "codemode-output",
+            Self::CodemodeEarlierCalls => "codemode-earlier-calls",
+            Self::CodemodeChild(_) => "codemode-child",
+        }
+    }
+
+    pub fn run_index(&self) -> usize {
+        match self {
+            Self::Thinking { run_index } => *run_index,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalClickRegion {
+    pub local_start_row: usize,
+    pub local_end_row: usize,
+    pub target: TranscriptClickTarget,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryRenderKey {
     pub width: u16,
@@ -289,6 +330,7 @@ pub struct EntryRenderKey {
     pub separator_before: bool,
     pub local_expanded: bool,
     pub exploration_hash: u64,
+    pub sub_expansion_hash: u64,
     pub color_cap: ColorCapability,
 }
 
@@ -296,6 +338,7 @@ pub struct EntryRenderKey {
 pub struct RenderedEntryCache {
     pub key: EntryRenderKey,
     pub thinking_runs: Vec<ThinkingRunRenderMeta>,
+    pub click_regions: Vec<LocalClickRegion>,
     pub rows: Vec<StyledRow>,
     pub images: Vec<RenderedImagePlacement>,
     pub accounted_bytes: usize,
@@ -305,13 +348,18 @@ impl RenderedEntryCache {
     pub(crate) fn new(
         key: EntryRenderKey,
         thinking_runs: Vec<ThinkingRunRenderMeta>,
+        click_regions: Vec<LocalClickRegion>,
         rows: Vec<StyledRow>,
         images: Vec<RenderedImagePlacement>,
     ) -> Self {
-        let accounted_bytes = render::estimate_rows_bytes(&rows) + images.len() * 96 + thinking_runs.len() * 48;
+        let accounted_bytes = render::estimate_rows_bytes(&rows)
+            + images.len() * 96
+            + thinking_runs.len() * 48
+            + click_regions.len() * 48;
         Self {
             key,
             thinking_runs,
+            click_regions,
             rows,
             images,
             accounted_bytes,
@@ -435,6 +483,7 @@ pub struct ClickableTranscriptCard {
     pub run_index: usize,
     pub start_row_in_viewport: usize,
     pub end_row_in_viewport: usize,
+    pub target: TranscriptClickTarget,
 }
 
 #[derive(Debug, Clone)]
@@ -1829,5 +1878,62 @@ mod tests {
         let text: String = view.rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
         assert!(text.contains("• List workspace root"), "expected explicit toolSummary card:\n{text}");
         assert!(text.contains("• Explored"), "expected summaryless ls -la to remain Explored:\n{text}");
+    }
+
+    #[test]
+    fn transcript_click_regions_exclude_blank_gaps_skill_prompt_and_isolate_codemode() {
+        let mut store = DocStore::new(2 * 1024 * 1024);
+        let theme = metis_tui_render::Theme::metis_default();
+        let req_id = "open-skill".to_string();
+        let generation = store.register_page_request(req_id.clone(), PageDirection::Initial);
+        store.apply_history_page(
+            Some(&req_id),
+            HistoryPagePayload {
+                snapshot: sample_snapshot("e-skill"),
+                items: vec![make_history_item(
+                    "e-skill",
+                    "user",
+                    "<skill name=\"demo\">skill body</skill>\nPlease check the config",
+                )],
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 1,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: generation,
+            },
+        );
+        let view = store.build_viewport(80, 30, &theme, false, ThinkingDisplayMode::Hidden);
+        let prompt_row = view
+            .rows
+            .iter()
+            .position(|r| r.plain_text().contains("Please check the config"))
+            .expect("missing user prompt row");
+        assert!(
+            view.clickable_cards
+                .iter()
+                .any(|c| c.target == TranscriptClickTarget::ToggleEntry && c.start_row_in_viewport == 0 && c.end_row_in_viewport == 1),
+            "only skill header row should be clickable when collapsed: {:?}",
+            view.clickable_cards
+        );
+        assert!(
+            !view
+                .clickable_cards
+                .iter()
+                .any(|c| prompt_row >= c.start_row_in_viewport && prompt_row < c.end_row_in_viewport),
+            "clicking user prompt below skill must not toggle skill"
+        );
+        let last_row = view.rows.len() - 1;
+        assert!(
+            !view
+                .clickable_cards
+                .iter()
+                .any(|c| last_row >= c.start_row_in_viewport && last_row < c.end_row_in_viewport),
+            "trailing BlockBoundary blank row must not be clickable"
+        );
     }
 }

@@ -14,7 +14,9 @@ use metis_tui_protocol::{
 };
 use metis_tui_render::{ColorCapability, MarkdownOptions, StreamingMarkdown};
 use metis_tui_visual::{CellDimensions, KittyIdAllocator};
-use metis_tui_widgets::{THINKING_PEEK_LINES, ThinkingDisplayMode, ToolDiffPayload};
+use metis_tui_widgets::{
+    CodemodeExpansionState, THINKING_PEEK_LINES, ThinkingDisplayMode, ToolDiffPayload,
+};
 
 use crate::appearance_config::{
     AppearanceConfig, ThinkingCompletedPolicy, ThinkingStreamingPolicy,
@@ -90,6 +92,8 @@ pub struct DocStore {
     thinking_peek_scroll: HashMap<(String, usize), Option<usize>>,
     thinking_explicitly_hidden: bool,
     local_expanded_overrides: HashMap<String, bool>,
+    codemode_expansions: HashMap<String, CodemodeExpansionState>,
+    exploration_member_overrides: HashMap<String, HashMap<String, bool>>,
 
     streaming_md: StreamingMarkdown,
     streaming_md_key: Option<(String, String)>,
@@ -165,6 +169,8 @@ impl DocStore {
             thinking_peek_scroll: HashMap::new(),
             thinking_explicitly_hidden: false,
             local_expanded_overrides: HashMap::new(),
+            codemode_expansions: HashMap::new(),
+            exploration_member_overrides: HashMap::new(),
             streaming_md: StreamingMarkdown::new(MarkdownOptions::default()),
             streaming_md_key: None,
             image_ids: KittyIdAllocator::default(),
@@ -221,10 +227,15 @@ impl DocStore {
     }
 
     pub fn clear_local_expanded_overrides(&mut self) {
-        if self.local_expanded_overrides.is_empty() {
+        if self.local_expanded_overrides.is_empty()
+            && self.codemode_expansions.is_empty()
+            && self.exploration_member_overrides.is_empty()
+        {
             return;
         }
         self.local_expanded_overrides.clear();
+        self.codemode_expansions.clear();
+        self.exploration_member_overrides.clear();
         self.invalidate_all_renders();
     }
 
@@ -240,6 +251,131 @@ impl DocStore {
         }
         self.drop_rendered_at(idx);
         next
+    }
+
+    pub fn toggle_exploration_member(
+        &mut self,
+        entry_id: &str,
+        member_id: &str,
+        tools_expanded: bool,
+    ) -> bool {
+        let Some(&idx) = self.id_to_index.get(entry_id) else {
+            return false;
+        };
+        let base = self.effective_entry_expanded(entry_id, tools_expanded);
+        let map = self
+            .exploration_member_overrides
+            .entry(entry_id.to_string())
+            .or_default();
+        let current = map.get(member_id).copied().unwrap_or(base);
+        let next = !current;
+        if next == base {
+            map.remove(member_id);
+        } else {
+            map.insert(member_id.to_string(), next);
+        }
+        if map.is_empty() {
+            self.exploration_member_overrides.remove(entry_id);
+        }
+        self.drop_rendered_at(idx);
+        next
+    }
+
+    pub fn toggle_codemode_script(&mut self, entry_id: &str, tools_expanded: bool) -> bool {
+        self.mutate_codemode_expansion(entry_id, tools_expanded, |state, base| {
+            let next = !state.script_expanded(base);
+            state.script = (next != base).then_some(next);
+            next
+        })
+    }
+
+    pub fn toggle_codemode_output(&mut self, entry_id: &str, tools_expanded: bool) -> bool {
+        self.mutate_codemode_expansion(entry_id, tools_expanded, |state, base| {
+            let next = !state.output_expanded(base);
+            state.output = (next != base).then_some(next);
+            next
+        })
+    }
+
+    pub fn toggle_codemode_earlier_calls(&mut self, entry_id: &str, tools_expanded: bool) -> bool {
+        self.mutate_codemode_expansion(entry_id, tools_expanded, |state, base| {
+            let next = !state.all_calls_expanded(base);
+            state.all_calls = (next != base).then_some(next);
+            next
+        })
+    }
+
+    pub fn toggle_codemode_child(
+        &mut self,
+        entry_id: &str,
+        child_id: &str,
+        tools_expanded: bool,
+    ) -> bool {
+        self.mutate_codemode_expansion(entry_id, tools_expanded, |state, base| {
+            let next = !state.child_expanded(child_id, base);
+            if next == base {
+                state.children.remove(child_id);
+            } else {
+                state.children.insert(child_id.to_string(), next);
+            }
+            next
+        })
+    }
+
+    fn mutate_codemode_expansion(
+        &mut self,
+        entry_id: &str,
+        tools_expanded: bool,
+        mutate: impl FnOnce(&mut CodemodeExpansionState, bool) -> bool,
+    ) -> bool {
+        let Some(&idx) = self.id_to_index.get(entry_id) else {
+            return false;
+        };
+        let base = self.effective_entry_expanded(entry_id, tools_expanded);
+        let state = self.codemode_expansions.entry(entry_id.to_string()).or_default();
+        let next = mutate(state, base);
+        if state.is_empty() {
+            self.codemode_expansions.remove(entry_id);
+        }
+        self.drop_rendered_at(idx);
+        next
+    }
+
+    pub(super) fn sub_expansion_hash(&self, entry_id: &str) -> u64 {
+        let cm = self.codemode_expansions.get(entry_id);
+        let em = self.exploration_member_overrides.get(entry_id);
+        if cm.is_none() && em.is_none() {
+            return 0;
+        }
+        let mut h = 0xcbf29ce484222325u64;
+        let mix_bool_map = |acc: &mut u64, map: &HashMap<String, bool>| {
+            let mut entries: Vec<(&str, bool)> = map.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (k, v) in entries {
+                for &b in k.as_bytes() {
+                    *acc = (*acc ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                }
+                *acc = (*acc ^ 0xff).wrapping_mul(0x100000001b3);
+                *acc = (*acc ^ u64::from(v)).wrapping_mul(0x100000001b3);
+            }
+        };
+        if let Some(state) = cm {
+            h = (h ^ 1).wrapping_mul(0x100000001b3);
+            for flag in [state.script, state.output, state.all_calls] {
+                let tag = match flag {
+                    None => 0u64,
+                    Some(false) => 1,
+                    Some(true) => 2,
+                };
+                h = (h ^ tag).wrapping_mul(0x100000001b3);
+            }
+            mix_bool_map(&mut h, &state.children);
+        }
+        if let Some(map) = em {
+            h = (h ^ 2).wrapping_mul(0x100000001b3);
+            mix_bool_map(&mut h, map);
+        }
+        h.max(1)
     }
 
     fn drop_rendered_at(&mut self, idx: usize) {
@@ -417,6 +553,8 @@ impl DocStore {
         self.thinking_overrides.clear();
         self.thinking_peek_scroll.clear();
         self.local_expanded_overrides.clear();
+        self.codemode_expansions.clear();
+        self.exploration_member_overrides.clear();
         self.streaming_md.invalidate();
         self.streaming_md_key = None;
         cancelled

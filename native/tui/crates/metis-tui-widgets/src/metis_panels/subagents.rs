@@ -1,8 +1,14 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use metis_tui_render::{
     CellBuffer, Rect, RowBreakKind, SanitizeMode, StyledRow, StyledSpan, Theme, ThemeToken,
     clip_styled_spans, sanitize_untrusted, truncate_to_width,
+};
+
+use super::{
+    BtwRowKind, PanelRowToggle, overrides_fingerprint, project_tagged_panel_rows,
+    push_panel_toggle_hits, toggle_bool_override,
 };
 
 use crate::input::{InlineEditEvent, KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
@@ -279,6 +285,8 @@ enum ViewerHit {
     Tab(usize),
     Interrupt,
     Close,
+    ToggleThinking(usize),
+    ToggleTool(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -289,7 +297,11 @@ struct SubagentWrappedCache {
     rows_len: usize,
     hash_a: u64,
     hash_b: u64,
+    thinking_visible: bool,
+    tools_expanded: bool,
+    overrides_hash: u64,
     wrapped: Vec<StyledRow>,
+    toggles: Vec<Option<PanelRowToggle>>,
 }
 
 #[derive(Debug, Clone)]
@@ -298,6 +310,11 @@ pub struct SubagentViewer {
     pub active_tab: usize,
     pub answer_input: TextField,
     pub answering: bool,
+    pub tools_expanded: bool,
+    pub thinking_visible: bool,
+    tab_row_kinds: HashMap<String, Vec<BtwRowKind>>,
+    thinking_overrides: HashMap<String, HashMap<usize, bool>>,
+    tool_overrides: HashMap<String, HashMap<usize, bool>>,
     last_wrapped_len: usize,
     hits: Vec<HitTarget<ViewerHit>>,
     wrapped_cache: Option<SubagentWrappedCache>,
@@ -313,10 +330,28 @@ impl SubagentViewer {
             active_tab,
             answer_input: TextField::single_line(),
             answering: false,
+            tools_expanded: false,
+            thinking_visible: false,
+            tab_row_kinds: HashMap::new(),
+            thinking_overrides: HashMap::new(),
+            tool_overrides: HashMap::new(),
             last_wrapped_len: 0,
             hits: Vec::new(),
             wrapped_cache: None,
         }
+    }
+
+    pub fn set_tab_tagged_rows(
+        &mut self,
+        agent_id: &str,
+        rows: Vec<StyledRow>,
+        row_kinds: Vec<BtwRowKind>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.agent_id == agent_id) {
+            tab.rows = rows;
+        }
+        self.tab_row_kinds.insert(agent_id.to_string(), row_kinds);
+        self.wrapped_cache = None;
     }
 
     pub fn handle_paste(&mut self, text: &str) -> bool {
@@ -369,6 +404,18 @@ impl SubagentViewer {
             || key.is_plain_char('q')
         {
             return SelectorOutcome::Action(SubagentViewerAction::Close);
+        }
+        if key.is_ctrl('o') {
+            self.tools_expanded = !self.tools_expanded;
+            self.tool_overrides.clear();
+            self.wrapped_cache = None;
+            return SelectorOutcome::Handled;
+        }
+        if key.is_ctrl('t') {
+            self.thinking_visible = !self.thinking_visible;
+            self.thinking_overrides.clear();
+            self.wrapped_cache = None;
+            return SelectorOutcome::Handled;
         }
         if key.is_plain_char('a') {
             self.answering = true;
@@ -427,6 +474,28 @@ impl SubagentViewer {
                     })
                 }),
                 Some(ViewerHit::Close) => SelectorOutcome::Action(SubagentViewerAction::Close),
+                Some(ViewerHit::ToggleThinking(idx)) => {
+                    if let Some(agent_id) = self.active().map(|t| t.agent_id.clone()) {
+                        let map = self.thinking_overrides.entry(agent_id.clone()).or_default();
+                        toggle_bool_override(map, idx, self.thinking_visible);
+                        if map.is_empty() {
+                            self.thinking_overrides.remove(&agent_id);
+                        }
+                        self.wrapped_cache = None;
+                    }
+                    SelectorOutcome::Handled
+                }
+                Some(ViewerHit::ToggleTool(idx)) => {
+                    if let Some(agent_id) = self.active().map(|t| t.agent_id.clone()) {
+                        let map = self.tool_overrides.entry(agent_id.clone()).or_default();
+                        toggle_bool_override(map, idx, self.tools_expanded);
+                        if map.is_empty() {
+                            self.tool_overrides.remove(&agent_id);
+                        }
+                        self.wrapped_cache = None;
+                    }
+                    SelectorOutcome::Handled
+                }
                 _ => SelectorOutcome::Ignored,
             };
         }
@@ -501,22 +570,45 @@ impl SubagentViewer {
         let body_rect = Rect::new(inner.x, body_top, inner.width, body_h);
         if self.active_tab < self.tabs.len() {
             let wrap_w = usize::from(body_rect.width);
-            let (rows_len, hash_a, hash_b, agent_id_match) = {
+            let empty_overrides = HashMap::new();
+            let (rows_len, hash_a, hash_b, overrides_hash, agent_id_match) = {
                 let tab = &self.tabs[self.active_tab];
                 let (len, ha, hb) = super::rows_fingerprint(&tab.rows);
+                let t_ov = self.thinking_overrides.get(&tab.agent_id).unwrap_or(&empty_overrides);
+                let tool_ov = self.tool_overrides.get(&tab.agent_id).unwrap_or(&empty_overrides);
+                let ov_hash = overrides_fingerprint(t_ov, tool_ov);
                 let id_ok = self.wrapped_cache.as_ref().is_some_and(|c| {
                     c.tab_idx == self.active_tab
                         && c.width == wrap_w
                         && c.rows_len == len
                         && c.hash_a == ha
                         && c.hash_b == hb
+                        && c.thinking_visible == self.thinking_visible
+                        && c.tools_expanded == self.tools_expanded
+                        && c.overrides_hash == ov_hash
                         && c.agent_id == tab.agent_id
                 });
-                (len, ha, hb, id_ok)
+                (len, ha, hb, ov_hash, id_ok)
             };
             if !agent_id_match {
                 let tab = &self.tabs[self.active_tab];
-                let wrapped = super::wrap_panel_rows(&tab.rows, wrap_w);
+                let kinds = self
+                    .tab_row_kinds
+                    .get(&tab.agent_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let t_ov = self.thinking_overrides.get(&tab.agent_id).unwrap_or(&empty_overrides);
+                let tool_ov = self.tool_overrides.get(&tab.agent_id).unwrap_or(&empty_overrides);
+                let (wrapped, toggles) = project_tagged_panel_rows(
+                    &tab.rows,
+                    kinds,
+                    wrap_w,
+                    theme,
+                    self.thinking_visible,
+                    self.tools_expanded,
+                    t_ov,
+                    tool_ov,
+                );
                 self.wrapped_cache = Some(SubagentWrappedCache {
                     tab_idx: self.active_tab,
                     agent_id: tab.agent_id.clone(),
@@ -524,15 +616,25 @@ impl SubagentViewer {
                     rows_len,
                     hash_a,
                     hash_b,
+                    thinking_visible: self.thinking_visible,
+                    tools_expanded: self.tools_expanded,
+                    overrides_hash,
                     wrapped,
+                    toggles,
                 });
             }
             let wrapped = self.wrapped_cache.as_ref().map_or(&[][..], |c| c.wrapped.as_slice());
+            let toggles = self.wrapped_cache.as_ref().map_or(&[][..], |c| c.toggles.as_slice());
             self.last_wrapped_len = wrapped.len();
             let max_s = wrapped.len().saturating_sub(usize::from(body_h));
             let tab = &mut self.tabs[self.active_tab];
             tab.scroll = tab.scroll.min(max_s);
-            buf.paint_rows(wrapped, body_rect, tab.scroll);
+            let scroll = tab.scroll;
+            buf.paint_rows(wrapped, body_rect, scroll);
+            push_panel_toggle_hits(body_rect, scroll, toggles, &mut self.hits, |t| match t {
+                PanelRowToggle::Thinking(id) => ViewerHit::ToggleThinking(id),
+                PanelRowToggle::Tool(id) => ViewerHit::ToggleTool(id),
+            });
         }
 
         let fy = inner.bottom() - 1;

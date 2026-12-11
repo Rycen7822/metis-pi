@@ -2300,3 +2300,161 @@ fn codemode_group_ordering_empty_phases_and_bash_tool_summary_skip_exploration()
         .expect("wrapped header copyable");
     assert_eq!(copied, format!("{long_summary} · exit 2"));
 }
+
+#[test]
+fn codemode_and_exploration_granular_click_regions_and_panel_toggles() {
+    let theme = Theme::metis_default();
+    let mut root = CompactToolCard::new("cm-gran", "codemode");
+    root.tool_summary = Some("Inspect build and tests".into());
+    root.codemode_script = Some("const a = await tools.bash({ command: 'echo 1' });\nreturn a;".into());
+    root.status = ToolCardStatus::Succeeded { duration_ms: Some(320) };
+    root.output_preview = "Script completed\nWall time 0.3 seconds\nOutput:\n{\"ok\":true}".into();
+    root.codemode_groups = vec![CodemodeSummaryGroup {
+        id: "g1".into(),
+        summary: "Phase 1".into(),
+        parent_group_id: None,
+        status: CodemodeGroupStatus::Succeeded,
+        sequence: 0,
+        error: None,
+    }];
+
+    let mut c1 = CompactToolCard::new("cm-gran/1", "bash");
+    c1.parent_tool_call_id = Some("cm-gran".into());
+    c1.group_id = Some("g1".into());
+    c1.call_sequence = Some(1);
+    c1.args_summary = Some("echo 1".into());
+    c1.status = ToolCardStatus::Succeeded { duration_ms: Some(10) };
+    c1.output_preview = (1..=8).map(|i| format!("c1-line-{i}")).collect::<Vec<_>>().join("\n");
+
+    let mut c2 = CompactToolCard::new("cm-gran/2", "bash");
+    c2.parent_tool_call_id = Some("cm-gran".into());
+    c2.group_id = Some("g1".into());
+    c2.call_sequence = Some(2);
+    c2.args_summary = Some("echo 2".into());
+    c2.status = ToolCardStatus::Succeeded { duration_ms: Some(10) };
+    c2.output_preview = (1..=8).map(|i| format!("c2-line-{i}")).collect::<Vec<_>>().join("\n");
+
+    let mut c_prev = CompactToolCard::new("cm-gran/?", "bash");
+    c_prev.parent_tool_call_id = Some("cm-gran".into());
+    c_prev.group_id = Some("g1".into());
+    c_prev.call_sequence = Some(3);
+    c_prev.args_summary = Some("echo preview".into());
+    c_prev.status = ToolCardStatus::Running;
+
+    let tree = CodemodeTreeCard::from_flat_calls(vec![root, c1, c2, c_prev]).pop().unwrap();
+    let (rows0, regs0) = tree.render_rows_with_regions(96, &theme, false, None, ColorCapability::TrueColor);
+    let text0: String = rows0.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+    assert!(!text0.contains("const a = await"), "collapsed hides script");
+    assert!(!text0.contains("c1-line-4"), "collapsed caps child 1 output");
+    assert!(!text0.contains("Script output"), "collapsed hides script output");
+
+    let group_row = rows0.iter().position(|r| r.plain_text().contains("Phase 1")).unwrap();
+    assert!(
+        !regs0.iter().any(|r| group_row >= r.start_row && group_row < r.end_row),
+        "group header must not trigger expansion"
+    );
+    assert!(
+        regs0.iter().any(|r| r.target == ToolCardClickTarget::CodemodeScript && r.start_row == 0 && r.end_row == 1),
+        "only top codemode line should map to CodemodeScript: {regs0:?}"
+    );
+    assert!(
+        regs0.iter().any(|r| r.target == ToolCardClickTarget::CodemodeChild("cm-gran/1".into())),
+        "non-preview child 1 must have its own region"
+    );
+    assert!(
+        !regs0.iter().any(|r| r.target == ToolCardClickTarget::CodemodeChild("cm-gran/?".into())),
+        "preview /? child must not have click region"
+    );
+    assert!(
+        regs0.iter().any(|r| r.target == ToolCardClickTarget::CodemodeOutput),
+        "Took footer must map to CodemodeOutput when script output exists"
+    );
+
+    let mut exp_child1 = CodemodeExpansionState::default();
+    exp_child1.children.insert("cm-gran/1".into(), true);
+    let (rows1, _) = tree.render_rows_with_regions(96, &theme, false, Some(&exp_child1), ColorCapability::TrueColor);
+    let text1: String = rows1.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+    assert!(!text1.contains("const a = await"), "expanding child 1 must not expand script");
+    assert!(text1.contains("c1-line-4"), "expanding child 1 shows full child 1 output");
+    assert!(!text1.contains("c2-line-4"), "expanding child 1 must not expand child 2");
+    assert!(!text1.contains("Script output"), "expanding child 1 must not expand script output");
+
+    let exp_script = CodemodeExpansionState {
+        script: Some(true),
+        ..CodemodeExpansionState::default()
+    };
+    let (rows_s, _) = tree.render_rows_with_regions(96, &theme, false, Some(&exp_script), ColorCapability::TrueColor);
+    let text_s: String = rows_s.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+    assert!(text_s.contains("const a = await"), "toggling script shows script");
+    assert!(!text_s.contains("c1-line-4"), "toggling script must not expand child 1");
+    assert!(!text_s.contains("Script output"), "toggling script must not expand script output");
+
+    let exp_out = CodemodeExpansionState {
+        output: Some(true),
+        ..CodemodeExpansionState::default()
+    };
+    let (rows_o, _) = tree.render_rows_with_regions(96, &theme, false, Some(&exp_out), ColorCapability::TrueColor);
+    let text_o: String = rows_o.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+    assert!(text_o.contains("Script output") && text_o.contains("{\"ok\":true}"), "toggling output shows script output");
+    assert!(!text_o.contains("const a = await"), "toggling output must not expand script");
+
+    let group = ExplorationGroupCard {
+        members: vec![
+            ExplorationMember {
+                tool_call_id: "e1".into(),
+                tool_name: "read".into(),
+                args_summary: Some("a.rs".into()),
+                status: ToolCardStatus::Succeeded { duration_ms: Some(5) },
+                output_preview: "body-of-a".into(),
+                image_count: 0,
+            },
+            ExplorationMember {
+                tool_call_id: "e2".into(),
+                tool_name: "read".into(),
+                args_summary: Some("b.rs".into()),
+                status: ToolCardStatus::Succeeded { duration_ms: Some(5) },
+                output_preview: "body-of-b".into(),
+                image_count: 0,
+            },
+        ],
+    };
+    let mut mem_ov = std::collections::HashMap::new();
+    mem_ov.insert("e2".to_string(), true);
+    let (eg_rows, eg_regs) = group.render_rows_with_regions(80, &theme, false, Some(&mem_ov), ColorCapability::TrueColor);
+    let eg_text: String = eg_rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+    assert!(!eg_text.contains("body-of-a"), "member e1 must stay collapsed");
+    assert!(eg_text.contains("body-of-b"), "member e2 must expand independently");
+    assert_eq!(eg_regs.len(), 2);
+
+    let mut btw = BtwPanel::new();
+    btw.push_tagged_row(
+        StyledRow::decoration(vec![StyledSpan::new("secret thought", Style::default())], RowBreakKind::HardNewline),
+        BtwRowKind::Thinking,
+    );
+    btw.push_tagged_row(
+        StyledRow::decoration(vec![StyledSpan::new("• bash", Style::default())], RowBreakKind::HardNewline),
+        BtwRowKind::ToolSummary,
+    );
+    btw.push_tagged_row(
+        StyledRow::decoration(vec![StyledSpan::new("  detail-out", Style::default())], RowBreakKind::HardNewline),
+        BtwRowKind::ToolDetail,
+    );
+    let mut buf = CellBuffer::new(90, 20);
+    btw.render(&mut buf, Rect::new(0, 0, 90, 20), &theme);
+    let before = buf_text(&buf);
+    assert!(!before.contains("secret thought") && !before.contains("detail-out"));
+    let modal = BtwPanel::modal_rect(Rect::new(0, 0, 90, 20));
+    let click_tool = MouseEvent {
+        x: modal.x + 3,
+        y: modal.y + 3,
+        button: MouseButton::Left,
+        kind: MouseKind::Click,
+        modifiers: KeyModifiers::default(),
+    };
+    assert_eq!(btw.handle_mouse(click_tool), SelectorOutcome::Handled);
+    let mut buf2 = CellBuffer::new(90, 20);
+    btw.render(&mut buf2, Rect::new(0, 0, 90, 20), &theme);
+    let after = buf_text(&buf2);
+    assert!(!after.contains("secret thought"), "clicking tool must not expand thinking");
+    assert!(after.contains("detail-out"), "clicking tool must expand its details");
+}

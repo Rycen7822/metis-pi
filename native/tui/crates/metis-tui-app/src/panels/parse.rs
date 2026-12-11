@@ -519,11 +519,12 @@ pub(super) fn parse_subagent_viewer(
     v: &Value,
     theme: &Theme,
 ) -> (SubagentViewer, HashMap<String, SubagentQuestionRef>) {
-    let mut tabs = parse_subagent_tabs(v, theme);
-    apply_subagent_inspection(&mut tabs, v, theme);
+    let tabs = parse_subagent_tabs(v, theme);
     let ui_request_ids = extract_subagent_ui_request_ids(v);
     let initial = str_field(v, &["selectedAgentId", "activeAgentId", "initialAgentId", "agentId"]);
-    (SubagentViewer::new(tabs, initial.as_deref()), ui_request_ids)
+    let mut viewer = SubagentViewer::new(tabs, initial.as_deref());
+    apply_subagent_inspection(&mut viewer, v, theme);
+    (viewer, ui_request_ids)
 }
 
 pub(super) fn apply_subagent_viewer_patch(
@@ -547,9 +548,9 @@ pub(super) fn apply_subagent_viewer_patch(
                 tab.scroll = prev.scroll;
             }
         }
-        apply_subagent_inspection(&mut tabs, patch, theme);
         let cur_id = viewer.active().map(|t| t.agent_id.clone());
         viewer.tabs = tabs;
+        apply_subagent_inspection(viewer, patch, theme);
         if let Some(id) = str_field(patch, &["selectedAgentId", "activeAgentId", "agentId"]).or(cur_id)
             && let Some(pos) = viewer.tabs.iter().position(|t| t.agent_id == id)
         {
@@ -558,7 +559,7 @@ pub(super) fn apply_subagent_viewer_patch(
         viewer.active_tab = viewer.active_tab.min(viewer.tabs.len().saturating_sub(1));
         return;
     }
-    apply_subagent_inspection(&mut viewer.tabs, patch, theme);
+    apply_subagent_inspection(viewer, patch, theme);
     if let Some(agent_id) = str_field(patch, &["selectedAgentId", "agentId", "id"])
         && let Some(tab) = viewer.tabs.iter_mut().find(|t| t.agent_id == agent_id)
     {
@@ -576,40 +577,129 @@ pub(super) fn apply_subagent_viewer_patch(
     }
 }
 
-fn apply_subagent_inspection(tabs: &mut [SubagentViewerTab], v: &Value, theme: &Theme) {
+fn apply_subagent_inspection(viewer: &mut SubagentViewer, v: &Value, theme: &Theme) {
     let Some(insp) = v.get("inspection").filter(|x| x.is_object()) else {
         return;
     };
     let Some(agent_id) = str_field(insp, &["agentId", "id"]) else {
         return;
     };
-    let Some(tab) = tabs.iter_mut().find(|t| t.agent_id == agent_id) else {
+    if !viewer.tabs.iter().any(|t| t.agent_id == agent_id) {
         return;
-    };
+    }
     let mut rows = Vec::new();
+    let mut kinds = Vec::new();
+    let mut push = |row: StyledRow, kind: BtwRowKind| {
+        rows.push(row);
+        kinds.push(kind);
+    };
     if let Some(entries) = insp.get("entries").and_then(Value::as_array) {
         for entry in entries {
-            let line = format_subagent_inspection_entry(entry);
-            for sub in line.lines() {
-                rows.push(plain_styled_row(sub, theme));
-            }
+            push_subagent_inspection_entry(entry, theme, &mut push);
         }
     }
     if bool_field(insp, &["loading"]) == Some(true) {
-        rows.push(plain_styled_row("Loading inspection…", theme));
+        push(plain_styled_row("Loading inspection…", theme), BtwRowKind::Normal);
     }
     if let Some(err) = str_field(insp, &["error"])
         && !err.is_empty()
     {
-        rows.push(plain_styled_row(&format!("Error: {err}"), theme));
+        push(plain_styled_row(&format!("Error: {err}"), theme), BtwRowKind::Normal);
     }
     if bool_field(insp, &["truncated"]) == Some(true) {
-        rows.push(plain_styled_row("(older entries truncated)", theme));
+        push(plain_styled_row("(older entries truncated)", theme), BtwRowKind::Normal);
     }
-    tab.rows = rows;
-    tab.next_cursor = insp
+    let next_cursor = insp
         .get("cursor")
         .and_then(|c| c.as_u64().or_else(|| (!c.is_null()).then_some(1)));
+    viewer.set_tab_tagged_rows(&agent_id, rows, kinds);
+    if let Some(tab) = viewer.tabs.iter_mut().find(|t| t.agent_id == agent_id) {
+        tab.next_cursor = next_cursor;
+    }
+}
+
+fn push_subagent_inspection_entry(
+    entry: &Value,
+    theme: &Theme,
+    push: &mut impl FnMut(StyledRow, BtwRowKind),
+) {
+    if let Some(s) = entry.as_str() {
+        for line in s.lines() {
+            push(plain_styled_row(line, theme), BtwRowKind::Normal);
+        }
+        return;
+    }
+    if let Some(msg) = entry.get("message").filter(|m| m.is_object()) {
+        let role = str_field(msg, &["role"]).unwrap_or_default();
+        let tool = str_field(msg, &["toolName"]);
+        let dim = theme.fg(ThemeToken::Dim);
+        let thinking_style = theme.fg(ThemeToken::ThinkingText);
+        if role == "toolResult" {
+            let label = tool.as_deref().unwrap_or("tool");
+            push(styled_row(&format!("• {label}"), theme.fg(ThemeToken::ToolTitle)), BtwRowKind::ToolSummary);
+            if let Some(s) = msg.get("content").and_then(Value::as_str) {
+                for line in s.lines() {
+                    push(styled_row(&format!("  {line}"), dim), BtwRowKind::ToolDetail);
+                }
+            } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                for block in arr {
+                    if let Some(t) = str_field(block, &["text"]) {
+                        for line in t.lines() {
+                            push(styled_row(&format!("  {line}"), dim), BtwRowKind::ToolDetail);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = str_field(msg, &["errorMessage"])
+                && !err.is_empty()
+            {
+                push(styled_row(&format!("  error: {err}"), theme.fg(ThemeToken::Error)), BtwRowKind::ToolDetail);
+            }
+            return;
+        }
+        if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+            let mut prefixed = false;
+            for block in arr {
+                let btype = str_field(block, &["type"]).unwrap_or_default();
+                if btype == "thinking" {
+                    if let Some(t) = str_field(block, &["thinking", "text"]) {
+                        for line in t.lines() {
+                            push(styled_row(line, thinking_style), BtwRowKind::Thinking);
+                        }
+                    }
+                } else if btype == "toolCall" || block.get("name").is_some() {
+                    let name = str_field(block, &["name"]).unwrap_or_else(|| "tool".into());
+                    push(styled_row(&format!("• {name}"), theme.fg(ThemeToken::ToolTitle)), BtwRowKind::ToolSummary);
+                    if let Some(args) = block.get("arguments").filter(|v| !v.is_null())
+                        && let Ok(raw) = serde_json::to_string(args)
+                        && !raw.is_empty()
+                        && raw != "{}"
+                    {
+                        push(styled_row(&format!("  {raw}"), dim), BtwRowKind::ToolDetail);
+                    }
+                } else if let Some(t) = str_field(block, &["text"]) {
+                    for line in t.lines() {
+                        if !prefixed && !role.is_empty() {
+                            prefixed = true;
+                            push(plain_styled_row(&format!("{role}: {line}"), theme), BtwRowKind::Normal);
+                        } else {
+                            push(plain_styled_row(line, theme), BtwRowKind::Normal);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = str_field(msg, &["errorMessage"])
+                && !err.is_empty()
+            {
+                push(plain_styled_row(&format!("error: {err}"), theme), BtwRowKind::Normal);
+            }
+            return;
+        }
+    }
+    let line = format_subagent_inspection_entry(entry);
+    for sub in line.lines() {
+        push(plain_styled_row(sub, theme), BtwRowKind::Normal);
+    }
 }
 
 fn format_subagent_inspection_entry(entry: &Value) -> String {

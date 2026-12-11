@@ -60,10 +60,11 @@ pub use selectors::{
 };
 pub use tool_cards::{
     BASH_USER_PREVIEW_LINES, BashExecutionCard, CODEMODE_NESTED_CAP, CODEMODE_SCRIPT_PREVIEW_ROWS,
-    COLLAPSED_PREVIEW_LINES, CardDisplayState, CodemodeGroupStatus, CodemodeSummaryGroup,
-    CodemodeTreeCard, CompactToolCard, EXPANDED_MAX_LINES, ExplorationGroupCard, ExplorationMember,
-    GENERIC_FALLBACK_MAX_LINES, KnownToolKind, THINKING_PEEK_LINES, ThinkingBlockCard,
-    ThinkingDisplayMode, ThinkingRenderOptions, ToolCardStatus, ToolDiffPayload,
+    COLLAPSED_PREVIEW_LINES, CardDisplayState, CodemodeExpansionState, CodemodeGroupStatus,
+    CodemodeSummaryGroup, CodemodeTreeCard, CompactToolCard, EXPANDED_MAX_LINES,
+    ExplorationGroupCard, ExplorationMember, GENERIC_FALLBACK_MAX_LINES, KnownToolKind,
+    THINKING_PEEK_LINES, ThinkingBlockCard, ThinkingDisplayMode, ThinkingRenderOptions,
+    ToolCardClickRegion, ToolCardClickTarget, ToolCardStatus, ToolDiffPayload,
     WRITE_PREVIEW_DEFAULT_ROWS, is_exploration_tool_name, parse_codemode_wall_time_ms,
 };
 pub use ui::{

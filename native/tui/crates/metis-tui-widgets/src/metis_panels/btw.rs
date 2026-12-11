@@ -1,9 +1,13 @@
+use std::collections::HashMap;
+
 use metis_tui_render::{
-    CellBuffer, CopySpanKind, Rect, RowBreakKind, SanitizeMode, StyledRow, StyledSpan, Theme, ThemeToken,
-    sanitize_untrusted,
+    CellBuffer, Rect, SanitizeMode, StyledRow, Theme, ThemeToken, sanitize_untrusted,
 };
 
-use super::{rows_fingerprint, wrap_panel_rows};
+use super::{
+    PanelRowToggle, overrides_fingerprint, project_tagged_panel_rows, push_panel_toggle_hits,
+    rows_fingerprint, toggle_bool_override,
+};
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
 use crate::ui::{
@@ -50,6 +54,8 @@ enum BtwHit {
     Reset,
     Handoff,
     Close,
+    ToggleThinking(usize),
+    ToggleTool(usize),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -69,7 +75,9 @@ struct BtwWrappedCache {
     hash_b: u64,
     thinking_visible: bool,
     tools_expanded: bool,
+    overrides_hash: u64,
     wrapped: Vec<StyledRow>,
+    toggles: Vec<Option<PanelRowToggle>>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +93,8 @@ pub struct BtwPanel {
     pub draft: TextField,
     pub tools_expanded: bool,
     pub thinking_visible: bool,
+    thinking_overrides: HashMap<usize, bool>,
+    tool_overrides: HashMap<usize, bool>,
     last_wrapped_len: usize,
     hits: Vec<HitTarget<BtwHit>>,
     wrapped_cache: Option<BtwWrappedCache>,
@@ -110,6 +120,8 @@ impl BtwPanel {
             draft: TextField::single_line(),
             tools_expanded: false,
             thinking_visible: false,
+            thinking_overrides: HashMap::new(),
+            tool_overrides: HashMap::new(),
             last_wrapped_len: 0,
             hits: Vec::new(),
             wrapped_cache: None,
@@ -127,6 +139,7 @@ impl BtwPanel {
 
     pub fn set_tagged_rows(&mut self, tagged: Vec<(StyledRow, BtwRowKind)>) {
         (self.rows, self.row_kinds) = tagged.into_iter().unzip();
+        self.wrapped_cache = None;
     }
 
     pub fn pop_row(&mut self) -> Option<StyledRow> {
@@ -139,43 +152,6 @@ impl BtwPanel {
     pub fn truncate_rows(&mut self, len: usize) {
         self.rows.truncate(len);
         self.row_kinds.truncate(len);
-    }
-
-    fn visible_rows(&self, theme: &Theme) -> Vec<StyledRow> {
-        let mut out = Vec::with_capacity(self.rows.len());
-        let mut in_hidden_thinking = false;
-        let dim = theme.fg(ThemeToken::Dim);
-        for (idx, row) in self.rows.iter().enumerate() {
-            let kind = self.row_kinds.get(idx).copied().unwrap_or(BtwRowKind::Normal);
-            match kind {
-                BtwRowKind::Thinking => {
-                    if self.thinking_visible {
-                        in_hidden_thinking = false;
-                        out.push(row.clone());
-                    } else if !in_hidden_thinking {
-                        in_hidden_thinking = true;
-                        out.push(StyledRow::from_parts(
-                            vec![(
-                                StyledSpan::new("▸ Thinking (Ctrl+T to expand)", dim),
-                                CopySpanKind::Decoration,
-                            )],
-                            RowBreakKind::HardNewline,
-                        ));
-                    }
-                }
-                BtwRowKind::ToolDetail => {
-                    in_hidden_thinking = false;
-                    if self.tools_expanded {
-                        out.push(row.clone());
-                    }
-                }
-                BtwRowKind::Normal | BtwRowKind::ToolSummary => {
-                    in_hidden_thinking = false;
-                    out.push(row.clone());
-                }
-            }
-        }
-        out
     }
 
     /// Compute the canonical 90%x70% centered modal rectangle inside `viewport`.
@@ -206,10 +182,14 @@ impl BtwPanel {
         }
         if key.is_ctrl('o') {
             self.tools_expanded = !self.tools_expanded;
+            self.tool_overrides.clear();
+            self.wrapped_cache = None;
             return SelectorOutcome::Handled;
         }
         if key.is_ctrl('t') {
             self.thinking_visible = !self.thinking_visible;
+            self.thinking_overrides.clear();
+            self.wrapped_cache = None;
             return SelectorOutcome::Handled;
         }
         if key.modifiers.is_empty() {
@@ -272,6 +252,16 @@ impl BtwPanel {
                 Some(BtwHit::Reset) => SelectorOutcome::Action(BtwAction::Reset),
                 Some(BtwHit::Handoff) => SelectorOutcome::Action(BtwAction::Handoff),
                 Some(BtwHit::Close) => SelectorOutcome::Action(BtwAction::Close),
+                Some(BtwHit::ToggleThinking(idx)) => {
+                    toggle_bool_override(&mut self.thinking_overrides, idx, self.thinking_visible);
+                    self.wrapped_cache = None;
+                    SelectorOutcome::Handled
+                }
+                Some(BtwHit::ToggleTool(idx)) => {
+                    toggle_bool_override(&mut self.tool_overrides, idx, self.tools_expanded);
+                    self.wrapped_cache = None;
+                    SelectorOutcome::Handled
+                }
                 None => SelectorOutcome::Ignored,
             };
         }
@@ -317,6 +307,7 @@ impl BtwPanel {
         let transcript_rect = Rect::new(inner.x, inner.y + 1, inner.width.saturating_sub(1).max(1), transcript_h);
         let wrap_w = usize::from(transcript_rect.width);
         let (rows_len, hash_a, hash_b) = rows_fingerprint(&self.rows);
+        let overrides_hash = overrides_fingerprint(&self.thinking_overrides, &self.tool_overrides);
         let cache_hit = self.wrapped_cache.as_ref().is_some_and(|c| {
             c.width == wrap_w
                 && c.rows_len == rows_len
@@ -324,10 +315,19 @@ impl BtwPanel {
                 && c.hash_b == hash_b
                 && c.thinking_visible == self.thinking_visible
                 && c.tools_expanded == self.tools_expanded
+                && c.overrides_hash == overrides_hash
         });
         if !cache_hit {
-            let visible = self.visible_rows(theme);
-            let wrapped = wrap_panel_rows(&visible, wrap_w);
+            let (wrapped, toggles) = project_tagged_panel_rows(
+                &self.rows,
+                &self.row_kinds,
+                wrap_w,
+                theme,
+                self.thinking_visible,
+                self.tools_expanded,
+                &self.thinking_overrides,
+                &self.tool_overrides,
+            );
             self.wrapped_cache = Some(BtwWrappedCache {
                 width: wrap_w,
                 rows_len,
@@ -335,10 +335,13 @@ impl BtwPanel {
                 hash_b,
                 thinking_visible: self.thinking_visible,
                 tools_expanded: self.tools_expanded,
+                overrides_hash,
                 wrapped,
+                toggles,
             });
         }
         let wrapped = self.wrapped_cache.as_ref().map_or(&[][..], |c| c.wrapped.as_slice());
+        let toggles = self.wrapped_cache.as_ref().map_or(&[][..], |c| c.toggles.as_slice());
         self.last_wrapped_len = wrapped.len();
         let max_scroll = wrapped.len().saturating_sub(usize::from(transcript_h));
         if self.auto_scroll {
@@ -352,6 +355,10 @@ impl BtwPanel {
             paint_clipped(buf, transcript_rect.x, transcript_rect.y, transcript_rect.width, "Ask a side question…", dim);
         } else {
             buf.paint_rows(wrapped, transcript_rect, scroll);
+            push_panel_toggle_hits(transcript_rect, scroll, toggles, &mut self.hits, |t| match t {
+                PanelRowToggle::Thinking(id) => BtwHit::ToggleThinking(id),
+                PanelRowToggle::Tool(id) => BtwHit::ToggleTool(id),
+            });
             paint_scrollbar(
                 buf,
                 Rect::new(inner.x, inner.y + 1, inner.width, transcript_h),

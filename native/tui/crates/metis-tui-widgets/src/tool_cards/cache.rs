@@ -7,8 +7,9 @@ use std::sync::Arc;
 use metis_tui_render::{ColorCapability, StyledRow, Theme, ThemeToken};
 
 use super::{
-    BashExecutionCard, CodemodeGroupStatus, CodemodeTreeCard, CompactToolCard, ThinkingBlockCard,
-    ThinkingDisplayMode, ToolCardStatus, ToolDiffPayload,
+    BashExecutionCard, CodemodeExpansionState, CodemodeGroupStatus, CodemodeTreeCard,
+    CompactToolCard, ThinkingBlockCard, ThinkingDisplayMode, ToolCardClickRegion, ToolCardStatus,
+    ToolDiffPayload,
 };
 
 const TOOL_CARD_CACHE_CAP: usize = 128;
@@ -20,23 +21,25 @@ pub(super) struct ToolCardCacheKey {
     hash_b: u64,
 }
 
+type CachedCardOutput = (Arc<[StyledRow]>, Arc<[ToolCardClickRegion]>);
+
 #[derive(Default)]
 struct ToolCardRowCache {
-    map: HashMap<ToolCardCacheKey, Arc<[StyledRow]>>,
+    map: HashMap<ToolCardCacheKey, CachedCardOutput>,
     order: VecDeque<ToolCardCacheKey>,
 }
 
 impl ToolCardRowCache {
-    fn get(&mut self, key: ToolCardCacheKey) -> Option<Arc<[StyledRow]>> {
+    fn get(&mut self, key: ToolCardCacheKey) -> Option<CachedCardOutput> {
         self.map.get(&key).cloned()
     }
 
-    fn insert(&mut self, key: ToolCardCacheKey, rows: Arc<[StyledRow]>) {
-        if rows.len() > TOOL_CARD_MAX_CACHED_ROWS {
+    fn insert(&mut self, key: ToolCardCacheKey, value: CachedCardOutput) {
+        if value.0.len() > TOOL_CARD_MAX_CACHED_ROWS {
             return;
         }
         if let Some(slot) = self.map.get_mut(&key) {
-            *slot = rows;
+            *slot = value;
             return;
         }
         while self.order.len() >= TOOL_CARD_CACHE_CAP {
@@ -45,7 +48,7 @@ impl ToolCardRowCache {
             }
         }
         self.order.push_back(key);
-        self.map.insert(key, rows);
+        self.map.insert(key, value);
     }
 }
 
@@ -57,12 +60,26 @@ pub(super) fn cached_rows_or_build(
     key: ToolCardCacheKey,
     build: impl FnOnce() -> Vec<StyledRow>,
 ) -> Arc<[StyledRow]> {
-    if let Some(hit) = TOOL_CARD_CACHE.with(|c| c.borrow_mut().get(key)) {
+    if let Some((hit, _)) = TOOL_CARD_CACHE.with(|c| c.borrow_mut().get(key)) {
         return hit;
     }
     let rows: Arc<[StyledRow]> = Arc::from(build());
-    TOOL_CARD_CACHE.with(|c| c.borrow_mut().insert(key, Arc::clone(&rows)));
+    let empty: Arc<[ToolCardClickRegion]> = Arc::from([]);
+    TOOL_CARD_CACHE.with(|c| c.borrow_mut().insert(key, (Arc::clone(&rows), empty)));
     rows
+}
+
+pub(super) fn cached_rows_and_regions_or_build(
+    key: ToolCardCacheKey,
+    build: impl FnOnce() -> (Vec<StyledRow>, Vec<ToolCardClickRegion>),
+) -> CachedCardOutput {
+    if let Some(hit) = TOOL_CARD_CACHE.with(|c| c.borrow_mut().get(key)) {
+        return hit;
+    }
+    let (rows, regions) = build();
+    let val: CachedCardOutput = (Arc::from(rows), Arc::from(regions));
+    TOOL_CARD_CACHE.with(|c| c.borrow_mut().insert(key, (Arc::clone(&val.0), Arc::clone(&val.1))));
+    val
 }
 
 struct DualHasher {
@@ -200,6 +217,28 @@ impl DualHasher {
         }
     }
 
+    fn write_codemode_expansion(&mut self, expansion: Option<&CodemodeExpansionState>) {
+        let Some(exp) = expansion else {
+            self.write_u64(0);
+            return;
+        };
+        self.write_u64(1);
+        for flag in [exp.script, exp.output, exp.all_calls] {
+            self.write_u64(match flag {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            });
+        }
+        let mut sorted: Vec<(&str, bool)> = exp.children.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        self.write_u64(sorted.len() as u64);
+        for (k, v) in sorted {
+            self.write_str(k);
+            self.write_u64(u64::from(v));
+        }
+    }
+
     fn finish(self) -> ToolCardCacheKey {
         ToolCardCacheKey {
             hash_a: self.h1.finish(),
@@ -230,6 +269,7 @@ pub(super) fn cache_key_tree(
     width: usize,
     theme: &Theme,
     global_expanded: bool,
+    expansion: Option<&CodemodeExpansionState>,
     color_cap: ColorCapability,
 ) -> ToolCardCacheKey {
     let mut h = DualHasher::new(2);
@@ -239,6 +279,7 @@ pub(super) fn cache_key_tree(
     h.write_u64(color_cap as u64);
     h.write_theme(theme);
     h.write_tree(tree, 0);
+    h.write_codemode_expansion(expansion);
     h.finish()
 }
 

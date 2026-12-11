@@ -220,49 +220,18 @@ impl DocStore {
                 let first_vp_row = overlap_start.saturating_sub(scroll_top);
                 let end_vp_row = overlap_end.saturating_sub(scroll_top);
                 if end_vp_row > first_vp_row {
-                    match &self.entries[idx].kind {
-                        EntryKind::Assistant if !rendered.thinking_runs.is_empty() => {
-                            for tr in &rendered.thinking_runs {
-                                let ov_start = (r_start + tr.local_start_row).max(scroll_top);
-                                let ov_end = (r_start + tr.local_end_row).min(view_end);
-                                if ov_end > ov_start {
-                                    clickable_cards.push(ClickableTranscriptCard {
-                                        entry_id: self.entries[idx].id.clone(),
-                                        custom_type: "thinking".into(),
-                                        run_index: tr.run_index,
-                                        start_row_in_viewport: ov_start - scroll_top,
-                                        end_row_in_viewport: ov_end - scroll_top,
-                                    });
-                                }
-                            }
-                        }
-                        _ => {
-                            let card_type = match &self.entries[idx].kind {
-                                EntryKind::Custom(ct) if ct == "goal-judge-summary" => Some(ct.clone()),
-                                EntryKind::Custom(ct)
-                                    if ct == "context-prune-summary" || ct == "metis-subagent-attention" =>
-                                {
-                                    Some("collapsible".into())
-                                }
-                                EntryKind::User if self.entries[idx].is_skill_user_entry() => {
-                                    Some("collapsible".into())
-                                }
-                                EntryKind::Compaction
-                                | EntryKind::BranchSummary
-                                | EntryKind::Bash
-                                | EntryKind::ToolCall
-                                | EntryKind::ToolResult => Some("collapsible".into()),
-                                _ => None,
-                            };
-                            if let Some(custom_type) = card_type {
-                                clickable_cards.push(ClickableTranscriptCard {
-                                    entry_id: self.entries[idx].id.clone(),
-                                    custom_type,
-                                    run_index: 0,
-                                    start_row_in_viewport: first_vp_row,
-                                    end_row_in_viewport: end_vp_row,
-                                });
-                            }
+                    for region in &rendered.click_regions {
+                        let ov_start = (r_start + region.local_start_row).max(scroll_top);
+                        let ov_end = (r_start + region.local_end_row).min(view_end);
+                        if ov_end > ov_start {
+                            clickable_cards.push(ClickableTranscriptCard {
+                                entry_id: self.entries[idx].id.clone(),
+                                custom_type: region.target.custom_type_label().into(),
+                                run_index: region.target.run_index(),
+                                start_row_in_viewport: ov_start - scroll_top,
+                                end_row_in_viewport: ov_end - scroll_top,
+                                target: region.target.clone(),
+                            });
                         }
                     }
                 }
@@ -807,6 +776,7 @@ impl DocStore {
             self.thinking_inputs_and_hash(&self.entries[idx], thinking_mode, now);
         let effective_expanded = self.effective_entry_expanded(&self.entries[idx].id, tools_expanded);
         let (absorbed_by_exploration, exploration_members, exploration_hash) = self.exploration_group_for(idx);
+        let sub_expansion_hash = self.sub_expansion_hash(&self.entries[idx].id);
         let render_key = EntryRenderKey {
             width,
             tools_expanded,
@@ -817,6 +787,7 @@ impl DocStore {
             separator_before,
             local_expanded: effective_expanded,
             exploration_hash,
+            sub_expansion_hash,
             color_cap,
         };
         if self.entries[idx].rendered.as_ref().is_some_and(|r| r.key == render_key) {
@@ -824,6 +795,9 @@ impl DocStore {
         }
         let old_rows = self.entries[idx].row_count();
         let old_row_bytes = self.entries[idx].rendered.as_ref().map_or(0, |r| r.accounted_bytes);
+        let entry_id = self.entries[idx].id.clone();
+        let exploration_overrides = self.exploration_member_overrides.get(&entry_id);
+        let codemode_expansion = self.codemode_expansions.get(&entry_id);
         let ctx = EntryRenderCtx {
             width: usize::from(width),
             theme,
@@ -838,15 +812,17 @@ impl DocStore {
             home_dir: self.home_dir.as_deref(),
             separator_before,
             exploration_members,
+            exploration_overrides,
+            codemode_expansion,
             absorbed_by_exploration,
         };
-        let (rows, images, thinking_runs) = render_doc_entry(
+        let (rows, images, thinking_runs, click_regions) = render_doc_entry(
             &self.entries[idx],
             &ctx,
             &mut self.streaming_md,
             &mut self.streaming_md_key,
         );
-        let cache = RenderedEntryCache::new(render_key, thinking_runs, rows, images);
+        let cache = RenderedEntryCache::new(render_key, thinking_runs, click_regions, rows, images);
         let new_row_bytes = cache.accounted_bytes;
         if self.entries[idx].hydrated.is_some() {
             self.entries[idx].estimated_rows = cache.rows.len();

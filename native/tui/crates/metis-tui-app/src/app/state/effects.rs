@@ -579,7 +579,13 @@ impl AppState {
         let items: Vec<serde_json::Value> = ids
             .into_iter()
             .take(64)
-            .map(|id| serde_json::json!({ "id": id, "entryId": id }))
+            .map(|id| {
+                let item_expanded = self
+                    .store
+                    .doc
+                    .effective_entry_expanded(&id, self.store.tools_expanded);
+                serde_json::json!({ "id": id, "entryId": id, "expanded": item_expanded })
+            })
             .collect();
         let req_id = self.next_req_id("extren");
         self.pending_ops
