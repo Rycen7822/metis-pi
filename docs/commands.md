@@ -6,7 +6,7 @@
 
 | 命令 | 用途 |
 | --- | --- |
-| `/metis-config`、`/metis-config init` | 查看全局配置路径；生成缺失的 TOML 和说明。 |
+| `/metis-config`、`/metis-config init`、`/metis-config sync` | 查看全局配置路径；生成缺失的 TOML 和说明；备份现有配置并合并新增默认项。 |
 | `/codex-ui` | 查看本进程的显示、用量与[诊断](diagnostics.md)。 |
 | `/providers` | 管理自定义 LLM 提供商、探测网关与同步 `models.dev` 元数据；在 `metis` 中打开双栏面板，在传统 `pi` 前端输出配置摘要。配置见[参数说明](../metis-pi-config.md)。 |
 | `/usage` | 增量扫描会话用量、统计费用分布并导出结果；在 `metis` 中显示点阵图表面板，在传统 `pi` 前端输出文本摘要。 |

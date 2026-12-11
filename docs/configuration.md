@@ -1,8 +1,8 @@
 # 配置参考
 
-Metis 读取全局的 `<agentDir>/metis-pi.toml`。`agentDir` 默认为 `~/.pi/agent`，可通过 `PI_CODING_AGENT_DIR` 覆盖。运行 `/metis-config` 查看实际路径；`/metis-config init` 仅创建缺失的配置和说明文件，现有文件保持原样。
+Metis 读取全局的 `<agentDir>/metis-pi.toml`。`agentDir` 默认为 `~/.pi/agent`，可通过 `PI_CODING_AGENT_DIR` 覆盖。运行 `/metis-config` 查看实际路径；`/metis-config init` 仅创建缺失的配置和说明文件，现有文件保持原样；`/metis-config sync` 会先备份当前配置到 `<agentDir>/metis/config-backups/`，再在保留本地全部覆盖与自定义表的前提下补充新增默认项并刷新说明文件。
 
-缺失字段使用 [默认模板](../metis-pi.toml) 中的值。完整字段、单位与默认值见 [参数说明](../metis-pi-config.md)。在界面中保存时，Metis 保留未知字段，按模板重建注释；自定义说明请另存。TOML 解析失败时保留原文件。
+更新 Metis 时（`postinstall` 及 SDK 升级激活），若本地已存在 `metis-pi.toml` 且模板包含新增配置项，Metis 会自动执行上述备份与合并（可通过 `METIS_SKIP_CONFIG_SYNC=1` 跳过）；无新增项时不重写文件。缺失字段在运行时同样使用 [默认模板](../metis-pi.toml) 中的值。完整字段、单位与默认值见 [参数说明](../metis-pi-config.md)。在界面中保存或自动同步时，Metis 保留未知字段，按模板重建注释；自定义说明请另存（备份文件保留原样文本）。TOML 解析失败时跳过同步并保留原文件。
 
 | 设置 | TOML 表 | 何时读取 |
 | --- | --- | --- |

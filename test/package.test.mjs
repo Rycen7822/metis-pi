@@ -60,7 +60,7 @@ test("package exposes extensions, themes and portable skills with their referenc
     "src/pi-web-access/index.ts", "src/pi-web-access/dist/index.js", "src/pi-web-access/dist/mcp-cli.js",
     "src/appearance/runtime.ts", "src/presentation/renderers.ts",
     "src/presentation/components/tool-components.ts", "src/presentation/components/transcript-components.ts",
-    "src/configuration/store.ts", "src/configuration/web-access.ts",
+    "src/configuration/store.ts", "src/configuration/core.mjs", "src/configuration/core.d.mts", "src/configuration/sync.mjs", "src/configuration/web-access.ts",
     "src/remote-compaction/runtime.ts", "src/remote-compaction/checkpoint.ts",
     "src/pi-sdk/install.mjs", "src/pi-sdk/retention.mjs", "src/pi-sdk/artifact.mjs",
     "src/pi-sdk/distribution.json", sdkArchive,

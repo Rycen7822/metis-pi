@@ -4,7 +4,7 @@
 
 Metis 偏好只存全局 `<agentDir>/metis-pi.toml`（默认 `~/.pi/agent`，跟随 `PI_CODING_AGENT_DIR`），项目级覆盖请改用全局文件。包内 `metis-pi.toml` 提供缺省值，Web 未填项沿用原默认；个人配置请直接编辑已有文件。
 
-- `/metis-config` 查看路径；`init` 创建缺失的 TOML 和同目录本说明，已有文件与其他配置原样保留。读取只进内存，命令首次保存同样从默认值合并。
+- `/metis-config` 查看路径；`init` 创建缺失的 TOML 和同目录本说明，已有文件与其他配置原样保留；`sync`（以及更新 Metis 时的 `postinstall`/SDK 升级）会在检测到新增默认项时自动备份原配置至 `<agentDir>/metis/config-backups/`，保留全部本地覆盖与自定义表，再补充新增默认项并刷新本说明。读取只进内存，命令首次保存同样从默认值合并。
 - 保存按模板重建注释，未知字段/section 原样保留，个人注释另存。跨进程锁串行读取、合并、临时文件原子 rename；重叠字段以最后一次写入为准，手工写入自担时序，损坏或无权限的文件保持原状。
 - Pi 的模型/主题/reserve/packages/trust/MCP 定义及认证留在 settings.json/mcp.json/mcp-auth.json；goal/摘要/blobs/缓存/策略 Markdown 属于状态数据，与偏好文件分开。settings.json 请按字段修改。
 - 旧 LSP JSON、pi-fff.json、项目 Metis 偏好已退出读取范围，所需值手工迁入。子代理偏好归 `[subagents]`，账本/会话仍在 `<agentDir>/metis/subagent/`。

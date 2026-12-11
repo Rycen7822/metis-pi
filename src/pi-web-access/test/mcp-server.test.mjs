@@ -193,7 +193,7 @@ async function prepareBin() {
 	await writeFile(join(root, "package.json"), JSON.stringify({ type: "module" }));
 	await copyFile(join(webRoot, "dist", "mcp-cli.js"), join(cliDir, "mcp-cli.js"));
 	await mkdir(join(root, "src", "configuration"), { recursive: true });
-	for (const name of ["store.ts", "web-access.ts"]) {
+	for (const name of ["store.ts", "core.mjs", "web-access.ts"]) {
 		await copyFile(join(repoRoot, "src", "configuration", name), join(root, "src", "configuration", name));
 	}
 	for (const name of ["metis-pi.toml", "metis-pi-config.md"]) {

@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { loadConfig, DEFAULT_CONFIG } from "../../src/appearance/config.ts";
 import {
   readMetisConfig, updateMetisConfig, parseMetisConfig, defaultMetisConfig, renderMetisConfig,
-  initializeMetisConfig, isMetisConfigTable,
+  initializeMetisConfig, isMetisConfigTable, syncMetisConfig, metisConfigBackupDir, findMissingMetisConfigKeys,
 } from "../../src/configuration/store.ts";
 import { readWebAccessConfig, updateWebAccessConfig } from "../../src/configuration/web-access.ts";
-import { writeFileSync, readFileSync, rmSync } from "node:fs";
+import { writeFileSync, readFileSync, rmSync, readdirSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { stringify } from "smol-toml";
 import { createWorkDirectory } from "../helpers/temp-dir.mjs";
@@ -186,4 +186,104 @@ test("default config exposes [toolRetention] global defaults", () => {
   assert.equal(judge.timeoutMs, 60000);
   assert.equal(judge.maxParseFailures, 3);
   assert.equal(judge.maxTransportFailures, 5);
+});
+
+test("syncMetisConfig backs up verbatim, forks local overrides onto new defaults, and is idempotent", (t) => {
+  const dir = createWorkDirectory("metis-sync-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const configPath = join(dir, "metis-pi.toml");
+  const guidePath = join(dir, "metis-pi-config.md");
+  const backupDir = metisConfigBackupDir(dir);
+
+  // Absent config stays absent and creates no backup.
+  const absent = syncMetisConfig(dir);
+  assert.equal(absent.status, "absent");
+  assert.deepEqual(absent.addedKeys, []);
+  assert.equal(existsSync(configPath), false);
+  assert.equal(existsSync(backupDir), false);
+
+  // Seed an older/partial config with user comments, overrides, custom tables, and TOML dates.
+  const originalRaw = [
+    "# my personal header note",
+    "[appearance.thinking]",
+    'streaming = "full"',
+    "peekLines = 15",
+    "",
+    "[lsp.servers.typescript]",
+    'command = ["typescript-language-server", "--stdio"]',
+    'extensions = [".ts"]',
+    "",
+    "[subagents.profiles.custom]",
+    'tools = ["read"]',
+    "",
+    "[webAccess.searchRouting]",
+    'providers = ["exa"]',
+    "",
+    "[futureDate]",
+    "day = 2026-10-08",
+    "",
+  ].join("\n");
+  writeFileSync(configPath, originalRaw, "utf8");
+  writeFileSync(guidePath, "stale-guide\n", "utf8");
+
+  const updated = syncMetisConfig(dir, { now: new Date(2026, 11, 11, 13, 0, 5) });
+  assert.equal(updated.status, "updated");
+  assert.ok(updated.backupPath && existsSync(updated.backupPath));
+  assert.equal(readFileSync(updated.backupPath, "utf8"), originalRaw, "backup must preserve exact raw original");
+  assert.ok(updated.addedKeys.includes("toolSummary.enabled"));
+  assert.ok(updated.addedKeys.includes("goal.maxRounds"));
+  assert.ok(updated.addedKeys.includes("sessionStorage.format"));
+  assert.equal(updated.guideUpdated, true);
+  assert.notEqual(readFileSync(guidePath, "utf8"), "stale-guide\n");
+
+  const synced = parseMetisConfig(readFileSync(configPath, "utf8"), configPath);
+  assert.deepEqual(findMissingMetisConfigKeys(defaultMetisConfig(), synced), []);
+  assert.equal(table(table(synced.appearance).thinking).streaming, "full");
+  assert.equal(table(table(synced.appearance).thinking).peekLines, 15);
+  assert.deepEqual(table(table(table(synced.lsp).servers).typescript).extensions, [".ts"]);
+  assert.deepEqual(table(table(table(synced.subagents).profiles).custom).tools, ["read"]);
+  assert.deepEqual(table(table(synced.webAccess).searchRouting).providers, ["exa"]);
+  assert.equal(table(synced.toolSummary).enabled, true);
+  assert.equal(table(synced.goal).maxRounds, 50);
+  assert.match(readFileSync(configPath, "utf8"), /day = 2026-10-08/);
+
+  // Re-running sync on an up-to-date config is a clean no-op with no additional backup.
+  const beforeText = readFileSync(configPath, "utf8");
+  const second = syncMetisConfig(dir, { now: new Date(2026, 11, 11, 13, 0, 6) });
+  assert.equal(second.status, "current");
+  assert.deepEqual(second.addedKeys, []);
+  assert.equal(second.backupPath, undefined);
+  assert.equal(second.guideUpdated, false);
+  assert.equal(readFileSync(configPath, "utf8"), beforeText);
+  assert.equal(readdirSync(backupDir).length, 1);
+});
+
+test("syncMetisConfig fails closed on invalid TOML and manages backup uniqueness and retention", (t) => {
+  const dir = createWorkDirectory("metis-sync-safety-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const configPath = join(dir, "metis-pi.toml");
+  const backupDir = metisConfigBackupDir(dir);
+
+  writeFileSync(configPath, "[broken\n", "utf8");
+  assert.throws(() => syncMetisConfig(dir), /invalid TOML/);
+  assert.equal(readFileSync(configPath, "utf8"), "[broken\n");
+  assert.equal(existsSync(backupDir), false);
+
+  mkdirSync(backupDir, { recursive: true });
+  writeFileSync(join(backupDir, "keep-manual-note.txt"), "do-not-delete\n", "utf8");
+
+  const fixedTime = new Date(2026, 11, 11, 13, 1, 0);
+  const backups: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    writeFileSync(configPath, `[appearance]\nenabled = ${i % 2 === 0}\n`, "utf8");
+    const result = syncMetisConfig(dir, { now: fixedTime, maxBackups: 2 });
+    assert.equal(result.status, "updated");
+    assert.ok(result.backupPath);
+    backups.push(result.backupPath);
+  }
+  assert.equal(new Set(backups).size, 3, "same-second backups must allocate unique paths");
+  const remaining = readdirSync(backupDir);
+  assert.ok(remaining.includes("keep-manual-note.txt"), "unrelated files in backup dir must never be pruned");
+  const managed = remaining.filter(name => name.endsWith(".toml"));
+  assert.equal(managed.length, 2, "retention keeps only maxBackups managed backups");
 });

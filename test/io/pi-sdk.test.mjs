@@ -187,7 +187,16 @@ test("package postinstall keeps only the immediate Metis rollback and leaves oth
   await cp(path.join(root, "src/neural-search/runtime"), path.join(h.pkg, "src/neural-search/runtime"), { recursive: true });
   await mkdir(path.join(h.pkg, "src/condense"), { recursive: true });
   await cp(path.join(root, "src/condense/refresh-prices.mjs"), path.join(h.pkg, "src/condense/refresh-prices.mjs"));
+  await mkdir(path.join(h.pkg, "src/configuration"), { recursive: true });
+  await cp(path.join(root, "src/configuration/core.mjs"), path.join(h.pkg, "src/configuration/core.mjs"));
+  await cp(path.join(root, "src/configuration/sync.mjs"), path.join(h.pkg, "src/configuration/sync.mjs"));
+  await cp(path.join(root, "metis-pi.toml"), path.join(h.pkg, "metis-pi.toml"));
+  await cp(path.join(root, "metis-pi-config.md"), path.join(h.pkg, "metis-pi-config.md"));
   await cp(path.join(root, "package.json"), path.join(h.pkg, "package.json"));
+  const agentDir = path.dirname(h.managedRoot);
+  const localConfigPath = path.join(agentDir, "metis-pi.toml");
+  const initialLocalConfig = '# custom local config\n[appearance]\nenabled = false\n[lsp.servers.custom]\ncommand = ["my-lsp"]\n';
+  await writeFile(localConfigPath, initialLocalConfig);
   const command = "npm run postinstall --ignore-scripts";
   const processListPreload = new URL("../helpers/windows-sdk-process-list.mjs", import.meta.url);
   const windowsEnv = process.platform === "win32" ? {
@@ -202,7 +211,16 @@ test("package postinstall keeps only the immediate Metis rollback and leaves oth
         METIS_SKIP_RELEASE_HYDRATE: "1", METIS_SKIP_LOCAL_BUILD: "1", PI_CODING_AGENT_DIR: path.dirname(h.managedRoot) },
     });
   assert.notEqual(await h.active(), previous);
-  assert.ok((await readFile(path.join(path.dirname(h.managedRoot), "cache/metis-model-prices.refresh"), "utf8")).length > 0);
+  assert.ok((await readFile(path.join(agentDir, "cache/metis-model-prices.refresh"), "utf8")).length > 0);
+  const syncedConfig = await readFile(localConfigPath, "utf8");
+  assert.match(syncedConfig, /\[appearance\]\nenabled = false/);
+  assert.match(syncedConfig, /\[lsp\.servers\.custom\]/);
+  assert.match(syncedConfig, /\[toolSummary\]\n[\s\S]*enabled = true/);
+  const backupDir = path.join(agentDir, "metis", "config-backups");
+  const backups = (await readdir(backupDir)).filter(name => name.endsWith(".toml"));
+  assert.equal(backups.length, 1);
+  assert.equal(await readFile(path.join(backupDir, backups[0]), "utf8"), initialLocalConfig);
+  assert.ok((await readFile(path.join(agentDir, "metis-pi-config.md"), "utf8")).length > 0);
   const active = path.join(h.managedRoot, "releases", await h.active());
   for (const name of sdkPackages) assert.equal(await readFile(path.join(h.sdkDir(active, name), "dist/owner.txt"), "utf8"), "updated-sdk");
   assert.equal(await readFile(path.join(h.sdkDir(path.join(releases, previous), "ai"), "dist/owner.txt"), "utf8"), "previous-sdk");
