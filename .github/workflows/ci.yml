@@ -259,24 +259,35 @@ jobs:
             mv "$out"/rycen7822-metis-native-$key-*.tgz "$out/rycen7822-metis-native-$key-main-${GITHUB_SHA::12}.tgz"
           done
           node scripts/native-release-manifest.mjs write --dir "$out" --out "$out/metis-native.json" --commit "$GITHUB_SHA"
-          gh release download native-main -p metis-native.json -O "$out/previous.json" --repo "$GITHUB_REPOSITORY" 2>/dev/null \
-            || echo '{}' > "$out/previous.json"
+          has_release=0
+          can_prune=0
+          if gh release view native-main --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            has_release=1
+            if gh release download native-main -p metis-native.json -O "$out/previous.json" --repo "$GITHUB_REPOSITORY" 2>/dev/null \
+              && jq -e '.platforms | type == "object"' "$out/previous.json" >/dev/null 2>&1; then
+              can_prune=1
+            else
+              echo "::warning::Could not download previous metis-native.json; skipping stale archive pruning."
+            fi
+          fi
           NOTES="Rolling release-mode native binaries from \`main\` (\`${GITHUB_SHA}\`). metis-native.json binds each archive to its native sources."
-          if ! gh release view native-main --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if [ "$has_release" = 0 ]; then
             gh release create native-main --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Metis Native (rolling main)" \
               --notes "$NOTES" --prerelease --latest=false
           fi
           gh release upload native-main "$out"/rycen7822-metis-native-*.tgz --repo "$GITHUB_REPOSITORY" --clobber
           gh release upload native-main "$out/metis-native.json" --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit native-main --repo "$GITHUB_REPOSITORY" --notes "$NOTES" --prerelease --latest=false
-          keep=$(jq -r '.platforms[]?.archive // empty' "$out/metis-native.json" "$out/previous.json")
-          gh release view native-main --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | while read -r name; do
-            case "$name" in
-              rycen7822-metis-native-*.tgz)
-                grep -qxF "$name" <<<"$keep" || gh release delete-asset native-main "$name" --repo "$GITHUB_REPOSITORY" --yes
-                ;;
-            esac
-          done
+          if [ "$can_prune" = 1 ]; then
+            keep=$(jq -r '.platforms[]?.archive // empty' "$out/metis-native.json" "$out/previous.json")
+            gh release view native-main --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | while read -r name; do
+              case "$name" in
+                rycen7822-metis-native-*.tgz)
+                  grep -qxF "$name" <<<"$keep" || gh release delete-asset native-main "$name" --repo "$GITHUB_REPOSITORY" --yes
+                  ;;
+              esac
+            done
+          fi
   neural-engine:
     name: Owned Rust search · Linux x64
     needs: admission

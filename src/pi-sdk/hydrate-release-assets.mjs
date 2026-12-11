@@ -299,30 +299,36 @@ async function extractValidatedTar({ archivePath, stagingDir, stripPrefix, allow
 	if (matchedFiles === 0) throw new Error(`No expected files extracted from ${path.basename(archivePath)}`);
 }
 
-async function replacePathAtomically(sourcePath, targetPath) {
-	await mkdir(path.dirname(targetPath), { recursive: true });
-	const backupPath = `${targetPath}.bak-${randomUUID().slice(0, 8)}`;
-	let movedOld = false;
+async function replacePathsTransactionally(pairs, verify) {
+	const journal = [];
 	try {
-		try {
-			await lstat(targetPath);
-			await rename(targetPath, backupPath);
-			movedOld = true;
-		} catch (error) {
-			if (error.code !== "ENOENT") throw error;
+		for (const { source, target } of pairs) {
+			await mkdir(path.dirname(target), { recursive: true });
+			let backup;
+			try {
+				await lstat(target);
+				backup = `${target}.bak-${randomUUID().slice(0, 8)}`;
+				await rename(target, backup);
+			} catch (error) {
+				if (error.code !== "ENOENT") throw error;
+			}
+			journal.push({ target, backup });
+			await rename(source, target);
 		}
-		await rename(sourcePath, targetPath);
-		if (movedOld) await rm(backupPath, { recursive: true, force: true });
+		if (verify) await verify();
 	} catch (error) {
-		if (movedOld) {
-			await rm(targetPath, { recursive: true, force: true }).catch(() => {});
-			await rename(backupPath, targetPath).catch(() => {});
+		for (const { target, backup } of journal.reverse()) {
+			await rm(target, { recursive: true, force: true }).catch(() => {});
+			if (backup) await rename(backup, target).catch(() => {});
 		}
 		throw error;
 	}
+	for (const { backup } of journal) {
+		if (backup) await rm(backup, { recursive: true, force: true }).catch(() => {});
+	}
 }
 
-async function hydrateNativePackage({ packageRoot, archivePath, platformKey, platform, stamp }) {
+async function hydrateNativePackage({ packageRoot, archivePath, platformKey, platform, arch, stamp }) {
 	const staging = await mkdtemp(path.join(packageRoot, ".metis-hydrate-native-"));
 	try {
 		await extractValidatedTar({
@@ -352,17 +358,24 @@ async function hydrateNativePackage({ packageRoot, archivePath, platformKey, pla
 			await mkdir(manifestsDir, { recursive: true });
 			await writeFile(path.join(manifestsDir, "hydrated.json"), JSON.stringify(stamp, null, 2) + "\n");
 		}
-		await replacePathAtomically(path.join(staging, "bin"), path.join(pkgDir, "bin"));
-		await replacePathAtomically(path.join(staging, "manifest.json"), path.join(pkgDir, "manifest.json"));
+		const pairs = [
+			{ source: path.join(staging, "bin"), target: path.join(pkgDir, "bin") },
+			{ source: path.join(staging, "manifest.json"), target: path.join(pkgDir, "manifest.json") },
+		];
 		if (await isPhysicalFile(path.join(staging, "THIRD_PARTY_NOTICES.txt"))) {
-			await replacePathAtomically(
-				path.join(staging, "THIRD_PARTY_NOTICES.txt"),
-				path.join(pkgDir, "THIRD_PARTY_NOTICES.txt"),
-			);
+			pairs.push({
+				source: path.join(staging, "THIRD_PARTY_NOTICES.txt"),
+				target: path.join(pkgDir, "THIRD_PARTY_NOTICES.txt"),
+			});
 		}
 		if (!(await isPhysicalFile(path.join(pkgDir, "package.json"))) && (await isPhysicalFile(path.join(staging, "package.json")))) {
-			await replacePathAtomically(path.join(staging, "package.json"), path.join(pkgDir, "package.json"));
+			pairs.push({ source: path.join(staging, "package.json"), target: path.join(pkgDir, "package.json") });
 		}
+		await replacePathsTransactionally(pairs, async () => {
+			if (!(await hasPlatformNativeAssets(packageRoot, { platform, arch }))) {
+				throw new Error(`Hydrated native package for ${platformKey} failed verification`);
+			}
+		});
 	} finally {
 		await rm(staging, { recursive: true, force: true });
 	}
@@ -557,17 +570,21 @@ export async function hydrateReleaseAssets({
 		if (hasLocal) return keepLocal(`unable to check prebuilt native binaries (${loadErrors[0].message})`);
 		throw loadErrors[0];
 	}
-	const matched = loaded.find(matches);
+	const matchedEntries = loaded.filter(matches);
 	const mismatch = "prebuilt native binaries were built from different native sources than this checkout";
 	const localBuildHint = "set METIS_BUILD_NATIVE=auto to compile them locally";
-	if (!matched && hasLocal && !forceRefresh) return keepLocal(`${mismatch} (${localBuildHint})`);
+	if (matchedEntries.length === 0 && hasLocal && !forceRefresh) return keepLocal(`${mismatch} (${localBuildHint})`);
 
-	const ordered = matched ? [matched, ...loaded.filter((entry) => entry !== matched)] : loaded;
+	const ordered =
+		hasLocal && !forceRefresh
+			? matchedEntries
+			: matchedEntries.length > 0
+				? [...matchedEntries, ...loaded.filter((entry) => !matches(entry))]
+				: loaded;
 	if (provenance === "hydrated") {
 		const stamp = await readHydratedStamp(packageRoot, platformKey);
 		if (stamp?.archiveSha256 === ordered[0].sha256) return present({ channel: ordered[0].channel });
 	}
-	if (!matched) logger?.warn?.(`Metis release assets: ${mismatch}; ${localBuildHint}.`);
 
 	let hydratedEntry;
 	let fetched;
@@ -587,6 +604,7 @@ export async function hydrateReleaseAssets({
 				archivePath: fetched.filePath,
 				platformKey,
 				platform,
+				arch,
 				stamp: {
 					schemaVersion: 2,
 					channel: entry.channel,
@@ -605,9 +623,7 @@ export async function hydrateReleaseAssets({
 		if (hasLocal) return keepLocal(`unable to download ${channelLabel(ordered[0], version)} (${downloadErrors[0].message})`);
 		throw downloadErrors[0];
 	}
-	if (!(await hasPlatformNativeAssets(packageRoot, { platform, arch }))) {
-		throw new Error(`Hydrated native package for ${platformKey} failed verification`);
-	}
+	if (!matches(hydratedEntry)) logger?.warn?.(`Metis release assets: ${mismatch}; ${localBuildHint}.`);
 	if (hydratedEntry.channel === "main") await pruneRollingCache(hydratedEntry.cacheDir, platformKey, hydratedEntry.archive);
 	logger?.log?.(
 		`Metis release assets: hydrated ${platformKey} native binaries ` +

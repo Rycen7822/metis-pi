@@ -312,7 +312,23 @@ test("rolling native-main installs source-matched binaries, switches on manifest
 	assert.match(warnings.at(-1), /unable to download native-main/);
 	assert.match(await readFile(binPath, "utf8"), /metis-v2/);
 
+	// Corrupt replacement archive (manifest lists missing binary): rollback restores both bin/ and manifest.json intact.
+	const manifestPath = path.join(pkgRoot, "packages", `metis-native-${PLATFORM_KEY}`, "manifest.json");
+	const manifestBefore = await readFile(manifestPath, "utf8");
+	const nameBad = `rycen7822-metis-native-${PLATFORM_KEY}-main-cccccccccccc.tgz`;
+	const bufBad = await createTarball(dir, "rolling-bad.tgz", {
+		...NATIVE_ENTRIES,
+		[`package/bin/${METIS_BIN}`]: "echo metis-broken\n",
+		"package/manifest.json": JSON.stringify({ binaries: { [METIS_BIN]: {}, missing_bin: {} } }),
+	});
+	assets.set("metis-native.json", await publishRollingRelease(pkgRoot, path.join(dir, "rel"), nameBad, bufBad));
+	assets.set(nameBad, bufBad);
+	assert.equal((await run()).status, "present");
+	assert.match(await readFile(binPath, "utf8"), /metis-v2/);
+	assert.equal(await readFile(manifestPath, "utf8"), manifestBefore);
+
 	// Checkout native sources moved past native-main: keep local binaries instead of installing mismatched ones.
+	assets.set("metis-native.json", await publishRollingRelease(pkgRoot, path.join(dir, "rel"), nameV1, bufV1));
 	assets.set(nameV1, bufV1);
 	await writeFile(path.join(pkgRoot, "native/tui/src/main.rs"), "fn main() { println!(\"next\"); }\n");
 	assert.equal((await run()).status, "present");
@@ -327,14 +343,18 @@ test("rolling native-main falls back to the versioned release on 404 or source m
 	const sums = `${sha256(nativeBuf)}  ${versionedName}\n`;
 	const requested = [];
 	let mainManifest;
+	let mainArchiveBuf;
 	let versionedManifest;
+	let serveVersionedArchive = true;
+	const mainArchiveName = `rycen7822-metis-native-${PLATFORM_KEY}-main-dddddddddddd.tgz`;
 	const mockFetch = async (url) => {
 		requested.push(url);
 		const routes = new Map([
 			["/native-main/metis-native.json", mainManifest],
+			[`/native-main/${mainArchiveName}`, mainArchiveBuf],
 			[`/v${VERSION}/metis-native.json`, versionedManifest],
 			[`/v${VERSION}/SHA256SUMS`, sums],
-			[`/v${VERSION}/${versionedName}`, nativeBuf],
+			[`/v${VERSION}/${versionedName}`, serveVersionedArchive ? nativeBuf : undefined],
 		]);
 		const hit = [...routes].find(([suffix, body]) => body !== undefined && url.endsWith(suffix));
 		return hit ? new Response(hit[1], { status: 200 }) : new Response("not found", { status: 404 });
@@ -365,6 +385,35 @@ test("rolling native-main falls back to the versioned release on 404 or source m
 	const matched = await hydrate(tagged);
 	assert.equal(matched.status, "hydrated");
 	assert.equal(matched.channel, "release");
+
+	// When preserving an existing install and the matched archive fails to download, never fall back to a mismatched one.
+	const staleArchiveBuf = await createTarball(dir, "stale-main.tgz", {
+		...NATIVE_ENTRIES,
+		[`package/bin/${METIS_BIN}`]: "echo stale-mismatched\n",
+	});
+	mainArchiveBuf = staleArchiveBuf;
+	stale.platforms[PLATFORM_KEY] = {
+		archive: mainArchiveName,
+		sha256: sha256(staleArchiveBuf),
+		sources: { tui: "f".repeat(64) },
+	};
+	mainManifest = JSON.stringify(stale);
+	const altVersioned = JSON.parse(versionedManifest);
+	altVersioned.platforms[PLATFORM_KEY] = {
+		...altVersioned.platforms[PLATFORM_KEY],
+		sha256: "e".repeat(64),
+	};
+	versionedManifest = JSON.stringify(altVersioned);
+	serveVersionedArchive = false;
+	requested.length = 0;
+	assert.equal((await hydrate(tagged)).status, "present");
+	assert.equal(requested.some((u) => u.includes(mainArchiveName)), false);
+	assert.doesNotMatch(
+		await readFile(path.join(tagged, "packages", `metis-native-${PLATFORM_KEY}`, "bin", METIS_BIN), "utf8"),
+		/stale-mismatched/,
+	);
+	versionedManifest = JSON.stringify(buildNativeManifest({ root: tagged, dir: releaseDir }));
+	serveVersionedArchive = true;
 
 	// Locally compiled bin/ (per-group build manifests) is never replaced unless METIS_NATIVE_REFRESH is set.
 	const manifests = path.join(tagged, "packages", `metis-native-${PLATFORM_KEY}`, "bin", ".manifests");
@@ -416,6 +465,40 @@ test("METIS_BUILD_NATIVE rebuilds only changed Rust groups and falls back cleanl
 		/Missing native build toolchain \(cargo/,
 	);
 
+	// Linux recall requires Rust 1.94.0: mismatch must fall back in auto mode and throw in force mode before building.
+	const wrongRustcInvocations = [];
+	const rustcFallback = buildLocalNativeGroups({
+		packageRoot: pkgRoot,
+		platform: "linux",
+		arch: "x64",
+		mode: "auto",
+		agentDir: path.join(dir, "agent"),
+		env: {},
+		logger: { log() {} },
+		hasCommandFn: () => true,
+		rustcVersionFn: () => "rustc 1.93.0 (old)",
+		runBuildFn: (call) => wrongRustcInvocations.push(call),
+	});
+	assert.equal(rustcFallback.status, "fallback");
+	assert.ok(rustcFallback.missing.some((item) => item.includes("rustc 1.94.0")));
+	assert.equal(wrongRustcInvocations.length, 0);
+	assert.throws(
+		() => buildLocalNativeGroups({
+			packageRoot: pkgRoot,
+			platform: "linux",
+			arch: "x64",
+			mode: "force",
+			agentDir: path.join(dir, "agent"),
+			env: {},
+			logger: { log() {} },
+			hasCommandFn: () => true,
+			rustcVersionFn: () => "rustc 1.93.0 (old)",
+			runBuildFn: (call) => wrongRustcInvocations.push(call),
+		}),
+		/rustc 1\.94\.0/,
+	);
+	assert.equal(wrongRustcInvocations.length, 0);
+
 	// Mocked full build stages all group binaries; repeat run skips; editing only native/tui rebuilds ONLY ["tui"].
 	const invocations = [];
 	const stageBinariesFor = async () => {
@@ -440,6 +523,7 @@ test("METIS_BUILD_NATIVE rebuilds only changed Rust groups and falls back cleanl
 		env: {},
 		logger: { log() {} },
 		hasCommandFn: () => true,
+		rustcVersionFn: () => "rustc 1.94.0 (test)",
 		runBuildFn: (call) => invocations.push(call),
 	});
 	assert.equal(firstBuild.status, "built");
@@ -456,6 +540,7 @@ test("METIS_BUILD_NATIVE rebuilds only changed Rust groups and falls back cleanl
 		env: {},
 		logger: { log() {} },
 		hasCommandFn: () => true,
+		rustcVersionFn: () => "rustc 1.94.0 (test)",
 		runBuildFn: (call) => invocations.push(call),
 	});
 	assert.equal(secondBuild.status, "present");
@@ -472,6 +557,7 @@ test("METIS_BUILD_NATIVE rebuilds only changed Rust groups and falls back cleanl
 		env: {},
 		logger: { log() {} },
 		hasCommandFn: () => true,
+		rustcVersionFn: () => "rustc 1.94.0 (test)",
 		runBuildFn: (call) => invocations.push(call),
 	});
 	assert.equal(thirdBuild.status, "built");

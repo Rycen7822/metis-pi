@@ -144,6 +144,8 @@ export function selectChangedGroups({ packageRoot, platform, arch }) {
   return { changedGroups, fingerprints };
 }
 
+const RECALL_RUSTC_VERSION = "1.94.0";
+
 function hasCommand(cmd, env) {
   if (!cmd) return false;
   if (path.isAbsolute(cmd) || cmd.includes(path.sep)) return existsSync(cmd);
@@ -151,10 +153,29 @@ function hasCommand(cmd, env) {
   return spawnSync(probe, [cmd], { env, stdio: "ignore", windowsHide: true }).status === 0;
 }
 
-export function findMissingToolchains({ platform, groups, env = process.env, hasCommandFn = hasCommand }) {
+function readRustcVersion(env) {
+  const res = spawnSync("rustc", ["--version"], { env, encoding: "utf8", windowsHide: true });
+  return res.status === 0 ? (res.stdout ?? "").trim() : undefined;
+}
+
+export function findMissingToolchains({
+  platform,
+  groups,
+  env = process.env,
+  hasCommandFn = hasCommand,
+  rustcVersionFn = readRustcVersion,
+}) {
   if (groups.length === 0) return [];
   const missing = [];
   if (!hasCommandFn("cargo", env)) missing.push("cargo");
+  if (!hasCommandFn("rustc", env)) {
+    missing.push("rustc");
+  } else if (platform === "linux" && groups.includes("recall")) {
+    const version = (rustcVersionFn(env) ?? "").trim();
+    if (!version.startsWith(`rustc ${RECALL_RUSTC_VERSION} `) && version !== `rustc ${RECALL_RUSTC_VERSION}`) {
+      missing.push(version ? `rustc ${RECALL_RUSTC_VERSION} (found ${version})` : `rustc ${RECALL_RUSTC_VERSION}`);
+    }
+  }
   if (platform === "linux" && (groups.includes("core") || groups.includes("tui"))) {
     const muslGcc = env.MUSL_GCC?.trim() || "musl-gcc";
     if (!hasCommandFn(muslGcc, env)) missing.push(muslGcc);
@@ -175,6 +196,7 @@ export function buildLocalNativeGroups({
   env = process.env,
   logger = console,
   hasCommandFn = hasCommand,
+  rustcVersionFn = readRustcVersion,
   runBuildFn,
 } = {}) {
   const platformKey = nativePlatformKey(platform, arch);
@@ -186,7 +208,7 @@ export function buildLocalNativeGroups({
   if (changedGroups.length === 0) {
     return { status: "present", builtGroups: [] };
   }
-  const missing = findMissingToolchains({ platform, groups: changedGroups, env, hasCommandFn });
+  const missing = findMissingToolchains({ platform, groups: changedGroups, env, hasCommandFn, rustcVersionFn });
   if (missing.length > 0) {
     const reason = `Missing native build toolchain (${missing.join(", ")}) for groups [${changedGroups.join(", ")}]`;
     if (mode === "auto") {
