@@ -1,5 +1,5 @@
 diff --git a/packages/codemode/src/index.ts b/packages/codemode/src/index.ts
-index 3944651a0..f14058e79 100644
+index 3944651..f14058e 100644
 --- a/packages/codemode/src/index.ts
 +++ b/packages/codemode/src/index.ts
 @@ -52,6 +52,8 @@ export type {
@@ -12,7 +12,7 @@ index 3944651a0..f14058e79 100644
  	CodemodeJsonSchema,
  	CodemodeOutcome,
 diff --git a/packages/codemode/src/runtime/execution.ts b/packages/codemode/src/runtime/execution.ts
-index 0d488542e..23a0501af 100644
+index 0d48854..23a0501 100644
 --- a/packages/codemode/src/runtime/execution.ts
 +++ b/packages/codemode/src/runtime/execution.ts
 @@ -31,6 +31,8 @@ import type {
@@ -102,10 +102,10 @@ index 0d488542e..23a0501af 100644
  		});
  		this.running.add(execution);
 diff --git a/packages/codemode/src/runtime/prelude-source.ts b/packages/codemode/src/runtime/prelude-source.ts
-index 4347d8d04..39c28e355 100644
+index 4347d8d..e0d30a6 100644
 --- a/packages/codemode/src/runtime/prelude-source.ts
 +++ b/packages/codemode/src/runtime/prelude-source.ts
-@@ -142,15 +142,19 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -142,15 +142,30 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  	})();
  	const stringify = JSON.stringify;
  	const parse = JSON.parse;
@@ -115,17 +115,28 @@ index 4347d8d04..39c28e355 100644
  	const TypeErrorCtor = TypeError;
  	const RangeErrorCtor = RangeError;
  	const pending = new Map();
-+	const groupStack = [];
++	const syncGroupStack = [];
++	const liveGroupStack = [];
++	const liveGroupParents = new Map();
++	const closedGroups = new Set();
  	const limits = limitsJson === undefined ? null : parse(limitsJson);
  	let inputChars = 0;
  	let nextId = 1;
 +	let nextGroupId = 1;
  	let finished = false;
-+	const activeGroupId = () => (groupStack.length > 0 ? groupStack[groupStack.length - 1] : undefined);
++	const singleLinearLiveGroup = () => {
++		if (liveGroupStack.length === 0) return undefined;
++		for (let i = 1; i < liveGroupStack.length; i++) {
++			if (liveGroupParents.get(liveGroupStack[i]) !== liveGroupStack[i - 1]) return undefined;
++		}
++		return liveGroupStack[liveGroupStack.length - 1];
++	};
++	const activeToolGroupId = () =>
++		syncGroupStack.length > 0 ? syncGroupStack[syncGroupStack.length - 1] : singleLinearLiveGroup();
  	// Thrown by exit() to unwind the script after it already reported success.
  	const EXIT = Object.freeze({});
  
-@@ -211,9 +215,9 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -211,9 +226,9 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  		}
  	}
  
@@ -137,12 +148,12 @@ index 4347d8d04..39c28e355 100644
  				let json;
  				try {
  					json = serialize(spread ? args : args[0]);
-@@ -230,22 +234,19 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -230,22 +245,19 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  				const id = nextId++;
  				inputChars += chars;
  				pending.set(id, { resolve, reject, chars });
 -				bridge(kind, id, name, json);
-+				bridge(kind, id, name, json, boundGroupId !== undefined ? boundGroupId : activeGroupId());
++				bridge(kind, id, name, json, boundGroupId !== undefined ? boundGroupId : activeToolGroupId());
  			});
  	}
  
@@ -166,7 +177,7 @@ index 4347d8d04..39c28e355 100644
  	Object.freeze(allTools);
  
  	// A member spelled like exactly one member but for case and punctuation is that member: models trained on other
-@@ -282,39 +283,49 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -282,39 +294,52 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  
  	// Models often write a namespace as a member: tools.a__b.c (or tools.a.b.c) calls tools.a__b__c. A namespace is a
  	// frozen function holding the tools below it, never listed in tools; calling it, as models also do, says what to call.
@@ -180,13 +191,7 @@ index 4347d8d04..39c28e355 100644
 -			const key = name.slice(prefix.length + 2);
 -			keys.push(key);
 -			Object.defineProperty(members, key, { value: tools[name], enumerable: true });
-+	function createToolsView(boundGroupId) {
-+		const map = Object.create(null);
-+		for (const { name, jsName } of parsedTools) {
-+			const fn = caller("call", name, false, boundGroupId);
-+			if (!(jsName in map)) map[jsName] = fn;
-+			if (!(name in map)) map[name] = fn;
- 		}
+-		}
 -		const label = "tools." + prefix;
 -		const called = () => {
 -			throw new TypeErrorCtor(
@@ -207,6 +212,16 @@ index 4347d8d04..39c28e355 100644
 -					);
 -		namespaces.set(prefix, value);
 -		return value;
++	function createToolsView(boundGroupId) {
++		const map = Object.create(null);
++		for (const { name, jsName } of parsedTools) {
++			const fn = caller("call", name, false, boundGroupId);
++			if (!(jsName in map)) map[jsName] = fn;
++			if (!(name in map)) map[name] = fn;
++		}
++		if (boundGroupId !== undefined && !("toolSummary" in map)) {
++			map.toolSummary = (subLabel, subFn) => enterToolSummary(boundGroupId, subLabel, subFn);
++		}
 +		Object.freeze(map);
 +		const namespaces = new Map();
 +		function namespaceOf(prefix) {
@@ -247,11 +262,35 @@ index 4347d8d04..39c28e355 100644
  
  	const globalNamespaces = new Map();
  	for (const { name, spread } of parse(globalsJson)) {
-@@ -512,12 +523,63 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -500,6 +525,14 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 			done(false, describeError(error));
+ 			throw EXIT;
+ 		}
++		while (liveGroupStack.length > 0) {
++			const gid = liveGroupStack.pop();
++			liveGroupParents.delete(gid);
++			if (!closedGroups.has(gid)) {
++				closedGroups.add(gid);
++				bridge("group_end", gid, true, undefined);
++			}
++		}
+ 		done(true, undefined, writesJson);
+ 		throw EXIT;
+ 	}
+@@ -512,12 +545,84 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  	}
  	Object.freeze(console);
  
-+	function toolSummary(label, fn) {
++	function groupErrorText(error) {
++		try {
++			const raw = error instanceof ErrorCtor ? error.message : error;
++			return String(raw).slice(0, 200);
++		} catch {
++			return "The group threw a value that cannot be described";
++		}
++	}
++
++	function enterToolSummary(explicitParentId, label, fn) {
 +		if (typeof label !== "string" || !label.trim()) {
 +			throw new TypeErrorCtor("toolSummary requires a non-empty summary string");
 +		}
@@ -260,45 +299,57 @@ index 4347d8d04..39c28e355 100644
 +		}
 +		const id = "g" + nextGroupId++;
 +		const summary = label.trim().slice(0, 200);
-+		const parentGroupId = activeGroupId();
++		const parentGroupId =
++			explicitParentId !== undefined
++				? explicitParentId
++				: syncGroupStack.length > 0
++					? syncGroupStack[syncGroupStack.length - 1]
++					: undefined;
 +		bridge("group_start", id, summary, parentGroupId);
-+		groupStack.push(id);
++		liveGroupStack.push(id);
++		liveGroupParents.set(id, parentGroupId);
++		syncGroupStack.push(id);
 +		const scopedTools = createToolsView(id);
-+		const leave = () => {
-+			const idx = groupStack.lastIndexOf(id);
-+			if (idx !== -1) groupStack.splice(idx, 1);
++		const finishGroup = (ok, errText) => {
++			const idx = liveGroupStack.lastIndexOf(id);
++			if (idx !== -1) liveGroupStack.splice(idx, 1);
++			liveGroupParents.delete(id);
++			if (closedGroups.has(id)) return;
++			closedGroups.add(id);
++			bridge("group_end", id, ok, errText);
 +		};
 +		let result;
 +		try {
 +			result = fn(scopedTools);
 +		} catch (error) {
-+			leave();
 +			if (error === EXIT) {
-+				bridge("group_end", id, true, undefined);
++				finishGroup(true, undefined);
 +				throw error;
 +			}
-+			const msg = error instanceof ErrorCtor ? error.message : String(error);
-+			bridge("group_end", id, false, msg.slice(0, 200));
++			finishGroup(false, groupErrorText(error));
 +			throw error;
++		} finally {
++			const idx = syncGroupStack.lastIndexOf(id);
++			if (idx !== -1) syncGroupStack.splice(idx, 1);
 +		}
 +		return promiseThen.call(
 +			PromiseCtor.resolve(result),
 +			(value) => {
-+				leave();
-+				bridge("group_end", id, true, undefined);
++				finishGroup(true, undefined);
 +				return value;
 +			},
 +			(error) => {
-+				leave();
 +				if (error === EXIT) {
-+					bridge("group_end", id, true, undefined);
++					finishGroup(true, undefined);
 +					throw error;
 +				}
-+				const msg = error instanceof ErrorCtor ? error.message : String(error);
-+				bridge("group_end", id, false, msg.slice(0, 200));
++				finishGroup(false, groupErrorText(error));
 +				throw error;
 +			},
 +		);
++	}
++	function toolSummary(label, fn) {
++		return enterToolSummary(undefined, label, fn);
 +	}
 +
  	Object.defineProperty(globalThis, "tools", { value: toolsProxy, enumerable: true });
@@ -312,7 +363,7 @@ index 4347d8d04..39c28e355 100644
  	return {
  		settle(id, ok, payload, propertiesJson) {
 diff --git a/packages/codemode/src/runtime/protocol.ts b/packages/codemode/src/runtime/protocol.ts
-index ce34e1361..7e5d1d3fd 100644
+index ce34e13..7e5d1d3 100644
 --- a/packages/codemode/src/runtime/protocol.ts
 +++ b/packages/codemode/src/runtime/protocol.ts
 @@ -43,7 +43,9 @@ export type ScriptErrorJson = string;
@@ -336,7 +387,7 @@ index ce34e1361..7e5d1d3fd 100644
  		type === "output" ||
  		type === "done" ||
 diff --git a/packages/codemode/src/runtime/remote.ts b/packages/codemode/src/runtime/remote.ts
-index a44de7ad4..d8c8c302d 100644
+index a44de7a..d8c8c30 100644
 --- a/packages/codemode/src/runtime/remote.ts
 +++ b/packages/codemode/src/runtime/remote.ts
 @@ -164,6 +164,8 @@ export function serveCodemodeRemote(
@@ -349,7 +400,7 @@ index a44de7ad4..d8c8c302d 100644
  					break;
  				// Sent at once: a host replaying a script waits for it to see that the script issued no further call.
 diff --git a/packages/codemode/src/runtime/vm.ts b/packages/codemode/src/runtime/vm.ts
-index c72119ceb..066a2ee7d 100644
+index c72119c..066a2ee 100644
 --- a/packages/codemode/src/runtime/vm.ts
 +++ b/packages/codemode/src/runtime/vm.ts
 @@ -253,19 +253,42 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
@@ -398,7 +449,7 @@ index c72119ceb..066a2ee7d 100644
  					post({
  						type: "output",
 diff --git a/packages/codemode/src/types.ts b/packages/codemode/src/types.ts
-index eb3c64cd6..bd9b7a37d 100644
+index eb3c64c..bd9b7a3 100644
 --- a/packages/codemode/src/types.ts
 +++ b/packages/codemode/src/types.ts
 @@ -6,6 +6,20 @@ export interface CodemodeToolContext {
@@ -432,7 +483,7 @@ index eb3c64cd6..bd9b7a37d 100644
 +	onGroupEnd?: (event: CodemodeGroupEndEvent) => void;
  }
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index df2d3bc6b..430121c2b 100644
+index df2d3bc..430121c 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -203,7 +203,7 @@ export function parseSkillBlock(text: string): ParsedSkillBlock | null {
@@ -445,7 +496,7 @@ index df2d3bc6b..430121c2b 100644
  
  /** Session-specific events that extend the core AgentEvent */
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index fb62e5de5..fb04aeb11 100644
+index fb62e5d..fb04aeb 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
 @@ -405,6 +405,8 @@ export interface ExecuteToolOptions {
@@ -458,7 +509,7 @@ index fb62e5de5..fb04aeb11 100644
  
  /**
 diff --git a/packages/coding-agent/src/core/nested-tool-calls.ts b/packages/coding-agent/src/core/nested-tool-calls.ts
-index ad5b79e63..ebbf4d1dd 100644
+index ad5b79e..ebbf4d1 100644
 --- a/packages/coding-agent/src/core/nested-tool-calls.ts
 +++ b/packages/coding-agent/src/core/nested-tool-calls.ts
 @@ -105,11 +105,20 @@ export interface NestedToolCallOptions {
@@ -492,7 +543,7 @@ index ad5b79e63..ebbf4d1dd 100644
  
  		const exclusive =
 diff --git a/packages/coding-agent/src/core/tools/bash.ts b/packages/coding-agent/src/core/tools/bash.ts
-index 2d9e67afc..4a447961c 100644
+index 2d9e67a..44f4e31 100644
 --- a/packages/coding-agent/src/core/tools/bash.ts
 +++ b/packages/coding-agent/src/core/tools/bash.ts
 @@ -17,6 +17,7 @@ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
@@ -534,7 +585,7 @@ index 2d9e67afc..4a447961c 100644
 +		...(withSummary
 +			? {
 +					prepareArguments: (args: unknown) => {
-+						if (args && typeof args === "object" && !Array.isArray(args) && !("toolSummary" in args)) {
++						if (args && typeof args === "object" && !Array.isArray(args) && (args as Record<string, unknown>).toolSummary == null) {
 +							return { ...(args as Record<string, unknown>), toolSummary: "" } as any;
 +						}
 +						return args as any;
@@ -546,7 +597,7 @@ index 2d9e67afc..4a447961c 100644
  			{ command, timeout }: { command: string; timeout?: number },
 diff --git a/packages/coding-agent/src/core/tools/tool-summary-config.ts b/packages/coding-agent/src/core/tools/tool-summary-config.ts
 new file mode 100644
-index 000000000..57103cd5d
+index 0000000..4c9a55a
 --- /dev/null
 +++ b/packages/coding-agent/src/core/tools/tool-summary-config.ts
 @@ -0,0 +1,100 @@
@@ -604,9 +655,9 @@ index 000000000..57103cd5d
 +	for (const rawLine of text.split(/\r?\n/)) {
 +		const line = stripTomlComment(rawLine).trim();
 +		if (!line) continue;
-+		const header = line.match(/^\[([^\]]+)\]$/);
++		const header = line.match(/^\[\[?\s*(.+?)\s*\]\]?$/);
 +		if (header) {
-+			section = header[1].trim();
++			section = line.startsWith("[[") ? "" : unquoteTomlScalar(header[1]);
 +			continue;
 +		}
 +		const eq = line.indexOf("=");
@@ -651,7 +702,7 @@ index 000000000..57103cd5d
 +	}
 +}
 diff --git a/packages/coding-agent/src/extensions/codemode/call-tracker.ts b/packages/coding-agent/src/extensions/codemode/call-tracker.ts
-index 9fc16ff14..726f486cc 100644
+index 9fc16ff..4343345 100644
 --- a/packages/coding-agent/src/extensions/codemode/call-tracker.ts
 +++ b/packages/coding-agent/src/extensions/codemode/call-tracker.ts
 @@ -1,10 +1,16 @@
@@ -672,7 +723,7 @@ index 9fc16ff14..726f486cc 100644
  	private readonly summary = {
  		total: 0,
  		ok: 0,
-@@ -21,9 +27,35 @@ export class CodemodeCallTracker {
+@@ -21,9 +27,43 @@ export class CodemodeCallTracker {
  		this.onUpdate = onUpdate;
  	}
  
@@ -687,7 +738,15 @@ index 9fc16ff14..726f486cc 100644
 +		};
 +		this.activeGroups.set(event.id, { group, startedAt: performance.now() });
 +		this.groups.push(group);
-+		if (this.groups.length > MAX_TRACKED_GROUPS) this.groups.shift();
++		if (this.groups.length > MAX_TRACKED_GROUPS) {
++			const referencedParents = new Set<string>();
++			for (const g of this.groups) {
++				if (g.parentGroupId) referencedParents.add(g.parentGroupId);
++			}
++			let evictIdx = this.groups.findIndex((g) => !this.activeGroups.has(g.id) && !referencedParents.has(g.id));
++			if (evictIdx === -1) evictIdx = this.groups.findIndex((g) => !this.activeGroups.has(g.id));
++			this.groups.splice(evictIdx === -1 ? 0 : evictIdx, 1);
++		}
 +		this.publish();
 +	}
 +
@@ -709,7 +768,7 @@ index 9fc16ff14..726f486cc 100644
  		this.active.set(call, dispatched);
  		this.summary.total++;
  		this.calls.push(call);
-@@ -58,11 +90,17 @@ export class CodemodeCallTracker {
+@@ -58,11 +98,17 @@ export class CodemodeCallTracker {
  			this.summary[call.status]++;
  		}
  		this.active.clear();
@@ -728,10 +787,10 @@ index 9fc16ff14..726f486cc 100644
  		};
  	}
 diff --git a/packages/coding-agent/src/extensions/codemode/execute.ts b/packages/coding-agent/src/extensions/codemode/execute.ts
-index ec54f0bc7..12ef98136 100644
+index ec54f0b..c841a5e 100644
 --- a/packages/coding-agent/src/extensions/codemode/execute.ts
 +++ b/packages/coding-agent/src/extensions/codemode/execute.ts
-@@ -580,45 +580,62 @@ export async function executeCodemode(
+@@ -580,45 +580,73 @@ export async function executeCodemode(
  	const samples = new Map(
  		callable.map((tool) => [tool.name, renderToolSample(toCodemodeDeclaration(tool, guidelines?.get(tool.name)))]),
  	);
@@ -775,19 +834,30 @@ index ec54f0bc7..12ef98136 100644
 -		},
 -	}));
 +	const sandboxTools: CodemodeTool[] = callable.map((tool) => {
++		const params = tool.parameters as { required?: unknown; properties?: Record<string, { type?: unknown }> } | undefined;
 +		const needsSummaryFallback =
-+			Array.isArray((tool.parameters as { required?: unknown } | undefined)?.required) &&
-+			((tool.parameters as { required: unknown[] }).required).includes("toolSummary");
++			Array.isArray(params?.required) &&
++			params.required.includes("toolSummary") &&
++			params.properties?.toolSummary?.type === "string";
 +		return {
 +			name: tool.name,
 +			description: samples.get(tool.name),
 +			execute: async (args, { signal: callSignal, groupId }) => {
++				const rawSummary =
++					args !== null && typeof args === "object" && !Array.isArray(args)
++						? (args as Record<string, unknown>).toolSummary
++						: undefined;
++				const nestedToolSummary =
++					typeof rawSummary === "string" && rawSummary.trim()
++						? rawSummary.replace(/\s+/g, " ").trim().slice(0, 160)
++						: undefined;
 +				const record: CodemodeNestedCall = {
 +					id: `${toolCallId}/?`,
 +					name: tool.name,
 +					args: previewArgs(args),
 +					status: "running",
 +					...(groupId ? { groupId } : {}),
++					...(nestedToolSummary ? { toolSummary: nestedToolSummary } : {}),
 +					order: toolOrder++,
 +				};
 +				tracker.start(record);
@@ -800,7 +870,7 @@ index ec54f0bc7..12ef98136 100644
 +						args !== null &&
 +						typeof args === "object" &&
 +						!Array.isArray(args) &&
-+						!("toolSummary" in (args as Record<string, unknown>))
++						(args as Record<string, unknown>).toolSummary == null
 +							? { ...(args as Record<string, unknown>), toolSummary: "" }
 +							: args;
 +					const outcome = await ctx.executeTool(tool.name, effectiveArgs, {
@@ -833,7 +903,7 @@ index ec54f0bc7..12ef98136 100644
  
  	// The wait for a worker counts toward the script's deadline.
  	const deadline = sourceOptions.timeoutMs ?? Number.POSITIVE_INFINITY;
-@@ -677,7 +694,14 @@ export async function executeCodemode(
+@@ -677,7 +705,14 @@ export async function executeCodemode(
  			},
  		});
  		const store = ctx ? readCodemodeStore(ctx.sessionManager) : {};
@@ -849,8 +919,52 @@ index ec54f0bc7..12ef98136 100644
  	} finally {
  		tracker.close();
  		await sandbox?.close();
+@@ -787,6 +822,7 @@ function createModelGlobals(
+ 		checkContext: (context: unknown) => TContext,
+ 		run: (resolved: ModelTypeMap[TType], context: TContext) => Promise<TResult>,
+ 		signal: AbortSignal,
++		groupId?: string,
+ 	): Promise<TResult> => {
+ 		const listHint = `List the ${type} models you can use with models.getAvailableOfType("${type}").`;
+ 		const given = model as ScriptValue;
+@@ -821,6 +857,7 @@ function createModelGlobals(
+ 			name,
+ 			args: `${resolved.provider}/${resolved.id}`,
+ 			status: "running",
++			...(groupId ? { groupId } : {}),
+ 		};
+ 		tracker.start(record, false);
+ 		const startedAt = performance.now();
+@@ -869,7 +906,7 @@ function createModelGlobals(
+ 			const model = models.getModelOfType(toModelType(type), provider, id);
+ 			return model === undefined ? undefined : toModelInfo(model);
+ 		},
+-		"models.classify": (args, { signal }) =>
++		"models.classify": (args, { signal, groupId }) =>
+ 			runModelCall(
+ 				"models.classify",
+ 				"classifier",
+@@ -877,8 +914,9 @@ function createModelGlobals(
+ 				checkClassifierContext,
+ 				(resolved, context) => models.classify(resolved, context, { signal, ...(sessionId ? { sessionId } : {}) }),
+ 				signal,
++				groupId,
+ 			),
+-		"models.generateImages": (args, { signal }) => {
++		"models.generateImages": (args, { signal, groupId }) => {
+ 			const [, , rawOptions] = args as unknown[];
+ 			return runModelCall(
+ 				"models.generateImages",
+@@ -895,6 +933,7 @@ function createModelGlobals(
+ 					return result;
+ 				},
+ 				signal,
++				groupId,
+ 			);
+ 		},
+ 	};
 diff --git a/packages/coding-agent/src/extensions/codemode/tool.ts b/packages/coding-agent/src/extensions/codemode/tool.ts
-index f4af0e87b..fee319d0c 100644
+index f4af0e8..793469a 100644
 --- a/packages/coding-agent/src/extensions/codemode/tool.ts
 +++ b/packages/coding-agent/src/extensions/codemode/tool.ts
 @@ -41,6 +41,7 @@ import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
@@ -892,16 +1006,18 @@ index f4af0e87b..fee319d0c 100644
  
  export interface CodemodeNestedCall {
  	/** Tool call id of the nested call, `<codemode call id>/<n>`. */
-@@ -103,6 +124,8 @@ export interface CodemodeNestedCall {
+@@ -103,6 +124,10 @@ export interface CodemodeNestedCall {
  	/** Compact JSON of the arguments, truncated for display. */
  	args: string;
  	status: CodemodeNestedCallStatus;
 +	/** Optional `toolSummary(...)` group id containing this nested call. */
 +	groupId?: string;
++	/** Optional bounded `toolSummary` argument extracted before preview truncation. */
++	toolSummary?: string;
  	/** Tool issue order, for matching live events when only the bounded tail is retained. */
  	order?: number;
  	/** Issue position across tools and model calls, for helper action ordering. */
-@@ -116,6 +139,7 @@ export interface CodemodeNestedCall {
+@@ -116,6 +141,7 @@ export interface CodemodeNestedCall {
  
  export interface CodemodeToolDetails {
  	calls: CodemodeNestedCall[];
@@ -909,14 +1025,17 @@ index f4af0e87b..fee319d0c 100644
  	/** Totals independent of the bounded preview. Unfinished does not imply side effects stopped. */
  	callSummary?: {
  		total: number;
-@@ -157,6 +181,14 @@ function describeScripts(models: boolean): string {
+@@ -157,6 +183,17 @@ function describeScripts(models: boolean): string {
   * What a script sees of a tool: its description followed by its prompt guidelines, which the system
   * prompt only has for declared tools. Tools without an output schema resolve to their text output.
   */
 +function relaxNestedToolSummarySchema(schema: CodemodeJsonSchema): CodemodeJsonSchema {
 +	if (!schema || typeof schema !== "object" || Array.isArray(schema)) return schema;
 +	const required = schema.required;
-+	if (!Array.isArray(required) || !required.includes("toolSummary")) return schema;
++	const props = schema.properties as Record<string, { type?: unknown }> | undefined;
++	if (!Array.isArray(required) || !required.includes("toolSummary") || props?.toolSummary?.type !== "string") {
++		return schema;
++	}
 +	const nextRequired = required.filter((key) => key !== "toolSummary");
 +	return { ...schema, required: nextRequired };
 +}
@@ -924,7 +1043,7 @@ index f4af0e87b..fee319d0c 100644
  export function toCodemodeDeclaration(
  	tool: Pick<AgentTool<any>, "name" | "description" | "parameters" | "outputSchema">,
  	guidelines: readonly string[] = [],
-@@ -165,7 +197,7 @@ export function toCodemodeDeclaration(
+@@ -165,7 +202,7 @@ export function toCodemodeDeclaration(
  	return {
  		name: tool.name,
  		description: bullets.length > 0 ? `${tool.description.trim()}\n\n${bullets.join("\n")}` : tool.description,
@@ -933,7 +1052,7 @@ index f4af0e87b..fee319d0c 100644
  		outputSchema: (tool.outputSchema as CodemodeJsonSchema | undefined) ?? TEXT_OUTPUT_SCHEMA,
  	};
  }
-@@ -266,19 +298,33 @@ function getScriptReach(code: unknown): "all" | readonly string[] {
+@@ -266,19 +303,33 @@ function getScriptReach(code: unknown): "all" | readonly string[] {
  export function createCodemodeToolDefinition(
  	options: CodemodeToolOptions = {},
  ): ToolDefinition<typeof codemodeSchema, CodemodeToolDetails | undefined> {
@@ -960,7 +1079,7 @@ index f4af0e87b..fee319d0c 100644
 +		...(summaryEnabled
 +			? {
 +					prepareArguments: (args: unknown) => {
-+						if (args && typeof args === "object" && !Array.isArray(args) && !("toolSummary" in args)) {
++						if (args && typeof args === "object" && !Array.isArray(args) && (args as Record<string, unknown>).toolSummary == null) {
 +							return { ...(args as Record<string, unknown>), toolSummary: "" } as any;
 +						}
 +						return args as any;
@@ -971,7 +1090,7 @@ index f4af0e87b..fee319d0c 100644
  		execute: async (toolCallId, params, signal, onUpdate, ctx) =>
  			(await loadCodemodeExecutor()).executeCodemode(toolCallId, params, signal, onUpdate, ctx, options),
 diff --git a/packages/coding-agent/src/headless.ts b/packages/coding-agent/src/headless.ts
-index 1aae07965..bb861228f 100644
+index 1aae079..bb86122 100644
 --- a/packages/coding-agent/src/headless.ts
 +++ b/packages/coding-agent/src/headless.ts
 @@ -446,7 +446,7 @@ export function createCodemodeExtension(options?: import("./extensions/codemode/
@@ -984,7 +1103,7 @@ index 1aae07965..bb861228f 100644
  	const mod = await import("./extensions/index.ts");
  	return mod.builtInExtensions;
 diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
-index adc88a47d..bad02dd13 100644
+index adc88a4..bad02dd 100644
 --- a/packages/coding-agent/src/index.ts
 +++ b/packages/coding-agent/src/index.ts
 @@ -419,7 +419,7 @@ export {

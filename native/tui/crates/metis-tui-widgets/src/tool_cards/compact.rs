@@ -21,7 +21,7 @@ use super::{
     GENERIC_FALLBACK_MAX_LINES, KnownToolKind, ToolCardStatus, ToolDiffPayload,
     WRITE_PREVIEW_DEFAULT_ROWS, append_rail_output_rows, append_wrapped_highlighted_lines,
     append_wrapped_plain_lines, build_mixed_row, header_row_with_decor, parse_safe_sgr_spans,
-    rail_notice_row,
+    rail_notice_row, wrapped_header_rows,
 };
 
 pub fn is_exploration_tool_name(name: &str, args_summary: Option<&str>) -> bool {
@@ -203,6 +203,7 @@ impl CompactToolCard {
             tool_call_id: tool_call_id.into(),
             parent_tool_call_id: None,
             group_id: None,
+            call_sequence: None,
             tool_name: tool_name.into(),
             args_summary: None,
             tool_summary: None,
@@ -255,6 +256,45 @@ impl CompactToolCard {
         })
     }
 
+    fn clean_tool_summary(&self) -> Option<String> {
+        self.tool_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_untrusted(s, SanitizeMode::SingleLine).into_owned())
+    }
+
+    fn render_summary_header_rows(
+        &self,
+        ctx: &CardRenderCtx<'_>,
+        header_prefix: &str,
+        body_prefix: &str,
+        bullet_style: Style,
+        summary_text: String,
+        include_args: bool,
+    ) -> Vec<StyledRow> {
+        let dim = ctx.theme.fg(ThemeToken::Dim);
+        let mut spans = Vec::new();
+        if !header_prefix.is_empty() {
+            spans.push(StyledSpan::new(header_prefix, dim));
+        }
+        spans.push(StyledSpan::new("• ", bullet_style));
+        spans.push(StyledSpan::new(
+            summary_text.clone(),
+            ctx.theme.fg(ThemeToken::MdHeading).bold(),
+        ));
+        if include_args
+            && let Some(args) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            let clean = sanitize_untrusted(args.trim(), SanitizeMode::SingleLine);
+            if clean != summary_text {
+                spans.push(StyledSpan::new(format!(" ({clean})"), dim));
+            }
+        }
+        let decor_n = usize::from(!header_prefix.is_empty()) + 1;
+        wrapped_header_rows(spans, decor_n, body_prefix, dim, ctx.width)
+    }
+
     pub(super) fn render_rows_prefixed(
         &self,
         ctx: &CardRenderCtx<'_>,
@@ -266,21 +306,39 @@ impl CompactToolCard {
         if width == 0 {
             return Vec::new();
         }
-        if let Some(custom_lines) = self.custom_rendered_lines.as_deref()
+        let explicit_summary = self.clean_tool_summary();
+        let skip_custom_lines =
+            self.kind() == KnownToolKind::Codemode && (explicit_summary.is_some() || !self.codemode_groups.is_empty());
+        if !skip_custom_lines
+            && let Some(custom_lines) = self.custom_rendered_lines.as_deref()
             && !custom_lines.is_empty()
         {
             let prefix_w = display_width(body_prefix).max(display_width(header_prefix));
             let inner_w = width.saturating_sub(prefix_w).max(1);
-            let mut rows = parse_ansi_lines(custom_lines, inner_w, theme.fg(ThemeToken::Text), true);
+            let dim = theme.fg(ThemeToken::Dim);
+            let mut rows = explicit_summary
+                .map(|ts| {
+                    self.render_summary_header_rows(
+                        ctx,
+                        header_prefix,
+                        body_prefix,
+                        self.status.bullet_style(theme),
+                        ts,
+                        false,
+                    )
+                })
+                .unwrap_or_default();
+            let mut body_rows = parse_ansi_lines(custom_lines, inner_w, theme.fg(ThemeToken::Text), true);
             if !header_prefix.is_empty() || !body_prefix.is_empty() {
-                let dim = theme.fg(ThemeToken::Dim);
-                for (idx, row) in rows.iter_mut().enumerate() {
-                    let pfx = if idx == 0 { header_prefix } else { body_prefix };
+                let use_body_for_first = !rows.is_empty();
+                for (idx, row) in body_rows.iter_mut().enumerate() {
+                    let pfx = if idx == 0 && !use_body_for_first { header_prefix } else { body_prefix };
                     if !pfx.is_empty() {
                         row.prepend(&[(StyledSpan::new(pfx, dim), CopySpanKind::Decoration)]);
                     }
                 }
             }
+            rows.extend(body_rows);
             return rows;
         }
 
@@ -359,12 +417,12 @@ impl CompactToolCard {
             header_spans.push(StyledSpan::new(header_prefix, dim));
         }
         header_spans.push(StyledSpan::new("• ", bullet_style));
-        if let Some(ts) = self.tool_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let clean_ts = sanitize_untrusted(ts, SanitizeMode::SingleLine);
-            header_spans.push(StyledSpan::new(clean_ts.into_owned(), title_style));
+        let has_explicit_summary = explicit_summary.is_some();
+        if let Some(clean_ts) = explicit_summary {
+            header_spans.push(StyledSpan::new(clean_ts.clone(), theme.fg(ThemeToken::MdHeading).bold()));
             if let Some(summary) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty()) {
                 let clean = sanitize_untrusted(summary.trim(), SanitizeMode::SingleLine);
-                if clean != ts {
+                if clean != clean_ts {
                     header_spans.push(StyledSpan::new(format!(" ({clean})"), dim));
                 }
             }
@@ -410,7 +468,11 @@ impl CompactToolCard {
         }
 
         let decor_count = usize::from(!header_prefix.is_empty()) + 1;
-        let mut rows = vec![header_row_with_decor(header_spans, decor_count, width)];
+        let mut rows = if has_explicit_summary {
+            wrapped_header_rows(header_spans, decor_count, body_prefix, dim, width)
+        } else {
+            vec![header_row_with_decor(header_spans, decor_count, width)]
+        };
 
         if let Some(diff_payload) = &self.diff {
             self.append_diff_rows(ctx, diff_payload, body_prefix, expanded, &mut rows);
@@ -551,14 +613,11 @@ impl CompactToolCard {
             header_spans.push(StyledSpan::new(header_prefix, dim));
         }
         header_spans.push(StyledSpan::new("codemode", orange.bold()));
-        let mut rows = if let Some(ts) = self.tool_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let clean_ts = sanitize_untrusted(ts, SanitizeMode::SingleLine);
-            let decor_n = usize::from(!header_prefix.is_empty()) + 1;
-            header_spans.push(StyledSpan::new(
-                format!("  {clean_ts}"),
-                theme.fg(ThemeToken::MdHeading),
-            ));
-            vec![header_row_with_decor(header_spans, decor_n, width)]
+        let mut rows = if let Some(clean_ts) = self.clean_tool_summary() {
+            let decor_n = usize::from(!header_prefix.is_empty()) + 2;
+            header_spans.push(StyledSpan::new("  ", dim));
+            header_spans.push(StyledSpan::new(clean_ts, theme.fg(ThemeToken::MdHeading).bold()));
+            wrapped_header_rows(header_spans, decor_n, body_prefix, dim, width)
         } else {
             vec![StyledRow::decoration(
                 clip_styled_spans(&header_spans, width),
@@ -629,20 +688,24 @@ impl CompactToolCard {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|s| sanitize_untrusted(s.trim(), SanitizeMode::SingleLine).into_owned());
-        let mut header = Vec::new();
-        if !header_prefix.is_empty() {
-            header.push(StyledSpan::new(header_prefix, dim));
-        }
-        header.push(StyledSpan::new("• ", dim));
-        header.push(StyledSpan::new("Writing ", title_style));
-        match path_text {
-            Some(p) => header.push(StyledSpan::new(p, theme.fg(ThemeToken::ToolTitle))),
-            None => header.push(StyledSpan::new("(path pending…)", dim)),
-        }
-        let mut rows = vec![StyledRow::decoration(
-            clip_styled_spans(&header, width),
-            RowBreakKind::HardNewline,
-        )];
+        let mut rows = if let Some(clean_ts) = self.clean_tool_summary() {
+            self.render_summary_header_rows(ctx, header_prefix, body_prefix, dim, clean_ts, true)
+        } else {
+            let mut header = Vec::new();
+            if !header_prefix.is_empty() {
+                header.push(StyledSpan::new(header_prefix, dim));
+            }
+            header.push(StyledSpan::new("• ", dim));
+            header.push(StyledSpan::new("Writing ", title_style));
+            match path_text {
+                Some(p) => header.push(StyledSpan::new(p, theme.fg(ThemeToken::ToolTitle))),
+                None => header.push(StyledSpan::new("(path pending…)", dim)),
+            }
+            vec![StyledRow::decoration(
+                clip_styled_spans(&header, width),
+                RowBreakKind::HardNewline,
+            )]
+        };
 
         let stage_msg = match self.status {
             ToolCardStatus::Pending if self.output_preview.is_empty() => "Receiving arguments…",
@@ -729,11 +792,21 @@ impl CompactToolCard {
                 header_spans.push(StyledSpan::new(header_prefix, dim));
             }
             header_spans.push(StyledSpan::new(marker, bullet_style));
-            header_spans.push(StyledSpan::new(title, theme.fg(ThemeToken::ToolTitle).bold()));
+            let has_summary = if let Some(clean_ts) = self.clean_tool_summary() {
+                header_spans.push(StyledSpan::new(clean_ts, theme.fg(ThemeToken::MdHeading).bold()));
+                true
+            } else {
+                header_spans.push(StyledSpan::new(title, theme.fg(ThemeToken::ToolTitle).bold()));
+                false
+            };
             if !subject.is_empty() {
                 header_spans.push(StyledSpan::new(format!(" {subject}"), theme.fg(ThemeToken::Muted)));
             }
-            let mut rows = vec![header_row_with_decor(header_spans, decor_n, width)];
+            let mut rows = if has_summary {
+                wrapped_header_rows(header_spans, decor_n, body_prefix, dim, width)
+            } else {
+                vec![header_row_with_decor(header_spans, decor_n, width)]
+            };
             let (_, body_out) = split_exec_command_output(&self.output_preview);
             if !body_out.trim().is_empty() {
                 let style = if is_err {
@@ -775,12 +848,7 @@ impl CompactToolCard {
             Vec::new()
         };
 
-        let explicit_summary = self
-            .tool_summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| sanitize_untrusted(s, SanitizeMode::SingleLine).into_owned());
+        let explicit_summary = self.clean_tool_summary();
 
         let mut header_spans: Vec<StyledSpan> = Vec::new();
         if !header_prefix.is_empty() {
@@ -790,7 +858,7 @@ impl CompactToolCard {
         if let Some(summary_text) = &explicit_summary {
             header_spans.push(StyledSpan::new(
                 summary_text.clone(),
-                theme.fg(ThemeToken::ToolTitle).bold(),
+                theme.fg(ThemeToken::MdHeading).bold(),
             ));
         } else {
             header_spans.push(StyledSpan::new(verb, theme.fg(ThemeToken::ToolTitle).bold()));
@@ -802,7 +870,11 @@ impl CompactToolCard {
         if let ToolCardStatus::Failed { exit_code: Some(code), .. } = self.status {
             header_spans.push(StyledSpan::new(format!(" · exit {code}"), dim));
         }
-        let mut rows = vec![header_row_with_decor(header_spans, decor_n, width)];
+        let mut rows = if explicit_summary.is_some() {
+            wrapped_header_rows(header_spans, decor_n, body_prefix, dim, width)
+        } else {
+            vec![header_row_with_decor(header_spans, decor_n, width)]
+        };
 
         let (skip_cmd, cont_cap) = if explicit_summary.is_some() {
             (0usize, if expanded { cmd_lines.len() } else { 3 })
@@ -931,20 +1003,24 @@ impl CompactToolCard {
         let theme = ctx.theme;
         let dim = theme.fg(ThemeToken::Dim);
         let verb = self.kind().verb(false, &self.tool_name);
-        let mut header_spans: Vec<StyledSpan> = Vec::new();
-        if !header_prefix.is_empty() {
-            header_spans.push(StyledSpan::new(header_prefix, dim));
-        }
-        header_spans.push(StyledSpan::new("• ", bullet_style));
-        header_spans.push(StyledSpan::new(verb, title_style));
-        if let Some(args) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty()) {
-            let clean = sanitize_untrusted(args.trim(), SanitizeMode::SingleLine);
-            header_spans.push(StyledSpan::new(format!(" {clean}"), theme.fg(ThemeToken::ToolTitle)));
-        }
-        let mut rows = vec![StyledRow::decoration(
-            clip_styled_spans(&header_spans, width),
-            RowBreakKind::HardNewline,
-        )];
+        let mut rows = if let Some(clean_ts) = self.clean_tool_summary() {
+            self.render_summary_header_rows(ctx, header_prefix, body_prefix, bullet_style, clean_ts, true)
+        } else {
+            let mut header_spans: Vec<StyledSpan> = Vec::new();
+            if !header_prefix.is_empty() {
+                header_spans.push(StyledSpan::new(header_prefix, dim));
+            }
+            header_spans.push(StyledSpan::new("• ", bullet_style));
+            header_spans.push(StyledSpan::new(verb, title_style));
+            if let Some(args) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                let clean = sanitize_untrusted(args.trim(), SanitizeMode::SingleLine);
+                header_spans.push(StyledSpan::new(format!(" {clean}"), theme.fg(ThemeToken::ToolTitle)));
+            }
+            vec![StyledRow::decoration(
+                clip_styled_spans(&header_spans, width),
+                RowBreakKind::HardNewline,
+            )]
+        };
         if let Some(line) = summary.filter(|s| !s.trim().is_empty()) {
             rows.push(rail_notice_row(
                 body_prefix,
@@ -984,20 +1060,24 @@ impl CompactToolCard {
         } else {
             theme.fg(ThemeToken::ToolTitle).bold()
         };
-        let mut header_spans: Vec<StyledSpan> = Vec::new();
-        if !header_prefix.is_empty() {
-            header_spans.push(StyledSpan::new(header_prefix, dim));
-        }
-        header_spans.push(StyledSpan::new("• ", bullet_style));
-        header_spans.push(StyledSpan::new(title_text, title_style));
-        if let Some(target) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty()) {
-            let clean = sanitize_untrusted(target.trim(), SanitizeMode::SingleLine);
-            header_spans.push(StyledSpan::new(format!(" {clean}"), theme.fg(ThemeToken::Accent)));
-        }
-        let mut rows = vec![StyledRow::decoration(
-            clip_styled_spans(&header_spans, width),
-            RowBreakKind::HardNewline,
-        )];
+        let mut rows = if let Some(clean_ts) = self.clean_tool_summary() {
+            self.render_summary_header_rows(ctx, header_prefix, body_prefix, bullet_style, clean_ts, true)
+        } else {
+            let mut header_spans: Vec<StyledSpan> = Vec::new();
+            if !header_prefix.is_empty() {
+                header_spans.push(StyledSpan::new(header_prefix, dim));
+            }
+            header_spans.push(StyledSpan::new("• ", bullet_style));
+            header_spans.push(StyledSpan::new(title_text, title_style));
+            if let Some(target) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                let clean = sanitize_untrusted(target.trim(), SanitizeMode::SingleLine);
+                header_spans.push(StyledSpan::new(format!(" {clean}"), theme.fg(ThemeToken::Accent)));
+            }
+            vec![StyledRow::decoration(
+                clip_styled_spans(&header_spans, width),
+                RowBreakKind::HardNewline,
+            )]
+        };
         if running || self.output_preview.trim().is_empty() {
             return rows;
         }

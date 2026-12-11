@@ -560,6 +560,7 @@ export interface CodemodeGroupWire {
 	parentGroupId?: string;
 	status: "running" | "ok" | "error" | "cancelled";
 	sequence: number;
+	error?: string;
 }
 
 export interface ToolStartedPayload {

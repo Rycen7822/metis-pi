@@ -35,6 +35,17 @@ struct RowStartsCache {
     dirty: bool,
 }
 
+const MAX_RECONCILED_TOOL_META: usize = 2048;
+
+#[derive(Debug, Clone)]
+struct ReconciledToolMeta {
+    tool_name: String,
+    args_summary: Option<String>,
+    tool_summary: Option<String>,
+    codemode_script: Option<String>,
+    language: Option<String>,
+}
+
 pub struct DocStore {
     max_budget_bytes: usize,
     cached_bytes: usize,
@@ -44,6 +55,7 @@ pub struct DocStore {
     live_id_to_index: HashMap<String, usize>,
     tool_id_to_index: HashMap<String, usize>,
     pending_child_tool_owner: HashMap<String, usize>,
+    reconciled_tool_meta: HashMap<String, ReconciledToolMeta>,
     live_indices: Vec<usize>,
     row_starts_cache: RefCell<RowStartsCache>,
 
@@ -120,6 +132,7 @@ impl DocStore {
             live_id_to_index: HashMap::new(),
             tool_id_to_index: HashMap::new(),
             pending_child_tool_owner: HashMap::new(),
+            reconciled_tool_meta: HashMap::new(),
             live_indices: Vec::new(),
             row_starts_cache: RefCell::new(RowStartsCache::default()),
             snapshot: None,
@@ -385,6 +398,7 @@ impl DocStore {
         self.live_id_to_index.clear();
         self.tool_id_to_index.clear();
         self.pending_child_tool_owner.clear();
+        self.reconciled_tool_meta.clear();
         self.live_indices.clear();
         {
             let cache = self.row_starts_cache.get_mut();
@@ -839,51 +853,68 @@ impl DocStore {
         if tool_call_id.is_empty() {
             return;
         }
-        let Some(&a_idx) = self.pending_child_tool_owner.get(&tool_call_id) else {
-            return;
-        };
-        if a_idx >= result_idx || self.entries.get(a_idx).is_none_or(|e| e.kind != EntryKind::Assistant) {
-            return;
-        }
-        let Some(child_pos) = self.entries[a_idx]
-            .hydrated
-            .as_ref()
-            .and_then(|b| b.child_tools.iter().position(|c| c.card.tool_call_id == tool_call_id))
-        else {
+        let meta = if let Some(&a_idx) = self.pending_child_tool_owner.get(&tool_call_id)
+            && a_idx < result_idx
+            && self.entries.get(a_idx).is_some_and(|e| e.kind == EntryKind::Assistant)
+        {
+            let Some(child_pos) = self.entries[a_idx]
+                .hydrated
+                .as_ref()
+                .and_then(|b| b.child_tools.iter().position(|c| c.card.tool_call_id == tool_call_id))
+            else {
+                self.pending_child_tool_owner.remove(&tool_call_id);
+                return;
+            };
             self.pending_child_tool_owner.remove(&tool_call_id);
-            return;
-        };
-        self.pending_child_tool_owner.remove(&tool_call_id);
-        let old_a_bytes = self.entries[a_idx].cached_bytes();
-        let removed = self.entries[a_idx].hydrated.as_mut().map(|b| {
-            let item = b.child_tools.remove(child_pos);
-            b.recompute_bytes();
-            item
-        });
-        self.entries[a_idx].rendered = None;
-        let new_a_bytes = self.entries[a_idx].cached_bytes();
-        self.cached_bytes = self.cached_bytes.saturating_sub(old_a_bytes) + new_a_bytes;
-
-        let Some(call_data) = removed else {
+            let old_a_bytes = self.entries[a_idx].cached_bytes();
+            let removed = self.entries[a_idx].hydrated.as_mut().map(|b| {
+                let item = b.child_tools.remove(child_pos);
+                b.recompute_bytes();
+                item
+            });
+            self.entries[a_idx].rendered = None;
+            let new_a_bytes = self.entries[a_idx].cached_bytes();
+            self.cached_bytes = self.cached_bytes.saturating_sub(old_a_bytes) + new_a_bytes;
+            let Some(call_data) = removed else {
+                return;
+            };
+            let meta = ReconciledToolMeta {
+                tool_name: call_data.card.tool_name,
+                args_summary: call_data.card.args_summary,
+                tool_summary: call_data.card.tool_summary,
+                codemode_script: call_data.card.codemode_script,
+                language: call_data.card.language,
+            };
+            if self.reconciled_tool_meta.len() >= MAX_RECONCILED_TOOL_META
+                && !self.reconciled_tool_meta.contains_key(&tool_call_id)
+                && let Some(evict_key) = self.reconciled_tool_meta.keys().next().cloned()
+            {
+                self.reconciled_tool_meta.remove(&evict_key);
+            }
+            self.reconciled_tool_meta.insert(tool_call_id.clone(), meta.clone());
+            meta
+        } else if let Some(cached) = self.reconciled_tool_meta.get(&tool_call_id).cloned() {
+            cached
+        } else {
             return;
         };
         let old_r_bytes = self.entries[result_idx].cached_bytes();
         if let Some(body) = self.entries[result_idx].hydrated.as_mut() {
             if let Some(card) = body.tool_card.as_mut() {
-                if card.card.tool_name == "tool" && !call_data.card.tool_name.is_empty() {
-                    card.card.tool_name = call_data.card.tool_name;
+                if card.card.tool_name == "tool" && !meta.tool_name.is_empty() {
+                    card.card.tool_name = meta.tool_name;
                 }
                 if card.card.args_summary.is_none() {
-                    card.card.args_summary = call_data.card.args_summary;
+                    card.card.args_summary = meta.args_summary;
                 }
                 if card.card.tool_summary.is_none() {
-                    card.card.tool_summary = call_data.card.tool_summary;
+                    card.card.tool_summary = meta.tool_summary;
                 }
                 if card.card.codemode_script.is_none() {
-                    card.card.codemode_script = call_data.card.codemode_script;
+                    card.card.codemode_script = meta.codemode_script;
                 }
                 if card.card.language.is_none() {
-                    card.card.language = call_data.card.language;
+                    card.card.language = meta.language;
                 }
                 if let Some(lang) = card.card.language.as_ref()
                     && let Some(diff) = card.card.diff.as_mut()
@@ -951,6 +982,7 @@ impl DocStore {
         self.live_id_to_index.clear();
         self.tool_id_to_index.clear();
         self.pending_child_tool_owner.clear();
+        self.reconciled_tool_meta.clear();
         self.live_indices.clear();
         for idx in 0..self.entries.len() {
             self.index_entry(idx);

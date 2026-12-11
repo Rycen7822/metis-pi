@@ -34,6 +34,7 @@ fn apply_codemode_group_updates(
                 parent_group_id: g.parent_group_id.clone(),
                 status: CodemodeGroupStatus::from_wire(&g.status),
                 sequence: g.sequence,
+                error: g.error.clone(),
             })
             .collect();
     }
@@ -360,6 +361,9 @@ impl DocStore {
                     }
                     if !payload.tool_name.is_empty() {
                         child.card.tool_name = payload.tool_name;
+                    }
+                    if payload.rendered_lines.is_some() {
+                        child.card.custom_rendered_lines = payload.rendered_lines;
                     }
                 } else {
                     let mut card = CompactToolCard::new(payload.tool_call_id, payload.tool_name);

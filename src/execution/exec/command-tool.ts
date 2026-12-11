@@ -79,14 +79,14 @@ interface ExecCommandToolOptions {
 }
 
 function prepareExecCommandArguments(args: unknown, toolSummaryEnabled = false): ExecCommandParams {
-	if (!args || typeof args !== "object") return args as ExecCommandParams;
+	if (!args || typeof args !== "object" || Array.isArray(args)) return args as ExecCommandParams;
 	const prepared = { ...(args as Record<string, unknown>) };
 	if (!("cmd" in prepared) && "command" in prepared) prepared["cmd"] = prepared["command"]!;
 	if (!("workdir" in prepared)) {
 		if ("cwd" in prepared) prepared["workdir"] = prepared["cwd"]!;
 		else if ("working_directory" in prepared) prepared["workdir"] = prepared["working_directory"]!;
 	}
-	if (toolSummaryEnabled && !("toolSummary" in prepared)) prepared["toolSummary"] = "";
+	if (toolSummaryEnabled && prepared["toolSummary"] == null) prepared["toolSummary"] = "";
 	return prepared as unknown as ExecCommandParams;
 }
 

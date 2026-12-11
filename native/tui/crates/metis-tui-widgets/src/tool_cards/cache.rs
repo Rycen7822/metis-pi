@@ -119,6 +119,7 @@ impl DualHasher {
         self.write_str(&card.tool_call_id);
         self.write_opt_str(card.parent_tool_call_id.as_deref());
         self.write_opt_str(card.group_id.as_deref());
+        self.write_u64(card.call_sequence.unwrap_or(u64::MAX));
         self.write_str(&card.tool_name);
         self.write_opt_str(card.args_summary.as_deref());
         self.write_opt_str(card.tool_summary.as_deref());
@@ -134,6 +135,7 @@ impl DualHasher {
                 CodemodeGroupStatus::Failed => 3,
             });
             self.write_u64(group.sequence);
+            self.write_opt_str(group.error.as_deref());
         }
         match card.status {
             ToolCardStatus::Pending => self.write_u64(1),

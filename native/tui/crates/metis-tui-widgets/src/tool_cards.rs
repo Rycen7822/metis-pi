@@ -216,6 +216,7 @@ pub struct CodemodeSummaryGroup {
     pub parent_group_id: Option<String>,
     pub status: CodemodeGroupStatus,
     pub sequence: u64,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +224,7 @@ pub struct CompactToolCard {
     pub tool_call_id: String,
     pub parent_tool_call_id: Option<String>,
     pub group_id: Option<String>,
+    pub call_sequence: Option<u64>,
     pub tool_name: String,
     pub args_summary: Option<String>,
     pub tool_summary: Option<String>,
@@ -402,6 +404,50 @@ fn header_row_with_decor(
         })
         .collect();
     build_mixed_row(parts, width, RowBreakKind::HardNewline)
+}
+
+fn wrapped_header_rows(
+    spans: Vec<StyledSpan>,
+    decor_count: usize,
+    body_prefix: &str,
+    dim: Style,
+    width: usize,
+) -> Vec<StyledRow> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let total_w: usize = spans.iter().map(StyledSpan::display_width).sum();
+    if total_w <= width {
+        return vec![header_row_with_decor(spans, decor_count, width)];
+    }
+    let split_at = decor_count.min(spans.len());
+    let mut iter = spans.into_iter();
+    let first_prefix: Vec<(StyledSpan, CopySpanKind)> = iter
+        .by_ref()
+        .take(split_at)
+        .map(|s| (s, CopySpanKind::Decoration))
+        .collect();
+    let content: Vec<WrapInputSpan> = iter
+        .map(|s| WrapInputSpan::content(s.text, s.style))
+        .collect();
+    if content.is_empty() {
+        let decor_spans = first_prefix.into_iter().map(|(s, _)| s).collect();
+        return vec![header_row_with_decor(decor_spans, split_at, width)];
+    }
+    let first_pref_w: usize = first_prefix.iter().map(|(s, _)| s.display_width()).sum();
+    let cont_text = format!("{body_prefix}  ");
+    if first_pref_w >= width || display_width(&cont_text) >= width {
+        let mut all: Vec<StyledSpan> = first_prefix.into_iter().map(|(s, _)| s).collect();
+        all.extend(content.into_iter().map(|c| c.span));
+        return vec![header_row_with_decor(all, split_at, width)];
+    }
+    let opts = WrapOptions {
+        first_prefix,
+        continuation_prefix: vec![(StyledSpan::new(cont_text, dim), CopySpanKind::Decoration)],
+        final_break: RowBreakKind::HardNewline,
+        preserve_whitespace: false,
+    };
+    wrap_spans(&content, width, &opts)
 }
 
 fn rail_notice_row(

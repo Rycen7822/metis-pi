@@ -2040,9 +2040,17 @@ fn tool_summary_renders_diamond_status_colors_yellow_title_and_shell_bullet() {
     let bash_rows = direct_bash.render_rows(96, &theme, false, ColorCapability::TrueColor);
     assert!(bash_rows[0].plain_text().starts_with("• Inspect repo status"));
     assert!(!bash_rows[0].plain_text().contains('⬩'));
+    assert_eq!(bash_rows[0].cells[1].style.fg, theme.fg(metis_tui_render::ThemeToken::MdHeading).fg);
     let bash_all: String = bash_rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
     assert!(bash_all.contains("│ git status"), "{bash_all}");
     assert!(bash_all.contains("… +1 more command line"), "{bash_all}");
+
+    let mut generic_card = CompactToolCard::new("g-custom", "custom_check");
+    generic_card.tool_summary = Some("Run custom verifier".into());
+    generic_card.status = ToolCardStatus::Succeeded { duration_ms: Some(15) };
+    let generic_rows = generic_card.render_rows(96, &theme, false, ColorCapability::TrueColor);
+    assert!(generic_rows[0].plain_text().starts_with("• Run custom verifier"));
+    assert_eq!(generic_rows[0].cells[1].style.fg, theme.fg(metis_tui_render::ThemeToken::MdHeading).fg);
 
     let mut plain_cm_root = CompactToolCard::new("cm-plain", "codemode");
     plain_cm_root.tool_summary = Some("Top-level codemode goal".into());
@@ -2070,6 +2078,7 @@ fn tool_summary_renders_diamond_status_colors_yellow_title_and_shell_bullet() {
             parent_group_id: None,
             status: CodemodeGroupStatus::Succeeded,
             sequence: 0,
+            error: None,
         },
         CodemodeSummaryGroup {
             id: "g2".into(),
@@ -2077,6 +2086,7 @@ fn tool_summary_renders_diamond_status_colors_yellow_title_and_shell_bullet() {
             parent_group_id: None,
             status: CodemodeGroupStatus::Succeeded,
             sequence: 1,
+            error: None,
         },
         CodemodeSummaryGroup {
             id: "g3".into(),
@@ -2084,6 +2094,7 @@ fn tool_summary_renders_diamond_status_colors_yellow_title_and_shell_bullet() {
             parent_group_id: None,
             status: CodemodeGroupStatus::Succeeded,
             sequence: 2,
+            error: None,
         },
     ];
     let mk_child = |id: &str, gid: &str, name: &str, args: &str, status: ToolCardStatus| {
@@ -2135,4 +2146,157 @@ fn tool_summary_renders_diamond_status_colors_yellow_title_and_shell_bullet() {
     assert!(full_text.contains("│ • Explored"), "{full_text}");
     assert!(full_text.contains("│ • Failed cargo test"), "{full_text}");
     assert!(full_text.contains("│ • Ran npm run lint"), "{full_text}");
+}
+
+#[test]
+fn codemode_group_ordering_empty_phases_and_bash_tool_summary_skip_exploration() {
+    let theme = Theme::metis_default();
+    let mut root = CompactToolCard::new("cm-ord", "codemode");
+    root.tool_summary = Some("Ordered parallel phases".into());
+    root.status = ToolCardStatus::Succeeded { duration_ms: Some(120) };
+    root.codemode_groups = vec![
+        CodemodeSummaryGroup {
+            id: "g-empty-first".into(),
+            summary: "Phase 0 empty prep".into(),
+            parent_group_id: None,
+            status: CodemodeGroupStatus::Succeeded,
+            sequence: 0,
+            error: None,
+        },
+        CodemodeSummaryGroup {
+            id: "g-a".into(),
+            summary: "Phase A".into(),
+            parent_group_id: None,
+            status: CodemodeGroupStatus::Succeeded,
+            sequence: 1,
+            error: None,
+        },
+        CodemodeSummaryGroup {
+            id: "g-b".into(),
+            summary: "Phase B".into(),
+            parent_group_id: None,
+            status: CodemodeGroupStatus::Succeeded,
+            sequence: 2,
+            error: None,
+        },
+        CodemodeSummaryGroup {
+            id: "g-b-sub".into(),
+            summary: "Phase B child".into(),
+            parent_group_id: Some("g-b".into()),
+            status: CodemodeGroupStatus::Succeeded,
+            sequence: 4,
+            error: None,
+        },
+    ];
+    let mk_bash = |id: &str, gid: &str, cmd: &str, summary: Option<&str>| {
+        let mut c = CompactToolCard::new(id, "bash");
+        c.parent_tool_call_id = Some("cm-ord".into());
+        c.group_id = Some(gid.into());
+        c.args_summary = Some(cmd.into());
+        c.tool_summary = summary.map(str::to_string);
+        c.status = ToolCardStatus::Succeeded { duration_ms: Some(5) };
+        CodemodeTreeCard::new(c)
+    };
+    let tree = CodemodeTreeCard {
+        root,
+        children: vec![
+            mk_bash("cm-ord/1", "g-b", "ls -la", Some("Inspect directory via bash")),
+            mk_bash("cm-ord/2", "g-b-sub", "echo sub", None),
+            mk_bash("cm-ord/3", "g-b", "echo after-sub", None),
+            mk_bash("cm-ord/4", "g-a", "echo from-a", None),
+        ],
+    };
+    let rows = tree.render_rows(100, &theme, false, ColorCapability::TrueColor);
+    let text: String = rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+    let pos_empty = text.find("⬩ Phase 0 empty prep").expect("missing empty first group");
+    let pos_a = text.find("⬩ Phase A").expect("missing Phase A");
+    let pos_b = text.find("⬩ Phase B").expect("missing Phase B");
+    let pos_b_first = text.find("• Inspect directory via bash").expect("bash toolSummary must not be swallowed");
+    let pos_b_sub = text.find("⬩ Phase B child").expect("missing Phase B child");
+    let pos_b_after = text.find("• Ran echo after-sub").expect("missing call after sub");
+    assert!(pos_empty < pos_a && pos_a < pos_b, "groups must follow sequence order:\n{text}");
+    assert!(pos_b < pos_b_first && pos_b_first < pos_b_sub && pos_b_sub < pos_b_after, "interleaved sub-group order:\n{text}");
+    assert!(!text.contains("Explored"), "read-only bash with explicit toolSummary must not fold into Explored:\n{text}");
+    assert_eq!(rows[0].cells[2].style.fg, theme.fg(metis_tui_render::ThemeToken::MdHeading).fg);
+    assert!(rows[0].cells[2].style.modifiers.contains(metis_tui_render::Modifiers::BOLD));
+    assert_eq!(
+        SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, 0, 100)).as_deref(),
+        Some("Ordered parallel phases"),
+    );
+
+    let mut edge_root = CompactToolCard::new("cm-edge", "codemode");
+    edge_root.status = ToolCardStatus::Succeeded { duration_ms: Some(50) };
+    edge_root.codemode_groups = vec![
+        CodemodeSummaryGroup {
+            id: "cyc-1".into(),
+            summary: "Cycle A".into(),
+            parent_group_id: Some("cyc-2".into()),
+            status: CodemodeGroupStatus::Succeeded,
+            sequence: 0,
+            error: None,
+        },
+        CodemodeSummaryGroup {
+            id: "cyc-2".into(),
+            summary: "Cycle B".into(),
+            parent_group_id: Some("cyc-1".into()),
+            status: CodemodeGroupStatus::Succeeded,
+            sequence: 1,
+            error: None,
+        },
+        CodemodeSummaryGroup {
+            id: "mix-parent".into(),
+            summary: "Mixed empty parent".into(),
+            parent_group_id: None,
+            status: CodemodeGroupStatus::Succeeded,
+            sequence: 2,
+            error: None,
+        },
+        CodemodeSummaryGroup {
+            id: "mix-ok".into(),
+            summary: "Empty ok child".into(),
+            parent_group_id: Some("mix-parent".into()),
+            status: CodemodeGroupStatus::Succeeded,
+            sequence: 3,
+            error: None,
+        },
+        CodemodeSummaryGroup {
+            id: "mix-err".into(),
+            summary: "Empty failed child".into(),
+            parent_group_id: Some("mix-parent".into()),
+            status: CodemodeGroupStatus::Failed,
+            sequence: 4,
+            error: Some("validation mismatch".into()),
+        },
+    ];
+    let edge_rows = CodemodeTreeCard::new(edge_root).render_rows(100, &theme, false, ColorCapability::TrueColor);
+    let edge_text: String = edge_rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+    assert!(edge_text.contains("Cycle A") && edge_text.contains("Cycle B"), "cycles must not drop groups:\n{edge_text}");
+    assert!(edge_text.contains("validation mismatch"), "empty failed group error must render:\n{edge_text}");
+    let mix_row = edge_rows
+        .iter()
+        .find(|r| r.plain_text().contains("Mixed empty parent"))
+        .expect("missing mixed empty parent");
+    assert_eq!(mix_row.cells[0].style.fg, theme.fg(metis_tui_render::ThemeToken::Dim).fg);
+
+    let mut long_bash = CompactToolCard::new("b-wrap", "bash");
+    let long_summary = "验证非常长的工具摘要在窄终端下自动折行且不丢失尾部退出码信息";
+    long_bash.tool_summary = Some(long_summary.into());
+    long_bash.args_summary = Some("false".into());
+    long_bash.status = ToolCardStatus::Failed {
+        duration_ms: Some(15),
+        exit_code: Some(2),
+    };
+    let wrapped = long_bash.render_rows(32, &theme, false, ColorCapability::TrueColor);
+    let header_end = wrapped
+        .iter()
+        .position(|r| r.plain_text().contains("│ false"))
+        .expect("missing command rail");
+    assert!(header_end >= 2, "long toolSummary should wrap across >=2 rows");
+    let header_text: String = wrapped[..header_end].iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+    assert!(header_text.contains("· exit 2"), "wrapped header must keep exit code:\n{header_text}");
+    assert!(!header_text.contains('…'), "wrapped header must not ellipsis-truncate:\n{header_text}");
+    assert!(wrapped[1].plain_text().starts_with("  "), "continuation line must hanging-indent");
+    let copied = SelectionExtractor::extract(&wrapped, SelectionRange::new(0, 0, header_end - 1, 32))
+        .expect("wrapped header copyable");
+    assert_eq!(copied, format!("{long_summary} · exit 2"));
 }

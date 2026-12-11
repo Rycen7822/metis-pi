@@ -38,6 +38,7 @@ export interface ExtractedCodemodeGroups {
 		parentGroupId?: string;
 		status: "running" | "ok" | "error" | "cancelled";
 		sequence: number;
+		error?: string;
 	}>;
 	callGroups?: Record<string, string>;
 }
@@ -62,7 +63,8 @@ export function extractCodemodeGroups(result: unknown): ExtractedCodemodeGroups 
 				: "ok";
 		const sequence = typeof rec.sequence === "number" && Number.isFinite(rec.sequence) ? Math.max(0, Math.floor(rec.sequence)) : groups.length;
 		const parentGroupId = typeof rec.parentGroupId === "string" && rec.parentGroupId.trim() ? rec.parentGroupId.trim() : undefined;
-		groups.push({ id, summary, ...(parentGroupId ? { parentGroupId } : {}), status, sequence });
+		const error = typeof rec.error === "string" ? boundSingleLine(rec.error, DEFAULT_MAX_TOOL_ARGS_SUMMARY_CHARS) : undefined;
+		groups.push({ id, summary, ...(parentGroupId ? { parentGroupId } : {}), status, sequence, ...(error ? { error } : {}) });
 	}
 	if (groups.length === 0) return undefined;
 	const rawCalls = (details as { calls?: unknown }).calls;
@@ -95,7 +97,11 @@ export function summarizeToolArgs(
 		}
 	}
 	try {
-		const serialized = JSON.stringify(rec);
+		const filtered: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(rec)) {
+			if (k !== "toolSummary") filtered[k] = v;
+		}
+		const serialized = JSON.stringify(filtered);
 		if (!serialized || serialized === "{}") return undefined;
 		return boundSingleLine(serialized, maxChars);
 	} catch {
@@ -135,10 +141,9 @@ export function summarizeToolArgsFor(
 	if (lower === "bash" || lower === "powershell" || lower === "exec_command" || lower === "exec-command") {
 		const rawCmd = typeof rec.command === "string" ? rec.command : typeof rec.cmd === "string" ? rec.cmd : "";
 		const cmd = rawCmd.replace(/\r\n?/g, "\n").trim();
-		if (cmd) {
-			const cap = Math.max(maxChars, 600);
-			return cmd.length > cap ? `${cmd.slice(0, cap - 1)}…` : cmd;
-		}
+		if (!cmd) return undefined;
+		const cap = Math.max(maxChars, 600);
+		return cmd.length > cap ? `${cmd.slice(0, cap - 1)}…` : cmd;
 	}
 	if (lower === "write_stdin") {
 		const sid = rec.session_id ?? rec.sessionId;

@@ -97,7 +97,7 @@ pub(super) fn hydrate_from_history_item(
         };
         let language = args_summary.as_deref().and_then(infer_language_from_summary);
         let diff = extract_tool_diff(details, language.clone());
-        let exit_code = details.and_then(|d| i32_field(d, &["exitCode"]));
+        let exit_code = details.and_then(|d| i32_field(d, &["exitCode", "exit_code"]));
         let duration_ms = if is_codemode {
             details
                 .and_then(|d| d.get("wallTimeMs").or_else(|| d.get("durationMs")).and_then(Value::as_u64))
@@ -163,6 +163,7 @@ pub(super) fn hydrate_from_history_item(
                 tool_call_id,
                 parent_tool_call_id: item.parent_tool_call_id.clone(),
                 group_id: None,
+                call_sequence: None,
                 tool_name,
                 args_summary,
                 tool_summary: None,
@@ -248,6 +249,7 @@ pub(super) fn hydrate_from_history_item(
                                 tool_call_id: id,
                                 parent_tool_call_id: None,
                                 group_id: None,
+                                call_sequence: None,
                                 tool_name: name,
                                 args_summary,
                                 tool_summary,
@@ -389,12 +391,14 @@ fn hydrate_codemode_nested_calls(
                 .as_deref()
                 .map_or(CodemodeGroupStatus::Succeeded, CodemodeGroupStatus::from_wire);
             let sequence = g.get("sequence").and_then(Value::as_u64).unwrap_or(idx as u64);
+            let error = str_field(g, &["error"]);
             groups_out.push(CodemodeSummaryGroup {
                 id,
                 summary,
                 parent_group_id,
                 status,
                 sequence,
+                error,
             });
         }
     }
@@ -433,8 +437,11 @@ fn hydrate_codemode_nested_calls(
         let args_summary = args_val
             .and_then(|a| format_tool_args_summary(&name, a))
             .or_else(|| str_field(call, &["args"]));
-        let tool_summary = args_val.and_then(extract_tool_summary);
+        let tool_summary = args_val
+            .and_then(extract_tool_summary)
+            .or_else(|| str_field(call, &["toolSummary"]));
         let group_id = str_field(call, &["groupId"]);
+        let call_sequence = call.get("sequence").and_then(Value::as_u64);
         let language = args_summary.as_deref().and_then(infer_language_from_summary);
         let duration_ms = call.get("durationMs").and_then(Value::as_u64);
         let status_str = str_field(call, &["status"]);
@@ -453,6 +460,7 @@ fn hydrate_codemode_nested_calls(
                 tool_call_id: id,
                 parent_tool_call_id: Some(parent_id.to_string()),
                 group_id,
+                call_sequence,
                 tool_name: name,
                 args_summary,
                 tool_summary,
@@ -523,6 +531,7 @@ fn hydrate_codemode_nested_calls(
                     tool_call_id: id,
                     parent_tool_call_id: Some(parent_id.to_string()),
                     group_id: None,
+                    call_sequence: None,
                     tool_name: name,
                     args_summary,
                     tool_summary: None,
@@ -566,6 +575,7 @@ fn hydrate_codemode_nested_calls(
                     tool_call_id: format!("{parent_id}/stored/{}", idx + 1),
                     parent_tool_call_id: Some(parent_id.to_string()),
                     group_id: None,
+                    call_sequence: None,
                     tool_name: "write".into(),
                     args_summary: Some(path),
                     tool_summary: None,
@@ -635,6 +645,7 @@ fn hydrate_action_fusion_command(
             tool_call_id: format!("{parent_id}::fusion"),
             parent_tool_call_id: None,
             group_id: None,
+            call_sequence: None,
             tool_name: "bash".into(),
             args_summary: Some(command_text),
             tool_summary: None,

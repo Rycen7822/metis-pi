@@ -10,7 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { readToolSummaryConfig } from "../../src/configuration/tool-summary.ts";
 import { createExecCommandTool } from "../../src/execution/exec/command-tool.ts";
-import { extractCodemodeGroups, extractToolSummary } from "../../src/tui-host/stream-helpers.ts";
+import { extractCodemodeGroups, extractToolSummary, summarizeToolArgs, summarizeToolArgsFor } from "../../src/tui-host/stream-helpers.ts";
 import { createWorkDirectory } from "../helpers/temp-dir.mjs";
 
 function schemaRequired(tool: { parameters: unknown }): string[] {
@@ -32,8 +32,18 @@ test("metis-pi.toml [toolSummary].enabled gates bash, exec_command, and codemode
 
   delete process.env["METIS_TOOL_SUMMARY_ENABLED"];
   assert.equal(readToolSummaryConfig(dir).enabled, true);
-  writeFileSync(join(dir, "metis-pi.toml"), "[toolSummary]\nenabled = false\n");
+  writeFileSync(
+    join(dir, "metis-pi.toml"),
+    "[toolSummary]\nenabled = false\n\n[[customProviders.providers]]\nenabled = true\n",
+  );
   assert.equal(readToolSummaryConfig(dir).enabled, false);
+  const prevAgentDir = process.env["PI_CODING_AGENT_DIR"];
+  process.env["PI_CODING_AGENT_DIR"] = dir;
+  t.after(() => {
+    if (prevAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
+    else process.env["PI_CODING_AGENT_DIR"] = prevAgentDir;
+  });
+  assert.ok(!schemaRequired(createBashToolDefinition(dir)).includes("toolSummary"));
 
   process.env["METIS_TOOL_SUMMARY_ENABLED"] = "1";
   const bashOn = createBashToolDefinition(dir);
@@ -93,7 +103,7 @@ test("QuickJS toolSummary(label, fn) isolates concurrent groups, propagates retu
         const b = await tools.echo({ label: "seq-2" });
         return a + "+" + b;
       });
-      const [pA, pB] = await Promise.all([
+      const [pA, pB, pC] = await Promise.all([
         toolSummary("Concurrent A", async (s) => {
           await s.echo({ label: "a-1", delayMs: 15 });
           return await s.echo({ label: "a-2" });
@@ -102,7 +112,23 @@ test("QuickJS toolSummary(label, fn) isolates concurrent groups, propagates retu
           await s.echo({ label: "b-1", delayMs: 5 });
           return await s.echo({ label: "b-2" });
         }),
+        toolSummary("Concurrent C", async (s) => {
+          return await s.echo({ label: "c-1", delayMs: 1 });
+        }),
       ]);
+      await toolSummary("Nested Parent", async (s) => {
+        await s.echo({ label: "np-1", delayMs: 5 });
+        await s.toolSummary("Nested After Await", async () => {
+          await tools.echo({ label: "naa-1", delayMs: 2 });
+          await tools.echo({ label: "naa-2" });
+        });
+      });
+      await toolSummary("Sync Parent", async () => {
+        await Promise.all([
+          toolSummary("Sync Child 1", async (c) => c.echo({ label: "sc-1", delayMs: 5 })),
+          toolSummary("Sync Child 2", async (c) => c.echo({ label: "sc-2", delayMs: 1 })),
+        ]);
+      });
       let caught = "";
       try {
         await toolSummary("Failing phase", async (s) => {
@@ -112,8 +138,16 @@ test("QuickJS toolSummary(label, fn) isolates concurrent groups, propagates retu
       } catch (err) {
         caught = err.message;
       }
+      let caughtNullProto = false;
+      try {
+        await toolSummary("Unstringifiable throw", () => {
+          throw Object.create(null);
+        });
+      } catch {
+        caughtNullProto = true;
+      }
       await tools.echo({ label: "ungrouped-tail" });
-      return { r1, pA, pB, caught };
+      return { r1, pA, pB, pC, caught, caughtNullProto };
       `,
       {
         onGroupStart: (ev) => startedGroups.push(ev),
@@ -121,12 +155,42 @@ test("QuickJS toolSummary(label, fn) isolates concurrent groups, propagates retu
       },
     );
     assert.equal(res.ok, true);
-    assert.deepEqual(res.value, { r1: "ok:seq-1+ok:seq-2", pA: "ok:a-2", pB: "ok:b-2", caught: "boom" });
+    assert.deepEqual(res.value, {
+      r1: "ok:seq-1+ok:seq-2",
+      pA: "ok:a-2",
+      pB: "ok:b-2",
+      pC: "ok:c-1",
+      caught: "boom",
+      caughtNullProto: true,
+    });
     assert.deepEqual(
       startedGroups.map((g) => g.summary),
-      ["Sequential phase", "Concurrent A", "Concurrent B", "Failing phase"],
+      [
+        "Sequential phase",
+        "Concurrent A",
+        "Concurrent B",
+        "Concurrent C",
+        "Nested Parent",
+        "Nested After Await",
+        "Sync Parent",
+        "Sync Child 1",
+        "Sync Child 2",
+        "Failing phase",
+        "Unstringifiable throw",
+      ],
     );
     const groupByLabel = new Map(startedGroups.map((g) => [g.summary, g.id]));
+    const groupRecord = new Map(startedGroups.map((g) => [g.summary, g]));
+    assert.equal(groupRecord.get("Sequential phase")?.parentGroupId, undefined);
+    assert.equal(groupRecord.get("Concurrent A")?.parentGroupId, undefined);
+    assert.equal(groupRecord.get("Concurrent B")?.parentGroupId, undefined);
+    assert.equal(groupRecord.get("Concurrent C")?.parentGroupId, undefined);
+    assert.equal(groupRecord.get("Nested Parent")?.parentGroupId, undefined);
+    assert.equal(groupRecord.get("Nested After Await")?.parentGroupId, groupByLabel.get("Nested Parent"));
+    assert.equal(groupRecord.get("Sync Parent")?.parentGroupId, undefined);
+    assert.equal(groupRecord.get("Sync Child 1")?.parentGroupId, groupByLabel.get("Sync Parent"));
+    assert.equal(groupRecord.get("Sync Child 2")?.parentGroupId, groupByLabel.get("Sync Parent"));
+    assert.equal(groupRecord.get("Failing phase")?.parentGroupId, undefined);
     const attrByCall = new Map(callAttribution.map((c) => [c.label, c.groupId]));
     assert.equal(attrByCall.get("seq-1"), groupByLabel.get("Sequential phase"));
     assert.equal(attrByCall.get("seq-2"), groupByLabel.get("Sequential phase"));
@@ -134,12 +198,34 @@ test("QuickJS toolSummary(label, fn) isolates concurrent groups, propagates retu
     assert.equal(attrByCall.get("a-2"), groupByLabel.get("Concurrent A"));
     assert.equal(attrByCall.get("b-1"), groupByLabel.get("Concurrent B"));
     assert.equal(attrByCall.get("b-2"), groupByLabel.get("Concurrent B"));
+    assert.equal(attrByCall.get("c-1"), groupByLabel.get("Concurrent C"));
+    assert.equal(attrByCall.get("np-1"), groupByLabel.get("Nested Parent"));
+    assert.equal(attrByCall.get("naa-1"), groupByLabel.get("Nested After Await"));
+    assert.equal(attrByCall.get("naa-2"), groupByLabel.get("Nested After Await"));
+    assert.equal(attrByCall.get("sc-1"), groupByLabel.get("Sync Child 1"));
+    assert.equal(attrByCall.get("sc-2"), groupByLabel.get("Sync Child 2"));
     assert.equal(attrByCall.get("fail-1"), groupByLabel.get("Failing phase"));
     assert.equal(attrByCall.get("ungrouped-tail"), undefined);
 
     const failEnd = endedGroups.find((e) => e.id === groupByLabel.get("Failing phase"));
     assert.equal(failEnd?.ok, false);
     assert.equal(failEnd?.error, "boom");
+    const nullEnd = endedGroups.find((e) => e.id === groupByLabel.get("Unstringifiable throw"));
+    assert.equal(nullEnd?.ok, false);
+    assert.ok(nullEnd?.error && nullEnd.error.length > 0);
+
+    const exitStarted: Array<{ id: string; summary: string }> = [];
+    const exitEnded: Array<{ id: string; ok: boolean }> = [];
+    const exitRes = await sandbox.execute(
+      `await toolSummary("Early exit phase", async (s) => { await s.echo({ label: "before-exit" }); exit(); });`,
+      {
+        onGroupStart: (ev) => exitStarted.push(ev),
+        onGroupEnd: (ev) => exitEnded.push(ev),
+      },
+    );
+    assert.equal(exitRes.ok, true);
+    assert.equal(exitStarted.length, 1);
+    assert.deepEqual(exitEnded, [{ id: exitStarted[0]!.id, ok: true }]);
   } finally {
     await sandbox.close();
   }
@@ -149,6 +235,9 @@ test("tui-host stream helpers extract toolSummary generically and codemode group
   assert.equal(extractToolSummary({ toolSummary: "  Check   MCP schema  " }), "Check MCP schema");
   assert.equal(extractToolSummary({ toolSummary: "   " }), undefined);
   assert.equal(extractToolSummary({ command: "ls" }), undefined);
+  assert.equal(summarizeToolArgs({ toolSummary: "Only summary" }), undefined);
+  assert.equal(summarizeToolArgs({ toolSummary: "With extra", region: "us-east" }), '{"region":"us-east"}');
+  assert.equal(summarizeToolArgsFor("bash", { command: "", toolSummary: "Empty cmd" }), undefined);
 
   const extracted = extractCodemodeGroups({
     details: {

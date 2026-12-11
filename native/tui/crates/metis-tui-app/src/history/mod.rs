@@ -56,6 +56,7 @@ impl ToolCardData {
                 g.id.capacity()
                     + g.summary.capacity()
                     + g.parent_group_id.as_ref().map_or(0, String::capacity)
+                    + g.error.as_ref().map_or(0, String::capacity)
                     + 32
             }).sum::<usize>()
             + self.card.output_preview.capacity()
@@ -1756,5 +1757,77 @@ mod tests {
         assert_eq!(root.codemode_groups[0].summary, "Inspect git");
         assert_eq!(body.child_tools.len(), 1);
         assert_eq!(body.child_tools[0].card.group_id.as_deref(), Some("g1"));
+    }
+
+    #[test]
+    fn direct_bash_with_tool_summary_is_not_absorbed_into_exploration_group() {
+        let mut store = DocStore::new(1024 * 1024);
+        store.apply_tool_started(ToolStartedPayload {
+            run_id: "r1".into(),
+            live_id: "t1".into(),
+            tool_call_id: "t1".into(),
+            parent_tool_call_id: None,
+            group_id: None,
+            tool_name: "bash".into(),
+            phase: ToolPhase::Executing,
+            args_summary: Some("ls -la".into()),
+            tool_summary: Some("List workspace root".into()),
+            rendered_lines: None,
+            rendered_width: None,
+        });
+        store.apply_tool_finished(metis_tui_protocol::ToolFinishedPayload {
+            run_id: "r1".into(),
+            live_id: "t1".into(),
+            tool_call_id: "t1".into(),
+            parent_tool_call_id: None,
+            tool_name: "bash".into(),
+            is_error: false,
+            preview_text: "Cargo.toml".into(),
+            truncated: false,
+            body_ref: None,
+            duration_ms: Some(12),
+            images: Vec::new(),
+            diff: None,
+            rendered_lines: None,
+            rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
+        });
+        store.apply_tool_started(ToolStartedPayload {
+            run_id: "r1".into(),
+            live_id: "t2".into(),
+            tool_call_id: "t2".into(),
+            parent_tool_call_id: None,
+            group_id: None,
+            tool_name: "bash".into(),
+            phase: ToolPhase::Executing,
+            args_summary: Some("ls -la".into()),
+            tool_summary: None,
+            rendered_lines: None,
+            rendered_width: None,
+        });
+        store.apply_tool_finished(metis_tui_protocol::ToolFinishedPayload {
+            run_id: "r1".into(),
+            live_id: "t2".into(),
+            tool_call_id: "t2".into(),
+            parent_tool_call_id: None,
+            tool_name: "bash".into(),
+            is_error: false,
+            preview_text: "Cargo.toml".into(),
+            truncated: false,
+            body_ref: None,
+            duration_ms: Some(10),
+            images: Vec::new(),
+            diff: None,
+            rendered_lines: None,
+            rendered_width: None,
+            codemode_groups: None,
+            codemode_call_groups: None,
+        });
+        let theme = metis_tui_render::Theme::metis_default();
+        let view = store.build_viewport(96, 40, &theme, false, ThinkingDisplayMode::Hidden);
+        let text: String = view.rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("• List workspace root"), "expected explicit toolSummary card:\n{text}");
+        assert!(text.contains("• Explored"), "expected summaryless ls -la to remain Explored:\n{text}");
     }
 }

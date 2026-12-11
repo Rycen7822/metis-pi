@@ -537,6 +537,8 @@ pub struct CodemodeGroupWire {
     pub parent_group_id: Option<String>,
     pub status: String,
     pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

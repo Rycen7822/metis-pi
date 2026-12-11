@@ -15,7 +15,7 @@ use super::{
     CODEMODE_NESTED_CAP, CODEMODE_ORANGE, COLLAPSED_PREVIEW_LINES, CardRenderCtx,
     CodemodeGroupStatus, CodemodeSummaryGroup, CodemodeTreeCard, EXPANDED_MAX_LINES,
     ExplorationGroupCard, ExplorationMember, KnownToolKind, ToolCardStatus,
-    append_rail_output_rows, header_row_with_decor,
+    append_rail_output_rows, rail_notice_row, wrapped_header_rows,
 };
 
 impl CodemodeTreeCard {
@@ -191,12 +191,18 @@ impl CodemodeTreeCard {
         depth: usize,
     ) {
         let mut group_by_id: HashMap<&str, &CodemodeSummaryGroup> = HashMap::new();
+        let mut ordered_ids: Vec<&str> = Vec::new();
         for g in &self.root.codemode_groups {
-            group_by_id.insert(g.id.as_str(), g);
+            if group_by_id.insert(g.id.as_str(), g).is_none() {
+                ordered_ids.push(g.id.as_str());
+            }
         }
+        let deduped_groups: Vec<&CodemodeSummaryGroup> =
+            ordered_ids.iter().filter_map(|id| group_by_id.get(id).copied()).collect();
+
         let mut child_groups: HashMap<&str, Vec<&CodemodeSummaryGroup>> = HashMap::new();
         let mut top_groups: Vec<&CodemodeSummaryGroup> = Vec::new();
-        for g in &self.root.codemode_groups {
+        for &g in &deduped_groups {
             if let Some(pid) = g.parent_group_id.as_deref()
                 && pid != g.id
                 && group_by_id.contains_key(pid)
@@ -211,47 +217,106 @@ impl CodemodeTreeCard {
             sub.sort_by_key(|g| g.sequence);
         }
 
-        let mut direct_calls: HashMap<&str, Vec<&CodemodeTreeCard>> = HashMap::new();
-        for child in &self.children {
+        let mut reachable: HashSet<&str> = HashSet::new();
+        mark_reachable_groups(
+            top_groups.iter().map(|g| g.id.as_str()).collect(),
+            &child_groups,
+            &mut reachable,
+        );
+        if reachable.len() < deduped_groups.len() {
+            let mut cycle_candidates: Vec<&CodemodeSummaryGroup> = deduped_groups
+                .iter()
+                .copied()
+                .filter(|g| !reachable.contains(g.id.as_str()))
+                .collect();
+            cycle_candidates.sort_by_key(|g| g.sequence);
+            for g in cycle_candidates {
+                if reachable.contains(g.id.as_str()) {
+                    continue;
+                }
+                if let Some(pid) = g.parent_group_id.as_deref()
+                    && let Some(subs) = child_groups.get_mut(pid)
+                {
+                    subs.retain(|s| s.id != g.id);
+                }
+                top_groups.push(g);
+                mark_reachable_groups(vec![g.id.as_str()], &child_groups, &mut reachable);
+            }
+            top_groups.sort_by_key(|g| g.sequence);
+        }
+
+        let mut direct_calls: HashMap<&str, Vec<(usize, &CodemodeTreeCard)>> = HashMap::new();
+        let mut first_child_idx_by_group: HashMap<&str, usize> = HashMap::new();
+        let mut ungrouped_indexed: Vec<(usize, &CodemodeTreeCard)> = Vec::new();
+        for (idx, child) in self.children.iter().enumerate() {
             if let Some(gid) = child.root.group_id.as_deref()
                 && group_by_id.contains_key(gid)
             {
-                direct_calls.entry(gid).or_default().push(child);
+                direct_calls.entry(gid).or_default().push((idx, child));
+                let mut cur = gid;
+                let mut hops = 0usize;
+                while hops < 16 {
+                    first_child_idx_by_group
+                        .entry(cur)
+                        .and_modify(|prev| *prev = (*prev).min(idx))
+                        .or_insert(idx);
+                    let Some(g) = group_by_id.get(cur) else {
+                        break;
+                    };
+                    let Some(pid) = g.parent_group_id.as_deref() else {
+                        break;
+                    };
+                    if pid == cur || !group_by_id.contains_key(pid) {
+                        break;
+                    }
+                    cur = pid;
+                    hops += 1;
+                }
+            } else {
+                ungrouped_indexed.push((idx, child));
             }
         }
 
         let index = SummaryGroupIndex {
             direct_calls,
             child_groups,
+            first_child_idx: first_child_idx_by_group,
         };
-        let mut rendered_top: HashSet<&str> = HashSet::new();
-        let mut ungrouped_run: Vec<&CodemodeTreeCard> = Vec::new();
-        for child in &self.children {
-            if let Some(gid) = child.root.group_id.as_deref()
-                && group_by_id.contains_key(gid)
-            {
-                if !ungrouped_run.is_empty() {
-                    render_children_refs(&ungrouped_run, ctx, body_prefix, expanded, out, depth);
-                    ungrouped_run.clear();
+        let has_call_sequences =
+            !ungrouped_indexed.is_empty() && ungrouped_indexed.iter().all(|(_, c)| c.root.call_sequence.is_some());
+        let mut ungrouped_pos = 0usize;
+        let flush_ungrouped = |limit_idx: Option<usize>,
+                               limit_seq: Option<u64>,
+                               pos: &mut usize,
+                               out: &mut Vec<StyledRow>| {
+            let start = *pos;
+            while *pos < ungrouped_indexed.len() {
+                let (child_idx, child) = ungrouped_indexed[*pos];
+                let within_idx = limit_idx.is_none_or(|lim| child_idx < lim);
+                let within_seq = limit_seq.is_none_or(|lim| child.root.call_sequence.is_some_and(|s| s < lim));
+                if within_idx && within_seq {
+                    *pos += 1;
+                } else {
+                    break;
                 }
-                let root_gid = top_group_ancestor(gid, &group_by_id);
-                if rendered_top.insert(root_gid)
-                    && let Some(group) = group_by_id.get(root_gid)
-                {
-                    index.render_group(group, ctx, body_prefix, expanded, out, depth);
-                }
-            } else {
-                ungrouped_run.push(child);
             }
-        }
-        if !ungrouped_run.is_empty() {
-            render_children_refs(&ungrouped_run, ctx, body_prefix, expanded, out, depth);
-        }
+            if *pos > start {
+                let run: Vec<&CodemodeTreeCard> = ungrouped_indexed[start..*pos].iter().map(|(_, c)| *c).collect();
+                let skip = push_earlier_calls_notice(run.len(), body_prefix, expanded, ctx, out);
+                render_children_refs(&run[skip..], ctx, body_prefix, expanded, out, depth);
+            }
+        };
+
         for group in top_groups {
-            if rendered_top.insert(group.id.as_str()) {
-                index.render_group(group, ctx, body_prefix, expanded, out, depth);
+            let gid = group.id.as_str();
+            if has_call_sequences {
+                flush_ungrouped(None, Some(group.sequence), &mut ungrouped_pos, out);
+            } else if let Some(&first_idx) = index.first_child_idx.get(gid) {
+                flush_ungrouped(Some(first_idx), None, &mut ungrouped_pos, out);
             }
+            index.render_group(group, ctx, body_prefix, expanded, out, depth);
         }
+        flush_ungrouped(None, None, &mut ungrouped_pos, out);
     }
 
     pub fn render(
@@ -268,27 +333,6 @@ impl CodemodeTreeCard {
         let rows = self.render_rows_arc(usize::from(area.width), theme, global_expanded, color_cap);
         paint_rows_clamped(buf, area, &rows)
     }
-}
-
-fn top_group_ancestor<'a>(
-    mut gid: &'a str,
-    group_by_id: &HashMap<&'a str, &'a CodemodeSummaryGroup>,
-) -> &'a str {
-    let mut hops = 0usize;
-    while hops < 16 {
-        let Some(g) = group_by_id.get(gid) else {
-            break;
-        };
-        let Some(pid) = g.parent_group_id.as_deref() else {
-            break;
-        };
-        if pid == gid || !group_by_id.contains_key(pid) {
-            break;
-        }
-        gid = pid;
-        hops += 1;
-    }
-    gid
 }
 
 fn push_earlier_calls_notice(
@@ -358,8 +402,9 @@ fn render_children_refs(
 }
 
 struct SummaryGroupIndex<'a> {
-    direct_calls: HashMap<&'a str, Vec<&'a CodemodeTreeCard>>,
+    direct_calls: HashMap<&'a str, Vec<(usize, &'a CodemodeTreeCard)>>,
     child_groups: HashMap<&'a str, Vec<&'a CodemodeSummaryGroup>>,
+    first_child_idx: HashMap<&'a str, usize>,
 }
 
 impl SummaryGroupIndex<'_> {
@@ -371,8 +416,10 @@ impl SummaryGroupIndex<'_> {
         let mut failed = 0usize;
         let mut any_running = group.status == CodemodeGroupStatus::Running;
         let mut any_group_failed = group.status == CodemodeGroupStatus::Failed;
+        let mut has_children = false;
         if let Some(calls) = self.direct_calls.get(group.id.as_str()) {
-            for call in calls {
+            for (_, call) in calls {
+                has_children = true;
                 if call.root.status.is_running() {
                     any_running = true;
                 } else if call.root.status.is_error() {
@@ -384,12 +431,16 @@ impl SummaryGroupIndex<'_> {
         }
         if let Some(subs) = self.child_groups.get(group.id.as_str()) {
             for sub in subs {
+                has_children = true;
                 let (s_ok, s_fail, s_run, s_gfail) = self.tally_outcomes(sub, depth + 1);
                 ok += s_ok;
                 failed += s_fail;
                 any_running |= s_run;
                 any_group_failed |= s_gfail;
             }
+        }
+        if !has_children && !any_running && !any_group_failed {
+            ok += 1;
         }
         (ok, failed, any_running, any_group_failed)
     }
@@ -432,19 +483,56 @@ impl SummaryGroupIndex<'_> {
             ctx.theme.fg(ThemeToken::MdHeading).bold(),
         ));
         let decor_n = usize::from(!body_prefix.is_empty()) + 1;
-        out.push(header_row_with_decor(header_spans, decor_n, ctx.width));
+        out.extend(wrapped_header_rows(header_spans, decor_n, body_prefix, dim, ctx.width));
 
         let rail_prefix = format!("{body_prefix}  │ ");
-        if let Some(calls) = self.direct_calls.get(group.id.as_str())
-            && !calls.is_empty()
-        {
-            let start = push_earlier_calls_notice(calls.len(), &rail_prefix, expanded, ctx, out);
-            render_children_refs(&calls[start..], ctx, &rail_prefix, expanded, out, depth + 1);
-        }
-        if let Some(subs) = self.child_groups.get(group.id.as_str()) {
-            for sub in subs {
-                self.render_group(sub, ctx, &rail_prefix, expanded, out, depth + 1);
+        let calls = self.direct_calls.get(group.id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+        let subs = self.child_groups.get(group.id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+        let has_call_sequences = !calls.is_empty() && calls.iter().all(|(_, c)| c.root.call_sequence.is_some());
+        let mut call_pos = 0usize;
+        let flush_calls = |limit_idx: Option<usize>,
+                           limit_seq: Option<u64>,
+                           pos: &mut usize,
+                           out: &mut Vec<StyledRow>| {
+            let start = *pos;
+            while *pos < calls.len() {
+                let (child_idx, child) = calls[*pos];
+                let within_idx = limit_idx.is_none_or(|lim| child_idx < lim);
+                let within_seq = limit_seq.is_none_or(|lim| child.root.call_sequence.is_some_and(|s| s < lim));
+                if within_idx && within_seq {
+                    *pos += 1;
+                } else {
+                    break;
+                }
             }
+            if *pos > start {
+                let run: Vec<&CodemodeTreeCard> = calls[start..*pos].iter().map(|(_, c)| *c).collect();
+                let skip = push_earlier_calls_notice(run.len(), &rail_prefix, expanded, ctx, out);
+                render_children_refs(&run[skip..], ctx, &rail_prefix, expanded, out, depth + 1);
+            }
+        };
+        for sub in subs {
+            if has_call_sequences {
+                flush_calls(None, Some(sub.sequence), &mut call_pos, out);
+            } else if let Some(&first_idx) = self.first_child_idx.get(sub.id.as_str()) {
+                flush_calls(Some(first_idx), None, &mut call_pos, out);
+            }
+            self.render_group(sub, ctx, &rail_prefix, expanded, out, depth + 1);
+        }
+        flush_calls(None, None, &mut call_pos, out);
+        let any_call_errored = calls.iter().any(|(_, c)| c.root.status.is_error());
+        if group.status == CodemodeGroupStatus::Failed
+            && !any_call_errored
+            && let Some(err) = group.error.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            out.push(rail_notice_row(
+                body_prefix,
+                "  └ ",
+                err,
+                ctx.width,
+                dim,
+                ctx.theme.fg(ThemeToken::Error),
+            ));
         }
     }
 }
@@ -465,6 +553,7 @@ fn format_codemode_duration(ms: u64) -> String {
 
 fn is_codemode_exploration_leaf(node: &CodemodeTreeCard) -> bool {
     node.children.is_empty()
+        && node.root.tool_summary.as_deref().map(str::trim).is_none_or(str::is_empty)
         && is_exploration_tool_name(&node.root.tool_name, node.root.args_summary.as_deref())
 }
 
@@ -506,6 +595,22 @@ fn strip_codemode_output_header(text: &str) -> &str {
         &text[l1.len() + l2.len() + l3.len()..]
     } else {
         &text[l1.len() + l2.len()..]
+    }
+}
+
+fn mark_reachable_groups<'a>(
+    mut stack: Vec<&'a str>,
+    child_groups: &HashMap<&'a str, Vec<&'a CodemodeSummaryGroup>>,
+    reachable: &mut HashSet<&'a str>,
+) {
+    while let Some(id) = stack.pop() {
+        if reachable.insert(id)
+            && let Some(subs) = child_groups.get(id)
+        {
+            for sub in subs {
+                stack.push(sub.id.as_str());
+            }
+        }
     }
 }
 

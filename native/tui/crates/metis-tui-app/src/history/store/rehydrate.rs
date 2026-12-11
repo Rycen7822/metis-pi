@@ -502,7 +502,12 @@ fn hydrate_truncated_json_entry(entry: &DocEntry, raw: &str, total_bytes: u64) -
         } else {
             format!("[output truncated — entry exceeds 256 KiB inline preview ({total_kib} KiB total)]")
         };
-        let mut card = CompactToolCard::new(entry.id.clone(), tool_name);
+        let tool_call_id = extract_json_string_field_values(trimmed, "toolCallId", 1)
+            .into_iter()
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| entry.id.clone());
+        let mut card = CompactToolCard::new(tool_call_id, tool_name);
         card.status = if is_error {
             ToolCardStatus::Failed {
                 duration_ms: None,

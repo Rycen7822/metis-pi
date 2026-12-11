@@ -719,9 +719,10 @@ impl DocStore {
         {
             return false;
         }
-        body.tool_card
-            .as_ref()
-            .is_some_and(|t| is_exploration_tool_name(&t.card.tool_name, t.card.args_summary.as_deref()))
+        body.tool_card.as_ref().is_some_and(|t| {
+            t.card.tool_summary.as_deref().map(str::trim).is_none_or(str::is_empty)
+                && is_exploration_tool_name(&t.card.tool_name, t.card.args_summary.as_deref())
+        })
     }
 
     fn exploration_group_for(&self, idx: usize) -> (bool, Option<Vec<ExplorationMember>>, u64) {
@@ -755,17 +756,25 @@ impl DocStore {
             {
                 let card = data.to_render_card();
                 let img_count = body.images.len();
-                for &b in card.tool_call_id.as_bytes() {
-                    hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+                    for &b in bytes {
+                        *h = (*h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                    }
+                    *h = (*h ^ 0xff).wrapping_mul(0x100000001b3);
+                };
+                mix_bytes(&mut hash, card.tool_call_id.as_bytes());
+                mix_bytes(&mut hash, card.tool_name.as_bytes());
+                if let Some(args) = card.args_summary.as_deref() {
+                    mix_bytes(&mut hash, args.as_bytes());
                 }
+                mix_bytes(&mut hash, card.output_preview.as_bytes());
                 let st_tag = match card.status {
                     ToolCardStatus::Pending => 1u64,
                     ToolCardStatus::Running => 2,
                     ToolCardStatus::Succeeded { .. } => 3,
                     ToolCardStatus::Failed { .. } => 4,
                 };
-                hash = (hash ^ st_tag ^ (card.output_preview.len() as u64) ^ (img_count as u64))
-                    .wrapping_mul(0x100000001b3);
+                hash = (hash ^ st_tag ^ (img_count as u64)).wrapping_mul(0x100000001b3);
                 members.push(ExplorationMember {
                     tool_call_id: card.tool_call_id,
                     tool_name: card.tool_name,

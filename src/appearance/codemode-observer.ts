@@ -40,8 +40,17 @@ class ActionRun {
 
   publish = (result: Result): void => {
     this.latest = result;
-    const details = asRecord(result.details), calls = details.calls, total = asRecord(details.callSummary).total;
-    this.nativeCalls = typeof total === "number" ? total : Array.isArray(calls) ? calls.length : this.nativeCalls;
+    const details = asRecord(result.details), calls = details.calls, groups = details.groups;
+    const total = asRecord(details.callSummary).total;
+    let nextSeq = typeof total === "number" ? total : Array.isArray(calls) ? calls.length : this.nativeCalls;
+    for (const list of [calls, groups]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        const seq = asRecord(item).sequence;
+        if (typeof seq === "number" && Number.isFinite(seq) && seq + 1 > nextSeq) nextSeq = seq + 1;
+      }
+    }
+    this.nativeCalls = nextSeq;
     this.update?.(this.attach(result));
   };
 

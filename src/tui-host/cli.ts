@@ -751,7 +751,7 @@ export function adaptRuntimeToAdapter(
 						const idx = typeof ame.contentIndex === "number" ? ame.contentIndex : -1;
 						const tc = idx >= 0 ? ame.partial?.content?.[idx] : undefined;
 						const tcName = typeof tc?.name === "string" ? tc.name : "";
-						const tcId = typeof tc?.id === "string" && tc.id ? tc.id : idx >= 0 ? `tc-live-${idx}` : "";
+						const tcId = typeof tc?.id === "string" && tc.id ? tc.id : "";
 						const lowerTc = tcName.toLowerCase();
 						if (tcId && (lowerTc === "write" || lowerTc === "codemode")) {
 							const args = tc?.arguments;
