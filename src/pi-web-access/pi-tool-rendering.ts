@@ -31,9 +31,14 @@ export function configureWebToolRenderLoaders(loaders: {
 
 export function loadWebPiTuiSync(): WebPiTui {
 	if (!cachedPiTui) {
-		cachedPiTui = injectedPiTuiLoader
-			? injectedPiTuiLoader()
-			: (createRequire(import.meta.url)("@earendil-works/pi-tui") as WebPiTui);
+		if (injectedPiTuiLoader) {
+			cachedPiTui = injectedPiTuiLoader();
+		} else {
+			const fromHost = (globalThis as Record<symbol, Record<string, unknown> | undefined>)[
+				Symbol.for("pi.host-modules.v1")
+			]?.["@earendil-works/pi-tui"] as WebPiTui | undefined;
+			cachedPiTui = fromHost ?? (createRequire(import.meta.url)("@earendil-works/pi-tui") as WebPiTui);
+		}
 	}
 	return cachedPiTui;
 }
@@ -43,10 +48,17 @@ export function loadWebToolLayoutSync(): WebToolLayout {
 		if (injectedToolLayoutLoader) {
 			cachedToolLayout = injectedToolLayoutLoader();
 		} else {
-			const req = createRequire(import.meta.url);
-			const localPath = fileURLToPath(new URL("../presentation/components/tool-layout.ts", import.meta.url));
-			const distPath = fileURLToPath(new URL("../../presentation/components/tool-layout.ts", import.meta.url));
-			cachedToolLayout = req(existsSync(localPath) ? localPath : distPath) as WebToolLayout;
+			const shared = (globalThis as Record<symbol, WebToolLayout | undefined>)[
+				Symbol.for("metis-pi.tool-layout.v1")
+			];
+			if (shared) {
+				cachedToolLayout = shared;
+			} else {
+				const req = createRequire(import.meta.url);
+				const localPath = fileURLToPath(new URL("../presentation/components/tool-layout.ts", import.meta.url));
+				const distPath = fileURLToPath(new URL("../../presentation/components/tool-layout.ts", import.meta.url));
+				cachedToolLayout = req(existsSync(localPath) ? localPath : distPath) as WebToolLayout;
+			}
 		}
 	}
 	return cachedToolLayout;

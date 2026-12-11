@@ -1,18 +1,18 @@
-import { createRequire } from "node:module";
 import { validateToolArguments, type JsonObject } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { isPlaceholderAction } from "./lazy-extension.ts";
+import { isPlaceholderAction, loadSharedModuleSync } from "./lazy-extension.ts";
 import { safeText } from "./presentation/terminal-text.ts";
 import { Type } from "typebox";
 
-let cachedToolLayout: Pick<typeof import("./presentation/components/tool-layout.ts"), "toolCall" | "toolResultBody"> | undefined;
-function loadToolLayoutSync() {
-  if (!cachedToolLayout) {
-    const req = typeof require === "function" ? require : createRequire(import.meta.url);
-    cachedToolLayout = req("./presentation/components/tool-layout.ts");
-  }
-  return cachedToolLayout!;
-}
+type ToolLayout = Pick<typeof import("./presentation/components/tool-layout.ts"), "toolCall" | "toolResultBody">;
+let cachedToolLayout: ToolLayout | undefined;
+const loadToolLayoutSync = () =>
+  (cachedToolLayout ??= loadSharedModuleSync<ToolLayout>(
+    "metis-pi.tool-layout.v1",
+    import.meta.url,
+    "./presentation/components/tool-layout.ts",
+    typeof require === "function" ? require : undefined,
+  ));
 
 export type ActionTool = ToolDefinition<any, any>;
 

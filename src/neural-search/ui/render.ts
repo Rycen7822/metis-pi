@@ -1,26 +1,25 @@
-import { createRequire } from "node:module";
 import type { Theme, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
+import { loadHostPackageSync, loadSharedModuleSync } from "../../lazy-extension.ts";
 import { safeText } from "../../presentation/terminal-text.ts";
 
-let cachedPiTui: Pick<typeof import("@earendil-works/pi-tui"), "truncateToWidth" | "visibleWidth"> | undefined;
-let cachedToolLayout: Pick<typeof import("../../presentation/components/tool-layout.ts"), "toolGutter" | "toolResultBody"> | undefined;
-
-function loadPiTui(): Pick<typeof import("@earendil-works/pi-tui"), "truncateToWidth" | "visibleWidth"> {
-  if (!cachedPiTui) {
-    const req = typeof require === "function" ? require : createRequire(import.meta.url);
-    cachedPiTui = req("@earendil-works/pi-tui");
-  }
-  return cachedPiTui!;
-}
-
-function loadToolLayout(): Pick<typeof import("../../presentation/components/tool-layout.ts"), "toolGutter" | "toolResultBody"> {
-  if (!cachedToolLayout) {
-    const req = typeof require === "function" ? require : createRequire(import.meta.url);
-    cachedToolLayout = req("../../presentation/components/tool-layout.ts");
-  }
-  return cachedToolLayout!;
-}
+type PiTuiSlice = Pick<typeof import("@earendil-works/pi-tui"), "truncateToWidth" | "visibleWidth">;
+type ToolLayoutSlice = Pick<typeof import("../../presentation/components/tool-layout.ts"), "toolGutter" | "toolResultBody">;
+let cachedPiTui: PiTuiSlice | undefined;
+let cachedToolLayout: ToolLayoutSlice | undefined;
+const loadPiTui = () =>
+  (cachedPiTui ??= loadHostPackageSync<typeof import("@earendil-works/pi-tui")>(
+    import.meta.url,
+    "@earendil-works/pi-tui",
+    typeof require === "function" ? require : undefined,
+  ));
+const loadToolLayout = () =>
+  (cachedToolLayout ??= loadSharedModuleSync<ToolLayoutSlice>(
+    "metis-pi.tool-layout.v1",
+    import.meta.url,
+    "../../presentation/components/tool-layout.ts",
+    typeof require === "function" ? require : undefined,
+  ));
 
 export class CollapsedText implements Component {
   constructor(private readonly preview: string, private readonly suffix = "", private readonly marker = "...") {}

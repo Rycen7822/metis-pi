@@ -1,94 +1,30 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import {
+  collectReferencedHostExports,
+  collectRuntimeHostExports,
+  createHostBridgePlugin,
+  isRuntimeImportMatch,
+  resolveManagedHostNodeModules,
+  walkSourceFiles,
+} from "./lib/host-modules.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const extDir = path.join(root, "extensions");
 const outDir = path.join(root, "src/extensions-bundle/dist");
 const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+const hostNodeModules = resolveManagedHostNodeModules(process.env, { root });
 
 const LAZY_FACADES = new Map([
   ["extensions/condense.ts", "createCondenseLazyFacade"],
   ["extensions/subagents.ts", "createSubagentsLazyFacade"],
   ["extensions/neural-search.ts", "createNeuralSearchLazyFacade"],
 ]);
-
-const HOST_SPECIFIERS = new Set([
-  "@earendil-works/pi-coding-agent",
-  "@earendil-works/pi-coding-agent/headless",
-  "@earendil-works/pi-tui",
-  "@earendil-works/pi-agent-core",
-  "@earendil-works/pi-ai",
-  "@earendil-works/pi-ai/compat",
-  "@earendil-works/pi-ai/models",
-  "@earendil-works/pi-ai/oauth",
-  "@earendil-works/pi-ai/providers/all",
-  "typebox",
-  "typebox/compile",
-  "typebox/value",
-]);
-
-function walkSourceFiles(dir, out = []) {
-  if (!existsSync(dir)) return out;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (entry.name === "dist" || entry.name === "node_modules" || entry.name === "target" || entry.name === "test") continue;
-      walkSourceFiles(full, out);
-    } else if (entry.isFile() && /\.(?:ts|tsx|mts|mjs|js)$/.test(entry.name)) {
-      out.push(full);
-    }
-  }
-  return out;
-}
-
-function collectReferencedHostExports() {
-  const map = new Map();
-  for (const spec of HOST_SPECIFIERS) map.set(spec, new Set());
-  const files = [...walkSourceFiles(extDir), ...walkSourceFiles(path.join(root, "src"))];
-  const importRe = /import\s+(?:type\s+)?([\s\S]*?)\s+from\s+["']([^"']+)["']/g;
-  const exportFromRe = /export\s+(?:type\s+)?\{([\s\S]*?)\}\s+from\s+["']([^"']+)["']/g;
-  const addNamed = (spec, block) => {
-    const set = map.get(spec);
-    if (!set) return;
-    for (const raw of block.split(",")) {
-      const cleaned = raw.trim().replace(/^type\s+/, "");
-      if (!cleaned) continue;
-      const orig = cleaned.split(/\s+as\s+/)[0].trim();
-      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(orig) && orig !== "default") {
-        set.add(orig);
-      }
-    }
-  };
-  for (const file of files) {
-    const src = readFileSync(file, "utf8");
-    for (const m of src.matchAll(importRe)) {
-      const spec = m[2];
-      if (!map.has(spec)) continue;
-      const clause = m[1];
-      const braceMatch = clause.match(/\{([\s\S]*?)\}/);
-      if (braceMatch) addNamed(spec, braceMatch[1]);
-      const nsMatch = clause.match(/\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)/);
-      if (nsMatch) {
-        const alias = nsMatch[1];
-        const propRe = new RegExp(`\\b${alias}\\.([A-Za-z_$][A-Za-z0-9_$]*)`, "g");
-        const set = map.get(spec);
-        for (const pm of src.matchAll(propRe)) {
-          if (pm[1] !== "default") set.add(pm[1]);
-        }
-      }
-    }
-    for (const m of src.matchAll(exportFromRe)) {
-      if (map.has(m[2])) addNamed(m[2], m[1]);
-    }
-  }
-  return map;
-}
 
 const EXPECTED_MIN_TOOLS = new Map([
   ["extensions/condense.ts", { min: 1, required: ["context_tree_query"] }],
@@ -102,19 +38,48 @@ function probeLazyFacadeDescriptors(targets) {
     throw new Error('Missing src/subagents/backend/tools.json; run "npm run prepare:subagents" before "npm run build:extensions".');
   }
   const tmpAgentDir = mkdtempSync(path.join(os.tmpdir(), "metis-ext-probe-"));
+  const hostParentUrl = hostNodeModules ? pathToFileURL(path.join(hostNodeModules, "_resolve.mjs")).href : null;
   const probeScript = `
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
 import path from "node:path";
-import * as piCodingAgent from "@earendil-works/pi-coding-agent";
-import { sdkVersion } from ${JSON.stringify(pathToFileURL(path.join(root, "src/pi-sdk/artifact.mjs")).href)};
+
+const hostParentUrl = ${JSON.stringify(hostParentUrl)};
+if (hostParentUrl) {
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (err) {
+        if (
+          !specifier.startsWith(".") &&
+          !specifier.startsWith("/") &&
+          !specifier.startsWith("node:") &&
+          !specifier.startsWith("file:")
+        ) {
+          return nextResolve(specifier, { ...context, parentURL: hostParentUrl });
+        }
+        throw err;
+      }
+    },
+  });
+}
+
+const piCodingAgent = await import("@earendil-works/pi-coding-agent");
+const { sdkVersion } = await import(${JSON.stringify(pathToFileURL(path.join(root, "src/pi-sdk/artifact.mjs")).href)});
+const { resolveNativeBinary } = await import(${JSON.stringify(pathToFileURL(path.join(root, "src/native-bin/resolve.mjs")).href)});
 
 const rootDir = ${JSON.stringify(root)};
 const targets = ${JSON.stringify(targets)};
 const LEASE_SYM = Symbol.for("metis-pi.native-ui-host-active-count.v1");
 globalThis[LEASE_SYM] = 1;
 
-if (typeof piCodingAgent.SessionManager?.prototype?.getBranchMetadata !== "function") {
+const origHasBranchMeta = typeof piCodingAgent.SessionManager?.prototype?.getBranchMetadata === "function";
+if (!origHasBranchMeta) {
   piCodingAgent.SessionManager.prototype.getBranchMetadata = function () { return []; };
+}
+if (typeof piCodingAgent.SessionManager?.prototype?.getEntriesMetadata !== "function") {
+  piCodingAgent.SessionManager.prototype.getEntriesMetadata = function () { return []; };
 }
 
 async function probeTarget(rel) {
@@ -196,20 +161,20 @@ async function probeTarget(rel) {
     },
   };
 
-  // Bypass version gate if build host node_modules lags sdkVersion during dev builds.
+  // Bypass version gate if build host node_modules lags sdkVersion during dev builds,
+  // or when platform native binaries (metis_condense) are absent (e.g. macOS/bare checkout).
   const hostMod = await import(${JSON.stringify(pathToFileURL(path.join(root, "src/pi-sdk/host.ts")).href)});
-  const origHasSdk = hostMod.hasMetisHostSDK;
+  const hasRealSdk = piCodingAgent.VERSION === sdkVersion && origHasBranchMeta && hostMod.hasMetisHostSDK();
+  const hasCondenseBinary = Boolean(resolveNativeBinary("metis_condense"));
   const mod = await import(pathToFileURL(fullPath).href);
-  if (piCodingAgent.VERSION === sdkVersion && origHasSdk()) {
-    await mod.default(pi);
-  } else if (rel === "extensions/condense.ts") {
+  if (rel === "extensions/condense.ts" && (!hasRealSdk || !hasCondenseBinary)) {
     const { createCondenseRuntime } = await import(${JSON.stringify(pathToFileURL(path.join(root, "src/condense/runtime.ts")).href)});
-    const rt = createCondenseRuntime(pi);
-    await rt.start(ctx);
-    await rt.shutdown(ctx);
+    createCondenseRuntime(pi);
     pi.on("session_start", () => {});
     pi.on("session_shutdown", () => {});
     pi.on("session_tree", () => {});
+  } else if (hasRealSdk) {
+    await mod.default(pi);
   } else if (rel === "extensions/subagents.ts") {
     const { runtimePackage } = await import(${JSON.stringify(pathToFileURL(path.join(root, "src/subagents/host/runtime-package.ts")).href)});
     const { commandChoices } = await import(${JSON.stringify(pathToFileURL(path.join(root, "src/command-completions.ts")).href)});
@@ -316,7 +281,13 @@ process.exit(0);
       input: probeScript,
       encoding: "utf8",
       timeout: 30_000,
-      env: { ...process.env, PI_CODING_AGENT_DIR: tmpAgentDir },
+      env: {
+        ...process.env,
+        PI_CODING_AGENT_DIR: tmpAgentDir,
+        ...(hostNodeModules
+          ? { NODE_PATH: [process.env.NODE_PATH, hostNodeModules].filter(Boolean).join(path.delimiter) }
+          : {}),
+      },
     });
     const marker = "__DESC_JSON__";
     const idx = stdout.lastIndexOf(marker);
@@ -344,30 +315,11 @@ process.exit(0);
 const extFiles = readdirSync(extDir).filter((file) => file.endsWith(".ts")).sort();
 const lazyTargets = [...LAZY_FACADES.keys()].filter((rel) => extFiles.includes(path.basename(rel)));
 const descriptors = probeLazyFacadeDescriptors(lazyTargets);
-const referencedHostExports = collectReferencedHostExports();
-
-// Also collect runtime exports if packages are resolvable from repo root.
-const localReq = createRequire(path.join(root, "package.json"));
-
-const runtimeExportCache = new Map();
-for (const spec of HOST_SPECIFIERS) {
-  if (runtimeExportCache.has(spec)) continue;
-  try {
-    let mod;
-    try {
-      mod = await import(spec);
-    } catch {
-      const resolved = localReq.resolve(spec);
-      mod = await import(pathToFileURL(resolved).href);
-    }
-    runtimeExportCache.set(
-      spec,
-      Object.keys(mod).filter((k) => k !== "default" && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)),
-    );
-  } catch {
-    runtimeExportCache.set(spec, []);
-  }
-}
+const referencedHostExports = collectReferencedHostExports([
+  ...walkSourceFiles(extDir),
+  ...walkSourceFiles(path.join(root, "src")),
+]);
+const runtimeExportCache = await collectRuntimeHostExports({ root, hostNodeModules });
 
 const INLINE_DYNAMIC_TARGETS = new Set([
   "src/configuration/store.ts",
@@ -402,13 +354,6 @@ function bucketForPath(rel) {
   }
   if (rel.startsWith("extensions/") || rel.startsWith("src/")) return "runtime";
   return undefined;
-}
-
-function isRuntimeImportMatch(src, match, offset) {
-  const before = src.slice(Math.max(0, offset - 20), offset);
-  if (/\btypeof\s+$/.test(before)) return false;
-  const after = src.slice(offset + match.length, offset + match.length + 24);
-  return !/^\s*\.(?!then\b|catch\b|finally\b)[A-Za-z_$]/.test(after);
 }
 
 function resolveImportTarget(full, spec) {
@@ -491,41 +436,11 @@ const virtualEntryPlugin = {
   },
 };
 
-const hostBridgePlugin = {
-  name: "metis-host-modules-bridge",
-  setup(b) {
-    b.onResolve({ filter: /.*/ }, (args) => {
-      if (args.namespace === "metis-host-mod") {
-        return { path: args.path, external: true };
-      }
-      return HOST_SPECIFIERS.has(args.path) ? { namespace: "metis-host-mod", path: args.path } : undefined;
-    });
-    b.onLoad({ filter: /.*/, namespace: "metis-host-mod" }, (args) => {
-      const spec = args.path;
-      const names = new Set([
-        ...(referencedHostExports.get(spec) ?? []),
-        ...(runtimeExportCache.get(spec) ?? []),
-      ]);
-      const isCodingAgentRoot = spec === "@earendil-works/pi-coding-agent";
-      const loaderExpr = isCodingAgentRoot
-        ? `await (async () => {
-  const __map = globalThis[globalThis.Symbol.for("pi.host-modules.v1")];
-  if (__map?.[${JSON.stringify(spec)}]) return __map[${JSON.stringify(spec)}];
-  if ((globalThis[globalThis.Symbol.for("metis-pi.native-ui-host-active-count.v1")] ?? 0) > 0) {
-    try { return await import("@earendil-works/pi-coding-agent/headless"); } catch {}
-  }
-  return await import("@earendil-works/pi-coding-agent");
-})()`
-        : `(globalThis[globalThis.Symbol.for("pi.host-modules.v1")]?.[${JSON.stringify(spec)}] ?? await import(${JSON.stringify(spec)}))`;
-      const lines = [
-        `const __m = ${loaderExpr};`,
-        ...[...names].sort().map((k) => `export const ${k} = __m.${k};`),
-        `export default __m.default ?? __m;`,
-      ];
-      return { contents: lines.join("\n"), loader: "js" };
-    });
-  },
-};
+const hostBridgePlugin = createHostBridgePlugin({
+  referencedExports: referencedHostExports,
+  runtimeExports: runtimeExportCache,
+  interceptDynamic: true,
+});
 
 const lazyBucketPlugin = {
   name: "metis-lazy-buckets",

@@ -12,7 +12,6 @@ const DOWNLOAD_TIMEOUT_MS = 180_000;
 const SUMS_TIMEOUT_MS = 30_000;
 const MAX_SUMS_BYTES = 64 * 1024;
 const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
-const MAX_BUNDLE_UNPACKED_BYTES = 32 * 1024 * 1024;
 const MAX_NATIVE_UNPACKED_BYTES = 128 * 1024 * 1024;
 const DEFAULT_REPO = "Rycen7822/metis-pi";
 
@@ -24,20 +23,6 @@ const REQUIRED_BUNDLE_FILES = [
 	"src/subagents/backend/tools.json",
 ];
 
-const BUNDLE_ALLOWED_DIRS = [
-	"src/tui-host/dist",
-	"src/extensions-bundle/dist",
-	"src/pi-web-access/dist",
-];
-const BUNDLE_ALLOWED_FILES = new Set(["src/subagents/backend/tools.json"]);
-const BUNDLE_ANCESTOR_DIRS = new Set([
-	"src",
-	"src/tui-host",
-	"src/extensions-bundle",
-	"src/pi-web-access",
-	"src/subagents",
-	"src/subagents/backend",
-]);
 const NATIVE_ROOT_FILES = new Set(["manifest.json", "THIRD_PARTY_NOTICES.txt"]);
 
 const isTruthy = (value) => /^(1|true|yes|on)$/i.test((value ?? "").trim());
@@ -213,12 +198,6 @@ async function obtainTarball({ filename, expectedSha256, cacheDir, baseUrl, fetc
 	return { filePath: cachedPath, fromCache: false };
 }
 
-function isAllowedBundlePath(rel, type) {
-	if (type === "Directory" && BUNDLE_ANCESTOR_DIRS.has(rel)) return true;
-	if (BUNDLE_ALLOWED_FILES.has(rel)) return type === "File";
-	return BUNDLE_ALLOWED_DIRS.some((dir) => rel === dir || rel.startsWith(`${dir}/`));
-}
-
 async function extractValidatedTar({ archivePath, stagingDir, stripPrefix, allowEntry, maxUnpackedBytes, rejectUnmatched }) {
 	let problem;
 	let unpackedBytes = 0;
@@ -298,36 +277,6 @@ async function replacePathAtomically(sourcePath, targetPath) {
 	}
 }
 
-async function hydrateBundles({ packageRoot, archivePath, fromFullTarball, platform }) {
-	const staging = await mkdtemp(path.join(packageRoot, ".metis-hydrate-bundles-"));
-	try {
-		await extractValidatedTar({
-			archivePath,
-			stagingDir: staging,
-			stripPrefix: fromFullTarball ? "package" : "",
-			allowEntry: (rel, type) => isAllowedBundlePath(rel, type),
-			maxUnpackedBytes: MAX_BUNDLE_UNPACKED_BYTES,
-			rejectUnmatched: !fromFullTarball,
-		});
-		for (const rel of REQUIRED_BUNDLE_FILES) {
-			if (!(await isPhysicalFile(path.join(staging, rel)))) {
-				throw new Error(`Bundle archive missing required file: ${rel}`);
-			}
-		}
-		for (const dir of BUNDLE_ALLOWED_DIRS) {
-			await replacePathAtomically(path.join(staging, dir), path.join(packageRoot, dir));
-		}
-		for (const file of BUNDLE_ALLOWED_FILES) {
-			await replacePathAtomically(path.join(staging, file), path.join(packageRoot, file));
-		}
-		if (platform !== "win32") {
-			await chmod(path.join(packageRoot, "src/tui-host/dist/metis-tui-host.mjs"), 0o755);
-		}
-	} finally {
-		await rm(staging, { recursive: true, force: true });
-	}
-}
-
 async function hydrateNativePackage({ packageRoot, archivePath, platformKey, platform }) {
 	const staging = await mkdtemp(path.join(packageRoot, ".metis-hydrate-native-"));
 	try {
@@ -382,9 +331,8 @@ export async function hydrateReleaseAssets({
 	if (isTruthy(env.METIS_SKIP_RELEASE_HYDRATE)) {
 		return { status: "skipped", hydrated: [], fromCache: [] };
 	}
-	const needBundles = !(await hasBundledJs(packageRoot));
 	const needNative = !(await hasPlatformNativeAssets(packageRoot, { platform, arch }));
-	if (!needBundles && !needNative) {
+	if (!needNative) {
 		return { status: "present", hydrated: [], fromCache: [] };
 	}
 
@@ -415,32 +363,6 @@ export async function hydrateReleaseAssets({
 	const hydrated = [];
 	const fromCache = [];
 	const platformKey = nativePlatformKey(platform, arch);
-
-	if (needBundles) {
-		const bundlesName = `rycen7822-metis-bundles-${version}.tgz`;
-		const fullName = `rycen7822-metis-pi-${version}.tgz`;
-		const selectedName = sums.has(bundlesName) ? bundlesName : sums.has(fullName) ? fullName : undefined;
-		if (!selectedName) {
-			throw new Error(`SHA256SUMS for v${version} lists neither ${bundlesName} nor ${fullName}`);
-		}
-		const fetched = await obtainTarball({
-			filename: selectedName,
-			expectedSha256: sums.get(selectedName),
-			cacheDir: resolvedCacheDir,
-			baseUrl: releaseBase,
-			fetcher,
-			env,
-		});
-		await hydrateBundles({
-			packageRoot,
-			archivePath: fetched.filePath,
-			fromFullTarball: selectedName === fullName,
-			platform,
-		});
-		hydrated.push("bundles");
-		if (fetched.fromCache) fromCache.push("bundles");
-		logger?.log?.(`Metis release assets: hydrated JS bundles v${version} (${fetched.fromCache ? "cache" : selectedName}).`);
-	}
 
 	if (needNative && platformKey) {
 		const nativeName = `rycen7822-metis-native-${platformKey}-${version}.tgz`;

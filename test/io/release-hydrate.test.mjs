@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { cp, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import * as tar from "tar";
+import { buildInstallBundles } from "../../src/pi-sdk/build-install-bundles.mjs";
 import {
 	hasBundledJs,
 	hasPlatformNativeAssets,
@@ -86,15 +90,6 @@ async function makeBareCheckout(dir) {
 	return pkgRoot;
 }
 
-const BUNDLE_ENTRIES = {
-	"src/tui-host/dist/metis-tui-host.mjs": "#!/usr/bin/env node\nconsole.log('host');\n",
-	"src/extensions-bundle/dist/metis-extensions.mjs": "export default {};\n",
-	"src/extensions-bundle/dist/chunk-abc.mjs": "export const x = 1;\n",
-	"src/pi-web-access/dist/index.js": "export const web = 1;\n",
-	"src/pi-web-access/dist/mcp-cli.js": "#!/usr/bin/env node\n",
-	"src/subagents/backend/tools.json": '{"tools":[]}\n',
-};
-
 const NATIVE_ENTRIES = {
 	[`package/bin/${METIS_BIN}`]: "#!/bin/sh\necho metis\n",
 	"package/manifest.json": JSON.stringify({ binaries: { [METIS_BIN]: { bytes: 21, sha256: "0".repeat(64) } } }),
@@ -102,22 +97,18 @@ const NATIVE_ENTRIES = {
 	"package/package.json": JSON.stringify({ name: `@rycen7822/metis-native-${PLATFORM_KEY}`, version: VERSION }),
 };
 
-test("hydrates bare git checkout, caches verified tarballs, and skips network when present or offline-cached", async (t) => {
+test("hydrates missing platform native binaries, caches verified tarballs, and skips network when present or offline-cached", async (t) => {
 	const dir = await makeTempDir(t, "hydrate-ok-");
 	const pkgRoot = await makeBareCheckout(dir);
 	const cacheDir = path.join(dir, "cache");
-	const bundlesName = `rycen7822-metis-bundles-${VERSION}.tgz`;
 	const nativeName = `rycen7822-metis-native-${PLATFORM_KEY}-${VERSION}.tgz`;
-	const bundlesBuf = await createTarball(dir, bundlesName, BUNDLE_ENTRIES);
 	const nativeBuf = await createTarball(dir, nativeName, NATIVE_ENTRIES);
-	const sums = `${sha256(bundlesBuf)}  ${bundlesName}\n${sha256(nativeBuf)}  ${nativeName}\n`;
+	const sums = `${sha256(nativeBuf)}  ${nativeName}\n`;
 	const server = await createMockReleaseServer(t, new Map([
 		["SHA256SUMS", Buffer.from(sums)],
-		[bundlesName, bundlesBuf],
 		[nativeName, nativeBuf],
 	]));
 
-	assert.equal(await hasBundledJs(pkgRoot), false);
 	assert.equal(await hasPlatformNativeAssets(pkgRoot, { platform: PLATFORM, arch: ARCH }), false);
 
 	const first = await hydrateReleaseAssets({
@@ -130,11 +121,9 @@ test("hydrates bare git checkout, caches verified tarballs, and skips network wh
 		logger: { log() {} },
 	});
 	assert.equal(first.status, "hydrated");
-	assert.deepEqual(first.hydrated, ["bundles", `native:${PLATFORM_KEY}`]);
+	assert.deepEqual(first.hydrated, [`native:${PLATFORM_KEY}`]);
 	assert.deepEqual(first.fromCache, []);
-	assert.equal(await hasBundledJs(pkgRoot), true);
 	assert.equal(await hasPlatformNativeAssets(pkgRoot, { platform: PLATFORM, arch: ARCH }), true);
-	assert.equal(await readFile(path.join(pkgRoot, "src/extensions-bundle/dist/chunk-abc.mjs"), "utf8"), "export const x = 1;\n");
 	if (process.platform !== "win32" && PLATFORM !== "win32") {
 		const binStat = await lstat(path.join(pkgRoot, "packages", `metis-native-${PLATFORM_KEY}`, "bin", METIS_BIN));
 		assert.notEqual(binStat.mode & 0o111, 0, "native binary must be executable on POSIX");
@@ -154,8 +143,7 @@ test("hydrates bare git checkout, caches verified tarballs, and skips network wh
 	assert.equal(second.status, "present");
 	assert.equal(server.hits.length, hitsBefore);
 
-	// Simulate git clean -fdx wiping dist/ and native bin/, then re-hydrate from cache offline.
-	await rm(path.join(pkgRoot, "src/tui-host/dist"), { recursive: true, force: true });
+	// Re-hydrate from cache offline after wiping native bin/.
 	await rm(path.join(pkgRoot, "packages", `metis-native-${PLATFORM_KEY}`, "bin"), { recursive: true, force: true });
 	const third = await hydrateReleaseAssets({
 		packageRoot: pkgRoot,
@@ -167,61 +155,27 @@ test("hydrates bare git checkout, caches verified tarballs, and skips network wh
 		logger: { log() {} },
 	});
 	assert.equal(third.status, "hydrated");
-	assert.deepEqual(third.fromCache, ["bundles", `native:${PLATFORM_KEY}`]);
+	assert.deepEqual(third.fromCache, [`native:${PLATFORM_KEY}`]);
 	assert.equal(server.hits.length, hitsBefore, "offline cached re-hydration must not touch network");
 });
 
-test("falls back to extracting allowlisted bundle paths from full tarball when bundles tarball is absent", async (t) => {
-	const dir = await makeTempDir(t, "hydrate-fallback-");
-	const pkgRoot = await makeBareCheckout(dir);
-	const cacheDir = path.join(dir, "cache");
-	const fullName = `rycen7822-metis-pi-${VERSION}.tgz`;
-	const nativeName = `rycen7822-metis-native-${PLATFORM_KEY}-${VERSION}.tgz`;
-	const fullEntries = {
-		"package/README.md": "should not overwrite checkout README\n",
-		...Object.fromEntries(Object.entries(BUNDLE_ENTRIES).map(([k, v]) => [`package/${k}`, v])),
-	};
-	const fullBuf = await createTarball(dir, fullName, fullEntries);
-	const nativeBuf = await createTarball(dir, nativeName, NATIVE_ENTRIES);
-	const sums = `${sha256(fullBuf)}  ${fullName}\n${sha256(nativeBuf)}  ${nativeName}\n`;
-	const server = await createMockReleaseServer(t, new Map([
-		["SHA256SUMS", Buffer.from(sums)],
-		[fullName, fullBuf],
-		[nativeName, nativeBuf],
-	]));
-
-	await writeFile(path.join(pkgRoot, "README.md"), "original-readme\n");
-	const res = await hydrateReleaseAssets({
-		packageRoot: pkgRoot,
-		platform: PLATFORM,
-		arch: ARCH,
-		cacheDir,
-		baseUrl: server.baseUrl,
-		env: {},
-		logger: { log() {} },
-	});
-	assert.equal(res.status, "hydrated");
-	assert.equal(await hasBundledJs(pkgRoot), true);
-	assert.equal(await readFile(path.join(pkgRoot, "README.md"), "utf8"), "original-readme\n");
-});
-
-test("rejects SHA-256 mismatch, symlinks in archives, unsafe URLs, and uncached offline mode", async (t) => {
+test("rejects SHA-256 mismatch, symlinks in native archives, unsafe URLs, and uncached offline mode", async (t) => {
 	const dir = await makeTempDir(t, "hydrate-sec-");
 	const pkgRoot = await makeBareCheckout(dir);
 	const cacheDir = path.join(dir, "cache");
-	const bundlesName = `rycen7822-metis-bundles-${VERSION}.tgz`;
-	const bundlesBuf = await createTarball(dir, bundlesName, BUNDLE_ENTRIES);
-	const badSums = `${"0".repeat(64)}  ${bundlesName}\n`;
+	const nativeName = `rycen7822-metis-native-${PLATFORM_KEY}-${VERSION}.tgz`;
+	const nativeBuf = await createTarball(dir, nativeName, NATIVE_ENTRIES);
+	const badSums = `${"0".repeat(64)}  ${nativeName}\n`;
 	const server = await createMockReleaseServer(t, new Map([
 		["SHA256SUMS", Buffer.from(badSums)],
-		[bundlesName, bundlesBuf],
+		[nativeName, nativeBuf],
 	]));
 
 	await assert.rejects(
 		hydrateReleaseAssets({
 			packageRoot: pkgRoot,
-			platform: "darwin",
-			arch: "arm64",
+			platform: PLATFORM,
+			arch: ARCH,
 			cacheDir,
 			baseUrl: server.baseUrl,
 			env: {},
@@ -229,22 +183,22 @@ test("rejects SHA-256 mismatch, symlinks in archives, unsafe URLs, and uncached 
 		}),
 		/SHA-256 mismatch/,
 	);
-	assert.equal(await hasBundledJs(pkgRoot), false);
+	assert.equal(await hasPlatformNativeAssets(pkgRoot, { platform: PLATFORM, arch: ARCH }), false);
 
 	if (process.platform !== "win32") {
-		const symlinkBuf = await createTarball(dir, "symlink-bundles.tgz", {
-			...BUNDLE_ENTRIES,
-			"src/tui-host/dist/evil-link": { symlink: "/etc/passwd" },
+		const symlinkBuf = await createTarball(dir, "symlink-native.tgz", {
+			...NATIVE_ENTRIES,
+			"package/bin/evil-link": { symlink: "/etc/passwd" },
 		});
 		const symlinkServer = await createMockReleaseServer(t, new Map([
-			["SHA256SUMS", Buffer.from(`${sha256(symlinkBuf)}  ${bundlesName}\n`)],
-			[bundlesName, symlinkBuf],
+			["SHA256SUMS", Buffer.from(`${sha256(symlinkBuf)}  ${nativeName}\n`)],
+			[nativeName, symlinkBuf],
 		]));
 		await assert.rejects(
 			hydrateReleaseAssets({
 				packageRoot: pkgRoot,
-				platform: "darwin",
-				arch: "arm64",
+				platform: PLATFORM,
+				arch: ARCH,
 				cacheDir: path.join(dir, "cache-symlink"),
 				baseUrl: symlinkServer.baseUrl,
 				env: {},
@@ -252,14 +206,14 @@ test("rejects SHA-256 mismatch, symlinks in archives, unsafe URLs, and uncached 
 			}),
 			/Disallowed archive entry type/,
 		);
-		assert.equal(await hasBundledJs(pkgRoot), false);
+		assert.equal(await hasPlatformNativeAssets(pkgRoot, { platform: PLATFORM, arch: ARCH }), false);
 	}
 
 	await assert.rejects(
 		hydrateReleaseAssets({
 			packageRoot: pkgRoot,
-			platform: "darwin",
-			arch: "arm64",
+			platform: PLATFORM,
+			arch: ARCH,
 			cacheDir: path.join(dir, "empty-cache"),
 			baseUrl: server.baseUrl,
 			env: { PI_OFFLINE: "1" },
@@ -276,4 +230,175 @@ test("rejects SHA-256 mismatch, symlinks in archives, unsafe URLs, and uncached 
 		/Unsupported release asset URL scheme/,
 	);
 	assert.throws(() => parseSha256Sums("not-a-hash  file.tgz\n"), /Invalid SHA256SUMS/);
+});
+
+test("buildInstallBundles skips when prebuilt npm outputs exist without scripts and fails when both are absent", async (t) => {
+	const dir = await makeTempDir(t, "local-build-npm-");
+	const pkgRoot = path.join(dir, "pkg");
+	await mkdir(pkgRoot, { recursive: true });
+	assert.throws(
+		() => buildInstallBundles({ packageRoot: pkgRoot, phase: "all", env: {}, logger: { log() {} } }),
+		/Missing prebuilt Metis JS bundles/,
+	);
+
+	for (const rel of [
+		"src/tui-host/dist/metis-tui-host.mjs",
+		"src/subagents/backend/tools.json",
+		"src/pi-web-access/dist/index.js",
+		"src/pi-web-access/dist/mcp-cli.js",
+		"src/extensions-bundle/dist/metis-extensions.mjs",
+	]) {
+		const full = path.join(pkgRoot, rel);
+		await mkdir(path.dirname(full), { recursive: true });
+		await writeFile(full, "export {};\n");
+	}
+	const res = buildInstallBundles({ packageRoot: pkgRoot, phase: "all", env: {}, logger: { log() {} } });
+	assert.equal(res.status, "present");
+	assert.equal(await hasBundledJs(pkgRoot), true);
+});
+
+test("buildInstallBundles compiles a production git install without devDependencies using the managed Pi host", { timeout: 90_000 }, async (t) => {
+	// Place installRoot under os.tmpdir() so Node cannot walk up into the developer repo's node_modules.
+	const installContainer = await mkdtemp(path.join(os.tmpdir(), "metis-prod-git-"));
+	t.after(() => rm(installContainer, { recursive: true, force: true }));
+	const installRoot = path.join(installContainer, "git-install");
+	const dir = await makeTempDir(t, "local-build-host-");
+	const managedRoot = path.join(dir, "agent", "install");
+	const releaseNm = path.join(managedRoot, "releases", "metis-1.9.0-test", "node_modules");
+	await mkdir(installRoot, { recursive: true });
+	await mkdir(releaseNm, { recursive: true });
+
+	for (const file of ["package.json", "metis-pi.toml", "metis-pi-config.md"]) {
+		await cp(path.join(root, file), path.join(installRoot, file));
+	}
+	for (const sub of ["config", "extensions", "scripts"]) {
+		await cp(path.join(root, sub), path.join(installRoot, sub), { recursive: true });
+	}
+	await cp(path.join(root, "src"), path.join(installRoot, "src"), {
+		recursive: true,
+		filter: (src) => {
+			const rel = path.relative(root, src).split(path.sep).join("/");
+			return (
+				!rel.startsWith("src/extensions-bundle/dist") &&
+				!rel.startsWith("src/tui-host/dist") &&
+				!rel.startsWith("src/pi-web-access/dist") &&
+				!rel.startsWith("src/neural-search/engine") &&
+				!rel.startsWith("src/neural-search/semantic") &&
+				!rel.startsWith("src/local-embedding") &&
+				!rel.startsWith("src/pi-session-recall/native") &&
+				!rel.includes("/test/") &&
+				rel !== "src/subagents/backend/tools.json"
+			);
+		},
+	});
+
+	// Populate installRoot/node_modules with production runtime packages only (no devDependencies,
+	// no typebox, no @earendil-works/pi-{coding-agent,ai,tui,agent-core}).
+	const { packages } = JSON.parse(await readFile(path.join(root, "package-lock.json"), "utf8"));
+	const hostOnlyRe = /(?:^|\/)node_modules\/(?:typebox|@earendil-works\/pi-(?:coding-agent|ai|tui|agent-core))(?:\/|$)/;
+	for (const [pkgPath, entry] of Object.entries(packages)) {
+		if (!pkgPath || entry.dev || hostOnlyRe.test(pkgPath)) continue;
+		const source = path.join(root, pkgPath);
+		if ((entry.optional || entry.devOptional || entry.peer) && !existsSync(source)) continue;
+		if (!existsSync(source)) continue;
+		const target = path.join(installRoot, pkgPath);
+		await mkdir(path.dirname(target), { recursive: true });
+		await cp(source, target, {
+			recursive: true,
+			dereference: true,
+			filter: (p) => !path.relative(source, p).split(path.sep).includes("node_modules"),
+		});
+	}
+
+	// Populate managed Pi host release node_modules with the Pi host peer packages.
+	for (const hostPkg of [
+		"typebox",
+		"@earendil-works/pi-coding-agent",
+		"@earendil-works/pi-ai",
+		"@earendil-works/pi-tui",
+		"@earendil-works/pi-agent-core",
+		"@earendil-works/pi-schema",
+	]) {
+		const source = path.join(root, "node_modules", hostPkg);
+		if (!existsSync(source)) continue;
+		const target = path.join(releaseNm, hostPkg);
+		await mkdir(path.dirname(target), { recursive: true });
+		await cp(source, target, { recursive: true, dereference: true });
+	}
+	await writeFile(path.join(managedRoot, "current-version"), "metis-1.9.0-test\n");
+
+	assert.equal(existsSync(path.join(installRoot, "node_modules/typebox")), false);
+	assert.equal(await hasBundledJs(installRoot), false);
+
+	const built = buildInstallBundles({
+		packageRoot: installRoot,
+		phase: "all",
+		env: {
+			...process.env,
+			PI_MANAGED_INSTALL_ROOT: managedRoot,
+			PI_CODING_AGENT_DIR: path.join(dir, "agent"),
+		},
+		logger: { log() {} },
+	});
+	assert.equal(built.status, "built");
+	assert.equal(await hasBundledJs(installRoot), true);
+
+	// Verify the built bundle executes web_access describe in the production install directory
+	// using only pi.host-modules.v1 (no local typebox or @earendil-works/pi-*).
+	const probe = spawnSync(
+		process.execPath,
+		["--input-type=module", "-e", `
+			const { resolveHostSpecifierUrl } = await import(${JSON.stringify(pathToFileURL(path.join(installRoot, "scripts/lib/host-modules.mjs")).href)});
+			const hostOpts = { hostNodeModules: ${JSON.stringify(releaseNm)} };
+			const codingAgent = await import(resolveHostSpecifierUrl("@earendil-works/pi-coding-agent", hostOpts));
+			const piAi = await import(resolveHostSpecifierUrl("@earendil-works/pi-ai", hostOpts));
+			const piAgentCore = await import(resolveHostSpecifierUrl("@earendil-works/pi-agent-core", hostOpts));
+			const piTui = await import(resolveHostSpecifierUrl("@earendil-works/pi-tui", hostOpts));
+			const typebox = await import(resolveHostSpecifierUrl("typebox", hostOpts));
+			const { sdkVersion } = await import(${JSON.stringify(pathToFileURL(path.join(installRoot, "src/pi-sdk/artifact.mjs")).href)});
+			if (typeof codingAgent.SessionManager?.prototype?.getBranchMetadata !== "function") {
+				codingAgent.SessionManager.prototype.getBranchMetadata = function () { return []; };
+			}
+			const compatCodingAgent = { ...codingAgent, VERSION: sdkVersion };
+			globalThis[Symbol.for("pi.host-modules.v1")] = {
+				"@earendil-works/pi-coding-agent": compatCodingAgent,
+				"@earendil-works/pi-coding-agent/headless": compatCodingAgent,
+				"@earendil-works/pi-agent-core": piAgentCore,
+				"@earendil-works/pi-ai": { ...piAi, Type: typebox.Type },
+				"@earendil-works/pi-ai/compat": { ...piAi, Type: typebox.Type },
+				"@earendil-works/pi-tui": piTui,
+				typebox,
+			};
+			const mod = await import(${JSON.stringify(pathToFileURL(path.join(installRoot, "src/extensions-bundle/dist/metis-extensions.mjs")).href)});
+			const webEntry = mod.bundledExtensions.find((e) => e.relativePath === "extensions/web-access.ts");
+			const tools = new Map();
+			const handlers = new Map();
+			webEntry.factory({
+				on(ev, fn) { handlers.set(ev, [...(handlers.get(ev) ?? []), fn]); return () => {}; },
+				registerTool(tool) { tools.set(tool.name, tool); },
+				registerCommand() {},
+				registerShortcut() {},
+				registerMessageRenderer() {},
+				appendEntry() {},
+				sendMessage() {},
+			});
+			const ctx = {
+				cwd: ${JSON.stringify(installRoot)},
+				hasUI: true,
+				sessionManager: { getBranchMetadata: () => [], getSessionId: () => "git-prod" },
+				ui: { notify() {}, setStatus() {}, setWidget() {} },
+			};
+			const res = await tools.get("web_access").execute("w1", { action: "describe", target: "fetch" }, undefined, undefined, ctx);
+			for (const fn of handlers.get("session_shutdown") ?? []) await fn({ type: "session_shutdown" }, ctx);
+			process.stdout.write(JSON.stringify(res.structuredContent.parameters.properties.mode.enum));
+		`],
+		{
+			cwd: installRoot,
+			encoding: "utf8",
+			timeout: 30_000,
+			env: { ...process.env, PI_CODING_AGENT_DIR: path.join(dir, "agent") },
+		},
+	);
+	assert.equal(probe.status, 0, `prod probe failed:\nstdout:\n${probe.stdout}\nstderr:\n${probe.stderr}`);
+	assert.deepEqual(JSON.parse(probe.stdout), ["readable", "raw", "answer"]);
 });

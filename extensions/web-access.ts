@@ -1,5 +1,4 @@
 // Upstream: https://github.com/nicobailon/pi-web-access (see src/pi-web-access/METIS.md).
-import { createRequire } from "node:module";
 import { hasMetisHostSDK } from "../src/pi-sdk/host.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
@@ -16,6 +15,7 @@ import {
   forwardEvents,
   lazyModule,
   loadHostPackageSync,
+  loadSharedModuleSync,
   placeholderAction,
   type CapturedCommand,
   type CapturedShortcut,
@@ -28,10 +28,13 @@ const loadHostWebPiTui = () =>
     "@earendil-works/pi-tui",
     typeof require === "function" ? require : undefined,
   );
-const loadHostWebToolLayout = () => {
-  const req = typeof require === "function" ? require : createRequire(import.meta.url);
-  return req("../src/presentation/components/tool-layout.ts") as typeof import("../src/presentation/components/tool-layout.ts");
-};
+const loadHostWebToolLayout = () =>
+  loadSharedModuleSync<typeof import("../src/presentation/components/tool-layout.ts")>(
+    "metis-pi.tool-layout.v1",
+    import.meta.url,
+    "../src/presentation/components/tool-layout.ts",
+    typeof require === "function" ? require : undefined,
+  );
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
