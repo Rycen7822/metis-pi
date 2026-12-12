@@ -36,7 +36,7 @@ function setup(t, overrides = {}, lifecycle = false, sources = {}, options = {})
   let codemode;
   createCodemodeExtension()({ registerTool: (tool) => { codemode = tool; },
     on() {}, getAllTools: () => Object.values(definitions), getActiveTools: () => [],
-    getSettings: () => ({}), appendEntry() {} });
+    getPendingNamespaces: () => [], getSettings: () => ({}), appendEntry() {} });
   const originalExecute = codemode.execute;
   const definitions = { codemode, read: createReadToolDefinition(process.cwd()), bash: createBashToolDefinition(process.cwd()), ...overrides };
   const prototype = {};
