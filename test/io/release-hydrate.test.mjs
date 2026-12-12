@@ -23,7 +23,7 @@ import { buildNativeManifest } from "../../scripts/native-release-manifest.mjs";
 import { nativeExeName, nativePlatformKey } from "../../src/native-bin/resolve.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const VERSION = "1.1.0";
+const VERSION = "1.1.1";
 const PLATFORM_KEY = nativePlatformKey(process.platform, process.arch) ?? "linux-x64";
 const PLATFORM = PLATFORM_KEY.startsWith("win32") ? "win32" : "linux";
 const ARCH = "x64";
@@ -598,7 +598,7 @@ test("buildInstallBundles compiles a production git install without devDependenc
 	const installRoot = path.join(installContainer, "git-install");
 	const dir = await makeTempDir(t, "local-build-host-");
 	const managedRoot = path.join(dir, "agent", "install");
-	const releaseNm = path.join(managedRoot, "releases", "metis-1.9.0-test", "node_modules");
+	const releaseNm = path.join(managedRoot, "releases", "metis-1.10.0-test", "node_modules");
 	await mkdir(installRoot, { recursive: true });
 	await mkdir(releaseNm, { recursive: true });
 
@@ -659,7 +659,7 @@ test("buildInstallBundles compiles a production git install without devDependenc
 		await mkdir(path.dirname(target), { recursive: true });
 		await cp(source, target, { recursive: true, dereference: true });
 	}
-	await writeFile(path.join(managedRoot, "current-version"), "metis-1.9.0-test\n");
+	await writeFile(path.join(managedRoot, "current-version"), "metis-1.10.0-test\n");
 
 	assert.equal(existsSync(path.join(installRoot, "node_modules/typebox")), false);
 	assert.equal(await hasBundledJs(installRoot), false);

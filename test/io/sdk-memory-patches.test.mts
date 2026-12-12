@@ -19,8 +19,8 @@ const agentSessionModUrl = pathToFileURL(
   path.join(root, "node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js"),
 ).href;
 
-describe("Pi SDK memory patches (0035 & 0036)", () => {
-  it("0035: VirtualTranscriptContainer dehydrates far-offscreen cards and rehydrates on scroll or search", async () => {
+describe("Pi SDK memory patches (0025 & 0026)", () => {
+  it("0025: VirtualTranscriptContainer dehydrates far-offscreen cards and rehydrates on scroll or search", async () => {
     const { VirtualTranscriptCard, VirtualTranscriptContainer } = await import(virtualCardModUrl);
     const makeCardComponent = (label: string, lineCount: number) => ({
       render: () => Array.from({ length: lineCount }, (_, idx) => `${label}:line-${idx}`),
@@ -78,7 +78,7 @@ describe("Pi SDK memory patches (0035 & 0036)", () => {
     assert.equal(cards.every((c) => !c.isDehydrated), true);
   });
 
-  it("0035: view-only scroll redraw rehydrates offscreen cards and selectionRange pins selected cards", async () => {
+  it("0025: view-only scroll redraw rehydrates offscreen cards and selectionRange pins selected cards", async () => {
     const { VirtualTranscriptCard, VirtualTranscriptContainer } = await import(virtualCardModUrl);
     const { renderLayoutFrame } = await import(layoutModUrl);
     const makeCardComponent = (label: string, lineCount: number) => ({
@@ -132,7 +132,7 @@ describe("Pi SDK memory patches (0035 & 0036)", () => {
     assert.equal(cards[0].isDehydrated, false);
   });
 
-  it("0035: Appearance HistoryWindow descends into VirtualTranscriptContainer and hydrates scrolled cards", async () => {
+  it("0025: Appearance HistoryWindow descends into VirtualTranscriptContainer and hydrates scrolled cards", async () => {
     const { VirtualTranscriptCard, VirtualTranscriptContainer } = await import(virtualCardModUrl);
     const makeCardComponent = (label: string, lineCount: number) => ({
       render: () => Array.from({ length: lineCount }, (_, idx) => `${label}:line-${idx}`),
@@ -166,7 +166,7 @@ describe("Pi SDK memory patches (0035 & 0036)", () => {
     assert.equal(rows[0], "hw-0:line-0");
   });
 
-  it("0036: AgentSession.releaseArchivedToolResults and restoreArchivedToolResults preserve entry IDs", async () => {
+  it("0026: AgentSession.releaseArchivedToolResults and restoreArchivedToolResults preserve entry IDs", async () => {
     const { AgentSession } = await import(agentSessionModUrl);
     const largeBodyA = "A".repeat(16_384);
     const largeBodyB = "B".repeat(16_384);

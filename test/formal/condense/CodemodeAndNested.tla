@@ -2,7 +2,7 @@
 \* Boundary 3:
 \*   (A) Codemode model concurrency limiter (`createLimiter` in execute.js:244-259)
 \*   (B) Execution.finish() sync abort vs finally { tracker.close() } window
-\*       (0011-bound-codemode-execution.patch:946-1093)
+\*       (0008-bound-codemode-execution.patch:946-1093)
 \*   (C) Nested tool capture lifecycle (src/condense/nested-capture.ts:9-69)
 EXTENDS Naturals, Sequences, FiniteSets
 

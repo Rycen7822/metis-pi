@@ -1,6 +1,6 @@
 # 工具发现
 
-直接调用工具时使用 Metis `tool_search`（`model-only`）按需搜索并激活；在 Codemode JS 脚本内使用 Pi 1.9.0 原生 `await api(...)` 查询紧凑 TypeScript 签名。
+直接调用工具时使用 Metis `tool_search`（`model-only`）按需搜索并激活；在 Codemode JS 脚本内使用 Pi 1.10.0 原生 `await api(...)` 查询紧凑 TypeScript 签名。
 
 - **脚本外（`tool_search`）**：
   - `search`（默认）按关键词列出候选，激活由 `describe` 完成。传 `namespace` 可缩小范围；只传 `namespace` 则列出该分组及其可用说明。结果有 `nextOffset` 时，用相同条件和 `offset` 继续。
@@ -13,7 +13,7 @@ return await api("subagents", "neural_search", { query: "search file contents", 
 
 已经知道准确名称时可跳过搜索。多个操作共用一个工具名时，再向该工具查询操作参数，例如 `neural_search({ action: "describe", target: "grep" })`。工具发现只读取目录和参数定义；目标工具执行及权限检查由后续调用负责。
 
-脚本可直接调用启动时绑定的工具；新注册的工具从下一个脚本开始绑定。`tool_search` 读取当前会话目录并管理直接调用的激活与裁剪；`api()` 与 `ALL_TOOLS` 描述当前脚本的实际绑定。
+脚本可直接调用启动时绑定的工具；尚在连接中的命名空间（pending namespace）同样可在当前脚本内直接调用或由 `api()` 按需等待就绪，其他运行中新增的工具从下一个脚本开始绑定。`tool_search` 读取当前会话目录并管理直接调用的激活与裁剪；`api()` 与 `ALL_TOOLS` 描述当前脚本的绑定与连接中命名空间。
 
 已声明或已通过网关查看过的工具，同名但参数改变时会提示重新 `describe`。参数变更提示针对这些已知工具，搜索候选保持惰性。
 

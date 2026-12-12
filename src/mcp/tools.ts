@@ -11,7 +11,7 @@ import {
   type ContentBlock,
 } from "@earendil-works/pi-mcp";
 import type { ImageContent, TextContent, JsonValue } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, McpServerEntry, ToolDefinition, ToolNamespace } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 import { getMcpToolExposure, isRecord, mcpNamespace } from "./config.ts";
 import { detachString } from "../detach-string.ts";
@@ -189,6 +189,15 @@ const truncateSummary = (text: string | undefined): string | undefined => {
   if (!text) return undefined;
   return text.length <= MAX_SERVER_DESCRIPTION_CHARS ? text : `${text.slice(0, MAX_SERVER_DESCRIPTION_CHARS - 1).trimEnd()}…`;
 };
+export function serverNamespace(entry: McpServerEntry, instructions?: string): ToolNamespace {
+  const description = truncateSummary(mcpServerSummary(entry.config.description, instructions));
+  return {
+    name: mcpNamespace(entry.name),
+    aliases: [entry.name],
+    ...(description ? { description } : {}),
+    ...(instructions !== undefined ? { instructions } : {}),
+  };
+}
 const resultSchema = (schema?: Record<string, unknown>): TSchema => ({ type: "object", properties: {
   content: { type: "array", items: { title: "McpContent", type: "object", properties: {
     type: { enum: ["text", "image", "audio", "resource_link", "resource"] },
@@ -239,7 +248,6 @@ export function syncTools(
       type: tool.inputSchema.type ?? "object",
       properties: tool.inputSchema.properties ?? {},
     } as TSchema;
-    const description = truncateSummary(mcpServerSummary(server.entry.config.description, server.catalog.instructions));
     definitions.set(name, {
       name,
       label: `${server.entry.name}/${tool.name}`,
@@ -247,12 +255,7 @@ export function syncTools(
       parameters,
       outputSchema: resultSchema(tool.outputSchema),
       exposure: isDemoted ? "codemode" : configured === "codemode" ? "deferred" : configured,
-      namespace: {
-        name: mcpNamespace(server.entry.name),
-        aliases: [server.entry.name],
-        ...(description ? { description } : {}),
-        instructions: server.catalog.instructions,
-      },
+      namespace: serverNamespace(server.entry, server.catalog.instructions),
       annotations: server.cached ? undefined : tool.annotations,
       async execute(_id, args, signal, update) {
         const result = await server.callTool(tool, scope, args as Record<string, unknown>, {

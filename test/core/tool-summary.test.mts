@@ -147,9 +147,17 @@ test("QuickJS toolSummary(label, fn) isolates concurrent groups, propagates retu
         caughtNullProto = true;
       }
       await tools.echo({ label: "ungrouped-tail" });
-      return { r1, pA, pB, pC, caught, caughtNullProto };
+      const pendingValue = await toolSummary("Pending phase", async (s) => {
+        return await s.mcp.slow.fetch({ id: 7 });
+      });
+      return { r1, pA, pB, pC, caught, caughtNullProto, pendingValue };
       `,
       {
+        pendingNamespaces: ["mcp__slow"],
+        executePending: async (name, args, ctx) => {
+          callAttribution.push({ label: `${name}:${(args as { id: number }).id}`, groupId: ctx.groupId });
+          return `pending:${name}`;
+        },
         onGroupStart: (ev) => startedGroups.push(ev),
         onGroupEnd: (ev) => endedGroups.push(ev),
       },
@@ -162,6 +170,7 @@ test("QuickJS toolSummary(label, fn) isolates concurrent groups, propagates retu
       pC: "ok:c-1",
       caught: "boom",
       caughtNullProto: true,
+      pendingValue: "pending:mcp__slow__fetch",
     });
     assert.deepEqual(
       startedGroups.map((g) => g.summary),
@@ -177,6 +186,7 @@ test("QuickJS toolSummary(label, fn) isolates concurrent groups, propagates retu
         "Sync Child 2",
         "Failing phase",
         "Unstringifiable throw",
+        "Pending phase",
       ],
     );
     const groupByLabel = new Map(startedGroups.map((g) => [g.summary, g.id]));
@@ -206,6 +216,7 @@ test("QuickJS toolSummary(label, fn) isolates concurrent groups, propagates retu
     assert.equal(attrByCall.get("sc-2"), groupByLabel.get("Sync Child 2"));
     assert.equal(attrByCall.get("fail-1"), groupByLabel.get("Failing phase"));
     assert.equal(attrByCall.get("ungrouped-tail"), undefined);
+    assert.equal(attrByCall.get("mcp__slow__fetch:7"), groupByLabel.get("Pending phase"));
 
     const failEnd = endedGroups.find((e) => e.id === groupByLabel.get("Failing phase"));
     assert.equal(failEnd?.ok, false);

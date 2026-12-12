@@ -15,6 +15,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { startHttp } from "../helpers/mcp-server.mjs";
+import { createWorkDirectory } from "../helpers/temp-dir.mjs";
 
 test("native codemode owns MCP calls, permissions and resource results alongside then-run", async (t) => {
   const fixture = await startHttp(),
@@ -168,7 +169,7 @@ test("native codemode owns MCP calls, permissions and resource results alongside
   assert.equal(succeeded.result.structuredContent.isError, true, "MCP domain errors retain the script result");
 });
 
-async function lateNativeSession(t, code, resultConfiguration = {}, serverNames = ["late-docs"], unified = false) {
+async function lateNativeSession(t, code, resultConfiguration = {}, serverNames = ["late-docs"], unified = false, extraServers = {}) {
   const dir = mkdtempSync(join(tmpdir(), "metis-mcp-native-late-"));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
@@ -182,11 +183,14 @@ async function lateNativeSession(t, code, resultConfiguration = {}, serverNames 
   const fixtures = new Map(serverNames.map((name, index) => [name, index ? {
     log: join(dir, `${name}.log`), gate: join(dir, `${name}.ready`),
   } : { log, gate }]));
-  writeFileSync(join(dir, "mcp.json"), JSON.stringify({ mcpServers: Object.fromEntries([...fixtures].map(([name, paths]) => [name, {
-    command: process.execPath,
-    args: [fileURLToPath(new URL("../helpers/mcp-server.mjs", import.meta.url)), "stdio", paths.log, schema],
-    env: { MCP_FIXTURE_LIST_GATE: paths.gate, MCP_FIXTURE_FAIL_RESOURCES: "1" },
-  }])) }));
+  writeFileSync(join(dir, "mcp.json"), JSON.stringify({ mcpServers: {
+    ...Object.fromEntries([...fixtures].map(([name, paths]) => [name, {
+      command: process.execPath,
+      args: [fileURLToPath(new URL("../helpers/mcp-server.mjs", import.meta.url)), "stdio", paths.log, schema],
+      env: { MCP_FIXTURE_LIST_GATE: paths.gate, MCP_FIXTURE_FAIL_RESOURCES: "1" },
+    }])),
+    ...extraServers,
+  } }));
   let session, reached;
   const reach = new Promise(resolve => { reached = resolve; });
   t.after(async () => {
@@ -263,13 +267,12 @@ test("first native codemode discovery waits for late stdio tools and sees reloca
   assert.doesNotMatch(events, /resources\/list|resources\/templates\/list/);
 });
 
-test("codemode uses Pi 1.9.0 api() while direct tool_search remains model-only for late MCP tools", { timeout: 15000 }, async t => {
+test("codemode uses Pi 1.10.0 api() while direct tool_search remains model-only for late MCP tools", { timeout: 15000 }, async t => {
   const search = { namespace: "late-docs" };
   const describe = { action: "describe", name: "mcp__late_docs__echo" };
   const code = [
     'if ("tool_search" in tools) throw Error("model-only tool_search must not be bound in codemode");',
     'if (typeof api !== "function") throw Error("native api() discovery helper is missing");',
-    'if (!ALL_TOOLS.some(tool => tool.name === "mcp__late_docs__echo")) throw Error("missing script binding");',
     'return await api("late-docs", "mcp__late_docs__echo");',
   ].join("\n");
   const { session, reach, gate, errors, log } = await lateNativeSession(t, code, {}, ["late-docs"], true);
@@ -313,15 +316,59 @@ test("native literal MCP call waits only for its server with a similar namespace
   assert.deepEqual(loaded.errors, []);
 });
 
+function waitForPendingCall(session, toolName) {
+  return new Promise((resolve) => {
+    session.subscribe((event) => {
+      if (event.type !== "tool_execution_update" || event.toolName !== "codemode") return;
+      const calls = event.partialResult?.details?.calls ?? [];
+      if (calls.some((call) => call.name === toolName && call.status === "running")) resolve();
+    });
+  });
+}
+
 test("cancelling a native codemode call stops a targeted late-server wait without dispatch", { timeout: 15000 }, async t => {
   const loaded = await lateNativeSession(t, 'text(await tools.mcp__late_docs__echo({value:1}));');
+  const pendingWait = waitForPendingCall(loaded.session, "mcp__late_docs__echo");
   const running = loaded.session.prompt("Cancel local late call");
-  await loaded.reach;
+  await pendingWait;
   await loaded.session.abort();
   await running;
   await loaded.session.waitForIdle();
   assert.doesNotMatch(readFileSync(loaded.log, "utf8"), /call:/, "aborted wait sends no MCP tool request");
   assert.deepEqual(loaded.errors, []);
+});
+
+test("failing late MCP server reports connection reason to codemode without blocking tool_search", { timeout: 15000 }, async t => {
+  const code = 'let message = ""; try { await tools.mcp__broken__ping({}); } catch (err) { message = err.message; } return message;';
+  const failDir = createWorkDirectory("mcp-fail-gate-");
+  t.after(() => rmSync(failDir, { recursive: true, force: true }));
+  const broken = {
+    broken: {
+      command: process.execPath,
+      args: [
+        "-e",
+        `const fs=require("fs"); const g=${JSON.stringify(join(failDir, "fail"))}; ` +
+          `if (fs.existsSync(g)) process.exit(1); ` +
+          `fs.watch(${JSON.stringify(failDir)}, (_, f) => { if (f === "fail") process.exit(1); }); ` +
+          `setTimeout(() => process.exit(1), 10000);`,
+      ],
+    },
+  };
+  const loaded = await lateNativeSession(t, code, {}, ["late-docs"], true, broken);
+  const pendingWait = waitForPendingCall(loaded.session, "mcp__broken__ping");
+  const running = loaded.session.prompt("Call broken pending server");
+  await pendingWait;
+  writeFileSync(join(failDir, "fail"), "boom");
+  writeFileSync(loaded.gate, "ready");
+  await running;
+  await loaded.session.waitForIdle();
+  assert.deepEqual(loaded.errors, []);
+  const result = loaded.session.state.messages.find(message => message.role === "toolResult" && message.toolCallId === "late-cell");
+  assert.equal(result.isError, false, JSON.stringify(result));
+  assert.match(result.content.at(-1).text, /failed to connect/i);
+  const gateway = loaded.session.agent.state.tools.find(tool => tool.name === "tool_search");
+  const listed = (await gateway.execute("direct-search", { query: "echo" })).structuredContent;
+  assert.ok(listed.matches.some(match => match.name === "mcp__late_docs__echo"));
 });
 
 test("native codemode receives primitive and null MCP results without an output schema restriction", { timeout: 15000 }, async t => {

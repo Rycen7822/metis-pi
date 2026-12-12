@@ -1260,7 +1260,7 @@ test("loading src/tui-host/entry.ts in a fresh Node process loads ZERO @earendil
 	assert.deepEqual(parsed.bad, []);
 });
 
-test("cli host adapter models.list, models.refresh, and model.set use Pi 1.9.0 ModelRuntime methods", async () => {
+test("cli host adapter models.list, models.refresh, and model.set use Pi 1.10.0 ModelRuntime methods", async () => {
 	const catalog = [
 		{
 			provider: "openai",
@@ -4457,7 +4457,7 @@ test("cutover host contracts: fail-closed metis-pi.toml, live-leaf /tree, auth l
 	invWidgetHost.dispose();
 });
 
-test("cli host supports Pi 1.9.0 model label/rank, auth labels, cold login catalog, and invalid keybindings warnings", async (t) => {
+test("cli host supports Pi 1.10.0 model label/rank, auth labels, cold login catalog, and invalid keybindings warnings", async (t) => {
 	const tmpAgentDir = mkdtempSync(path.join(os.tmpdir(), "metis-pi19-host-"));
 	t.after(() => rmSync(tmpAgentDir, { recursive: true, force: true }));
 	const kbPath = path.join(tmpAgentDir, "keybindings.json");

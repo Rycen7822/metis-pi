@@ -30,12 +30,15 @@ test("analyzeSystemPrompt splits XML sections, ignores fenced tags, and avoids d
     "<skills>",
     "<available_skills><skill><name>debug</name><description>Find bugs</description><location>/s/debug</location></skill></available_skills>",
     "</skills>",
+    "<model>",
+    "You are powered by the model mock-model.",
+    "</model>",
     "<cwd>\n/home/u/repo\n</cwd>",
     "Extra prompt note from my-ext plugin",
   ].join("\n");
 
   const sections = findPromptSections(prompt);
-  assert.deepEqual(sections.map((s) => s.name), ["tools", "rules", "docs", "project_context", "skills", "cwd"]);
+  assert.deepEqual(sections.map((s) => s.name), ["tools", "rules", "docs", "project_context", "skills", "model", "cwd"]);
 
   const items = analyzeSystemPrompt(
     prompt,
@@ -63,6 +66,9 @@ test("analyzeSystemPrompt splits XML sections, ignores fenced tags, and avoids d
 
   const sys = items.find((i) => i.id === "base-prompt");
   assert.ok(sys);
+  const modelSection = sys.sections?.find((s) => s.label === "Model");
+  assert.ok(modelSection);
+  assert.match(modelSection.text, /mock-model/);
   const customTool = items.find((i) => i.label === "custom_search");
   assert.ok(customTool);
   const promptRefSections = (customTool.sections ?? []).filter((s) => s.countedInSystemPrompt);

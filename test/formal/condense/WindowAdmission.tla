@@ -1,5 +1,5 @@
 ---------------- MODULE WindowAdmission ----------------
-\* Owner: SDK patch0010: selected path-order tail admission; cache retention never changes returned records.
+\* Owner: SDK patch0007: selected path-order tail admission; cache retention never changes returned records.
 EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS Shape, Capacity, Passes, Policy, Interleave, DropCold
 Sizes == CASE Shape = "mixed" -> <<2,1,2,1>>

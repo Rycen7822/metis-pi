@@ -1,162 +1,162 @@
 {
   "schemaVersion": 1,
-  "piVersion": "1.9.0",
-  "upstreamCommit": "1a6ac0bd5f435e21e35f1f9314ac24765664820d",
+  "piVersion": "1.10.0",
+  "upstreamCommit": "23b38e60d3506a7fefc2b31db65e680f4d7a8350",
   "patches": [
     {
       "file": "0000-physical-workspace-bundling.patch",
-      "sha256": "09487ca28de0f1dcf399938e835f738abf7f533dd02e9a74b976c66739cb3e4e"
+      "sha256": "51128f08f413238347f441c191dcab55540b1b0722f01a2f79559f409968a104"
     },
     {
       "file": "0001-reuse-visible-row-composition.patch",
-      "sha256": "3973f18535f9e8bee221c2c61b4c8017687b76a44d66d30763294eed5a35368c"
+      "sha256": "82e49c6cf461698c751d97c64b8b0b3da3bda3417e1b88883b8c42e6c43336f9"
     },
     {
-      "file": "0003-load-session-bodies-on-demand.patch",
-      "sha256": "158e7a36fa0b3f2e86b01c6d42278e294c88b62db8ffbfdd45f4d48af419df3e"
+      "file": "0002-load-session-bodies-on-demand.patch",
+      "sha256": "ff51311f3d388902fd7e9ce6d3055cd7d95a5b29e40b7aa1dd432cc88638a37e"
     },
     {
-      "file": "0004-preview-session-trees-without-history-bodies.patch",
-      "sha256": "8fb2d1b63ed6c53f0cdc670e1af516864043393d64d7ca8407b132637446ae06"
+      "file": "0003-preview-session-trees-without-history-bodies.patch",
+      "sha256": "e9b9456ac6987c157095b17a802439ce390df57d8ee8bf5a82042a7f5649ccd3"
     },
     {
-      "file": "0006-preserve-oauth-login-continuity.patch",
-      "sha256": "5eed0ef140bdcc598e2e3efb5c56df63b6ef197e9d993224466395ccd41e1f40"
+      "file": "0004-preserve-oauth-login-continuity.patch",
+      "sha256": "1a20e4c74b3601a18be9364ee5ff70da0697aad6a6110867066c189d53824693"
     },
     {
-      "file": "0007-separate-message-display-headers.patch",
-      "sha256": "66446ecefb2d515bac8851049c190c94aa5211c21ff192411add6f5f6ec26b6a"
+      "file": "0005-separate-message-display-headers.patch",
+      "sha256": "e7a5d60232c479a8f56aaefb227ff5d6cc63fa0578b442e0276222e4dcbae73e"
     },
     {
-      "file": "0009-share-embedded-transcript-primitives.patch",
-      "sha256": "e488cc8a209dc4171ec574f5e15f8ab402dd633ee88e5e75fdd2bebb9ad2239b"
+      "file": "0006-share-embedded-transcript-primitives.patch",
+      "sha256": "3a50b22bb3473f5d019c349904a27e25fd1403a2aa7badbb10fc1135d4543006"
     },
     {
-      "file": "0010-stream-session-projections.patch",
-      "sha256": "1fc5fb61cb23a496696f7fa21813779bff872bce9bea8e83daf930526d759681"
+      "file": "0007-stream-session-projections.patch",
+      "sha256": "9d0933028ed6d542a1633c21157ee3a73a988b27ceb271b7ab7fb15cb1f5e4e7"
     },
     {
-      "file": "0011-bound-codemode-execution.patch",
-      "sha256": "5912b68c32234b89003886c373f2e324054a53d70c16261f04133a858725418f"
+      "file": "0008-bound-codemode-execution.patch",
+      "sha256": "9967ccd96351261fd60064b6fa8f381933d1097d3ebfc388fbfd4cf14759f21e"
     },
     {
-      "file": "0012-add-programmatic-read-pages.patch",
-      "sha256": "40429c9742b65317f865664270dc47d5746e289844d76820ce90bdc708e99073"
+      "file": "0009-add-programmatic-read-pages.patch",
+      "sha256": "878847891c99d3b71b2ff760fdcff8f20849b5cb455f68daad508a73369eeed0"
     },
     {
-      "file": "0013-refresh-metis-catalog-from-cli.patch",
-      "sha256": "fd9b737e474054ad6776da29db71fd84e28203fad04105f5ce3c7de81a567f1a"
+      "file": "0010-refresh-metis-catalog-from-cli.patch",
+      "sha256": "3a326691a2564d52fdf07dd47db30b92892a8daa7921edc2bd22e83533d729c2"
     },
     {
-      "file": "0014-cap-automatic-compaction.patch",
-      "sha256": "832bd003cb99c1f532edeed541c93c55c3da0f0e14296dbc2d119adf23210214"
+      "file": "0011-cap-automatic-compaction.patch",
+      "sha256": "657299fd7f11cad2b07f65a979806bff3bfcc6b7e773dc42c7bd489290f468e1"
     },
     {
-      "file": "0015-retain-status-row-text.patch",
-      "sha256": "7ef86e1377c7a21fd68902902da674c2b64caa8d022840a0b59c73fe156e10b1"
+      "file": "0012-retain-status-row-text.patch",
+      "sha256": "a19ce26786f08e8805db782a26f45eed5771301e898345262012310d7d30d91a"
     },
     {
-      "file": "0016-load-codemode-store-by-metadata.patch",
-      "sha256": "27057921773d510e4b6037d99fd0ecd73f1e4ee6f0887ac2f2fb2c9f3bc3ca51"
+      "file": "0013-load-codemode-store-by-metadata.patch",
+      "sha256": "26260df11162eae7b12e69e6f5a608fe1eadf0ea78ec97ac6172a2b78d134a5b"
     },
     {
-      "file": "0018-observe-prepared-provider-requests.patch",
-      "sha256": "1d1555461dfe9c3bae661c2bd8f58afb6438d285076969cb263487aada7cb8c5"
+      "file": "0014-observe-prepared-provider-requests.patch",
+      "sha256": "54d4a3e3e672c6ba1ae3153146ea6dbdadd294d7570eda8f5d1aa138d29ba9d5"
     },
     {
-      "file": "0019-project-session-messages-on-demand.patch",
-      "sha256": "47e55df4d3befd349416b82489dd77a24f207f6bcd0fa1944b80803ed83a4af2"
+      "file": "0015-project-session-messages-on-demand.patch",
+      "sha256": "bfe054581c8c505e1be79d6f7c6e1f94a19e9a50265ccd142b6a84de9c535925"
     },
     {
-      "file": "0020-stabilize-tool-declarations.patch",
-      "sha256": "41a6c45d709a01d41820769d91891b257d331e7d77767b0c0fc5059de7b90b01"
+      "file": "0016-stabilize-tool-declarations.patch",
+      "sha256": "248155b7d15302355ba65ea303095a30b63344e03099dfc419824d07ab4f0024"
     },
     {
-      "file": "0021-avoid-buffering-completion-events.patch",
-      "sha256": "fef667bd5ad1d37d23431613c33cc1950e799538dfaa98ead1562055bd3c9c3e"
+      "file": "0017-avoid-buffering-completion-events.patch",
+      "sha256": "94533633195317fd253c9fccd5aa74dc9ce795bcc106a638a2ef0c4432183aae"
     },
     {
-      "file": "0023-share-restored-history-and-retire-cold-bodies.patch",
-      "sha256": "fc60a52afd19f6aecfb33e2ec0d538501601055b4a86b3c3ff2d1f73a9e5d463"
+      "file": "0018-share-restored-history-and-retire-cold-bodies.patch",
+      "sha256": "305b0d96d2e86c3c4668823a9b057df65233ca062be4cbae03ebca6301f79c42"
     },
     {
-      "file": "0024-bound-unknown-tool-previews.patch",
-      "sha256": "9a19e24a5cffe6370fa6a7c75fa38486966f5cef766d827638438721474854e8"
+      "file": "0019-bound-unknown-tool-previews.patch",
+      "sha256": "f55be805ead2a0dc69d0d241bf55f35ee724787e625d5b3c3f38fb3cf486f6b3"
     },
     {
-      "file": "0026-insert-html-payload-last.patch",
-      "sha256": "a859057d166381ed299a2ec3c7c3e337a98bf058464a58b46fbf24a9f306fc80"
+      "file": "0020-insert-html-payload-last.patch",
+      "sha256": "681baa13ce3a2cfa71397524cddf6dd94a90a0f98b970a313238bb1efeda1e79"
     },
     {
-      "file": "0027-load-resume-search-bodies-on-demand.patch",
-      "sha256": "7a9909d723ffdd39104779b3e858811f57cbb401cc36cf420d79bd695570765f"
+      "file": "0021-load-resume-search-bodies-on-demand.patch",
+      "sha256": "34f37ad92bd1b8e1d1c4b0498fe5353aa2197722cf5c4a9b0da683b3d146f936"
     },
     {
-      "file": "0028-reuse-stable-streaming-markdown.patch",
-      "sha256": "2e7063be3473d6e9356729df6934a66dde334a2d8031e12c3d635cf081fa528f"
+      "file": "0022-reuse-stable-streaming-markdown.patch",
+      "sha256": "9d8917147f0c1b1660b68d0b99187d25bd09c9c4c26b37787eefbd443fbf84a3"
     },
     {
-      "file": "0029-report-received-tool-arguments.patch",
-      "sha256": "a3c3e67c206a0dbc684704af836c7e29ca18cd655e527c77bc101c2fc7985607"
+      "file": "0023-report-received-tool-arguments.patch",
+      "sha256": "b68de3ff2f9308d23cbe6e33831a4d58f5e5f7e4289315abb2898300b39b63c5"
     },
     {
-      "file": "0033-avoid-full-history-on-live-cache-notices.patch",
-      "sha256": "e1543de357748ed2ce6e4f75cbc371f1f2723fa6fefeaa403dc2c55909931998"
+      "file": "0024-avoid-full-history-on-live-cache-notices.patch",
+      "sha256": "821c2751b1436d6ee61e03f42035dce5279e0c90418b57668c91d46faa1b0024"
     },
     {
-      "file": "0035-dehydrate-offscreen-transcript-cards.patch",
-      "sha256": "6c5f5e232447a6933843d7366d52737a0b79952d13668494359d0afc0bbdbb56"
+      "file": "0025-dehydrate-offscreen-transcript-cards.patch",
+      "sha256": "d3cd80ad2526997b5832327ebb62a1624daac8d8bbf84c27ce2add272382f1d2"
     },
     {
-      "file": "0036-release-archived-tool-results-in-agent-state.patch",
-      "sha256": "d52ea56f8135ae1ff03fe9ede3a64b30a57673683417469e63ace37131bd7758"
+      "file": "0026-release-archived-tool-results-in-agent-state.patch",
+      "sha256": "7ae6694b968f0ed96e9b3a9f07f91efbbf07ce65768482780d54af224536dcfc"
     },
     {
-      "file": "0037-native-host-bootstrap.patch",
-      "sha256": "0d512055da2ca005cfae58ecf9519adf550167b8bd53dec081315b301eecd365"
+      "file": "0027-native-host-bootstrap.patch",
+      "sha256": "38b19771c98533888b1f92cc8978c8766dac8c447f6912e8fab86dd864ca1e3d"
     },
     {
-      "file": "0038-bounded-history-view-entry-link.patch",
+      "file": "0028-bounded-history-view-entry-link.patch",
       "sha256": "44c78c88ae5bda456d878e052902e66144ab678f9a7583bb00c6835f8fb24a92"
     },
     {
-      "file": "0039-native-ui-extension-mode.patch",
-      "sha256": "953fce60085e1efb9d3e3316154b7a3c4630f7b357461515ff092216aef80cea"
+      "file": "0029-native-ui-extension-mode.patch",
+      "sha256": "6ae7f81e9402d32e5e59732c2d61f5b637dab9210f51f57ed2e6ac20f4e8b42d"
     },
     {
-      "file": "0040-optimize-session-store-and-branch-cache.patch",
-      "sha256": "b6f3bcc6013f7438e68ea4dc01db35940ce316d030655692f72c1e9e23d04d7f"
+      "file": "0030-optimize-session-store-and-branch-cache.patch",
+      "sha256": "d358778aacc4c4ced708026ddcddc529df2f57fc8217b187d21ce0f5ae0ce20f"
     },
     {
-      "file": "0041-binary-session-index-hottail.patch",
-      "sha256": "17c8a76c77418a9f58f2b50f38fa058499f93c41147ed20992f3d9b6a9361e54"
+      "file": "0031-binary-session-index-hottail.patch",
+      "sha256": "6a8cab4d120a14647d6c65205c933484a120f2568ac6f4eb22953f380f124a5b"
     },
     {
-      "file": "0042-fast-extension-dispatch-and-projection.patch",
-      "sha256": "f20b75b46200cbac5a2ba928321f7bbee189e1ac7d67314410dfd01a10538c00"
+      "file": "0032-fast-extension-dispatch-and-projection.patch",
+      "sha256": "94fd55f6ec4980ec68f65c6943b1ded28962850dd22bc075943e8f149f6b7b55"
     },
     {
-      "file": "0043-bundle-headless-and-extension-bundle.patch",
-      "sha256": "ad8b0c2e78ddd056b71c8de813d4c2ef16372245a4e733542ac26a2cdade70b2"
+      "file": "0033-bundle-headless-and-extension-bundle.patch",
+      "sha256": "e1e8c26069ea7a4c211053b170984f326922d642b65f0bba41b11ee0e4b1b26f"
     },
     {
-      "file": "0044-cold-model-catalog-and-lazy-deps.patch",
-      "sha256": "4f97bf4fcce5a05329355f1a4833f1c888704cad9076e96053d37ee653509299"
+      "file": "0034-cold-model-catalog-and-lazy-deps.patch",
+      "sha256": "4368f629bcff834d2918662ad8360096f09a8d5f0925b78c2133a06d65f267b4"
     },
     {
-      "file": "0045-sqlite-session-store.patch",
-      "sha256": "bd529ff65db5207ac052eb1c59d7f24e49a60eeb6b5aa2efa63f20f0b0d1e07b"
+      "file": "0035-sqlite-session-store.patch",
+      "sha256": "c000e8059f65118e8e1708ec8405456138114cd8f5c691c9ff623c3da732db98"
     },
     {
-      "file": "0046-tool-summary-codemode-and-bash.patch",
-      "sha256": "76d6a45ad6024cdb2361db12de30fb9588082043325e3790553a5429ddd1e404"
+      "file": "0036-tool-summary-codemode-and-bash.patch",
+      "sha256": "6641fa831cf48974f6517f7096344ef3acd19fcc8afb3468bc9d7b3d94e354bb"
     }
   ],
-  "patchSet": "2dabe6fee27ce3b7072cf1533c89b2b3a05c9b0b82d134787ceb6ebd70e5d5e8",
+  "patchSet": "952152c1731dfcd5ced6954c09406c9f0508527853aa8425295138ad79e8b622",
   "archive": {
-    "file": "pi-1.9.0.tgz",
-    "sha256": "828155807fa6d1e48121d217726c12b9e61722abff805d2124b9d5fc3497ed5f",
-    "bytes": 7824848,
-    "unpackedBytes": 34042880
+    "file": "pi-1.10.0.tgz",
+    "sha256": "7137f451668f3585e383793ac16395c6a906fa6c60af7939004df851d9da27e6",
+    "bytes": 7905102,
+    "unpackedBytes": 34341097
   }
 }

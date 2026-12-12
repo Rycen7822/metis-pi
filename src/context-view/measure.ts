@@ -39,6 +39,7 @@ const SECTION_PARTS: Record<string, { id: string; label: string }> = {
   docs: DOCUMENTATION_BLOCK,
   addendum: { id: "base-prompt:appended", label: "Addendum" },
   cwd: { id: "base-prompt:current-dir", label: "Current Dir" },
+  model: { id: "base-prompt:model", label: "Model" },
   project_context: { id: "base-prompt:context-files", label: INSTRUCTION_FILES_LABEL },
   skills: { id: "base-prompt:skills", label: SKILLS_LABEL },
 };
@@ -118,7 +119,7 @@ function findBulletSpan(prompt: string, start: number): TextSpan | undefined {
 }
 
 export function findSectionToolBlocks(prompt: string, sections: readonly PromptSection[]): LocatedPromptBlock[] {
-  const order = ["tools", "rules", "docs", "addendum", "project_context", "skills", "cwd"];
+  const order = ["tools", "rules", "docs", "addendum", "project_context", "skills", "model", "cwd"];
   return sections.flatMap((section): LocatedPromptBlock[] => {
     if (section.name !== "tools" && section.name !== "rules") return [];
     const block = section.name === "tools" ? AVAILABLE_TOOLS_BLOCK : GUIDELINES_BLOCK;

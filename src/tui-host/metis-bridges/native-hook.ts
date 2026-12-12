@@ -2,7 +2,6 @@ export const NATIVE_UI_MODE = "native-ui" as const;
 export const METIS_BRIDGE_REGISTRY_SYMBOL = Symbol.for("metis-pi.native-bridge-registry.v1");
 const NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL = Symbol.for("metis-pi.native-ui-host-active-count.v1");
 
-/** Runtime check compatible with both stock Pi 1.8.0 types and native-host patch 0039. */
 export function isNativeUiMode(ctx: unknown): boolean {
 	return Boolean(ctx && typeof ctx === "object" && (ctx as { mode?: unknown }).mode === NATIVE_UI_MODE);
 }

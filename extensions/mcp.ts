@@ -23,6 +23,7 @@ export default function mcp(pi: ExtensionAPI) {
   const owned = new Map<string, ToolDefinition>();
   let servers = new Map<string, McpServerSession>();
   let ready = new Map<string, Promise<void>>();
+  const pendingSettles = new Map<string, (reportFailure: boolean) => void>();
   let current: ExtensionContext;
   let generation = 0,
     trusted = false,
@@ -103,10 +104,65 @@ export default function mcp(pi: ExtensionAPI) {
     }
   }
 
+  const isIndirectExposure = (exposure: string | undefined) => exposure === "codemode" || exposure === "deferred";
+
+  function hasIndirectTools(entry: McpConfiguration["servers"][number]): boolean {
+    return (
+      isIndirectExposure(entry.config.exposure ?? "codemode") ||
+      Object.values(entry.config.toolExposure ?? {}).some(isIndirectExposure)
+    );
+  }
+
+  function pendingFailureReason(server: McpServerSession): string | undefined {
+    if (server.state === "needs-auth") return server.error ?? `Sign in with pi mcp login ${server.entry.name}`;
+    if (server.state === "failed" || server.error) {
+      return server.error ?? `MCP server "${server.entry.name}" failed to connect`;
+    }
+    return undefined;
+  }
+
+  function settleAllPending(): void {
+    for (const finish of [...pendingSettles.values()]) finish(false);
+  }
+
+  function registerPending(server: McpServerSession, epoch: number): ((reportFailure: boolean) => void) | undefined {
+    const name = server.entry.name;
+    pendingSettles.get(name)?.(false);
+    if (!runtime || !hasIndirectTools(server.entry)) return undefined;
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    pi.registerPendingNamespace(runtime.serverNamespace(server.entry), promise);
+    let settled = false;
+    const finish = (reportFailure: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (pendingSettles.get(name) === finish) pendingSettles.delete(name);
+      if (generation === epoch && servers.get(name) === server) sync();
+      const reason = reportFailure ? pendingFailureReason(server) : undefined;
+      if (reason) reject(new Error(reason));
+      else resolve();
+    };
+    pendingSettles.set(name, finish);
+    return finish;
+  }
+
+  async function runWithPending(
+    server: McpServerSession,
+    run: () => Promise<unknown>,
+    epoch = generation,
+  ): Promise<void> {
+    const finish = server.catalog.tools.length === 0 ? registerPending(server, epoch) : undefined;
+    try {
+      await run().catch(() => {});
+    } finally {
+      finish?.(true);
+    }
+  }
+
   async function toggleServer(serverName: string, enabled: boolean): Promise<void> {
     const entry = config?.servers.find((item) => item.name === serverName);
     enabledOverrides.set(serverName, enabled);
     if (!enabled) {
+      pendingSettles.get(serverName)?.(false);
       const existing = servers.get(serverName);
       servers.delete(serverName);
       ready.delete(serverName);
@@ -133,11 +189,11 @@ export default function mcp(pi: ExtensionAPI) {
     try {
       const restored = await server.restore().catch(() => false);
       if (!restored && !server.closed && generation === epoch) {
-        await server.discover(true).catch(() => {});
+        await runWithPending(server, () => server.discover(true), epoch);
       }
     } finally {
-      done();
       if (generation === epoch && servers.get(entry.name) === server) sync();
+      done();
     }
   }
 
@@ -152,7 +208,7 @@ export default function mcp(pi: ExtensionAPI) {
       getErrors: () => config?.errors ?? [],
       reconnect: async (serverName) => {
         const selected = [...servers.values()].filter((s) => !serverName || s.entry.name === serverName);
-        await Promise.all(selected.map((s) => s.refresh().catch(() => {})));
+        await Promise.all(selected.map((s) => runWithPending(s, () => s.refresh())));
       },
       authenticate: async (serverName, mode) => {
         const target = servers.get(serverName);
@@ -177,7 +233,7 @@ export default function mcp(pi: ExtensionAPI) {
           return;
         }
         if (target && (await target.authorizationChanged().catch(() => false))) {
-          await target.discover(true).catch(() => {});
+          await runWithPending(target, () => target.discover(true));
           sync();
           current?.ui.notify(`Refreshed OAuth authorization for "${serverName}".`, "info");
           return;
@@ -217,7 +273,7 @@ export default function mcp(pi: ExtensionAPI) {
       active = pi.getActiveTools();
     const activate = (name: string) => {
       if (active.includes(name)) return;
-      if (all.some((tool) => tool.name === name && tool.reachesTools)) active.push(name);
+      if (all.some((tool) => tool.name === name && (name === "codemode" || tool.reachesTools))) active.push(name);
       else if (!warnings.has(name)) {
         warnings.add(name);
         current.ui.notify(
@@ -249,6 +305,7 @@ export default function mcp(pi: ExtensionAPI) {
       current = ctx;
       trusted = ctx.isProjectTrusted();
       warnings.clear();
+      settleAllPending();
       const old = [...servers.values()];
       servers = new Map();
       ready = new Map();
@@ -298,17 +355,23 @@ export default function mcp(pi: ExtensionAPI) {
       else missing.push(task);
     }));
     if (missing.length > 0 && epoch === generation) {
+      const queued = missing.map((task) => ({ ...task, finishPending: registerPending(task.server, epoch) }));
       void (async () => {
         let index = 0;
         await Promise.all([0, 1].map(async () => {
-          while (index < missing.length && epoch === generation) {
-            const task = missing[index++];
+          while (index < queued.length && epoch === generation) {
+            const task = queued[index++];
             if (!task.server.closed) await task.server.discover(true).catch(() => {});
+            if (task.finishPending) task.finishPending(true);
+            else if (generation === epoch && servers.get(task.server.entry.name) === task.server) sync();
             task.done();
           }
         }));
         // A reload/shutdown also releases callers waiting for queued servers that never opened.
-        for (const task of missing) task.done();
+        for (const task of queued) {
+          task.finishPending?.(false);
+          task.done();
+        }
       })();
     } else {
       for (const task of missing) task.done();
@@ -347,6 +410,7 @@ export default function mcp(pi: ExtensionAPI) {
   });
   pi.on("session_shutdown", async () => {
     generation++;
+    settleAllPending();
     enabledOverrides.clear();
     nativeMcpBridge?.onSessionTransition("session_shutdown");
     nativeMcpBridge = undefined;
@@ -377,7 +441,7 @@ export default function mcp(pi: ExtensionAPI) {
           ctx.ui.notify("No matching MCP server", "warning");
           return;
         }
-        await Promise.all(selected.map((server) => server.refresh().catch(() => {})));
+        await Promise.all(selected.map((server) => runWithPending(server, () => server.refresh())));
       } else if (action) {
         ctx.ui.notify("Usage: /mcp [reload | refresh [server]]. Add/login/logout: pi mcp ...", "info");
         return;

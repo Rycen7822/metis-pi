@@ -54,6 +54,14 @@ function rates(value: unknown): ModelCost | undefined {
   }
 }
 
+const astraSpec: { maxTokens: number; cost: ModelCost } = {
+  maxTokens: 128_000,
+  cost: {
+    input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10,
+    tiers: [{ inputTokensAbove: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }],
+  },
+};
+
 // Published standard API rates per MTok. The account catalog supplies the
 // route's context and reasoning limits, while these specs fill required gaps.
 const publishedSpecs = new Map<string, { maxTokens: number; cost: ModelCost }>([
@@ -61,8 +69,8 @@ const publishedSpecs = new Map<string, { maxTokens: number; cost: ModelCost }>([
   ["gpt-6.2-sol", { maxTokens: 128_000, cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5,
     tiers: [{ inputTokensAbove: 272_000, input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }] } }],
   // https://developers.openai.com/api/docs/models/gpt-6.2-astra
-  ["gpt-6.2-astra", { maxTokens: 128_000, cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10,
-    tiers: [{ inputTokensAbove: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }] } }],
+  ["gpt-6.2-astra", astraSpec],
+  ["gpt-6.3-astra", astraSpec],
 ]);
 
 function toModel(

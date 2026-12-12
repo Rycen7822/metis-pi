@@ -1,5 +1,5 @@
 ---------------- MODULE BinaryIndexConcurrency ----------------
-\* Owner: SDK patch0041 (session-binary-index/session-entry-store/session-manager),
+\* Owner: SDK patch0031 (session-binary-index/session-entry-store/session-manager),
 \* native/tui metis-session-idx/src/builder.rs, and metis-tui-app/src/app/runtime.rs.
 \* Verifies fd snapshot identity & JSONL hydration on index replacement/deletion,
 \* complete-line boundary snapping, scan-time rewrite rejection, and session-scoped attach.
