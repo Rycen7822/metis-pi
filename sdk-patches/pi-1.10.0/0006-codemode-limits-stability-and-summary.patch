@@ -1,5 +1,46 @@
+diff --git a/packages/ai/src/utils/transcript.ts b/packages/ai/src/utils/transcript.ts
+index e9bec79..e43cbb5 100644
+--- a/packages/ai/src/utils/transcript.ts
++++ b/packages/ai/src/utils/transcript.ts
+@@ -150,18 +150,26 @@ export interface ToolStateChanges {
+ export function getToolStateChanges(previous: readonly Tool[], current: readonly Tool[]): ToolStateChanges {
+ 	const previousTools = new Map(previous.map((tool) => [tool.name, tool]));
+ 	const currentTools = new Map(current.map((tool) => [tool.name, tool]));
++	const canonical = new Map<Tool, { declaration: Tool; serialized: string }>();
++	function normalize(tool: Tool) {
++		let entry = canonical.get(tool);
++		if (!entry) {
++			const declaration = toToolDeclaration(tool);
++			entry = { declaration, serialized: JSON.stringify(declaration) };
++			canonical.set(tool, entry);
++		}
++		return entry;
++	}
++	function changed(tool: Tool, other: Tool | undefined): boolean {
++		return other === undefined || normalize(tool).serialized !== normalize(other).serialized;
++	}
+ 	return {
+-		toolsAdded: current
+-			.filter((tool) => {
+-				const previousTool = previousTools.get(tool.name);
+-				return previousTool === undefined || !declarationsEqual(previousTool, tool);
+-			})
+-			.map(toToolDeclaration),
++		toolsAdded: current.flatMap((tool) => {
++			if (!changed(tool, previousTools.get(tool.name))) return [];
++			return [normalize(tool).declaration];
++		}),
+ 		toolsRemoved: previous
+-			.filter((tool) => {
+-				const currentTool = currentTools.get(tool.name);
+-				return currentTool === undefined || !declarationsEqual(tool, currentTool);
+-			})
++			.filter((tool) => changed(tool, currentTools.get(tool.name)))
+ 			.map((tool) => ({ name: tool.name })),
+ 	};
+ }
 diff --git a/packages/codemode/src/index.ts b/packages/codemode/src/index.ts
-index b4de3f6..7a1b4b9 100644
+index b4de3f6..62d66bb 100644
 --- a/packages/codemode/src/index.ts
 +++ b/packages/codemode/src/index.ts
 @@ -44,6 +44,7 @@ export {
@@ -10,6 +51,15 @@ index b4de3f6..7a1b4b9 100644
  	CodemodeCallStatus,
  	CodemodeDeclaredGlobal,
  	CodemodeDeclaredTool,
+@@ -51,6 +52,8 @@ export type {
+ 	CodemodeError,
+ 	CodemodeErrorKind,
+ 	CodemodeExecuteOptions,
++	CodemodeGroupEndEvent,
++	CodemodeGroupStartEvent,
+ 	CodemodeHostCall,
+ 	CodemodeJsonSchema,
+ 	CodemodeOutcome,
 diff --git a/packages/codemode/src/portable.ts b/packages/codemode/src/portable.ts
 index 600cc09..5f340df 100644
 --- a/packages/codemode/src/portable.ts
@@ -23,10 +73,10 @@ index 600cc09..5f340df 100644
  	CodemodeDeclaredGlobal,
  	CodemodeDeclaredTool,
 diff --git a/packages/codemode/src/runtime/execution.ts b/packages/codemode/src/runtime/execution.ts
-index 5dbb11e..3104837 100644
+index 5dbb11e..e2f659c 100644
 --- a/packages/codemode/src/runtime/execution.ts
 +++ b/packages/codemode/src/runtime/execution.ts
-@@ -24,6 +24,7 @@
+@@ -24,12 +24,15 @@
  import { pendingNamespaceOf, toCodemodeIdentifier } from "../names.ts";
  import type {
  	CodemodeCall,
@@ -34,7 +84,23 @@ index 5dbb11e..3104837 100644
  	CodemodeCallStatus,
  	CodemodeDeclaredGlobal,
  	CodemodeDeclaredTool,
-@@ -146,6 +147,8 @@ interface PendingCall {
+ 	CodemodeDuring,
+ 	CodemodeError,
+ 	CodemodeExecuteOptions,
++	CodemodeGroupEndEvent,
++	CodemodeGroupStartEvent,
+ 	CodemodeOutcome,
+ 	CodemodeOutputItem,
+ 	CodemodeResult,
+@@ -58,6 +61,7 @@ const RESERVED_GLOBALS: ReadonlySet<string> = new Set([
+ 	"globalThis",
+ 	"store",
+ 	"load",
++	"toolSummary",
+ ]);
+ 
+ /** Callbacks a launcher uses to report what its VM does. */
+@@ -146,6 +150,8 @@ interface PendingCall {
  	record: CodemodeCall | undefined;
  	startedAt: number;
  	controller: AbortController;
@@ -43,12 +109,14 @@ index 5dbb11e..3104837 100644
  }
  
  /** Checks global names: identifiers or `namespace.member`, not shadowing a built-in global or each other. */
-@@ -186,9 +189,30 @@ interface ExecutionOptions {
+@@ -186,9 +192,32 @@ interface ExecutionOptions {
  	store: Record<string, string>;
  	deterministic?: { startedAt: number; seed: number };
  	control?: Control;
 +	callLimits?: CodemodeCallLimits;
 +	maxRecordedCalls?: number;
++	onGroupStart?: (event: CodemodeGroupStartEvent) => void;
++	onGroupEnd?: (event: CodemodeGroupEndEvent) => void;
  	launch: VmLauncher;
  }
  
@@ -74,7 +142,7 @@ index 5dbb11e..3104837 100644
  /** One script run in its own VM. */
  class Execution {
  	readonly promise: Promise<CodemodeResult>;
-@@ -206,6 +230,14 @@ class Execution {
+@@ -206,6 +235,16 @@ class Execution {
  	private readonly output: CodemodeOutputItem[] = [];
  	private readonly calls: CodemodeCall[] = [];
  	private readonly pending = new Map<number, PendingCall>();
@@ -82,6 +150,8 @@ index 5dbb11e..3104837 100644
 +	private readonly replies: HostToWorkerMessage[] = [];
 +	private readonly limits: CodemodeCallLimits | undefined;
 +	private readonly maxRecordedCalls: number | undefined;
++	private readonly onGroupStart: ((event: CodemodeGroupStartEvent) => void) | undefined;
++	private readonly onGroupEnd: ((event: CodemodeGroupEndEvent) => void) | undefined;
 +	private callsOmitted = 0;
 +	private activeCalls = 0;
 +	private inputChars = 0;
@@ -89,16 +159,18 @@ index 5dbb11e..3104837 100644
  	/** Whether the execution has its outcome. */
  	finished = false;
  
-@@ -217,6 +249,8 @@ class Execution {
+@@ -217,6 +256,10 @@ class Execution {
  		this.pendingNamespaces = options.pendingNamespaces;
  		this.control = options.control;
  		this.signal = options.signal;
 +		this.limits = options.callLimits;
 +		this.maxRecordedCalls = options.maxRecordedCalls;
++		this.onGroupStart = options.onGroupStart;
++		this.onGroupEnd = options.onGroupEnd;
  
  		if (Number.isFinite(options.timeoutMs)) {
  			this.timer = setTimeout(() => {
-@@ -244,6 +278,7 @@ class Execution {
+@@ -244,6 +287,7 @@ class Execution {
  			pendingNamespaces: [...options.pendingNamespaces],
  			memoryLimitBytes: options.memoryLimitBytes,
  			store: options.store,
@@ -106,13 +178,30 @@ index 5dbb11e..3104837 100644
  			...(options.deterministic ? { deterministic: options.deterministic } : {}),
  		};
  		const events: VmEvents = {
-@@ -345,8 +380,20 @@ class Execution {
+@@ -342,11 +386,37 @@ class Execution {
+ 			case "output":
+ 				this.output.push(message.item);
+ 				break;
++			case "group_start":
++				this.onGroupStart?.({
++					id: message.id,
++					summary: message.summary,
++					...(message.parentGroupId ? { parentGroupId: message.parentGroupId } : {}),
++				});
++				break;
++			case "group_end":
++				this.onGroupEnd?.({
++					id: message.id,
++					ok: message.ok,
++					...(message.error !== undefined ? { error: message.error } : {}),
++				});
++				break;
  			case "call":
  				if (this.pending.has(message.id)) throw new BridgeError(`duplicate call id ${message.id}`);
  				if (this.control) this.forwardCall(message, this.control);
 -				else void this.handleCall(message);
 +				else this.handleCall(message);
- 				break;
++				break;
 +			case "consumed": {
 +				const pending = this.pending.get(message.id);
 +				if (this.limits && pending?.resultChars !== undefined) {
@@ -123,12 +212,12 @@ index 5dbb11e..3104837 100644
 +					this.flushReplies();
 +					this.dispatch();
 +				}
-+				break;
+ 				break;
 +			}
  			case "started":
  				this.control?.onStarted?.(message.fingerprint);
  				break;
-@@ -378,19 +425,67 @@ class Execution {
+@@ -378,19 +448,67 @@ class Execution {
  		const args = message.args === undefined ? undefined : parseBridgeJson(message.args, "call arguments");
  		const record: CodemodeCall | undefined =
  			target === "tool" ? { name, status: "cancelled", durationMs: 0 } : undefined;
@@ -204,7 +293,16 @@ index 5dbb11e..3104837 100644
  		let status: CodemodeCallStatus;
  		let reply: HostToWorkerMessage;
  		try {
-@@ -406,21 +501,59 @@ class Execution {
+@@ -401,26 +519,67 @@ class Execution {
+ 					? this.executors.pending
+ 					: undefined;
+ 			const args: unknown = message.args === undefined ? undefined : JSON.parse(message.args);
+-			const context = { signal: pending.controller.signal };
++			const context = {
++				signal: pending.controller.signal,
++				...(message.groupId ? { groupId: message.groupId } : {}),
++			};
+ 			let value: unknown;
  			if (tool) value = await tool.execute(args, context);
  			else if (late) value = await late(name, args, context);
  			else throw new Error(`Unknown ${isTool ? "tool" : "global"} "${name}"`);
@@ -270,7 +368,7 @@ index 5dbb11e..3104837 100644
  	}
  
  	private finish(
-@@ -440,9 +573,15 @@ class Execution {
+@@ -440,9 +599,15 @@ class Execution {
  			pending.controller.abort();
  		}
  		this.pending.clear();
@@ -287,7 +385,7 @@ index 5dbb11e..3104837 100644
  		const result: CodemodeResult = error
  			? { ok: false, error, output: this.output, calls: this.calls, ...ended }
  			: {
-@@ -516,6 +655,13 @@ export class CodemodeSandboxBase {
+@@ -516,6 +681,13 @@ export class CodemodeSandboxBase {
  	 */
  	execute(code: string, options: CodemodeExecuteOptions = {}): Promise<CodemodeResult> {
  		if (this.closed) return Promise.reject(new Error("Sandbox is closed"));
@@ -301,17 +399,19 @@ index 5dbb11e..3104837 100644
  		const tools = new Map(this.toolsByName);
  		const execution = new Execution({
  			code,
-@@ -527,6 +673,8 @@ export class CodemodeSandboxBase {
+@@ -527,6 +699,10 @@ export class CodemodeSandboxBase {
  			signal: options.signal,
  			memoryLimitBytes: this.memoryLimitBytes,
  			store: serializeStore(options.store),
 +			callLimits,
 +			maxRecordedCalls: options.maxRecordedCalls,
++			onGroupStart: options.onGroupStart,
++			onGroupEnd: options.onGroupEnd,
  			launch: this.launch,
  		});
  		this.running.add(execution);
 diff --git a/packages/codemode/src/runtime/prelude-source.ts b/packages/codemode/src/runtime/prelude-source.ts
-index 37f7a53..3e1467f 100644
+index 37f7a53..9b4739f 100644
 --- a/packages/codemode/src/runtime/prelude-source.ts
 +++ b/packages/codemode/src/runtime/prelude-source.ts
 @@ -16,7 +16,7 @@
@@ -332,16 +432,63 @@ index 37f7a53..3e1467f 100644
  	"use strict";
  
  	// Freeze every object reachable from the built-in globals, plus the intrinsics that are only
-@@ -152,6 +152,8 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+@@ -147,13 +147,43 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 	})();
+ 	const stringify = JSON.stringify;
+ 	const parse = JSON.parse;
++	const PromiseCtor = Promise;
++	const resolvedPromise = PromiseCtor.resolve();
+ 	const promiseThen = Promise.prototype.then;
+ 	const ErrorCtor = Error;
  	const TypeErrorCtor = TypeError;
  	const RangeErrorCtor = RangeError;
  	const pending = new Map();
++	const syncGroupStack = [];
++	const liveGroupStack = [];
++	const liveGroupParents = new Map();
++	const justYieldedThisTurn = new Set();
++	const closedGroups = new Set();
 +	const limits = limitsJson === undefined ? null : parse(limitsJson);
 +	let inputChars = 0;
  	let nextId = 1;
++	let nextGroupId = 1;
  	let finished = false;
++	const singleLinearLiveGroup = (excludeSet) => {
++		let prev;
++		for (let i = 0; i < liveGroupStack.length; i++) {
++			const id = liveGroupStack[i];
++			if (excludeSet && excludeSet.has(id)) continue;
++			if (prev !== undefined && liveGroupParents.get(id) !== prev) return undefined;
++			prev = id;
++		}
++		if (excludeSet && excludeSet.size > 0) {
++			for (let i = 0; i < liveGroupStack.length; i++) {
++				const id = liveGroupStack[i];
++				if (!excludeSet.has(id)) continue;
++				const parent = liveGroupParents.get(id);
++				if (parent !== prev && !excludeSet.has(parent)) return undefined;
++			}
++		}
++		return prev;
++	};
++	const activeToolGroupId = () =>
++		syncGroupStack.length > 0 ? syncGroupStack[syncGroupStack.length - 1] : singleLinearLiveGroup(justYieldedThisTurn);
  	// Thrown by exit() to unwind the script after it already reported success.
-@@ -224,8 +226,15 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 	const EXIT = Object.freeze({});
+ 
+@@ -214,9 +244,9 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 		}
+ 	}
+ 
+-	function caller(kind, name, spread) {
++	function caller(kind, name, spread, boundGroupId) {
+ 		return (...args) =>
+-			new Promise((resolve, reject) => {
++			new PromiseCtor((resolve, reject) => {
+ 				let json;
+ 				try {
+ 					json = serialize(spread ? args : args[0]);
+@@ -224,24 +254,28 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
  					reject(error);
  					return;
  				}
@@ -353,12 +500,286 @@ index 37f7a53..3e1467f 100644
 +				}
  				const id = nextId++;
 -				pending.set(id, { resolve, reject });
+-				bridge(kind, id, name, json);
 +				inputChars += chars;
 +				pending.set(id, { resolve, reject, chars });
- 				bridge(kind, id, name, json);
++				bridge(kind, id, name, json, boundGroupId !== undefined ? boundGroupId : activeToolGroupId());
  			});
  	}
-@@ -560,6 +569,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 
+-	const tools = Object.create(null);
++	const parsedTools = parse(toolsJson);
+ 	const allTools = [];
+-	for (const { name, jsName, description } of parse(toolsJson)) {
+-		const fn = caller("call", name);
+-		// The first tool wins when two names normalize to the same identifier.
+-		if (!(jsName in tools)) {
+-			tools[jsName] = fn;
++	const seenJsNames = new Set();
++	for (const { jsName, description } of parsedTools) {
++		if (!seenJsNames.has(jsName)) {
++			seenJsNames.add(jsName);
+ 			allTools.push(Object.freeze({ name: jsName, description }));
+ 		}
+-		if (!(name in tools)) tools[name] = fn;
+ 	}
+-	Object.freeze(tools);
+ 	Object.freeze(allTools);
+ 
+ 	// A member spelled like exactly one member but for case and punctuation is that member: models trained on other
+@@ -284,73 +318,86 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 	const segmentsOf = (name) => name.split("__").map(comparable);
+ 	const startsWith = (segments, start) => start.every((segment, index) => segments[index] === segment);
+ 	const toolSegments = toolNames.map(segmentsOf);
+-	const namespaces = new Map();
+-	function namespaceOf(prefix) {
+-		if (namespaces.has(prefix)) return namespaces.get(prefix);
+-		const members = () => {};
+-		const keys = [];
+-		const segments = segmentsOf(prefix);
+-		toolNames.forEach((name, index) => {
+-			if (toolSegments[index].length <= segments.length || !startsWith(toolSegments[index], segments)) return;
+-			const key = name.split("__").slice(segments.length).join("__");
+-			if (keys.includes(key)) return;
+-			keys.push(key);
+-			Object.defineProperty(members, key, { value: tools[name], enumerable: true });
+-		});
+-		const label = "tools." + prefix;
+-		const called = () => {
+-			throw new TypeErrorCtor(
+-				label + " is a namespace, not a tool: call one of its tools, " + label + "." + keys[0] + "(args). " +
+-					(hasApi ? 'await api("' + prefix + '") shows them.' : "ALL_TOOLS lists every tool."),
+-			);
+-		};
+-		const value =
+-			keys.length === 0
+-				? pendingOf(prefix)
+-				: guard(
+-						Object.freeze(members),
+-						label,
+-						keys,
+-						toolsHint(prefix + "__"),
+-						(property) => namespaceOf(prefix + "__" + property),
+-						called,
+-					);
+-		namespaces.set(prefix, value);
+-		return value;
+-	}
+-	// A name under a pending namespace is a tool that may still arrive: a function calling it by the namespace's name and
+-	// the rest as written (the host matches that rest to a tool once there, as members are matched), under the longest
+-	// such namespace. It also holds the names below it (\`tools.mcp.a.b\` for a tool \`a__b\`). A namespace on the way to
+-	// one (\`mcp\` and \`mcp__docs\` for \`mcp__docs\`) holds such names below it and cannot be called.
+ 	const pendingNamespaces = parse(pendingJson).map((name) => ({ name, segments: segmentsOf(name) }));
+-	function pendingOf(prefix) {
+-		const segments = segmentsOf(prefix);
+-		let under;
+-		for (const namespace of pendingNamespaces) {
+-			const below = segments.length > namespace.segments.length && startsWith(segments, namespace.segments);
+-			if (below && (under === undefined || namespace.segments.length > under.segments.length)) under = namespace;
+-		}
+-		if (under === undefined && !pendingNamespaces.some((namespace) => startsWith(namespace.segments, segments))) return undefined;
+-		const label = "tools." + prefix;
+-		const target =
+-			under === undefined
+-				? () => {}
+-				: caller("call", [under.name, ...prefix.split("__").slice(under.segments.length)].join("__"));
+-		return new Proxy(target, {
+-			get(object, property, receiver) {
+-				if (typeof property !== "string" || property === "then" || property === "toJSON") return undefined;
+-				if (under !== undefined && property in object) return Reflect.get(object, property, receiver);
+-				const found = namespaceOf(prefix + "__" + property);
+-				if (found === undefined) throw new TypeErrorCtor(label + "." + property + " does not exist.");
+-				return found;
+-			},
+-			apply(object, self, args) {
+-				if (under !== undefined) return Reflect.apply(object, self, args);
+-				throw new TypeErrorCtor(label + " is a namespace, not a tool: call one of its tools, " + label + ".<tool>(args).");
+-			},
+-		});
++	function createToolsView(boundGroupId) {
++		const map = Object.create(null);
++		for (const { name, jsName } of parsedTools) {
++			const fn = caller("call", name, false, boundGroupId);
++			if (!(jsName in map)) map[jsName] = fn;
++			if (!(name in map)) map[name] = fn;
++		}
++		if (boundGroupId !== undefined && !("toolSummary" in map)) {
++			map.toolSummary = (subLabel, subFn) => enterToolSummary(boundGroupId, subLabel, subFn);
++		}
++		Object.freeze(map);
++		const namespaces = new Map();
++		function namespaceOf(prefix) {
++			if (namespaces.has(prefix)) return namespaces.get(prefix);
++			const members = () => {};
++			const keys = [];
++			const segments = segmentsOf(prefix);
++			toolNames.forEach((name, index) => {
++				if (toolSegments[index].length <= segments.length || !startsWith(toolSegments[index], segments)) return;
++				const key = name.split("__").slice(segments.length).join("__");
++				if (keys.includes(key)) return;
++				keys.push(key);
++				Object.defineProperty(members, key, { value: map[name], enumerable: true });
++			});
++			const label = "tools." + prefix;
++			const called = () => {
++				throw new TypeErrorCtor(
++					label + " is a namespace, not a tool: call one of its tools, " + label + "." + keys[0] + "(args). " +
++						(hasApi ? 'await api("' + prefix + '") shows them.' : "ALL_TOOLS lists every tool."),
++				);
++			};
++			const value =
++				keys.length === 0
++					? pendingOf(prefix)
++					: guard(
++							Object.freeze(members),
++							label,
++							keys,
++							toolsHint(prefix + "__"),
++							(property) => namespaceOf(prefix + "__" + property),
++							called,
++						);
++			namespaces.set(prefix, value);
++			return value;
++		}
++		// A name under a pending namespace is a tool that may still arrive: a function calling it by the namespace's name and
++		// the rest as written (the host matches that rest to a tool once there, as members are matched), under the longest
++		// such namespace. It also holds the names below it (\`tools.mcp.a.b\` for a tool \`a__b\`). A namespace on the way to
++		// one (\`mcp\` and \`mcp__docs\` for \`mcp__docs\`) holds such names below it and cannot be called.
++		function pendingOf(prefix) {
++			const segments = segmentsOf(prefix);
++			let under;
++			for (const namespace of pendingNamespaces) {
++				const below = segments.length > namespace.segments.length && startsWith(segments, namespace.segments);
++				if (below && (under === undefined || namespace.segments.length > under.segments.length)) under = namespace;
++			}
++			if (under === undefined && !pendingNamespaces.some((namespace) => startsWith(namespace.segments, segments))) return undefined;
++			const label = "tools." + prefix;
++			const target =
++				under === undefined
++					? () => {}
++					: caller("call", [under.name, ...prefix.split("__").slice(under.segments.length)].join("__"), false, boundGroupId);
++			return new Proxy(target, {
++				get(object, property, receiver) {
++					if (typeof property !== "string" || property === "then" || property === "toJSON") return undefined;
++					if (under !== undefined && property in object) return Reflect.get(object, property, receiver);
++					const found = namespaceOf(prefix + "__" + property);
++					if (found === undefined) throw new TypeErrorCtor(label + "." + property + " does not exist.");
++					return found;
++				},
++				apply(object, self, args) {
++					if (under !== undefined) return Reflect.apply(object, self, args);
++					throw new TypeErrorCtor(label + " is a namespace, not a tool: call one of its tools, " + label + ".<tool>(args).");
++				},
++			});
++		}
++		return guard(map, "tools", toolNames, toolsHint(""), namespaceOf);
+ 	}
+-	const toolsProxy = guard(tools, "tools", toolNames, toolsHint(""), namespaceOf);
++	const toolsProxy = createToolsView(undefined);
+ 
+ 	const globalNamespaces = new Map();
+ 	for (const { name, spread } of parse(globalsJson)) {
+@@ -536,6 +583,15 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 			done(false, describeError(error));
+ 			throw EXIT;
+ 		}
++		while (liveGroupStack.length > 0) {
++			const gid = liveGroupStack.pop();
++			liveGroupParents.delete(gid);
++			justYieldedThisTurn.delete(gid);
++			if (!closedGroups.has(gid)) {
++				closedGroups.add(gid);
++				bridge("group_end", gid, true, undefined);
++			}
++		}
+ 		done(true, undefined, writesJson);
+ 		throw EXIT;
+ 	}
+@@ -548,18 +604,91 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
+ 	}
+ 	Object.freeze(console);
+ 
++	function groupErrorText(error) {
++		try {
++			const raw = error instanceof ErrorCtor ? error.message : error;
++			return String(raw).slice(0, 200);
++		} catch {
++			return "The group threw a value that cannot be described";
++		}
++	}
++
++	function enterToolSummary(explicitParentId, label, fn) {
++		if (typeof label !== "string" || !label.trim()) {
++			throw new TypeErrorCtor("toolSummary requires a non-empty summary string");
++		}
++		if (typeof fn !== "function") {
++			throw new TypeErrorCtor("toolSummary requires a callback function");
++		}
++		const id = "g" + nextGroupId++;
++		const summary = label.trim().slice(0, 200);
++		const parentGroupId = explicitParentId !== undefined ? explicitParentId : activeToolGroupId();
++		bridge("group_start", id, summary, parentGroupId);
++		liveGroupStack.push(id);
++		liveGroupParents.set(id, parentGroupId);
++		syncGroupStack.push(id);
++		promiseThen.call(resolvedPromise, () => {
++			justYieldedThisTurn.delete(id);
++		});
++		const scopedTools = createToolsView(id);
++		const finishGroup = (ok, errText) => {
++			const idx = liveGroupStack.lastIndexOf(id);
++			if (idx !== -1) liveGroupStack.splice(idx, 1);
++			liveGroupParents.delete(id);
++			justYieldedThisTurn.delete(id);
++			if (closedGroups.has(id)) return;
++			closedGroups.add(id);
++			bridge("group_end", id, ok, errText);
++		};
++		let result;
++		try {
++			result = fn(scopedTools);
++		} catch (error) {
++			if (error === EXIT) {
++				finishGroup(true, undefined);
++				throw error;
++			}
++			finishGroup(false, groupErrorText(error));
++			throw error;
++		} finally {
++			const idx = syncGroupStack.lastIndexOf(id);
++			if (idx !== -1) syncGroupStack.splice(idx, 1);
++		}
++		if (!closedGroups.has(id)) justYieldedThisTurn.add(id);
++		return promiseThen.call(
++			PromiseCtor.resolve(result),
++			(value) => {
++				finishGroup(true, undefined);
++				return value;
++			},
++			(error) => {
++				if (error === EXIT) {
++					finishGroup(true, undefined);
++					throw error;
++				}
++				finishGroup(false, groupErrorText(error));
++				throw error;
++			},
++		);
++	}
++	function toolSummary(label, fn) {
++		return enterToolSummary(undefined, label, fn);
++	}
++
+ 	Object.defineProperty(globalThis, "tools", { value: toolsProxy, enumerable: true });
+ 	Object.defineProperty(globalThis, "ALL_TOOLS", { value: allTools, enumerable: true });
+ 	Object.defineProperty(globalThis, "console", { value: console, enumerable: true });
+ 	Object.defineProperty(globalThis, "text", { value: text, enumerable: true });
+ 	Object.defineProperty(globalThis, "image", { value: image, enumerable: true });
+ 	Object.defineProperty(globalThis, "exit", { value: exit, enumerable: true });
++	Object.defineProperty(globalThis, "toolSummary", { value: toolSummary, enumerable: true });
+ 
+ 	return {
+ 		settle(id, ok, payload, propertiesJson) {
  			const entry = pending.get(id);
  			if (!entry) return;
  			pending.delete(id);
@@ -367,7 +788,7 @@ index 37f7a53..3e1467f 100644
  				const error = new ErrorCtor(payload);
  				if (propertiesJson !== undefined) {
 diff --git a/packages/codemode/src/runtime/protocol.ts b/packages/codemode/src/runtime/protocol.ts
-index a1bc984..2f4293b 100644
+index a1bc984..896a85b 100644
 --- a/packages/codemode/src/runtime/protocol.ts
 +++ b/packages/codemode/src/runtime/protocol.ts
 @@ -1,4 +1,4 @@
@@ -384,27 +805,39 @@ index a1bc984..2f4293b 100644
  	/**
  	 * Run deterministically (`CodemodeSandboxBase.start()`): UTC, a virtual clock starting at `startedAt` (ms since
  	 * the epoch) that moves only with delivered results, randomness from `seed`, no `WeakRef`, results applied in
-@@ -43,6 +44,7 @@ export interface WorkerData extends VmStartData {
+@@ -43,7 +44,10 @@ export interface WorkerData extends VmStartData {
  export type ScriptErrorJson = string;
  
  export type WorkerToHostMessage =
+-	| { type: "call"; id: number; target: "tool" | "global"; name: string; args: string | undefined }
 +	| { type: "consumed"; id: number }
- 	| { type: "call"; id: number; target: "tool" | "global"; name: string; args: string | undefined }
++	| { type: "call"; id: number; target: "tool" | "global"; name: string; args: string | undefined; groupId?: string }
++	| { type: "group_start"; id: string; summary: string; parentGroupId?: string }
++	| { type: "group_end"; id: string; ok: boolean; error?: string }
  	| { type: "output"; item: CodemodeOutputItem }
  	/**
-@@ -82,6 +84,7 @@ export function isWorkerToHostMessage(value: unknown): value is WorkerToHostMess
+ 	 * `writes` is a JSON array of `[key, json]` for `store()` and `[key]` for deletions. Deterministic mode: `during`
+@@ -82,6 +86,9 @@ export function isWorkerToHostMessage(value: unknown): value is WorkerToHostMess
  	const type = (value as { type?: unknown }).type;
  	return (
  		type === "call" ||
++		type === "group_start" ||
++		type === "group_end" ||
 +		type === "consumed" ||
  		type === "output" ||
  		type === "done" ||
  		type === "crash" ||
 diff --git a/packages/codemode/src/runtime/remote.ts b/packages/codemode/src/runtime/remote.ts
-index f5f02de..a44de7a 100644
+index f5f02de..d8c8c30 100644
 --- a/packages/codemode/src/runtime/remote.ts
 +++ b/packages/codemode/src/runtime/remote.ts
-@@ -168,6 +168,7 @@ export function serveCodemodeRemote(
+@@ -164,10 +164,13 @@ export function serveCodemodeRemote(
+ 					break;
+ 				}
+ 				case "started":
++				case "group_start":
++				case "group_end":
+ 					buffered.push(typed);
  					break;
  				// Sent at once: a host replaying a script waits for it to see that the script issued no further call.
  				case "call":
@@ -413,7 +846,7 @@ index f5f02de..a44de7a 100644
  					exchange([...takeBuffer(), typed]).then(reply, () => end(undefined));
  					break;
 diff --git a/packages/codemode/src/runtime/vm.ts b/packages/codemode/src/runtime/vm.ts
-index b42db1e..f69d705 100644
+index b42db1e..fc973f3 100644
 --- a/packages/codemode/src/runtime/vm.ts
 +++ b/packages/codemode/src/runtime/vm.ts
 @@ -197,6 +197,8 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
@@ -425,7 +858,52 @@ index b42db1e..f69d705 100644
  		drain();
  	};
  	const session: VmSession = {
-@@ -306,6 +308,7 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
+@@ -251,19 +253,42 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
+ 
+ 	try {
+ 		// Called from the prelude with primitives only.
+-		const bridge = vm.newFunction("bridge", (kind, a, b, c) => {
++		const bridge = vm.newFunction("bridge", (kind, a, b, c, d) => {
+ 			switch (kind.toString()) {
+ 				case "call":
+-				case "global":
++				case "global": {
+ 					issued++;
++					const groupId = d === undefined || d.isUndefined ? undefined : d.toString();
+ 					post({
+ 						type: "call",
+ 						id: a.toNumber(),
+ 						target: kind.toString() === "call" ? "tool" : "global",
+ 						name: b.toString(),
+ 						args: c === undefined || c.isUndefined ? undefined : c.toString(),
++						...(groupId ? { groupId } : {}),
+ 					});
+ 					break;
++				}
++				case "group_start": {
++					const parentGroupId = c === undefined || c.isUndefined ? undefined : c.toString();
++					post({
++						type: "group_start",
++						id: a.toString(),
++						summary: b.toString(),
++						...(parentGroupId ? { parentGroupId } : {}),
++					});
++					break;
++				}
++				case "group_end": {
++					const error = c === undefined || c.isUndefined ? undefined : c.toString();
++					post({
++						type: "group_end",
++						id: a.toString(),
++						ok: b.toBoolean(),
++						...(error !== undefined ? { error } : {}),
++					});
++					break;
++				}
+ 				case "output":
+ 					post({
+ 						type: "output",
+@@ -306,6 +331,7 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
  					vm.newString(JSON.stringify(data.globals)),
  					vm.newString(JSON.stringify(data.store)),
  					vm.newString(JSON.stringify(data.pendingNamespaces)),
@@ -434,10 +912,31 @@ index b42db1e..f69d705 100644
  			),
  		);
 diff --git a/packages/codemode/src/types.ts b/packages/codemode/src/types.ts
-index 11ceae0..527f222 100644
+index 11ceae0..9b97697 100644
 --- a/packages/codemode/src/types.ts
 +++ b/packages/codemode/src/types.ts
-@@ -97,6 +97,7 @@ export type CodemodeResult =
+@@ -6,6 +6,20 @@ export interface CodemodeToolContext {
+ 	 * execution times out, the caller aborts, or the sandbox is closed.
+ 	 */
+ 	signal: AbortSignal;
++	/** Active `toolSummary(...)` group id when the call was issued inside a summary group. */
++	groupId?: string;
++}
++
++export interface CodemodeGroupStartEvent {
++	id: string;
++	summary: string;
++	parentGroupId?: string;
++}
++
++export interface CodemodeGroupEndEvent {
++	id: string;
++	ok: boolean;
++	error?: string;
+ }
+ 
+ /** A JSON Schema document. Only used to render declarations; values are not validated against it. */
+@@ -97,6 +111,7 @@ export type CodemodeResult =
  			value: unknown;
  			output: CodemodeOutputItem[];
  			calls: CodemodeCall[];
@@ -445,7 +944,7 @@ index 11ceae0..527f222 100644
  			storeWrites: CodemodeStoreWrites;
  			during?: CodemodeDuring;
  	  }
-@@ -105,6 +106,7 @@ export type CodemodeResult =
+@@ -105,6 +120,7 @@ export type CodemodeResult =
  			error: CodemodeError;
  			output: CodemodeOutputItem[];
  			calls: CodemodeCall[];
@@ -453,7 +952,7 @@ index 11ceae0..527f222 100644
  			during?: CodemodeDuring;
  	  };
  
-@@ -244,6 +246,16 @@ export interface CodemodeRun {
+@@ -244,6 +260,16 @@ export interface CodemodeRun {
  	deliver(seq: number, now: number, id: number, outcome: CodemodeOutcome): void;
  }
  
@@ -470,7 +969,7 @@ index 11ceae0..527f222 100644
  export interface CodemodeExecuteOptions {
  	signal?: AbortSignal;
  	/**
-@@ -260,6 +272,10 @@ export interface CodemodeExecuteOptions {
+@@ -260,6 +286,10 @@ export interface CodemodeExecuteOptions {
  	 * the name names among them ({@link findToolNamed}), or fails the call. Without it, such calls fail as unknown tools.
  	 */
  	executePending?(name: string, args: unknown, context: CodemodeToolContext): Promise<unknown>;
@@ -481,6 +980,15 @@ index 11ceae0..527f222 100644
  	/** Overrides the sandbox default for this execution. */
  	timeoutMs?: number;
  	/**
+@@ -267,4 +297,8 @@ export interface CodemodeExecuteOptions {
+ 	 * `store()` calls come back as `result.storeWrites`; persisting them is up to the caller.
+ 	 */
+ 	store?: Readonly<Record<string, unknown>>;
++	/** Called when the script enters a `toolSummary(label, fn)` block. */
++	onGroupStart?: (event: CodemodeGroupStartEvent) => void;
++	/** Called when a `toolSummary(label, fn)` block settles. */
++	onGroupEnd?: (event: CodemodeGroupEndEvent) => void;
+ }
 diff --git a/packages/codemode/test/sandbox.test.ts b/packages/codemode/test/sandbox.test.ts
 index bea6357..89de6ca 100644
 --- a/packages/codemode/test/sandbox.test.ts
@@ -811,19 +1319,244 @@ index 1dde429..b5ffeae 100644
 +  Standalone library execute() opts in with callLimits and maxRecordedCalls; unconfigured execute()
 +  and host-controlled deterministic start() retain their defaults. Runtime fingerprints change when
 +  the prelude changes; an incompatible durable checkpoint must fail closed, not silently replay.
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index 0ae2e32..fd26f53 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -204,7 +204,7 @@ export function parseSkillBlock(text: string): ParsedSkillBlock | null {
+ type WithParentToolCallId<E> = E extends {
+ 	type: "tool_execution_start" | "tool_execution_update" | "tool_execution_end";
+ }
+-	? E & { parentToolCallId?: string }
++	? E & { parentToolCallId?: string; groupId?: string }
+ 	: E;
+ 
+ /** Session-specific events that extend the core AgentEvent */
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index a38485f..a2f77d2 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -409,6 +409,8 @@ export interface ExecuteToolOptions {
+ 	signal?: AbortSignal;
+ 	/** Receives partial results of the nested tool, in addition to `tool_execution_update` events. */
+ 	onUpdate?: AgentToolUpdateCallback;
++	/** Optional `toolSummary(...)` group id emitted by codemode. */
++	groupId?: string;
+ }
+ 
+ /**
+diff --git a/packages/coding-agent/src/core/nested-tool-calls.ts b/packages/coding-agent/src/core/nested-tool-calls.ts
+index ad5b79e..ebbf4d1 100644
+--- a/packages/coding-agent/src/core/nested-tool-calls.ts
++++ b/packages/coding-agent/src/core/nested-tool-calls.ts
+@@ -105,11 +105,20 @@ export interface NestedToolCallOptions {
+ 	signal?: AbortSignal;
+ 	/** Receives partial results of the nested tool, in addition to `tool_execution_update` events. */
+ 	onUpdate?: AgentToolUpdateCallback;
++	/** Optional `toolSummary(...)` group id emitted by codemode. */
++	groupId?: string;
+ }
+ 
+ /** `tool_execution_*` events of nested calls. */
+ export type NestedToolExecutionEvent =
+-	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: unknown; parentToolCallId: string }
++	| {
++			type: "tool_execution_start";
++			toolCallId: string;
++			toolName: string;
++			args: unknown;
++			parentToolCallId: string;
++			groupId?: string;
++	  }
+ 	| {
+ 			type: "tool_execution_update";
+ 			toolCallId: string;
+@@ -197,6 +206,7 @@ export class NestedToolCallRunner {
+ 			toolName: name,
+ 			args: toolCall.arguments,
+ 			parentToolCallId: callerId,
++			...(options.groupId ? { groupId: options.groupId } : {}),
+ 		});
+ 
+ 		const exclusive =
+diff --git a/packages/coding-agent/src/core/tools/bash.ts b/packages/coding-agent/src/core/tools/bash.ts
+index 2d9e67a..44f4e31 100644
+--- a/packages/coding-agent/src/core/tools/bash.ts
++++ b/packages/coding-agent/src/core/tools/bash.ts
+@@ -17,6 +17,7 @@ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+ import { getBuiltinToolRenderers } from "./builtin-renderers.ts";
+ import { OutputAccumulator, type OutputSnapshot } from "./output-accumulator.ts";
+ import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
++import { isToolSummaryEnabled, TOOL_SUMMARY_DESCRIPTION } from "./tool-summary-config.ts";
+ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "./truncate.ts";
+ 
+ const BASH_UPDATE_THROTTLE_MS = 100;
+@@ -44,6 +45,12 @@ const bashSchema = Type.Object({
+ 	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
+ });
+ 
++const bashSchemaWithSummary = Type.Object({
++	command: Type.String({ description: "Shell command to execute" }),
++	toolSummary: Type.String({ description: TOOL_SUMMARY_DESCRIPTION }),
++	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
++});
++
+ export const bashToolSystemPromptContribution = {
+ 	snippet: "Execute bash commands (ls, grep, find, etc.)",
+ 	guidelines: ["You can inspect PI_* environment variables for current model and session details."],
+@@ -291,15 +298,26 @@ export function createShellToolDefinition(
+ 	const commandPrefix = options?.commandPrefix;
+ 	const exposeSessionEnvironment = options?.exposeSessionEnvironment ?? true;
+ 	const spawnHook = options?.spawnHook;
++	const withSummary = config.name === "bash" && isToolSummaryEnabled();
+ 	return {
+ 		name: config.name,
+ 		label: config.label,
+ 		description: `Execute a ${config.shellName} command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.`,
+ 		promptSnippet: config.promptSnippet,
+ 		promptGuidelines: exposeSessionEnvironment && config.promptGuidelines ? [...config.promptGuidelines] : undefined,
+-		parameters: bashSchema,
++		parameters: (withSummary ? bashSchemaWithSummary : bashSchema) as typeof bashSchema,
+ 		outputSchema: bashOutputSchema,
+ 		constrainedSampling: { type: "json_schema", strict: "prefer" },
++		...(withSummary
++			? {
++					prepareArguments: (args: unknown) => {
++						if (args && typeof args === "object" && !Array.isArray(args) && (args as Record<string, unknown>).toolSummary == null) {
++							return { ...(args as Record<string, unknown>), toolSummary: "" } as any;
++						}
++						return args as any;
++					},
++				}
++			: {}),
+ 		async execute(
+ 			_toolCallId,
+ 			{ command, timeout }: { command: string; timeout?: number },
+diff --git a/packages/coding-agent/src/core/tools/tool-summary-config.ts b/packages/coding-agent/src/core/tools/tool-summary-config.ts
+new file mode 100644
+index 0000000..4c9a55a
+--- /dev/null
++++ b/packages/coding-agent/src/core/tools/tool-summary-config.ts
+@@ -0,0 +1,100 @@
++import { existsSync, readFileSync } from "node:fs";
++import { join } from "node:path";
++import { getAgentDir } from "../../config.ts";
++
++export const TOOL_SUMMARY_DESCRIPTION =
++	"Concise purpose-oriented summary naming the concrete intent and target/module " +
++	"(4-12 words or matching CJK phrase; avoid generic phrases like 'Run tests' or 'Check files').";
++
++function unquoteTomlScalar(raw: string): string {
++	const trimmed = raw.trim();
++	if (
++		(trimmed.startsWith('"') && trimmed.endsWith('"')) ||
++		(trimmed.startsWith("'") && trimmed.endsWith("'"))
++	) {
++		return trimmed.slice(1, -1);
++	}
++	return trimmed;
++}
++
++function stripTomlComment(line: string): string {
++	let inSingle = false;
++	let inDouble = false;
++	let escaped = false;
++	for (let i = 0; i < line.length; i++) {
++		const ch = line[i];
++		if (escaped) {
++			escaped = false;
++			continue;
++		}
++		if (ch === "\\" && inDouble) {
++			escaped = true;
++			continue;
++		}
++		if (ch === "'" && !inDouble) {
++			inSingle = !inSingle;
++			continue;
++		}
++		if (ch === '"' && !inSingle) {
++			inDouble = !inDouble;
++			continue;
++		}
++		if (ch === "#" && !inSingle && !inDouble) {
++			return line.slice(0, i);
++		}
++	}
++	return line;
++}
++
++function parseToolSummaryEnabled(text: string): boolean | undefined {
++	let section = "";
++	let result: boolean | undefined;
++	for (const rawLine of text.split(/\r?\n/)) {
++		const line = stripTomlComment(rawLine).trim();
++		if (!line) continue;
++		const header = line.match(/^\[\[?\s*(.+?)\s*\]\]?$/);
++		if (header) {
++			section = line.startsWith("[[") ? "" : unquoteTomlScalar(header[1]);
++			continue;
++		}
++		const eq = line.indexOf("=");
++		if (eq === -1) continue;
++		const lhs = line.slice(0, eq).trim();
++		const rhs = line.slice(eq + 1).trim();
++		if (section === "toolSummary" && unquoteTomlScalar(lhs) === "enabled") {
++			if (rhs === "true") result = true;
++			else if (rhs === "false") result = false;
++		} else if (section === "" && unquoteTomlScalar(lhs) === "toolSummary" && rhs.startsWith("{") && rhs.endsWith("}")) {
++			for (const entry of rhs.slice(1, -1).split(",")) {
++				const innerEq = entry.indexOf("=");
++				if (innerEq === -1) continue;
++				if (unquoteTomlScalar(entry.slice(0, innerEq)) === "enabled") {
++					const val = entry.slice(innerEq + 1).trim();
++					if (val === "true") result = true;
++					else if (val === "false") result = false;
++				}
++			}
++		} else if (section === "" && lhs.includes(".")) {
++			const dot = lhs.indexOf(".");
++			if (unquoteTomlScalar(lhs.slice(0, dot)) === "toolSummary" && unquoteTomlScalar(lhs.slice(dot + 1)) === "enabled") {
++				if (rhs === "true") result = true;
++				else if (rhs === "false") result = false;
++			}
++		}
++	}
++	return result;
++}
++
++export function isToolSummaryEnabled(agentDir: string = getAgentDir()): boolean {
++	const env = process.env.METIS_TOOL_SUMMARY_ENABLED?.trim().toLowerCase();
++	if (env === "0" || env === "false" || env === "off") return false;
++	if (env === "1" || env === "true" || env === "on") return true;
++	try {
++		const tomlPath = join(agentDir, "metis-pi.toml");
++		if (!existsSync(tomlPath)) return true;
++		const parsed = parseToolSummaryEnabled(readFileSync(tomlPath, "utf8"));
++		return parsed ?? true;
++	} catch {
++		return true;
++	}
++}
 diff --git a/packages/coding-agent/src/extensions/codemode/call-tracker.ts b/packages/coding-agent/src/extensions/codemode/call-tracker.ts
 new file mode 100644
-index 0000000..9fc16ff
+index 0000000..4343345
 --- /dev/null
 +++ b/packages/coding-agent/src/extensions/codemode/call-tracker.ts
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,115 @@
 +import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-+import type { CodemodeNestedCall, CodemodeToolDetails } from "./tool.ts";
++import type { CodemodeGroupEndEvent, CodemodeGroupStartEvent } from "@earendil-works/pi-codemode";
++import type { CodemodeNestedCall, CodemodeSummaryGroup, CodemodeToolDetails } from "./tool.ts";
++
++const MAX_TRACKED_GROUPS = 128;
 +
 +/** Live previews are not the transcript: keep bounded rows and independent totals. */
 +export class CodemodeCallTracker {
 +	readonly calls: CodemodeNestedCall[] = [];
++	readonly groups: CodemodeSummaryGroup[] = [];
 +	private readonly active = new Map<CodemodeNestedCall, boolean>();
++	private readonly activeGroups = new Map<string, { group: CodemodeSummaryGroup; startedAt: number }>();
++	private nextSequence = 0;
 +	private readonly summary = {
 +		total: 0,
 +		ok: 0,
@@ -840,9 +1573,43 @@ index 0000000..9fc16ff
 +		this.onUpdate = onUpdate;
 +	}
 +
++	startGroup(event: CodemodeGroupStartEvent): void {
++		if (this.closed || this.activeGroups.has(event.id)) return;
++		const group: CodemodeSummaryGroup = {
++			id: event.id,
++			summary: event.summary,
++			...(event.parentGroupId ? { parentGroupId: event.parentGroupId } : {}),
++			status: "running",
++			sequence: this.nextSequence++,
++		};
++		this.activeGroups.set(event.id, { group, startedAt: performance.now() });
++		this.groups.push(group);
++		if (this.groups.length > MAX_TRACKED_GROUPS) {
++			const referencedParents = new Set<string>();
++			for (const g of this.groups) {
++				if (g.parentGroupId) referencedParents.add(g.parentGroupId);
++			}
++			let evictIdx = this.groups.findIndex((g) => !this.activeGroups.has(g.id) && !referencedParents.has(g.id));
++			if (evictIdx === -1) evictIdx = this.groups.findIndex((g) => !this.activeGroups.has(g.id));
++			this.groups.splice(evictIdx === -1 ? 0 : evictIdx, 1);
++		}
++		this.publish();
++	}
++
++	endGroup(event: CodemodeGroupEndEvent): void {
++		if (this.closed) return;
++		const entry = this.activeGroups.get(event.id);
++		if (!entry) return;
++		this.activeGroups.delete(event.id);
++		entry.group.status = event.ok ? "ok" : "error";
++		entry.group.durationMs = Math.round(performance.now() - entry.startedAt);
++		if (!event.ok && event.error) entry.group.error = event.error;
++		this.publish();
++	}
++
 +	start(call: CodemodeNestedCall, dispatched = true): void {
 +		if (this.closed) return;
-+		call.sequence = this.summary.total;
++		call.sequence = this.nextSequence++;
 +		this.active.set(call, dispatched);
 +		this.summary.total++;
 +		this.calls.push(call);
@@ -877,20 +1644,32 @@ index 0000000..9fc16ff
 +			this.summary[call.status]++;
 +		}
 +		this.active.clear();
++		for (const { group, startedAt } of this.activeGroups.values()) {
++			group.status = "cancelled";
++			group.durationMs = Math.round(performance.now() - startedAt);
++		}
++		this.activeGroups.clear();
 +	}
 +
 +	snapshot(): CodemodeToolDetails & { callSummary: NonNullable<CodemodeToolDetails["callSummary"]> } {
 +		return {
 +			calls: this.calls.map((call) => ({ ...call })),
++			...(this.groups.length > 0 ? { groups: this.groups.map((group) => ({ ...group })) } : {}),
 +			callSummary: { ...this.summary, running: this.active.size, omitted: this.summary.total - this.calls.length },
 +		};
 +	}
 +}
 diff --git a/packages/coding-agent/src/extensions/codemode/execute.ts b/packages/coding-agent/src/extensions/codemode/execute.ts
-index d2d2c18..0c62482 100644
+index d2d2c18..ca08a40 100644
 --- a/packages/coding-agent/src/extensions/codemode/execute.ts
 +++ b/packages/coding-agent/src/extensions/codemode/execute.ts
-@@ -40,6 +40,7 @@ import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
+@@ -35,11 +35,12 @@ import {
+ } from "@earendil-works/pi-codemode/discovery";
+ import { getCodemodeWorkerSpecifier, getQuickJSWasmPath } from "../../config.ts";
+ import type { ExtensionToolContext, PendingNamespace, ToolNamespace } from "../../core/extensions/types.ts";
+-import type { SessionEntry } from "../../core/session-manager.ts";
++import type { ReadonlySessionManager } from "../../core/session-manager.ts";
+ import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
  import { combineUsage } from "../../core/usage-totals.ts";
  import { raceWithAbortSignal } from "../../utils/abort.ts";
  import { writeOutputFile } from "../../utils/output-files.ts";
@@ -953,6 +1732,26 @@ index d2d2c18..0c62482 100644
  		}
  	};
  }
+@@ -331,13 +356,13 @@ function isStoreEntryData(data: unknown): data is CodemodeStoreEntryData {
+ 	);
+ }
+ 
+-/** Values of `load()`: the `codemode-store` entries on the branch, applied from the root. */
+-export function readCodemodeStore(branch: readonly SessionEntry[]): Record<string, unknown> {
++/** Fold `load()` values from the active branch without loading unrelated session bodies. */
++export function readCodemodeStore(session: ReadonlySessionManager): Record<string, unknown> {
+ 	const store = new Map<string, unknown>();
+-	for (const entry of branch) {
+-		if (entry.type !== "custom" || entry.customType !== CODEMODE_STORE_ENTRY_TYPE || !isStoreEntryData(entry.data)) {
+-			continue;
+-		}
++	for (const metadata of session.getBranchMetadata()) {
++		if (metadata.type !== "custom" || metadata.customType !== CODEMODE_STORE_ENTRY_TYPE) continue;
++		const entry = session.getEntryForScan(metadata.id);
++		if (entry?.type !== "custom" || !isStoreEntryData(entry.data)) continue;
+ 		for (const key of entry.data.delete) store.delete(key);
+ 		for (const [key, value] of Object.entries(entry.data.set)) store.set(key, value);
+ 	}
 @@ -541,7 +566,9 @@ export async function executeCodemode(
  ): Promise<AgentToolResult<CodemodeToolDetails>> {
  	const startedAt = performance.now();
@@ -976,26 +1775,47 @@ index d2d2c18..0c62482 100644
  
  	const callable = ctx ? getCodemodeCallableTools(ctx.tools) : [];
  	// ALL_TOOLS entries carry the declaration.
-@@ -565,33 +590,56 @@ export async function executeCodemode(
+@@ -564,40 +589,95 @@ export async function executeCodemode(
+ 	const samples = new Map(
  		callable.map((tool) => [tool.name, renderToolSample(toCodemodeDeclaration(tool, guidelines?.get(tool.name)))]),
  	);
++	const needsSummaryFallback = (tool: AgentTool<any>): boolean => {
++		const params = tool.parameters as { required?: unknown; properties?: Record<string, { type?: unknown }> } | undefined;
++		return (
++			Array.isArray(params?.required) &&
++			params.required.includes("toolSummary") &&
++			params.properties?.toolSummary?.type === "string"
++		);
++	};
++	const extractNestedToolSummary = (args: unknown): string | undefined => {
++		const rawSummary =
++			args !== null && typeof args === "object" && !Array.isArray(args)
++				? (args as Record<string, unknown>).toolSummary
++				: undefined;
++		return typeof rawSummary === "string" && rawSummary.trim()
++			? rawSummary.replace(/\s+/g, " ").trim().slice(0, 160)
++			: undefined;
++	};
  	const rows: NestedRows = {
 -		start: (name, args) => {
 -			const record: CodemodeNestedCall = { id: `${toolCallId}/?`, name, args: previewArgs(args), status: "running" };
 -			calls.push(record);
 -			publish();
-+		start: (name, args, isPending = false) => {
++		start: (name, args, isPending = false, groupId) => {
++			const nestedToolSummary = extractNestedToolSummary(args);
 +			const record: CodemodeNestedCall = {
 +				id: `${toolCallId}/?`,
 +				name,
 +				args: previewArgs(args),
 +				status: "running",
++				...(groupId ? { groupId } : {}),
++				...(nestedToolSummary ? { toolSummary: nestedToolSummary } : {}),
 +				...(isPending ? {} : { order: toolOrder++ }),
 +			};
 +			tracker.start(record, !isPending);
  			return { record, startedAt: performance.now() };
  		},
- 		run: async ({ record, startedAt: rowStartedAt }, tool, args, callSignal) => {
+-		run: async ({ record, startedAt: rowStartedAt }, tool, args, callSignal) => {
 -			// Only tools from ctx.tools are callable, so ctx is set here.
 -			if (!ctx) throw new Error("Tool calls need a session");
 -			record.name = tool.name;
@@ -1007,6 +1827,7 @@ index d2d2c18..0c62482 100644
 -				record.error = truncateText(textOf(outcome.result) || `Tool "${tool.name}" failed`, ERROR_PREVIEW_CHARS);
 -			} else {
 -				record.status = "ok";
++		run: async ({ record, startedAt: rowStartedAt }, tool, args, callSignal, groupId) => {
 +			try {
 +				// Only tools from ctx.tools are callable, so ctx is set here.
 +				if (!ctx) throw new Error("Tool calls need a session");
@@ -1018,7 +1839,18 @@ index d2d2c18..0c62482 100644
 +				} else {
 +					record.name = tool.name;
 +				}
-+				const outcome = await ctx.executeTool(tool.name, args, { signal: callSignal });
++				const effectiveArgs =
++					needsSummaryFallback(tool) &&
++					args !== null &&
++					typeof args === "object" &&
++					!Array.isArray(args) &&
++					(args as Record<string, unknown>).toolSummary == null
++						? { ...(args as Record<string, unknown>), toolSummary: "" }
++						: args;
++				const outcome = await ctx.executeTool(tool.name, effectiveArgs, {
++					signal: callSignal,
++					...(groupId ? { groupId } : {}),
++				});
 +				tracker.settle(record, outcome.isError ? (callSignal.aborted ? "cancelled" : "error") : "ok", {
 +					id: outcome.toolCall.id,
 +					durationMs: performance.now() - rowStartedAt,
@@ -1054,7 +1886,15 @@ index d2d2c18..0c62482 100644
  		},
  	};
  	const sandboxTools: CodemodeTool[] = callable.map((tool) => ({
-@@ -620,7 +668,7 @@ export async function executeCodemode(
+ 		name: tool.name,
+ 		description: samples.get(tool.name),
+-		execute: (args, { signal: callSignal }) => rows.run(rows.start(tool.name, args), tool, args, callSignal),
++		execute: (args, { signal: callSignal, groupId }) =>
++			rows.run(rows.start(tool.name, args, false, groupId), tool, args, callSignal, groupId),
+ 	}));
+ 	const pending = createPendingCalls(ctx, options, rows);
+ 
+@@ -620,7 +700,7 @@ export async function executeCodemode(
  				{ type: "text", text: `Script failed\nWall time ${waited} seconds\nOutput:\n` },
  				{ type: "text", text: `Script error:\n${error}\n\nThe script did not start.` },
  			],
@@ -1063,7 +1903,7 @@ index d2d2c18..0c62482 100644
  			isError: true,
  		};
  	}
-@@ -640,8 +688,7 @@ export async function executeCodemode(
+@@ -640,8 +720,7 @@ export async function executeCodemode(
  							ctx.modelRegistry,
  							toolCallId,
  							ctx.sessionManager.getSessionId(),
@@ -1073,12 +1913,21 @@ index d2d2c18..0c62482 100644
  							addModelUsage,
  							addGeneratedImages,
  						)
-@@ -664,18 +711,17 @@ export async function executeCodemode(
+@@ -658,24 +737,25 @@ export async function executeCodemode(
+ 				return releaseCodemodeWorker;
+ 			},
+ 		});
+-		const store = ctx ? readCodemodeStore(ctx.sessionManager.getBranch()) : {};
++		const store = ctx ? readCodemodeStore(ctx.sessionManager) : {};
+ 		result = await sandbox.execute(code, {
+ 			signal,
  			store,
  			pendingNamespaces: pending.names,
  			executePending: pending.execute,
 +			callLimits: CODEMODE_CALL_LIMITS,
 +			maxRecordedCalls: 256,
++			onGroupStart: (event) => tracker.startGroup(event),
++			onGroupEnd: (event) => tracker.endGroup(event),
  		});
  	} finally {
 +		tracker.close();
@@ -1095,7 +1944,7 @@ index d2d2c18..0c62482 100644
  
  	const scriptOutput = [...result.output];
  	if (result.ok) {
-@@ -688,6 +734,16 @@ export async function executeCodemode(
+@@ -688,6 +768,16 @@ export async function executeCodemode(
  	}
  	const items = formatOutput(scriptOutput);
  	if (!result.ok) items.push({ type: "text", text: `Script error:\n${formatError(result, calls)}` });
@@ -1112,7 +1961,7 @@ index d2d2c18..0c62482 100644
  	if (generatedImages > 0 && !items.some((item) => item.type === "image")) {
  		items.push({
  			type: "text",
-@@ -704,7 +760,6 @@ export async function executeCodemode(
+@@ -704,7 +794,6 @@ export async function executeCodemode(
  	const output = joinAdjacentText(await saveImages(truncated.items));
  	const wallTime = ((performance.now() - startedAt) / 1000).toFixed(1);
  	const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${wallTime} seconds\nOutput:\n`;
@@ -1120,25 +1969,49 @@ index d2d2c18..0c62482 100644
  	if (truncated.fullOutputPath) details.fullOutputPath = truncated.fullOutputPath;
  	return {
  		content: [{ type: "text", text: header }, ...output],
-@@ -722,7 +777,7 @@ interface NestedRow {
+@@ -722,8 +811,8 @@ interface NestedRow {
  
  /** The rows of the script's nested calls: one starts running, then runs its tool or fails before the tool ran. */
  interface NestedRows {
 -	start(name: string, args: unknown): NestedRow;
-+	start(name: string, args: unknown, isPending?: boolean): NestedRow;
- 	run(row: NestedRow, tool: AgentTool<any>, args: unknown, signal: AbortSignal): Promise<unknown>;
+-	run(row: NestedRow, tool: AgentTool<any>, args: unknown, signal: AbortSignal): Promise<unknown>;
++	start(name: string, args: unknown, isPending?: boolean, groupId?: string): NestedRow;
++	run(row: NestedRow, tool: AgentTool<any>, args: unknown, signal: AbortSignal, groupId?: string): Promise<unknown>;
  	fail(row: NestedRow, error: unknown, signal: AbortSignal): void;
  }
-@@ -799,7 +854,7 @@ function createPendingCalls(
- 		execute: async (name, args, { signal }) => {
+ 
+@@ -738,7 +827,7 @@ interface ScriptPending {
+ 	/** Their names: the script calls their tools by name (`CodemodeExecuteOptions.pendingNamespaces`). */
+ 	names: string[];
+ 	/** Runs a call to one of their tools (`CodemodeExecuteOptions.executePending`). */
+-	execute(name: string, args: unknown, context: { signal: AbortSignal }): Promise<unknown>;
++	execute(name: string, args: unknown, context: { signal: AbortSignal; groupId?: string }): Promise<unknown>;
+ 	/** Waits until each of the namespaces `names` names stopped being pending, a minute at most. */
+ 	waitFor(names: readonly string[], signal: AbortSignal): Promise<void>;
+ 	/** Those still pending. */
+@@ -796,10 +885,10 @@ function createPendingCalls(
+ 		stillPending: () => pending.filter((entry) => !outcomes.has(entry)).map(({ namespace }) => namespace),
+ 		arrived: () => names.flatMap(toolsUnder),
+ 		settled: () => outcomes.size,
+-		execute: async (name, args, { signal }) => {
++		execute: async (name, args, { signal, groupId }) => {
  			// The sandbox calls only under one of `names`, by the namespace's name and the rest as the script wrote it.
  			const entry = named([pendingNamespaceOf(name, names)!])[0]!;
 -			const row = rows.start(name, args);
-+			const row = rows.start(name, args, true);
++			const row = rows.start(name, args, true, groupId);
  			let tool: AgentTool<any> | undefined;
  			try {
  				await waitForPending([entry], signal);
-@@ -884,8 +939,7 @@ function createModelGlobals(
+@@ -809,7 +898,7 @@ function createPendingCalls(
+ 				rows.fail(row, error, signal);
+ 				throw error;
+ 			}
+-			return rows.run(row, tool, args, signal);
++			return rows.run(row, tool, args, signal, groupId);
+ 		},
+ 	};
+ }
+@@ -884,8 +973,7 @@ function createModelGlobals(
  	models: CodemodeModelRuntime,
  	toolCallId: string,
  	sessionId: string | undefined,
@@ -1148,17 +2021,20 @@ index d2d2c18..0c62482 100644
  	addUsage: (usage: Usage) => void,
  	addGeneratedImages: (count: number) => void,
  ): CodemodeTool[] {
-@@ -902,6 +956,7 @@ function createModelGlobals(
+@@ -902,6 +990,8 @@ function createModelGlobals(
  		[model, context]: unknown[],
  		checkContext: (context: unknown) => TContext,
  		run: (resolved: ModelTypeMap[TType], context: TContext) => Promise<TResult>,
 +		signal: AbortSignal,
++		groupId?: string,
  	): Promise<TResult> => {
  		const listHint = `List the ${type} models you can use with models.getAvailableOfType("${type}").`;
  		const given = model as ScriptValue;
-@@ -937,19 +992,32 @@ function createModelGlobals(
+@@ -936,20 +1026,34 @@ function createModelGlobals(
+ 			name,
  			args: `${resolved.provider}/${resolved.id}`,
  			status: "running",
++			...(groupId ? { groupId } : {}),
  		};
 -		calls.push(record);
 -		publish();
@@ -1200,12 +2076,14 @@ index d2d2c18..0c62482 100644
  	};
  	const implementations: Record<string, CodemodeTool["execute"]> = {
  		"models.getModelsOfType": (args) => {
-@@ -972,8 +1040,13 @@ function createModelGlobals(
+@@ -971,11 +1075,17 @@ function createModelGlobals(
+ 			const model = models.getModelOfType(toModelType(type), provider, id);
  			return model === undefined ? undefined : toModelInfo(model);
  		},
- 		"models.classify": (args, { signal }) =>
+-		"models.classify": (args, { signal }) =>
 -			runModelCall("models.classify", "classifier", args as unknown[], checkClassifierContext, (resolved, context) =>
 -				models.classify(resolved, context, { signal, ...(sessionId ? { sessionId } : {}) }),
++		"models.classify": (args, { signal, groupId }) =>
 +			runModelCall(
 +				"models.classify",
 +				"classifier",
@@ -1213,10 +2091,14 @@ index d2d2c18..0c62482 100644
 +				checkClassifierContext,
 +				(resolved, context) => models.classify(resolved, context, { signal, ...(sessionId ? { sessionId } : {}) }),
 +				signal,
++				groupId,
  			),
- 		"models.generateImages": (args, { signal }) => {
+-		"models.generateImages": (args, { signal }) => {
++		"models.generateImages": (args, { signal, groupId }) => {
  			const [, , rawOptions] = args as unknown[];
-@@ -988,9 +1061,10 @@ function createModelGlobals(
+ 			return runModelCall(
+ 				"models.generateImages",
+@@ -988,9 +1098,11 @@ function createModelGlobals(
  						signal,
  						...(sessionId ? { sessionId } : {}),
  					});
@@ -1225,6 +2107,7 @@ index d2d2c18..0c62482 100644
  					return result;
  				},
 +				signal,
++				groupId,
  			);
  		},
  	};
@@ -1282,22 +2165,57 @@ index 660803e..abefafc 100644
  			}
  			component.addChild(new Spacer(1));
 diff --git a/packages/coding-agent/src/extensions/codemode/tool.ts b/packages/coding-agent/src/extensions/codemode/tool.ts
-index d9206e7..b7c5a4e 100644
+index 11ceec6..d218f67 100644
 --- a/packages/coding-agent/src/extensions/codemode/tool.ts
 +++ b/packages/coding-agent/src/extensions/codemode/tool.ts
-@@ -101,7 +101,7 @@ export const codemodeSchema = Type.Object({
+@@ -43,6 +43,7 @@ import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
+ import type { CodemodeMode } from "../../core/settings-manager.ts";
+ import { getBuiltinToolRenderers } from "../../core/tools/builtin-renderers.ts";
+ import { type TypeBoxAgentTool, wrapToolDefinition } from "../../core/tools/tool-definition-wrapper.ts";
++import { isToolSummaryEnabled, TOOL_SUMMARY_DESCRIPTION } from "../../core/tools/tool-summary-config.ts";
+ import { loadCodemodeExecutor } from "./execute.lazy.ts";
  
- export type CodemodeToolInput = Static<typeof codemodeSchema>;
+ export const CODEMODE_TOOL_NAME = "codemode";
+@@ -99,9 +100,29 @@ export const codemodeSchema = Type.Object({
+ 	}),
+ });
+ 
+-export type CodemodeToolInput = Static<typeof codemodeSchema>;
++export const codemodeSchemaWithSummary = Type.Object({
++	toolSummary: Type.String({
++		description: TOOL_SUMMARY_DESCRIPTION,
++	}),
++	code: Type.String({
++		description: "Raw JavaScript source.",
++	}),
++});
++
++export type CodemodeToolInput = Static<typeof codemodeSchema> & { toolSummary?: string };
  
 -export type CodemodeNestedCallStatus = "running" | "ok" | "error" | "cancelled";
 +export type CodemodeNestedCallStatus = "running" | "ok" | "error" | "cancelled" | "unfinished";
++export type CodemodeSummaryGroupStatus = "running" | "ok" | "error" | "cancelled";
++
++export interface CodemodeSummaryGroup {
++	id: string;
++	summary: string;
++	parentGroupId?: string;
++	status: CodemodeSummaryGroupStatus;
++	sequence: number;
++	durationMs?: number;
++	error?: string;
++}
  
  export interface CodemodeNestedCall {
  	/** Tool call id of the nested call, `<codemode call id>/<n>`. */
-@@ -110,6 +110,10 @@ export interface CodemodeNestedCall {
+@@ -110,6 +131,14 @@ export interface CodemodeNestedCall {
  	/** Compact JSON of the arguments, truncated for display. */
  	args: string;
  	status: CodemodeNestedCallStatus;
++	/** Optional `toolSummary(...)` group id containing this nested call. */
++	groupId?: string;
++	/** Optional bounded `toolSummary` argument extracted before preview truncation. */
++	toolSummary?: string;
 +	/** Tool issue order, for matching live events when only the bounded tail is retained. */
 +	order?: number;
 +	/** Issue position across tools and model calls, for helper action ordering. */
@@ -1305,10 +2223,11 @@ index d9206e7..b7c5a4e 100644
  	durationMs?: number;
  	/** Error text, truncated for display. */
  	error?: string;
-@@ -119,6 +123,17 @@ export interface CodemodeNestedCall {
+@@ -119,6 +148,18 @@ export interface CodemodeNestedCall {
  
  export interface CodemodeToolDetails {
  	calls: CodemodeNestedCall[];
++	groups?: CodemodeSummaryGroup[];
 +	/** Totals independent of the bounded preview. Unfinished does not imply side effects stopped. */
 +	callSummary?: {
 +		total: number;
@@ -1323,7 +2242,7 @@ index d9206e7..b7c5a4e 100644
  	/** Temp file with the full text output, when the output was truncated. */
  	fullOutputPath?: string;
  }
-@@ -133,12 +148,16 @@ export const codemodeToolSystemPromptContribution = {
+@@ -133,18 +174,33 @@ export const codemodeToolSystemPromptContribution = {
  /** The reference for scripts: globals, tool results, `store()`, the `models` API, and limits. */
  export const CODEMODE_DOCS_PATH = join(getDocsPath(), "codemode.md");
  
@@ -1333,7 +2252,8 @@ index d9206e7..b7c5a4e 100644
 +
  /** The fixed part of the description; the details live in {@link CODEMODE_DOCS_PATH}. */
  function describeScripts(models: boolean): string {
- 	const reference = `When a script does not work as described: ${CODEMODE_DOCS_PATH}.`;
+-	const reference = `When a script does not work as described: ${CODEMODE_DOCS_PATH}.`;
++	const reference = "When a script does not work as described, read `docs/codemode.md` in the Pi documentation.";
  	return models
 -		? `${CODEMODE_DESCRIPTION}\n\`models\`: classifiers and image generation, described in the same file. ${reference}`
 -		: `${CODEMODE_DESCRIPTION}\n${reference}`;
@@ -1342,19 +2262,113 @@ index d9206e7..b7c5a4e 100644
  }
  
  /**
+  * What a script sees of a tool: its description followed by its prompt guidelines, which the system
+  * prompt only has for declared tools. Tools without an output schema resolve to their text output.
+  */
++function relaxNestedToolSummarySchema(schema: CodemodeJsonSchema): CodemodeJsonSchema {
++	if (!schema || typeof schema !== "object" || Array.isArray(schema)) return schema;
++	const required = schema.required;
++	const props = schema.properties as Record<string, { type?: unknown }> | undefined;
++	if (!Array.isArray(required) || !required.includes("toolSummary") || props?.toolSummary?.type !== "string") {
++		return schema;
++	}
++	const nextRequired = required.filter((key) => key !== "toolSummary");
++	return { ...schema, required: nextRequired };
++}
++
+ export function toCodemodeDeclaration(
+ 	tool: Pick<AgentTool<any>, "name" | "description" | "parameters" | "outputSchema">,
+ 	guidelines: readonly string[] = [],
+@@ -153,7 +209,7 @@ export function toCodemodeDeclaration(
+ 	return {
+ 		name: tool.name,
+ 		description: bullets.length > 0 ? `${tool.description.trim()}\n\n${bullets.join("\n")}` : tool.description,
+-		inputSchema: tool.parameters as CodemodeJsonSchema,
++		inputSchema: relaxNestedToolSummarySchema(tool.parameters as CodemodeJsonSchema),
+ 		outputSchema: (tool.outputSchema as CodemodeJsonSchema | undefined) ?? TEXT_OUTPUT_SCHEMA,
+ 	};
+ }
+@@ -244,21 +300,35 @@ function prepareCodemodeLoadout(loadout: ToolLoadout, options: CodemodeToolOptio
+ export function createCodemodeToolDefinition(
+ 	options: CodemodeToolOptions = {},
+ ): ToolDefinition<typeof codemodeSchema, CodemodeToolDetails | undefined> {
++	const summaryEnabled = isToolSummaryEnabled();
+ 	return {
+ 		name: CODEMODE_TOOL_NAME,
+ 		label: CODEMODE_TOOL_NAME,
+ 		description: describeScripts(options.models === true),
+ 		promptSnippet: codemodeToolSystemPromptContribution.snippet,
+ 		promptGuidelines: [...codemodeToolSystemPromptContribution.guidelines],
+-		parameters: codemodeSchema,
++		parameters: (summaryEnabled ? codemodeSchemaWithSummary : codemodeSchema) as typeof codemodeSchema,
+ 		// Scripts must not start other scripts.
+ 		exposure: "model-only",
+ 		prepareLoadout: (loadout) => prepareCodemodeLoadout(loadout, options),
+ 		// A script waits for the tools it calls through pending namespaces itself, so nothing has to be registered
+ 		// before it starts.
+ 		reachesTools: () => [],
+-		// Capable models write the script as raw text instead of a JSON-escaped string.
+-		constrainedSampling: { type: "grammar", variants: { openai_lark: CODEMODE_SOURCE_GRAMMAR } },
++		// Capable models write the script as raw text instead of a JSON-escaped string when single-field;
++		// two-field schema (toolSummary + code) uses strict-prefer JSON schema.
++		constrainedSampling: summaryEnabled
++			? { type: "json_schema", strict: "prefer" }
++			: { type: "grammar", variants: { openai_lark: CODEMODE_SOURCE_GRAMMAR } },
++		...(summaryEnabled
++			? {
++					prepareArguments: (args: unknown) => {
++						if (args && typeof args === "object" && !Array.isArray(args) && (args as Record<string, unknown>).toolSummary == null) {
++							return { ...(args as Record<string, unknown>), toolSummary: "" } as any;
++						}
++						return args as any;
++					},
++				}
++			: {}),
+ 		// The sandbox (worker, QuickJS wasm) loads on the first call, not at startup.
+ 		execute: async (toolCallId, params, signal, onUpdate, ctx) =>
+ 			(await loadCodemodeExecutor()).executeCodemode(toolCallId, params, signal, onUpdate, ctx, options),
+diff --git a/packages/coding-agent/src/headless.ts b/packages/coding-agent/src/headless.ts
+index 2fe2899..d745a19 100644
+--- a/packages/coding-agent/src/headless.ts
++++ b/packages/coding-agent/src/headless.ts
+@@ -448,7 +448,7 @@ export function createCodemodeExtension(options?: import("./extensions/codemode/
+ 		return mod.createCodemodeExtension(options)(pi);
+ 	};
+ }
+-export type { CodemodeStoreEntryData, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
++export type { CodemodeStoreEntryData, CodemodeSummaryGroup, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
+ export async function loadBuiltInExtensions() {
+ 	const mod = await import("./extensions/index.ts");
+ 	return mod.builtInExtensions;
+diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
+index 22a1bd5..60826b9 100644
+--- a/packages/coding-agent/src/index.ts
++++ b/packages/coding-agent/src/index.ts
+@@ -420,7 +420,7 @@ export {
+ } from "./core/virtual-models.ts";
+ // Built-in extensions. The CLI loads them; SDK sessions add them to their extension factories.
+ export { type CodemodeExtensionOptions, createCodemodeExtension } from "./extensions/codemode/index.ts";
+-export type { CodemodeStoreEntryData, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
++export type { CodemodeStoreEntryData, CodemodeSummaryGroup, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
+ export type { LoadedMcpConfig, McpExposure, McpServerConfig, McpServerEntry } from "./extensions/mcp/config.ts";
+ export { createMcpExtension, type McpExtensionOptions, type McpTransportFactory } from "./extensions/mcp/index.ts";
+ export { createToolSearchExtension } from "./extensions/tool-search/index.ts";
 diff --git a/packages/coding-agent/test/suite/agent-session-codemode.test.ts b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
-index 3166c13..03f8596 100644
+index 3166c13..c698815 100644
 --- a/packages/coding-agent/test/suite/agent-session-codemode.test.ts
 +++ b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
-@@ -15,7 +15,7 @@ import {
+@@ -15,9 +15,9 @@ import {
  } from "@earendil-works/pi-ai";
  import type { ToolResultMessage, Usage } from "@earendil-works/pi-ai/compat";
  import { Type } from "typebox";
 -import { afterEach, describe, expect, it } from "vitest";
 +import { afterEach, describe, expect, it, vi } from "vitest";
  import type { ExtensionAPI } from "../../src/core/extensions/types.ts";
- import type { CustomEntry } from "../../src/core/session-manager.ts";
+-import type { CustomEntry } from "../../src/core/session-manager.ts";
++import { type CustomEntry, SessionManager } from "../../src/core/session-manager.ts";
  import {
+ 	createToolDefinitionFromAgentTool,
+ 	type TypeBoxAgentTool,
 @@ -457,6 +457,100 @@ describe("AgentSession codemode tool", () => {
  		expect(toolResults).toHaveLength(1);
  	});
@@ -1456,7 +2470,36 @@ index 3166c13..03f8596 100644
  	it("routes nested calls through extension hooks", async () => {
  		const harness = await setup([
  			(pi) => {
-@@ -905,23 +999,25 @@ describe("codemode models", () => {
+@@ -854,22 +948,12 @@ describe("codemode options and store", () => {
+ 	});
+ 
+ 	it("folds store entries from the root, ignoring malformed data", () => {
+-		const entry = (data: unknown, customType = CODEMODE_STORE_ENTRY_TYPE): CustomEntry => ({
+-			type: "custom",
+-			customType,
+-			data,
+-			id: Math.random().toString(36).slice(2),
+-			parentId: null,
+-			timestamp: new Date(0).toISOString(),
+-		});
+-		expect(
+-			readCodemodeStore([
+-				entry({ set: { a: 1, b: { c: 2 } }, delete: [] }),
+-				entry({ set: { a: 3 }, delete: ["b"] }),
+-				entry({ set: { z: 1 } }),
+-				entry({ set: { other: 1 }, delete: [] }, "other-extension"),
+-			]),
+-		).toEqual({ a: 3 });
++		const session = SessionManager.inMemory();
++		session.appendCustomEntry(CODEMODE_STORE_ENTRY_TYPE, { set: { a: 1, b: { c: 2 } }, delete: [] });
++		session.appendCustomEntry(CODEMODE_STORE_ENTRY_TYPE, { set: { a: 3 }, delete: ["b"] });
++		session.appendCustomEntry(CODEMODE_STORE_ENTRY_TYPE, { set: { z: 1 } });
++		session.appendCustomEntry("other-extension", { set: { other: 1 }, delete: [] });
++		expect(readCodemodeStore(session)).toEqual({ a: 3 });
+ 	});
+ });
+ 
+@@ -905,23 +989,25 @@ describe("codemode models", () => {
  		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
  	};
  
@@ -1488,7 +2531,7 @@ index 3166c13..03f8596 100644
  		const harness = await createHarness({
  			initialActiveToolNames: ["codemode"],
  			extensionFactories: [createCodemodeExtension()],
-@@ -941,6 +1037,8 @@ describe("codemode models", () => {
+@@ -941,6 +1027,8 @@ describe("codemode models", () => {
  							baseUrl: model.baseUrl,
  							apiKey: options?.apiKey,
  							sessionId: options?.sessionId,
@@ -1497,7 +2540,7 @@ index 3166c13..03f8596 100644
  							input: context.input,
  							aspectRatio: options?.aspectRatio,
  							size: options?.size,
-@@ -967,15 +1065,17 @@ describe("codemode models", () => {
+@@ -967,15 +1055,17 @@ describe("codemode models", () => {
  					classify: async (model, context, options): Promise<ClassifierResult> => {
  						active++;
  						maxActive = Math.max(maxActive, active);
@@ -1517,10 +2560,22 @@ index 3166c13..03f8596 100644
  						if (text === "explode") {
  							return {
  								api: model.api,
-@@ -1028,6 +1128,75 @@ describe("codemode models", () => {
- 		expect(plain?.description).not.toContain("`models`");
- 	});
+@@ -1020,12 +1110,84 @@ describe("codemode models", () => {
+ 		const codemode = harness.session.agent.state.tools.find((tool) => tool.name === "codemode");
+ 		// The description names the models globals and points to the docs for the API.
+ 		expect(codemode?.description).toContain("`models`: classifiers and image generation");
+-		expect(codemode?.description).toContain(CODEMODE_DOCS_PATH);
++		expect(codemode?.description).toContain("docs/codemode.md");
++		expect(codemode?.description).not.toContain(CODEMODE_DOCS_PATH);
  
+ 		const overridden = await createHarness({ tools: [createCodemodeTool() as AgentTool] });
+ 		harnesses.push(overridden);
+ 		const plain = overridden.session.agent.state.tools.find((tool) => tool.name === "codemode");
+ 		expect(plain?.description).not.toContain("`models`");
++		expect(plain?.description).toContain("docs/codemode.md");
++		expect(plain?.description).not.toContain(CODEMODE_DOCS_PATH);
++	});
++
 +	// Metis #71
 +	it("propagates the current ID and signal to both model providers, omitting an empty ID", async () => {
 +		const code = `
@@ -1588,12 +2643,10 @@ index 3166c13..03f8596 100644
 +		await new Promise<void>((resolve) => setImmediate(resolve));
 +		expect(observed).toHaveLength(4);
 +		expect(imageRequests).toHaveLength(0);
-+	});
-+
+ 	});
+ 
  	it("lists models and classifies with catalog auth, ignoring script-supplied fields", async () => {
- 		const { harness, observed, maxActive } = await setup();
- 		const result = await run(
-@@ -1165,7 +1334,7 @@ describe("codemode models", () => {
+@@ -1165,7 +1327,7 @@ describe("codemode models", () => {
  	});
  
  	it("reports provider errors as results and invalid arguments as exceptions", async () => {
@@ -1602,7 +2655,7 @@ index 3166c13..03f8596 100644
  		const result = await run(
  			harness,
  			`
-@@ -1177,8 +1346,12 @@ describe("codemode models", () => {
+@@ -1177,8 +1339,12 @@ describe("codemode models", () => {
  				questions: ${questions},
  			});
  			const attempt = async (fn) => { try { await fn(); return "ok"; } catch (error) { return error.message; } };
@@ -1615,7 +2668,7 @@ index 3166c13..03f8596 100644
  				textOnly: [textOnly.stopReason, textOnly.errorMessage],
  				badClassifierImage: await attempt(() =>
  					models.classify(model, { state: {}, images: [{ data: "aW1hZ2U=" }], questions: ${questions} }),
-@@ -1295,6 +1468,9 @@ describe("codemode models", () => {
+@@ -1295,6 +1461,9 @@ describe("codemode models", () => {
  		expect(value.badSize).toContain("models.generateImages() options.size must be a non-empty string, got a number.");
  		expect(value.apiKeyOption).toContain("models.generateImages() does not accept options.apiKey.");
  		expect(value.snakeCaseOption).toContain("models.generateImages() does not accept options.aspect_ratio.");

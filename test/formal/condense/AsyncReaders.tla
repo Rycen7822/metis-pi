@@ -1,5 +1,5 @@
 ---------------- MODULE AsyncReaders ----------------
-\* Owner: SDK patch0007 session-entry-store/session-manager: owned buffers, epoch/selection checks and finally-close.
+\* Owner: SDK patch0000 session-entry-store/session-manager: owned buffers, epoch/selection checks and finally-close.
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 CONSTANTS ReaderCount, Records, MaxChanges, GuardEpoch, PostClose, GuardManager, OwnBuffers,
           CloseHandles, CheckAbort, AllowFault

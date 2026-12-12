@@ -4,159 +4,43 @@
   "upstreamCommit": "23b38e60d3506a7fefc2b31db65e680f4d7a8350",
   "patches": [
     {
-      "file": "0000-physical-workspace-bundling.patch",
-      "sha256": "51128f08f413238347f441c191dcab55540b1b0722f01a2f79559f409968a104"
+      "file": "0000-session-lazy-storage-and-projection.patch",
+      "sha256": "0bd42246ad2ecee19dd99d08ccb2ee4c39fb420916a66d4e9429dba2032fc5e5"
     },
     {
-      "file": "0001-reuse-visible-row-composition.patch",
-      "sha256": "82e49c6cf461698c751d97c64b8b0b3da3bda3417e1b88883b8c42e6c43336f9"
+      "file": "0001-session-binary-index-and-sqlite-store.patch",
+      "sha256": "e1f7794fc54558ad39e92c7a09c61bfc1c51bced375d34250e9d4ba9caccff1a"
     },
     {
-      "file": "0002-load-session-bodies-on-demand.patch",
-      "sha256": "ff51311f3d388902fd7e9ce6d3055cd7d95a5b29e40b7aa1dd432cc88638a37e"
+      "file": "0002-ai-provider-auth-and-stream-hooks.patch",
+      "sha256": "8fd1ff1d1b954b3b633105d94f5f6cb9c9d6749145b1b1e29160ef01433f9bd1"
     },
     {
-      "file": "0003-preview-session-trees-without-history-bodies.patch",
-      "sha256": "e9b9456ac6987c157095b17a802439ce390df57d8ee8bf5a82042a7f5649ccd3"
+      "file": "0003-compaction-and-context-memory.patch",
+      "sha256": "4204490b15bd4f48734b6c4ff497de5faad1163776e449d86aa90ba8ed138e8d"
     },
     {
-      "file": "0004-preserve-oauth-login-continuity.patch",
-      "sha256": "1a20e4c74b3601a18be9364ee5ff70da0697aad6a6110867066c189d53824693"
+      "file": "0004-native-host-headless-and-bundling.patch",
+      "sha256": "af43b10b6557a06b00ff1f658548124029ce0c64b3843f6ec45331a38d4b1dd0"
     },
     {
-      "file": "0005-separate-message-display-headers.patch",
-      "sha256": "e7a5d60232c479a8f56aaefb227ff5d6cc63fa0578b442e0276222e4dcbae73e"
+      "file": "0005-cold-catalog-and-runtime-fastpaths.patch",
+      "sha256": "96d9c0343d123186d83ee6a035606c96fd752306321fe46e776f011b60e24c9e"
     },
     {
-      "file": "0006-share-embedded-transcript-primitives.patch",
-      "sha256": "3a50b22bb3473f5d019c349904a27e25fd1403a2aa7badbb10fc1135d4543006"
+      "file": "0006-codemode-limits-stability-and-summary.patch",
+      "sha256": "72f826783350e765548d5fb3e39c2ae159f5cdbb48b0bda30a39b7d159d095cc"
     },
     {
-      "file": "0007-stream-session-projections.patch",
-      "sha256": "9d0933028ed6d542a1633c21157ee3a73a988b27ceb271b7ab7fb15cb1f5e4e7"
-    },
-    {
-      "file": "0008-bound-codemode-execution.patch",
-      "sha256": "9967ccd96351261fd60064b6fa8f381933d1097d3ebfc388fbfd4cf14759f21e"
-    },
-    {
-      "file": "0009-add-programmatic-read-pages.patch",
-      "sha256": "878847891c99d3b71b2ff760fdcff8f20849b5cb455f68daad508a73369eeed0"
-    },
-    {
-      "file": "0010-refresh-metis-catalog-from-cli.patch",
-      "sha256": "3a326691a2564d52fdf07dd47db30b92892a8daa7921edc2bd22e83533d729c2"
-    },
-    {
-      "file": "0011-cap-automatic-compaction.patch",
-      "sha256": "657299fd7f11cad2b07f65a979806bff3bfcc6b7e773dc42c7bd489290f468e1"
-    },
-    {
-      "file": "0012-retain-status-row-text.patch",
-      "sha256": "a19ce26786f08e8805db782a26f45eed5771301e898345262012310d7d30d91a"
-    },
-    {
-      "file": "0013-load-codemode-store-by-metadata.patch",
-      "sha256": "26260df11162eae7b12e69e6f5a608fe1eadf0ea78ec97ac6172a2b78d134a5b"
-    },
-    {
-      "file": "0014-observe-prepared-provider-requests.patch",
-      "sha256": "54d4a3e3e672c6ba1ae3153146ea6dbdadd294d7570eda8f5d1aa138d29ba9d5"
-    },
-    {
-      "file": "0015-project-session-messages-on-demand.patch",
-      "sha256": "bfe054581c8c505e1be79d6f7c6e1f94a19e9a50265ccd142b6a84de9c535925"
-    },
-    {
-      "file": "0016-stabilize-tool-declarations.patch",
-      "sha256": "248155b7d15302355ba65ea303095a30b63344e03099dfc419824d07ab4f0024"
-    },
-    {
-      "file": "0017-avoid-buffering-completion-events.patch",
-      "sha256": "94533633195317fd253c9fccd5aa74dc9ce795bcc106a638a2ef0c4432183aae"
-    },
-    {
-      "file": "0018-share-restored-history-and-retire-cold-bodies.patch",
-      "sha256": "305b0d96d2e86c3c4668823a9b057df65233ca062be4cbae03ebca6301f79c42"
-    },
-    {
-      "file": "0019-bound-unknown-tool-previews.patch",
-      "sha256": "f55be805ead2a0dc69d0d241bf55f35ee724787e625d5b3c3f38fb3cf486f6b3"
-    },
-    {
-      "file": "0020-insert-html-payload-last.patch",
-      "sha256": "681baa13ce3a2cfa71397524cddf6dd94a90a0f98b970a313238bb1efeda1e79"
-    },
-    {
-      "file": "0021-load-resume-search-bodies-on-demand.patch",
-      "sha256": "34f37ad92bd1b8e1d1c4b0498fe5353aa2197722cf5c4a9b0da683b3d146f936"
-    },
-    {
-      "file": "0022-reuse-stable-streaming-markdown.patch",
-      "sha256": "9d8917147f0c1b1660b68d0b99187d25bd09c9c4c26b37787eefbd443fbf84a3"
-    },
-    {
-      "file": "0023-report-received-tool-arguments.patch",
-      "sha256": "b68de3ff2f9308d23cbe6e33831a4d58f5e5f7e4289315abb2898300b39b63c5"
-    },
-    {
-      "file": "0024-avoid-full-history-on-live-cache-notices.patch",
-      "sha256": "821c2751b1436d6ee61e03f42035dce5279e0c90418b57668c91d46faa1b0024"
-    },
-    {
-      "file": "0025-dehydrate-offscreen-transcript-cards.patch",
-      "sha256": "d3cd80ad2526997b5832327ebb62a1624daac8d8bbf84c27ce2add272382f1d2"
-    },
-    {
-      "file": "0026-release-archived-tool-results-in-agent-state.patch",
-      "sha256": "7ae6694b968f0ed96e9b3a9f07f91efbbf07ce65768482780d54af224536dcfc"
-    },
-    {
-      "file": "0027-native-host-bootstrap.patch",
-      "sha256": "38b19771c98533888b1f92cc8978c8766dac8c447f6912e8fab86dd864ca1e3d"
-    },
-    {
-      "file": "0028-bounded-history-view-entry-link.patch",
-      "sha256": "44c78c88ae5bda456d878e052902e66144ab678f9a7583bb00c6835f8fb24a92"
-    },
-    {
-      "file": "0029-native-ui-extension-mode.patch",
-      "sha256": "6ae7f81e9402d32e5e59732c2d61f5b637dab9210f51f57ed2e6ac20f4e8b42d"
-    },
-    {
-      "file": "0030-optimize-session-store-and-branch-cache.patch",
-      "sha256": "d358778aacc4c4ced708026ddcddc529df2f57fc8217b187d21ce0f5ae0ce20f"
-    },
-    {
-      "file": "0031-binary-session-index-hottail.patch",
-      "sha256": "6a8cab4d120a14647d6c65205c933484a120f2568ac6f4eb22953f380f124a5b"
-    },
-    {
-      "file": "0032-fast-extension-dispatch-and-projection.patch",
-      "sha256": "94fd55f6ec4980ec68f65c6943b1ded28962850dd22bc075943e8f149f6b7b55"
-    },
-    {
-      "file": "0033-bundle-headless-and-extension-bundle.patch",
-      "sha256": "e1e8c26069ea7a4c211053b170984f326922d642b65f0bba41b11ee0e4b1b26f"
-    },
-    {
-      "file": "0034-cold-model-catalog-and-lazy-deps.patch",
-      "sha256": "4368f629bcff834d2918662ad8360096f09a8d5f0925b78c2133a06d65f267b4"
-    },
-    {
-      "file": "0035-sqlite-session-store.patch",
-      "sha256": "c000e8059f65118e8e1708ec8405456138114cd8f5c691c9ff623c3da732db98"
-    },
-    {
-      "file": "0036-tool-summary-codemode-and-bash.patch",
-      "sha256": "6641fa831cf48974f6517f7096344ef3acd19fcc8afb3468bc9d7b3d94e354bb"
+      "file": "0007-classic-tui-appearance-and-memory.patch",
+      "sha256": "fadea415821a157afad01fd6b87dd30e19f52b7fe2327284526dc9ceccd4a9eb"
     }
   ],
-  "patchSet": "952152c1731dfcd5ced6954c09406c9f0508527853aa8425295138ad79e8b622",
+  "patchSet": "cebcf689a5d668ad685dc9d9f6ad4f6843dbb7c68d6d7d438711276daff4ef17",
   "archive": {
     "file": "pi-1.10.0.tgz",
-    "sha256": "7137f451668f3585e383793ac16395c6a906fa6c60af7939004df851d9da27e6",
-    "bytes": 7905102,
-    "unpackedBytes": 34341097
+    "sha256": "d61cd47d042451240f69d4333f9172aad083c7fa90e0a22ca9260ab4c833c7d3",
+    "bytes": 7900604,
+    "unpackedBytes": 34329226
   }
 }

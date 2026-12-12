@@ -35,9 +35,9 @@ Java/JAR 缺失、解析失败、超时、检查未完成或指定性质未命�
 | PublicationTxn | 等待前捕获来源，发布时校验正文、策略和生命周期；收益不足时保留原文 | `runtime.ts` |
 | RetryLifecycle | 稳定引用、每项一次归档、候选拒绝结果的缓存与重试 | `indexer.ts`、`runtime.ts` |
 | DeferredGuards | 延期重试复用完整校验，处理位置停在缺口之前 | `runtime.ts` |
-| AsyncReaders | 两个读取者使用独立 buffer；来源失效、取消、I/O 失败和文件关闭 | SDK 补丁 0007 |
-| BinaryIndexConcurrency | 二进制 `.v1.idx` 重开/原地覆写校验与 JSONL 自愈回填、完整行对齐、扫描期重写拦截与跨会话附着保护 | SDK 补丁 0031、`metis-session-idx/builder.rs`、`metis-tui-app/runtime.rs` |
-| WindowAdmission | 选中分支的尾窗口、有界 LRU、记录顺序与热窗口保留 | SDK 补丁 0007 |
+| AsyncReaders | 两个读取者使用独立 buffer；来源失效、取消、I/O 失败和文件关闭 | SDK 补丁 0000 |
+| BinaryIndexConcurrency | 二进制 `.v1.idx` 重开/原地覆写校验与 JSONL 自愈回填、完整行对齐、扫描期重写拦截与跨会话附着保护 | SDK 补丁 0001、`metis-session-idx/builder.rs`、`metis-tui-app/runtime.rs` |
+| WindowAdmission | 选中分支的尾窗口、有界 LRU、记录顺序与热窗口保留 | SDK 补丁 0000 |
 | EncoderMemo | 排队快照、编码模式缓存键、计数复用、预算重算及有界 LRU | `token-estimator.ts` |
 | LayeredCycles | 多代参数、工具、共享摘要和 Native 裁剪交错；来源、保护和摘要变化 | `runtime.ts`、`argument-history.ts`、`pruner.ts` |
 | RecoveryCycles | 重复 ID 的独立参数和引用；持久化失败、恢复与旧缺口退出活动窗口 | `indexer.ts`、`runtime.ts`、`frontier.ts` |
@@ -52,7 +52,7 @@ Java/JAR 缺失、解析失败、超时、检查未完成或指定性质未命�
 | BranchAuthority | 共同前缀、分支私有引用及分页身份，维持分支隔离 | `indexer.ts`、`query-tool.ts` |
 | TuiToolReconcile | Control/Data 通道乱序、`entry.link`、`body.part` 连续分片校验与 abort 卡片收敛 | `metis-tui-app/src/{store,history/store}.rs` |
 | ExecSessionLifecycle | `finishResult` 串行化、`preserveNativeArchive` 退出清理、`finalizeArchive` 共享与 `shutdown` 守卫 | `src/execution/exec/{session-manager,bridge-session}.ts` |
-| CodemodeAndNested | `createLimiter` 槽位直交防插队、abort 分类、`tracker.close` 守卫与 `nested-capture` 重复/迟到清理 | SDK 补丁 0008、`src/condense/nested-capture.ts` |
+| CodemodeAndNested | `createLimiter` 槽位直交防插队、abort 分类、`tracker.close` 守卫与 `nested-capture` 重复/迟到清理 | SDK 补丁 0006、`src/condense/nested-capture.ts` |
 | McpSessionLifecycle | `suspend` 取消在途握手、scope 变更退休旧连接、关后状态守卫与 `toggleServer` epoch 校验 | `src/mcp/session.ts`、`extensions/mcp.ts` |
 | SubagentDeliveryLifecycle | `pi_waiting` 断连回滚、停机后忽略排空事件、`cleanup="verified"` 保持与 `watch_exit` 空闲保护 | `src/subagents/backend/metis_subagent/{daemon,pi_parent,runtime,worker}.py` |
 | TuiDualLaneControl | 双通道信用窗口死锁与背压保留、`SessionReplaced` 清空旧数据、`turn.steer` 清理 `pending_prompts`、`branch_summary` 清除压缩态与问卷 FIFO/`decision.dismiss`/`ui.custom()` 收敛 | `src/tui-host/{transport,host-server,cli,native-ui-context,ext-render}.ts`、`metis-tui-app/src/{ipc,modals,store,app/state,commands/hydrate}.rs` |

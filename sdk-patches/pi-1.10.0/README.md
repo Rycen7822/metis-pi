@@ -8,45 +8,16 @@
 
 | 编号 | 作用 |
 | --- | --- |
-| `0000` | 正式 CLI bundler 解析实体 workspace，保留包 exports/subpath 条件，不依赖软链接。 |
-| `0001` | 只复用上一帧可见行的合成结果；直接绘制的全宽行不查缓存。组件 render、布局、滚动、选区和复制仍由 Pi 执行。 |
-| `0002` | 常驻历史元数据，JSONL 正文按需读取；同步迁移统计、恢复、选择、压缩等消费者。四类通知读取 `getNotices()`。 |
-| `0003` | 树浏览用元数据和有界预览；搜索复用热缓存，不准入冷正文，旧来源回退保留读。复制、分页和取消保持原生语义。 |
-| `0004` | 原生认证层区分登录归属与正常 token 刷新；重新登录、登出及外部凭据替换不继承归属。 |
-| `0005` | 摘要通过 `getDisplayHeader(message)` 返回标题/副行，技能通过 `getDisplayName(skillBlock)` 返回显示名；两状态共用原生渲染，正文和 transformer 不受装饰影响。 |
-| `0006` | 公开聊天及离屏渲染接口，按视口变化重绘依赖组件；滚动条按布局列定位，仅在真实终端输出时解析。 |
-| `0007` | 投影/分支按有界热正文窗口读取；原生压缩按有效投影准备，完整事件分支首次访问才加载。协作读取支持取消，预览拒绝混读改写后的来源。 |
-| `0008` | CLI codemode 分离在途准入、FIFO 执行与结果消费背压；有界预览保留总数/失败/未结算状态，终态不再更新，迟到结果不序列化，并在短描述附精简边界摘要。 |
-| `0009` | Read 的 `format: page` 返回原文、行游标与完整性状态；保留流式预算和默认输出，回归覆盖 SDK 工具入口。 |
-| `0010` | `pi update --models` 按包过滤和项目授权加载 Metis 模型目录入口；注册不触发后台恢复，由 CLI 等待一次强制同步。 |
-| `0011` | 允许扩展为当前会话的自动压缩线设置上限；Pi 和 Condense 读取同一有效预留量。 |
-| `0012` | 存在其它聊天内容分隔时，重绘保留各条状态通知的原文；仍合并相邻状态通知。 |
-| `0013` | Codemode 按分支元数据定位持久状态，只读取 `codemode-store` 正文；冷读不写入正文缓存。 |
-| `0014` | 向显式订阅的扩展发布前台请求的最终载荷，在所有扩展变换之后、协议特定传输处理之前。后台预热和维护请求不发布。 |
-| `0015` | 会话投影按需加载消息来源与编辑，无草稿的轮次边界延迟读分支；可判定用量时仅估算尾部，保留完整视图和路由来源。 |
-| `0016` | Codemode 顶层工具说明不嵌安装路径；单次工具差异比较复用 JSON 规范化，不跨请求缓存。 |
-| `0017` | Models.complete* 只保留终态，继续转发观察事件；公开流仍可在 result() 后按序消费。 |
-| `0018` | 恢复与首屏复用已读正文，跳过无渲染器的普通 `custom` 条目；投影读完才准入缓存，压缩后回收旧解码正文。回归覆盖旧会话的缺字段元数据。 |
-| `0019` | 缺失工具定义时为折叠行生成有界文本预览；展开仍显示完整参数和结果。 |
-| `0020` | HTML 导出保留字面量替换，最后插入会话载荷，避免再扫描已编码的大正文；格式不变。 |
-| `0021` | `/resume` 和 `--resume` 列表只保留预览；按查询逐个读取会话，允许取消，保留全文匹配和排序。 |
-| `0022` | 连续流式更新中，仅当 assistant 正文和内置 Mermaid 转换状态都未变时复用行缓存；不改变第三方转换器。 |
-| `0023` | 将 Responses 参数结束事件传给当前工具卡片；保留整条响应结束和工具执行的原有条件。 |
-| `0024` | 实时 cache-miss 通知从尾部查看元数据，不复制整份历史；统计和历史通知仍用完整扫描。 |
-| `0025` | 全屏历史转录卡片离屏脱水为 `{ entryId, cachedHeight }` 轻量占位，滚动回视口或搜索时按需经 `getEntryForScan` 懒水合；保留最新活跃尾部与原交互契约。 |
-| `0026` | 向扩展暴露 `releaseArchivedToolResults`，允许 `condense` 释放宿主 `Agent.state.messages` 中已持久归档的原始 `toolResult` 正文，不修改磁盘 JSONL。 |
-| `0027` | 抽出无 `pi-tui` 依赖的 `cli/runtime-bootstrap.ts` 与 `modes/native-host/index.ts`，支持启动前交互与 `prepareSessionRestore(false)`。 |
-| `0028` | 向 `SessionManager` / `SessionEntryStore` 提供有界历史分页只读视图、冷记录字节切片读与持久写入后的权威 `onEntryAppended` 通知。 |
-| `0029` | 支持 `ExtensionMode = "native-ui"`，提供零 `pi-tui` 顶层导入的 `./headless` 与 `./native-host` 出口，并按需延迟加载互动渲染器。 |
-| `0030` | 缓存 `SessionManager` 活动分支元数据，`SessionEntryStore` 扁平化记录位置、复用带空闲关闭的只读 fd，并在 `native-ui` 下惰性提取树预览与按需使用旁路增量索引。 |
-| `0031` | 新增纯 Node `MTSX` v1.1 二进制会话索引读取器与热尾窗口 `SessionEntryStore`；按 `SparseSlot`/rollup 零冷扫描支持统计、system/custom/thinking/model 恢复，保留完整历史重写与旁路写入保护。 |
-| `0032` | 为 `ExtensionRunner` 引入 30-bit SMI 事件位图与零订阅短路、`fastCloneMessages`、`message_update` 同步快路径、`SessionManager` 2-slot 投影缓存与 `sanitizeSurrogates` `isWellFormed()` 快路径。 |
-| `0033` | 构建零 `pi-tui` 独立 `dist/bundle/headless.js` 并启用 `enableCompileCache()`，支持共享 `jiti` `moduleCache`（随缓存清理）、`pi.extensionBundle` 实体安全加载及 `pi.host-modules.v1` 桥接。 |
-| `0034` | 实现冷模型目录（`ensureBuiltinProvider`/`ensureAllBuiltinsLoaded`，按需预热已配置/凭据/环境变量提供商及 `google-ai-ultra`，消除 3x 顶层目录加载），并将 `undici`/`yaml`/`diff`/`semver`/内置扩展与 `@earendil-works/pi-mcp` 改为惰性加载。 |
-| `0035` | 为 `SessionEntryStore` 与 `SessionManager` 接入原生 Rust SQLite 会话存储后端（`session-sqlite-store.ts`），支持 `metis-pi.toml` `[sessionStorage]` 灰度切换 `.db`/`.jsonl`、双格式透明发现/直读、热路径外 `PASSIVE`/`TRUNCATE` checkpoint 与 `compaction` 后异步冷区封块。 |
-| `0036` | 支持 `metis-pi.toml` `[toolSummary]` 开关控制的 `bash`/`codemode` 顶层必填 `toolSummary` 参数，在 QuickJS `codemode` 沙箱提供 `toolSummary(label, fn)` 多阶段分组（含并发隔离代理 `s.*`）与 `CodemodeCallTracker`/嵌套调用 `groupId` 实时与落盘追踪。 |
+| `0000` | 会话懒加载存储、投影与搜索：常驻历史元数据，JSONL 正文按需读取（16 MiB LRU / 1 MiB 复读）；有界热正文窗口投影、协作异步读、活动分支元数据缓存、分页视图与权威 `onEntryAppended` 通知；树预览/搜索、`--resume`/`/resume` 按查询加载、HTML 末尾插载荷、实时 cache-miss 尾部元数据读取及恢复共享正文与压缩回收。 |
+| `0001` | 会话存储加速与双后端：纯 Node `MTSX` v1.1 二进制会话索引读取器与热尾窗口 `SessionEntryStore`（`SparseSlot`/rollup 零冷扫描），以及原生 Rust SQLite 会话存储后端（`session-sqlite-store.ts`，支持 `metis-pi.toml` `[sessionStorage]` `.db`/`.jsonl` 透明发现/直读、热路径外 checkpoint 与压缩后异步冷区封块）。 |
+| `0002` | AI 提供商认证与请求观测：原生 OAuth 区分登录归属与正常 token 刷新；`pi update --models` 支持按包加载 Metis 模型目录并同步刷新；向显式订阅扩展发布前台最终请求载荷（`observePreparedProviderRequest`）；`Models.complete*` 只保留终态而不缓冲事件。 |
+| `0003` | 自动压缩线与上下文内存回收：允许扩展设置当前会话自动压缩预留上限（Pi 与 Condense 共用）；向扩展暴露 `releaseArchivedToolResults`/`restoreArchivedToolResults`，释放 `Agent.state.messages` 中已持久归档的原始 `toolResult` 正文而不改磁盘 JSONL。 |
+| `0004` | 原生宿主、无头入口与实体打包：正式 CLI bundler 解析实体 workspace（零软链接）并构建零 `pi-tui` 独立 `dist/bundle/headless.js`（含 `enableCompileCache`、共享 `jiti` `moduleCache`、`pi.extensionBundle` 与 `pi.host-modules.v1`）；抽出无 `pi-tui` 的 `cli/runtime-bootstrap.ts`、`./headless` 与 `./native-host` 出口，支持 `ExtensionMode = "native-ui"` 与延迟加载互动渲染器。 |
+| `0005` | 冷模型目录与运行时热路径：实现冷模型目录（`ensureBuiltinProvider`/`ensureAllBuiltinsLoaded`，按需预热提供商，消除 3x 顶层目录加载）及 `undici`/`yaml`/`diff`/`semver`/内置扩展/`pi-mcp` 惰性加载；为 `ExtensionRunner` 引入 30-bit SMI 事件位图与零订阅短路、`fastCloneMessages`、`message_update` 同步快路径、`SessionManager` 2-slot 投影缓存与 `sanitizeSurrogates` `isWellFormed()` 快路径。 |
+| `0006` | Codemode 限流、稳定性与工具摘要：CLI codemode 分离在途准入（128）、FIFO 执行（8）与消费背压并有界预览；按分支元数据冷读 `codemode-store`；去除工具说明中的安装路径并规范化工具差异比较；支持 `[toolSummary]` 控制的 `bash`/`codemode` 必填 `toolSummary` 参数、QuickJS 沙箱 `toolSummary(label, fn)` 分组与嵌套调用 `groupId` 追踪。 |
+| `0007` | Classic TUI 外观、渲染复用与离屏内存回收：复帧复用上一帧可见行合成；分离摘要标题/技能显示名；公开嵌入式聊天与离屏渲染接口；重绘保留被分隔的状态通知原文；缺失工具定义时生成有界折叠预览；流式更新复用稳定 Markdown/Mermaid 行缓存；透传 Responses 工具参数结束事件；离屏历史卡片脱水为 `{ entryId, cachedHeight }` 并按视口/搜索懒水合。 |
 
-按 `0000`–`0036` 顺序连续应用全部 37 个补丁。
+按 `0000`–`0007` 顺序连续应用全部 8 个补丁。
 保留上游的会话目录及 cwd 恢复规则、model/thinking 分离记录、树切换后的 thinking 恢复及 clamp 判断；
 warming 继续委托 pi-ai 的决策与请求选项，保留 idle/streaming/off 设置、费用格式和连续预热合并展示；
 树选择器保留 SearchLine、IME 光标与 label 输入焦点传播，不恢复旧算法来迁就补丁。
@@ -76,7 +47,7 @@ warming 继续委托 pi-ai 的决策与请求选项，保留 idle/streaming/off 
 - CLI codemode 每次最多 128 在途、8 执行；输入 8 Mi/单结果 16 Mi/未确认传输 32 Mi，单位为 JSON 字符，不是进程堆上限。
   执行 slot 保持到 guest 消费；ready 队列不超过执行并发。累计调用不设 128/256 上限，独立库未配置 execute 和 deterministic start 不启用预算。
   原生与 Metis 预览有界；unfinished 表示外部结果未知，取消不回滚，不自动重做。忽略 abort 的宿主工具可跨脚本存活，本限制不是全局工具配额。
-  prelude 变化会改变 durable 指纹，旧检查点不匹配应拒绝恢复。Read page 需正整数 limit，offset 默认 1；不提供跨页文件快照，图片和单行超预算明确拒绝。
+  prelude 变化会改变 durable 指纹，旧检查点不匹配应拒绝恢复。
 - 消息视图不为模型加载普通 `custom` 状态正文；编辑、压缩检查点、模型与思考设置仍由同一分支选择规则决定。
   完整投影、虚拟路由需要的原始投影与持久格式不变。用量在未找到可用回执或遇到编辑、压缩等边界时仍走完整估算。
 - 恢复选择器不保留所有会话的全文；输入查询后完整读取、匹配单个会话，再处理其余会话。

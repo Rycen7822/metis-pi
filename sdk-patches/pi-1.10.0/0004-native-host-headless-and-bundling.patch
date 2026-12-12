@@ -1,14 +1,18 @@
 diff --git a/packages/coding-agent/package.json b/packages/coding-agent/package.json
-index cf95437..edea7ec 100644
+index cf95437..41cf15a 100644
 --- a/packages/coding-agent/package.json
 +++ b/packages/coding-agent/package.json
-@@ -16,6 +16,14 @@
+@@ -16,6 +16,18 @@
  			"types": "./dist/index.d.ts",
  			"import": "./dist/index.js"
  		},
 +		"./headless": {
 +			"types": "./dist/headless.d.ts",
 +			"import": "./dist/headless.js"
++		},
++		"./bundle/headless": {
++			"types": "./dist/headless.d.ts",
++			"import": "./dist/bundle/headless.js"
 +		},
 +		"./native-host": {
 +			"types": "./dist/modes/native-host/index.d.ts",
@@ -18,113 +22,486 @@ index cf95437..edea7ec 100644
  			"import": "./dist/bundle/rpc-entry.js"
  		}
 diff --git a/packages/coding-agent/src/cli/project-trust.ts b/packages/coding-agent/src/cli/project-trust.ts
-index 8bd887e..e5a4c98 100644
+index 673dace..e5a4c98 100644
 --- a/packages/coding-agent/src/cli/project-trust.ts
 +++ b/packages/coding-agent/src/cli/project-trust.ts
 @@ -12,7 +12,7 @@ export function createProjectTrustContext(options: {
  }): ProjectTrustContext {
  	return {
  		cwd: options.cwd,
--		mode: options.mode === "interactive" ? "tui" : options.mode === "native-host" ? "rpc" : options.mode,
+-		mode: options.mode === "interactive" ? "tui" : options.mode,
 +		mode: options.mode === "interactive" ? "tui" : options.mode === "native-host" ? "native-ui" : options.mode,
  		hasUI: options.hasUI,
  		ui: {
  			select: async (title, selectOptions, opts) => {
 diff --git a/packages/coding-agent/src/cli/runtime-bootstrap.ts b/packages/coding-agent/src/cli/runtime-bootstrap.ts
-index 137153a..3da683d 100644
---- a/packages/coding-agent/src/cli/runtime-bootstrap.ts
+new file mode 100644
+index 0000000..3da683d
+--- /dev/null
 +++ b/packages/coding-agent/src/cli/runtime-bootstrap.ts
-@@ -23,12 +23,11 @@ import {
- 	type SessionCwdIssue,
- 	MissingSessionCwdError,
- } from "../core/session-cwd.ts";
+@@ -0,0 +1,536 @@
++/**
++ * Shared headless CLI runtime bootstrap extracted from main.ts.
++ * Reused by both interactive/print/rpc CLI and native-host mode without importing pi-tui.
++ */
++
++import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
++import { ENV_SESSION_DIR, expandTildePath, getAgentDir } from "../config.ts";
++import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "../core/agent-session-runtime.ts";
++import {
++	type AgentSessionRuntimeDiagnostic,
++	createAgentSessionFromServices,
++	createAgentSessionServices,
++} from "../core/agent-session-services.ts";
++import type { InlineExtension, ProjectTrustContext } from "../core/extensions/types.ts";
++import { applyHttpProxySettings, configureHttpDispatcher } from "../core/http-dispatcher.ts";
++import { resolveCliModel, resolveModelScopeWithDiagnostics, type ScopedModel } from "../core/model-resolver.ts";
++import type { ModelRuntime } from "../core/model-runtime.ts";
++import type { ProgressEvent } from "../core/package-manager.ts";
++import { type AppMode, resolveProjectTrusted } from "../core/project-trust.ts";
++import type { CreateAgentSessionOptions } from "../core/sdk.ts";
++import {
++	getMissingSessionCwdIssue,
++	type SessionCwdIssue,
++	MissingSessionCwdError,
++} from "../core/session-cwd.ts";
 +import { setNativeHostExtensionMode } from "../core/extensions/loader.ts";
- import { assertValidSessionId, SessionManager } from "../core/session-manager.ts";
- import { collectSettingsDiagnostics, deduplicateDiagnostics } from "../core/settings-diagnostics.ts";
- import { SettingsManager } from "../core/settings-manager.ts";
- import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../core/trust-manager.ts";
--import { builtInExtensions } from "../extensions/index.ts";
--import { runMigrations } from "../migrations.ts";
- import { isLocalPath, normalizePath, resolvePath } from "../utils/paths.ts";
- import { type Args, normalizeSessionName } from "./args.ts";
- import { processFileArguments } from "./file-processor.ts";
-@@ -225,6 +224,8 @@ export interface RuntimeBootstrapOptions {
- 	appMode: AppMode;
- 	includeDisplayOnRestore: boolean;
- 	prompter: BootstrapStartupPrompter;
++import { assertValidSessionId, SessionManager } from "../core/session-manager.ts";
++import { collectSettingsDiagnostics, deduplicateDiagnostics } from "../core/settings-diagnostics.ts";
++import { SettingsManager } from "../core/settings-manager.ts";
++import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../core/trust-manager.ts";
++import { isLocalPath, normalizePath, resolvePath } from "../utils/paths.ts";
++import { type Args, normalizeSessionName } from "./args.ts";
++import { processFileArguments } from "./file-processor.ts";
++import { buildInitialMessage } from "./initial-message.ts";
++
++export type ResolvedSession =
++	| { type: "path"; path: string }
++	| { type: "local"; path: string }
++	| { type: "global"; path: string; cwd: string }
++	| { type: "not_found"; arg: string };
++
++export interface BootstrapStartupPrompter {
++	runFirstTimeSetup?(settingsManager: SettingsManager): Promise<void>;
++	selectResumeSession?(
++		cwd: string,
++		sessionDir: string | undefined,
++		settingsManager: SettingsManager,
++	): Promise<string | undefined>;
++	confirmCrossProjectFork?(sourceCwd: string, sourcePath: string, currentCwd: string): Promise<boolean>;
++	resolveMissingSessionCwd?(issue: SessionCwdIssue): Promise<"continue" | "fork" | undefined>;
++	createProjectTrustContext(options: {
++		cwd: string;
++		mode: AppMode;
++		settingsManager: SettingsManager;
++		hasUI: boolean;
++	}): ProjectTrustContext;
++}
++
++export async function prepareInitialMessage(
++	parsed: Args,
++	stdinContent?: string,
++): Promise<{
++	initialMessage?: string;
++	initialImages?: ImageContent[];
++}> {
++	if (parsed.fileArgs.length === 0) {
++		return buildInitialMessage({ parsed, stdinContent });
++	}
++	const { text, images } = await processFileArguments(parsed.fileArgs, { autoResizeImages: false });
++	return buildInitialMessage({
++		parsed,
++		fileText: text,
++		fileImages: images,
++		stdinContent,
++	});
++}
++
++export function findLocalSessionByExactId(
++	sessionId: string,
++	cwd: string,
++	sessionDir?: string,
++): { type: "local"; path: string } | undefined {
++	const found = SessionManager.findById(cwd, sessionId, sessionDir);
++	return found ? { type: "local", path: found } : undefined;
++}
++
++export async function resolveSessionPath(
++	sessionArg: string,
++	cwd: string,
++	sessionDir?: string,
++): Promise<ResolvedSession> {
++	if (sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl")) {
++		return { type: "path", path: resolvePath(sessionArg, cwd) };
++	}
++	const exactLocalMatch = findLocalSessionByExactId(sessionArg, cwd, sessionDir);
++	if (exactLocalMatch) {
++		return exactLocalMatch;
++	}
++	const localSessions = await SessionManager.list(cwd, sessionDir);
++	const localMatch = localSessions.find((s) => s.id.startsWith(sessionArg));
++	if (localMatch) {
++		return { type: "local", path: localMatch.path };
++	}
++	const allSessions = await SessionManager.listAll(sessionDir);
++	const globalMatch =
++		allSessions.find((s) => s.id === sessionArg) ?? allSessions.find((s) => s.id.startsWith(sessionArg));
++	if (globalMatch) {
++		return { type: "global", path: globalMatch.path, cwd: globalMatch.cwd };
++	}
++	return { type: "not_found", arg: sessionArg };
++}
++
++export function resolveCliPaths(cwd: string, paths: string[] | undefined): string[] | undefined {
++	return paths?.map((value) => (isLocalPath(value) ? resolvePath(value, cwd) : value));
++}
++
++export function getForkFlagError(parsed: Args): string | undefined {
++	if (!parsed.fork) return undefined;
++	const conflictingFlags = [
++		parsed.session ? "--session" : undefined,
++		parsed.continue ? "--continue" : undefined,
++		parsed.resume ? "--resume" : undefined,
++		parsed.noSession ? "--no-session" : undefined,
++	].filter((flag): flag is string => flag !== undefined);
++	if (conflictingFlags.length === 0) return undefined;
++	return `--fork cannot be combined with ${conflictingFlags.join(", ")}`;
++}
++
++export function getSessionIdFlagError(parsed: Args): string | undefined {
++	if (parsed.sessionId === undefined) return undefined;
++	const conflictingFlags = [
++		parsed.session ? "--session" : undefined,
++		parsed.continue ? "--continue" : undefined,
++		parsed.resume ? "--resume" : undefined,
++	].filter((flag): flag is string => flag !== undefined);
++	if (conflictingFlags.length > 0) {
++		return `--session-id cannot be combined with ${conflictingFlags.join(", ")}`;
++	}
++	try {
++		assertValidSessionId(parsed.sessionId);
++		return undefined;
++	} catch (error: unknown) {
++		return error instanceof Error ? error.message : String(error);
++	}
++}
++
++export function buildSessionOptions(
++	parsed: Args,
++	scopedModels: ScopedModel[],
++	hasExistingSession: boolean,
++	modelRuntime: ModelRuntime,
++	settingsManager: SettingsManager,
++): {
++	options: CreateAgentSessionOptions;
++	cliThinkingFromModel: boolean;
++	diagnostics: AgentSessionRuntimeDiagnostic[];
++} {
++	const options: CreateAgentSessionOptions = {};
++	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
++	let cliThinkingFromModel = false;
++
++	if (parsed.provider && !parsed.model) {
++		diagnostics.push({
++			type: "error",
++			message: `--provider requires --model (for example: --provider ${parsed.provider} --model <pattern>)`,
++		});
++	}
++	if (parsed.model) {
++		const resolved = resolveCliModel({
++			cliProvider: parsed.provider,
++			cliModel: parsed.model,
++			cliThinking: parsed.thinking,
++			inlineApiKey: Boolean(parsed.apiKey),
++			modelRuntime,
++		});
++		if (resolved.warning) diagnostics.push({ type: "warning", message: resolved.warning });
++		if (resolved.error) diagnostics.push({ type: "error", message: resolved.error });
++		if (resolved.model) {
++			options.model = resolved.model;
++			if (!parsed.thinking && resolved.thinkingLevel) {
++				options.thinkingLevel = resolved.thinkingLevel;
++				cliThinkingFromModel = true;
++			}
++		}
++	}
++
++	if (!options.model && scopedModels.length > 0 && !hasExistingSession) {
++		const savedProvider = settingsManager.getDefaultProvider();
++		const savedModelId = settingsManager.getDefaultModel();
++		const savedModel = savedProvider && savedModelId ? modelRuntime.getModel(savedProvider, savedModelId) : undefined;
++		const savedInScope = savedModel ? scopedModels.find((sm) => modelsAreEqual(sm.model, savedModel)) : undefined;
++		if (savedInScope) {
++			options.model = savedInScope.model;
++			if (!parsed.thinking && savedInScope.thinkingLevel) {
++				options.thinkingLevel = savedInScope.thinkingLevel;
++			}
++		} else {
++			options.model = scopedModels[0].model;
++			if (!parsed.thinking && scopedModels[0].thinkingLevel) {
++				options.thinkingLevel = scopedModels[0].thinkingLevel;
++			}
++		}
++	}
++
++	if (parsed.thinking) options.thinkingLevel = parsed.thinking;
++	if (scopedModels.length > 0) {
++		options.scopedModels = scopedModels.map((sm) => ({
++			model: sm.model,
++			thinkingLevel: sm.thinkingLevel,
++		}));
++	}
++	if (parsed.noTools) options.noTools = "all";
++	else if (parsed.noBuiltinTools) options.noTools = "builtin";
++	if (parsed.tools) options.tools = [...parsed.tools];
++	if (parsed.excludeTools) options.excludeTools = [...parsed.excludeTools];
++
++	return { options, cliThinkingFromModel, diagnostics };
++}
++
++export interface RuntimeBootstrapOptions {
++	parsed: Args;
++	cwd: string;
++	agentDir?: string;
++	appMode: AppMode;
++	includeDisplayOnRestore: boolean;
++	prompter: BootstrapStartupPrompter;
 +	includeBuiltInExtensions?: boolean;
 +	runCliMigrations?: boolean;
- 	extensionFactories?: InlineExtension[];
- 	onPackageProgress?: (event: ProgressEvent) => void;
- }
-@@ -238,19 +239,24 @@ export interface RuntimeBootstrapResult {
- 	deprecationWarnings: string[];
- 	startupDiagnostics: AgentSessionRuntimeDiagnostic[];
- 	autoTrustOnReloadCwd: string | undefined;
++	extensionFactories?: InlineExtension[];
++	onPackageProgress?: (event: ProgressEvent) => void;
++}
++
++export interface RuntimeBootstrapResult {
++	runtime: Awaited<ReturnType<typeof createAgentSessionRuntime>>;
++	cwd: string;
++	agentDir: string;
++	sessionDir: string | undefined;
++	migratedProviders: string[];
++	deprecationWarnings: string[];
++	startupDiagnostics: AgentSessionRuntimeDiagnostic[];
++	autoTrustOnReloadCwd: string | undefined;
 +	setProjectTrust(targetCwd: string, trusted: boolean, remember?: boolean): Promise<boolean>;
- }
- 
- export async function bootstrapAgentSessionRuntime(
- 	options: RuntimeBootstrapOptions,
- ): Promise<RuntimeBootstrapResult> {
- 	const { parsed, cwd, appMode, prompter } = options;
++}
++
++export async function bootstrapAgentSessionRuntime(
++	options: RuntimeBootstrapOptions,
++): Promise<RuntimeBootstrapResult> {
++	const { parsed, cwd, appMode, prompter } = options;
 +	if (appMode === "native-host") {
 +		setNativeHostExtensionMode(true);
 +	}
- 	const agentDir = options.agentDir ?? getAgentDir();
- 	const forkError = getForkFlagError(parsed);
- 	if (forkError) throw new Error(forkError);
- 	const sessionIdError = getSessionIdFlagError(parsed);
- 	if (sessionIdError) throw new Error(sessionIdError);
- 
--	const { migratedAuthProviders: migratedProviders, deprecationWarnings } = runMigrations(cwd);
++	const agentDir = options.agentDir ?? getAgentDir();
++	const forkError = getForkFlagError(parsed);
++	if (forkError) throw new Error(forkError);
++	const sessionIdError = getSessionIdFlagError(parsed);
++	if (sessionIdError) throw new Error(sessionIdError);
++
 +	const { migratedAuthProviders: migratedProviders, deprecationWarnings } =
 +		options.runCliMigrations === false ? { migratedAuthProviders: [], deprecationWarnings: [] } : (await import("../migrations.ts")).runMigrations(cwd);
- 	const startupSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
- 	applyHttpProxySettings(startupSettingsManager.getGlobalSettings().httpProxy);
- 	configureHttpDispatcher(startupSettingsManager.getHttpIdleTimeoutMs());
-@@ -295,7 +301,9 @@ export async function bootstrapAgentSessionRuntime(
- 			? sessionCwd
- 			: undefined;
- 	const projectTrustByCwd = new Map<string, boolean>();
--	const extensionFactories = [...builtInExtensions, ...(options.extensionFactories ?? [])];
++	const startupSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
++	applyHttpProxySettings(startupSettingsManager.getGlobalSettings().httpProxy);
++	configureHttpDispatcher(startupSettingsManager.getHttpIdleTimeoutMs());
++	const startupSettingsDiagnostics = collectSettingsDiagnostics(startupSettingsManager);
++
++	if (prompter.runFirstTimeSetup && !parsed.help && parsed.listModels === undefined) {
++		await prompter.runFirstTimeSetup(startupSettingsManager);
++	}
++
++	const envSessionDir = process.env[ENV_SESSION_DIR];
++	const sessionDir =
++		(parsed.sessionDir ? normalizePath(parsed.sessionDir) : undefined) ??
++		(envSessionDir ? expandTildePath(envSessionDir) : undefined) ??
++		startupSettingsManager.getSessionDir();
++
++	let sessionManager = await resolveInitialSessionManager(parsed, cwd, sessionDir, startupSettingsManager, prompter);
++	const missingIssue = getMissingSessionCwdIssue(sessionManager, cwd);
++	if (missingIssue) {
++		if (!prompter.resolveMissingSessionCwd) {
++			throw new MissingSessionCwdError(missingIssue);
++		}
++		const choice = await prompter.resolveMissingSessionCwd(missingIssue);
++		if (choice === "continue") {
++			sessionManager = SessionManager.open(missingIssue.sessionFile!, sessionDir, cwd);
++		} else if (choice === "fork") {
++			sessionManager = SessionManager.forkFrom(missingIssue.sessionFile!, cwd, sessionDir);
++		} else {
++			throw new Error("Session startup cancelled due to missing working directory");
++		}
++	}
++
++	if (parsed.name !== undefined) {
++		const name = normalizeSessionName(parsed.name);
++		if (name === undefined) throw new Error("--name requires a non-empty value");
++		sessionManager.appendSessionInfo(name);
++	}
++
++	const trustStore = new ProjectTrustStore(agentDir);
++	const sessionCwd = sessionManager.getCwd();
++	const autoTrustOnReloadCwd =
++		parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(sessionCwd)
++			? sessionCwd
++			: undefined;
++	const projectTrustByCwd = new Map<string, boolean>();
 +	const builtIns =
 +		options.includeBuiltInExtensions === false ? [] : (await import("../extensions/index.ts")).builtInExtensions;
 +	const extensionFactories = [...builtIns, ...(options.extensionFactories ?? [])];
- 	const resolvedExtensionPaths = resolveCliPaths(cwd, parsed.extensions);
- 	const resolvedSkillPaths = resolveCliPaths(cwd, parsed.skills);
- 	const resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
-@@ -310,7 +318,8 @@ export async function bootstrapAgentSessionRuntime(
- 		projectTrustContext,
- 	}) => {
- 		const projectTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
--		const cachedProjectTrust = projectTrustByCwd.get(targetCwd);
++	const resolvedExtensionPaths = resolveCliPaths(cwd, parsed.extensions);
++	const resolvedSkillPaths = resolveCliPaths(cwd, parsed.skills);
++	const resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
++	const resolvedThemePaths = resolveCliPaths(cwd, parsed.themes);
++	const packageCommandOutput = appMode === "interactive" || appMode === "native-host" ? "capture" : "inherit";
++
++	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
++		cwd: targetCwd,
++		agentDir: targetAgentDir,
++		sessionManager: targetSessionManager,
++		sessionStartEvent,
++		projectTrustContext,
++	}) => {
++		const projectTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
 +		const normalizedTargetCwd = normalizePath(targetCwd);
 +		const cachedProjectTrust = projectTrustByCwd.get(targetCwd) ?? projectTrustByCwd.get(normalizedTargetCwd);
- 		const hasTrustRequiringResources = hasTrustRequiringProjectResources(targetCwd);
- 		const shouldResolveProjectTrust =
- 			parsed.projectTrustOverride === undefined && cachedProjectTrust === undefined && hasTrustRequiringResources;
-@@ -345,6 +354,7 @@ export async function bootstrapAgentSessionRuntime(
- 								onExtensionError: (message) => projectTrustDiagnostics.push({ type: "warning", message }),
- 							});
- 							projectTrustByCwd.set(targetCwd, trusted);
++		const hasTrustRequiringResources = hasTrustRequiringProjectResources(targetCwd);
++		const shouldResolveProjectTrust =
++			parsed.projectTrustOverride === undefined && cachedProjectTrust === undefined && hasTrustRequiringResources;
++		const projectTrusted = shouldResolveProjectTrust
++			? false
++			: (cachedProjectTrust ?? parsed.projectTrustOverride ?? trustStore.get(targetCwd) ?? !hasTrustRequiringResources);
++		const runtimeSettingsManager = SettingsManager.create(targetCwd, targetAgentDir, { projectTrusted });
++
++		const services = await createAgentSessionServices({
++			cwd: targetCwd,
++			agentDir: targetAgentDir,
++			settingsManager: runtimeSettingsManager,
++			modelRuntimeSignal: AbortSignal.timeout(15_000),
++			extensionFlagValues: parsed.unknownFlags,
++			resourceLoaderReloadOptions: shouldResolveProjectTrust
++				? {
++						resolveProjectTrust: async ({ extensionsResult }) => {
++							const trusted = await resolveProjectTrusted({
++								cwd: targetCwd,
++								trustStore,
++								trustOverride: parsed.projectTrustOverride,
++								defaultProjectTrust: startupSettingsManager.getDefaultProjectTrust(),
++								extensionsResult,
++								projectTrustContext:
++									projectTrustContext ??
++									prompter.createProjectTrustContext({
++										cwd: targetCwd,
++										mode: appMode,
++										settingsManager: startupSettingsManager,
++										hasUI: appMode === "interactive" || appMode === "native-host",
++									}),
++								onExtensionError: (message) => projectTrustDiagnostics.push({ type: "warning", message }),
++							});
++							projectTrustByCwd.set(targetCwd, trusted);
 +							projectTrustByCwd.set(normalizedTargetCwd, trusted);
- 							return trusted;
- 						},
- 					}
-@@ -355,7 +365,7 @@ export async function bootstrapAgentSessionRuntime(
- 				additionalExtensionPaths: resolvedExtensionPaths,
- 				additionalSkillPaths: resolvedSkillPaths,
- 				additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
--				additionalThemePaths: resolvedThemePaths,
++							return trusted;
++						},
++					}
++				: undefined,
++			resourceLoaderOptions: {
++				packageCommandOutput,
++				onPackageProgress: options.onPackageProgress,
++				additionalExtensionPaths: resolvedExtensionPaths,
++				additionalSkillPaths: resolvedSkillPaths,
++				additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
 +				additionalThemePaths: appMode === "native-host" ? undefined : resolvedThemePaths,
- 				noExtensions: parsed.noExtensions,
- 				disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
- 				noSkills: parsed.noSkills,
-@@ -450,6 +460,21 @@ export async function bootstrapAgentSessionRuntime(
- 		...runtime.takeUnreportedDiagnostics(),
- 	]);
- 
++				noExtensions: parsed.noExtensions,
++				disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
++				noSkills: parsed.noSkills,
++				noPromptTemplates: parsed.noPromptTemplates,
++				noThemes: appMode === "native-host" ? true : parsed.noThemes,
++				noContextFiles: parsed.noContextFiles,
++				systemPrompt: parsed.systemPrompt,
++				appendSystemPrompt: parsed.appendSystemPrompt,
++				extensionFactories,
++			},
++		});
++
++		const { settingsManager, modelRuntime, resourceLoader } = services;
++		const diagnostics: AgentSessionRuntimeDiagnostic[] = [
++			...projectTrustDiagnostics,
++			...services.diagnostics,
++			...collectSettingsDiagnostics(settingsManager),
++			...resourceLoader.getExtensions().errors.map(({ path: extPath, error }) => ({
++				type: "error" as const,
++				message: `Failed to load extension "${extPath}": ${error}`,
++			})),
++			...(resourceLoader.getExtensions().warnings ?? []).map(({ path: extPath, warning }) => ({
++				type: "warning" as const,
++				message: `Extension package "${extPath}": ${warning}`,
++			})),
++		];
++
++		const modelPatterns = parsed.models ?? settingsManager.getEnabledModels();
++		const { scopedModels, diagnostics: modelScopeDiagnostics } =
++			modelPatterns && modelPatterns.length > 0
++				? await resolveModelScopeWithDiagnostics(modelPatterns, modelRuntime, {
++						signal: AbortSignal.timeout(15_000),
++					})
++				: { scopedModels: [], diagnostics: [] };
++		diagnostics.push(...modelScopeDiagnostics);
++
++		const {
++			options: sessionOptions,
++			cliThinkingFromModel,
++			diagnostics: sessionOptionDiagnostics,
++		} = buildSessionOptions(
++			parsed,
++			scopedModels,
++			targetSessionManager.prepareSessionRestore(options.includeDisplayOnRestore),
++			modelRuntime,
++			settingsManager,
++		);
++		diagnostics.push(...sessionOptionDiagnostics);
++
++		if (parsed.apiKey) {
++			if (!sessionOptions.model) {
++				diagnostics.push({
++					type: "error",
++					message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
++				});
++			} else {
++				await modelRuntime.setRuntimeApiKey(sessionOptions.model.provider, parsed.apiKey);
++			}
++		}
++
++		const created = await createAgentSessionFromServices({
++			services,
++			sessionManager: targetSessionManager,
++			sessionStartEvent,
++			model: sessionOptions.model,
++			thinkingLevel: sessionOptions.thinkingLevel,
++			scopedModels: sessionOptions.scopedModels,
++			tools: sessionOptions.tools,
++			excludeTools: sessionOptions.excludeTools,
++			noTools: sessionOptions.noTools,
++			customTools: sessionOptions.customTools,
++		});
++		if (created.session.model && (parsed.thinking !== undefined || cliThinkingFromModel)) {
++			created.session.setThinkingLevel(created.session.thinkingLevel);
++		}
++		if (created.modelFallbackMessage && created.session.model) {
++			diagnostics.push({ type: "warning", message: created.modelFallbackMessage });
++		}
++		return { ...created, services, diagnostics };
++	};
++
++	const runtime = await createAgentSessionRuntime(createRuntime, {
++		cwd: sessionManager.getCwd(),
++		agentDir,
++		sessionManager,
++	});
++	applyHttpProxySettings(runtime.services.settingsManager.getGlobalSettings().httpProxy);
++	configureHttpDispatcher(runtime.services.settingsManager.getHttpIdleTimeoutMs());
++
++	const startupDiagnostics = deduplicateDiagnostics([
++		...startupSettingsDiagnostics,
++		...runtime.takeUnreportedDiagnostics(),
++	]);
++
 +	const setProjectTrust = async (targetCwd: string, trusted: boolean, remember = true): Promise<boolean> => {
 +		const normalized = normalizePath(targetCwd);
 +		projectTrustByCwd.set(targetCwd, trusted);
@@ -140,19 +517,67 @@ index 137153a..3da683d 100644
 +		return runtime.services.settingsManager.isProjectTrusted();
 +	};
 +
- 	return {
- 		runtime,
- 		cwd,
-@@ -459,6 +484,7 @@ export async function bootstrapAgentSessionRuntime(
- 		deprecationWarnings,
- 		startupDiagnostics,
- 		autoTrustOnReloadCwd,
++	return {
++		runtime,
++		cwd,
++		agentDir,
++		sessionDir,
++		migratedProviders,
++		deprecationWarnings,
++		startupDiagnostics,
++		autoTrustOnReloadCwd,
 +		setProjectTrust,
- 	};
- }
- 
++	};
++}
++
++async function resolveInitialSessionManager(
++	parsed: Args,
++	cwd: string,
++	sessionDir: string | undefined,
++	settingsManager: SettingsManager,
++	prompter: BootstrapStartupPrompter,
++): Promise<SessionManager> {
++	if (parsed.noSession || parsed.help || parsed.listModels !== undefined) {
++		return SessionManager.inMemory(cwd, parsed.sessionId !== undefined ? { id: parsed.sessionId } : undefined);
++	}
++	if (parsed.fork) {
++		if (parsed.sessionId && findLocalSessionByExactId(parsed.sessionId, cwd, sessionDir)) {
++			throw new Error(`Session already exists with id '${parsed.sessionId}'`);
++		}
++		const resolved = await resolveSessionPath(parsed.fork, cwd, sessionDir);
++		if (resolved.type === "not_found") {
++			throw new Error(`No session found matching '${resolved.arg}'`);
++		}
++		return SessionManager.forkFrom(resolved.path, cwd, sessionDir, { id: parsed.sessionId });
++	}
++	if (parsed.session) {
++		const resolved = await resolveSessionPath(parsed.session, cwd, sessionDir);
++		if (resolved.type === "not_found") {
++			throw new Error(`No session found matching '${resolved.arg}'`);
++		}
++		if (resolved.type === "global") {
++			const confirmed = (await prompter.confirmCrossProjectFork?.(resolved.cwd, resolved.path, cwd)) ?? false;
++			if (!confirmed) throw new Error("Cross-project session fork declined");
++			return SessionManager.forkFrom(resolved.path, cwd, sessionDir);
++		}
++		return SessionManager.open(resolved.path, sessionDir);
++	}
++	if (parsed.resume) {
++		const selectedPath = await prompter.selectResumeSession?.(cwd, sessionDir, settingsManager);
++		if (!selectedPath) throw new Error("No session selected");
++		return SessionManager.open(selectedPath, sessionDir);
++	}
++	if (parsed.continue) {
++		return SessionManager.continueRecent(cwd, sessionDir);
++	}
++	if (parsed.sessionId) {
++		const existingSession = findLocalSessionByExactId(parsed.sessionId, cwd, sessionDir);
++		if (existingSession) return SessionManager.open(existingSession.path, sessionDir);
++	}
++	return SessionManager.create(cwd, sessionDir, { id: parsed.sessionId });
++}
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index d14ec67..cf0e957 100644
+index da2cf61..bb01e34 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -57,7 +57,6 @@ import {
@@ -181,7 +606,7 @@ index d14ec67..cf0e957 100644
  	type ReplacedSessionContext,
  	type SessionBeforeCompactEvent,
  	type SessionBeforeCompactResult,
-@@ -319,6 +318,7 @@ export interface AgentSessionConfig {
+@@ -318,6 +317,7 @@ export interface AgentSessionConfig {
  export interface ExtensionBindings {
  	uiContext?: ExtensionUIContext;
  	mode?: ExtensionMode;
@@ -189,7 +614,7 @@ index d14ec67..cf0e957 100644
  	commandContextActions?: ExtensionCommandContextActions;
  	abortHandler?: () => void;
  	shutdownHandler?: ShutdownHandler;
-@@ -340,6 +340,8 @@ export interface PromptOptions {
+@@ -339,6 +339,8 @@ export interface PromptOptions {
  	source?: InputSource;
  	/** Internal hook used by RPC mode to observe how an accepted prompt was dispatched. Not called if the prompt is rejected. */
  	preflightResult?: (disposition: PromptDisposition) => void;
@@ -198,7 +623,7 @@ index d14ec67..cf0e957 100644
  }
  
  /** Options for model/thinking mutations. */
-@@ -453,6 +455,7 @@ export class AgentSession {
+@@ -452,6 +454,7 @@ export class AgentSession {
  	private _followUpMessages: string[] = [];
  	/** Queued user messages whose images are normalized when they are delivered. */
  	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
@@ -206,7 +631,7 @@ index d14ec67..cf0e957 100644
  	/** Messages queued to be included with the next user prompt as context ("asides"). */
  	private _pendingNextTurnMessages: CustomMessage[] = [];
  	/** Context-only custom messages queued during a run, flushed once the current turn's tool results are in. */
-@@ -519,6 +522,7 @@ export class AgentSession {
+@@ -518,6 +521,7 @@ export class AgentSession {
  	private _sessionStartEvent: SessionStartEvent;
  	private _extensionUIContext?: ExtensionUIContext;
  	private _extensionMode: ExtensionMode = "print";
@@ -214,7 +639,7 @@ index d14ec67..cf0e957 100644
  	private _extensionCommandContextActions?: ExtensionCommandContextActions;
  	private _extensionAbortHandler?: () => void;
  	private _extensionShutdownHandler?: ShutdownHandler;
-@@ -1387,7 +1391,11 @@ export class AgentSession {
+@@ -1388,7 +1392,11 @@ export class AgentSession {
  				event.message.role === "toolResult"
  			) {
  				// Regular LLM message - persist as SessionMessageEntry
@@ -227,7 +652,7 @@ index d14ec67..cf0e957 100644
  			}
  			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
  			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
-@@ -2142,12 +2150,16 @@ export class AgentSession {
+@@ -2149,12 +2157,16 @@ export class AgentSession {
  	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
  	 * @param onStarted Called once the run's messages are prepared, before the first request.
  	 */
@@ -246,7 +671,7 @@ index d14ec67..cf0e957 100644
  		} catch (error) {
  			this._isAgentRunActive = false;
  			this._flushPendingBashMessages();
-@@ -2195,7 +2207,10 @@ export class AgentSession {
+@@ -2202,7 +2214,10 @@ export class AgentSession {
  	 * message followed by pending nextTurn messages (consumed here) and handler messages, with a
  	 * system patch first when the prompt changed.
  	 */
@@ -258,7 +683,7 @@ index d14ec67..cf0e957 100644
  		// Check if we need to compact before sending (catches aborted responses).
  		// The starting message is sent below, so do not call agent.continue() here.
  		const lastAssistant = this._findLastAssistantMessage();
-@@ -2222,11 +2237,15 @@ export class AgentSession {
+@@ -2229,11 +2244,15 @@ export class AgentSession {
  			const normalized = await this._normalizePromptImages(trigger.images);
  			const text =
  				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
@@ -276,7 +701,7 @@ index d14ec67..cf0e957 100644
  		}
  		// Inject any pending "nextTurn" messages as context alongside the starting message
  		messages.push(...this._pendingNextTurnMessages);
-@@ -2409,8 +2428,10 @@ export class AgentSession {
+@@ -2416,8 +2435,10 @@ export class AgentSession {
  			await this._queuePrompt(prepared.text, prepared.images, options);
  			return;
  		}
@@ -289,7 +714,7 @@ index d14ec67..cf0e957 100644
  		);
  	}
  
-@@ -2482,9 +2503,9 @@ export class AgentSession {
+@@ -2489,9 +2510,9 @@ export class AgentSession {
  			);
  		}
  		if (options.streamingBehavior === "followUp") {
@@ -301,7 +726,7 @@ index d14ec67..cf0e957 100644
  		}
  		options.preflightResult?.("queued");
  	}
-@@ -2614,7 +2635,7 @@ export class AgentSession {
+@@ -2621,7 +2642,7 @@ export class AgentSession {
  	/**
  	 * Internal: Queue a steering message (already expanded, no extension command check).
  	 */
@@ -310,7 +735,7 @@ index d14ec67..cf0e957 100644
  		this._steeringMessages.push(text);
  		this._emitQueueUpdate();
  		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
-@@ -2623,13 +2644,14 @@ export class AgentSession {
+@@ -2630,13 +2651,14 @@ export class AgentSession {
  		}
  		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
  		if (images?.length) this._queuedMessagesWithImages.add(message);
@@ -326,7 +751,7 @@ index d14ec67..cf0e957 100644
  		this._followUpMessages.push(text);
  		this._emitQueueUpdate();
  		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
-@@ -2638,6 +2660,7 @@ export class AgentSession {
+@@ -2645,6 +2667,7 @@ export class AgentSession {
  		}
  		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
  		if (images?.length) this._queuedMessagesWithImages.add(message);
@@ -334,7 +759,7 @@ index d14ec67..cf0e957 100644
  		this.agent.followUp(message);
  	}
  
-@@ -3675,6 +3698,9 @@ export class AgentSession {
+@@ -3682,6 +3705,9 @@ export class AgentSession {
  		if (bindings.mode !== undefined) {
  			this._extensionMode = bindings.mode;
  		}
@@ -344,7 +769,7 @@ index d14ec67..cf0e957 100644
  		if (bindings.commandContextActions !== undefined) {
  			this._extensionCommandContextActions = bindings.commandContextActions;
  		}
-@@ -3748,7 +3774,7 @@ export class AgentSession {
+@@ -3755,7 +3781,7 @@ export class AgentSession {
  	}
  
  	private _applyExtensionBindings(runner: ExtensionRunner): void {
@@ -353,7 +778,7 @@ index d14ec67..cf0e957 100644
  		runner.bindCommandContext(this._extensionCommandContextActions);
  
  		this._extensionErrorUnsubscriber?.();
-@@ -4701,6 +4727,13 @@ export class AgentSession {
+@@ -4719,6 +4745,13 @@ export class AgentSession {
  	 * @returns Path to exported file
  	 */
  	async exportToHtml(outputPath?: string, options: { themeName?: string } = {}): Promise<string> {
@@ -367,7 +792,7 @@ index d14ec67..cf0e957 100644
  		const themeName = [options.themeName, this.settingsManager.getTheme()].find(
  			(candidate) => candidate !== undefined && getThemeByName(candidate) !== undefined,
  		);
-@@ -4708,7 +4741,10 @@ export class AgentSession {
+@@ -4726,7 +4759,10 @@ export class AgentSession {
  		// Create tool renderer if we have an extension runner (for custom tool HTML rendering)
  		const toolRenderer: ToolHtmlRenderer = createToolHtmlRenderer({
  			getToolRenderers: (name) =>
@@ -379,6 +804,111 @@ index d14ec67..cf0e957 100644
  			theme,
  			cwd: this.sessionManager.getCwd(),
  		});
+diff --git a/packages/coding-agent/src/core/extensions/host-modules.ts b/packages/coding-agent/src/core/extensions/host-modules.ts
+new file mode 100644
+index 0000000..ff06431
+--- /dev/null
++++ b/packages/coding-agent/src/core/extensions/host-modules.ts
+@@ -0,0 +1,99 @@
++import * as fs from "node:fs";
++import { createRequire } from "node:module";
++import * as path from "node:path";
++import { fileURLToPath } from "node:url";
++import * as bundledPiAgentCore from "@earendil-works/pi-agent-core";
++import * as bundledPiAiModels from "@earendil-works/pi-ai/models";
++import * as bundledPiAiOauth from "@earendil-works/pi-ai/oauth";
++import * as bundledTypebox from "typebox";
++import * as bundledTypeboxCompile from "typebox/compile";
++import * as bundledTypeboxValue from "typebox/value";
++import * as bundledPiAiExtensionView from "./pi-ai-extension-view.ts";
++
++export const HOST_MODULES_SYMBOL = Symbol.for("pi.host-modules.v1");
++
++const require = createRequire(import.meta.url);
++
++let cachedProvidersAll: unknown;
++
++const PROVIDERS_ALL_SPEC = ["@earendil-works", "pi-ai", "providers", "all"].join("/");
++
++function loadProvidersAllSync(): unknown {
++	if (cachedProvidersAll !== undefined) return cachedProvidersAll;
++	const __dirname = path.dirname(fileURLToPath(import.meta.url));
++	const candidates = [
++		path.resolve(__dirname, "../../../../ai/dist/providers/all.js"),
++		path.resolve(__dirname, "../../../../../ai/dist/providers/all.js"),
++	];
++	for (const candidate of candidates) {
++		if (fs.existsSync(candidate)) {
++			cachedProvidersAll = require(candidate);
++			return cachedProvidersAll;
++		}
++	}
++	try {
++		const resolved = fileURLToPath(import.meta.resolve(PROVIDERS_ALL_SPEC));
++		cachedProvidersAll = require(resolved);
++		return cachedProvidersAll;
++	} catch {
++		cachedProvidersAll = require(PROVIDERS_ALL_SPEC);
++		return cachedProvidersAll;
++	}
++}
++
++/**
++ * Expose `@earendil-works/pi-ai/providers/all` (and `@mariozechner` alias) via a lazy getter
++ * so loading host modules never defeats Cold Model Catalog lazy loading at startup.
++ */
++export function defineLazyProvidersAll(target: Record<string, unknown>): void {
++	const descriptor: PropertyDescriptor = {
++		enumerable: true,
++		configurable: true,
++		get: loadProvidersAllSync,
++	};
++	Object.defineProperty(target, "@earendil-works/pi-ai/providers/all", descriptor);
++	Object.defineProperty(target, "@mariozechner/pi-ai/providers/all", descriptor);
++}
++
++/**
++ * Build the headless host-module map (zero `@earendil-works/pi-tui`, lazy `providers/all`).
++ */
++export function buildHeadlessHostModules(
++	codingAgentModule: Record<string, unknown>,
++	headlessModule: Record<string, unknown> = codingAgentModule,
++): Record<string, unknown> {
++	const modules: Record<string, unknown> = {
++		typebox: bundledTypebox,
++		"typebox/compile": bundledTypeboxCompile,
++		"typebox/value": bundledTypeboxValue,
++		"@sinclair/typebox": bundledTypebox,
++		"@sinclair/typebox/compile": bundledTypeboxCompile,
++		"@sinclair/typebox/value": bundledTypeboxValue,
++		"@earendil-works/pi-agent-core": bundledPiAgentCore,
++		"@earendil-works/pi-ai": bundledPiAiExtensionView,
++		"@earendil-works/pi-ai/compat": bundledPiAiExtensionView,
++		"@earendil-works/pi-ai/models": bundledPiAiModels,
++		"@earendil-works/pi-ai/oauth": bundledPiAiOauth,
++		"@earendil-works/pi-coding-agent": codingAgentModule,
++		"@earendil-works/pi-coding-agent/headless": headlessModule,
++		"@mariozechner/pi-agent-core": bundledPiAgentCore,
++		"@mariozechner/pi-ai": bundledPiAiExtensionView,
++		"@mariozechner/pi-ai/compat": bundledPiAiExtensionView,
++		"@mariozechner/pi-ai/models": bundledPiAiModels,
++		"@mariozechner/pi-ai/oauth": bundledPiAiOauth,
++		"@mariozechner/pi-coding-agent": codingAgentModule,
++		"@mariozechner/pi-coding-agent/headless": headlessModule,
++	};
++	defineLazyProvidersAll(modules);
++	return modules;
++}
++
++export function registerHostModules(modules: Record<string, unknown>): Record<string, unknown> {
++	(globalThis as Record<symbol, unknown>)[HOST_MODULES_SYMBOL] = modules;
++	return modules;
++}
++
++export function getHostModules(): Record<string, unknown> | undefined {
++	const value = (globalThis as Record<symbol, unknown>)[HOST_MODULES_SYMBOL];
++	return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
++}
 diff --git a/packages/coding-agent/src/core/extensions/index.ts b/packages/coding-agent/src/core/extensions/index.ts
 index 7603566..95a8e18 100644
 --- a/packages/coding-agent/src/core/extensions/index.ts
@@ -412,13 +942,62 @@ index 7603566..95a8e18 100644
  	ExtensionRuntime,
  	ExtensionShortcut,
 diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
-index 30994bc..8c95f1b 100644
+index 30994bc..921a121 100644
 --- a/packages/coding-agent/src/core/extensions/loader.ts
 +++ b/packages/coding-agent/src/core/extensions/loader.ts
-@@ -71,17 +71,37 @@ function getVirtualModules(): Promise<Record<string, unknown>> {
+@@ -6,13 +6,13 @@
+ import * as fs from "node:fs";
+ import { createRequire } from "node:module";
+ import * as path from "node:path";
+-import { fileURLToPath } from "node:url";
++import { fileURLToPath, pathToFileURL } from "node:url";
+ import type { Provider } from "@earendil-works/pi-ai";
+ import { mcpNamespace } from "@earendil-works/pi-mcp";
+ import type { KeyId } from "@earendil-works/pi-tui";
+ import type { createJiti } from "jiti";
+ import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode } from "../../config.ts";
+-import { canonicalizePath, pathsEqual, resolvePath } from "../../utils/paths.ts";
++import { canonicalizePath, isPathWithin, pathsEqual, resolvePath } from "../../utils/paths.ts";
+ import { createEventBus, type EventBus } from "../event-bus.ts";
+ import type { ExecOptions } from "../exec.ts";
+ import { execCommand } from "../exec.ts";
+@@ -26,6 +26,7 @@ import {
+ } from "../source-info.ts";
+ import { time } from "../timings.ts";
+ import type { ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
++import { buildHeadlessHostModules, getHostModules, registerHostModules } from "./host-modules.ts";
+ import type {
+ 	EntryRenderer,
+ 	Extension,
+@@ -65,23 +66,62 @@ function getCreateJiti(): Promise<typeof createJiti> {
+ }
+ 
+ let virtualModulesPromise: Promise<Record<string, unknown>> | undefined;
++let headlessHostModulesPromise: Promise<Record<string, unknown>> | undefined;
+ 
+ function getVirtualModules(): Promise<Record<string, unknown>> {
+ 	virtualModulesPromise ??= import("./virtual-modules.ts").then((module) => module.VIRTUAL_MODULES);
  	return virtualModulesPromise;
  }
  
++async function ensureHostModules(headless: boolean): Promise<Record<string, unknown>> {
++	if (headless) {
++		const existing = getHostModules();
++		if (existing && "@earendil-works/pi-coding-agent" in existing && !("@earendil-works/pi-tui" in existing)) {
++			return existing;
++		}
++		headlessHostModulesPromise ??= import("../../headless.ts").then((mod) =>
++			buildHeadlessHostModules(mod as unknown as Record<string, unknown>),
++		);
++		return registerHostModules(await headlessHostModulesPromise);
++	}
++	const existing = getHostModules();
++	if (existing && "@earendil-works/pi-tui" in existing) {
++		return existing;
++	}
++	return registerHostModules(await getVirtualModules());
++}
++
 +const NATIVE_HOST_EXTENSION_MODE_SYMBOL = Symbol.for("@earendil-works/pi-coding-agent.native-host-extension-mode.v1");
 +const METIS_NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL = Symbol.for("metis-pi.native-ui-host-active-count.v1");
 +
@@ -456,7 +1035,7 @@ index 30994bc..8c95f1b 100644
  
  	const typeboxEntry = require.resolve("typebox");
  	const typeboxCompileEntry = require.resolve("typebox/compile");
-@@ -95,10 +115,21 @@ function getAliases(): Record<string, string> {
+@@ -95,10 +135,21 @@ function getAliases(): Record<string, string> {
  		}
  		return fileURLToPath(import.meta.resolve(specifier));
  	};
@@ -479,7 +1058,7 @@ index 30994bc..8c95f1b 100644
  	// Extensions resolve the pi-ai root to the extension view: the compat
  	// entrypoint (a strict superset of the core entrypoint) plus TypeBox's Type,
  	// Static and TSchema, so extensions using the old global API and pi-ai's
-@@ -111,18 +142,22 @@ function getAliases(): Record<string, string> {
+@@ -111,18 +162,22 @@ function getAliases(): Record<string, string> {
  		"@earendil-works/pi-ai/providers/all",
  	);
  
@@ -505,7 +1084,7 @@ index 30994bc..8c95f1b 100644
  		"@mariozechner/pi-ai/providers/all": piAiProvidersEntry,
  		"@mariozechner/pi-ai/compat": piAiCompatEntry,
  		"@mariozechner/pi-ai/models": piAiModelsEntry,
-@@ -136,7 +171,9 @@ function getAliases(): Record<string, string> {
+@@ -136,7 +191,9 @@ function getAliases(): Record<string, string> {
  		"@sinclair/typebox/value": typeboxValueEntry,
  	};
  
@@ -516,28 +1095,222 @@ index 30994bc..8c95f1b 100644
  }
  
  type HandlerFn = (...args: unknown[]) => Promise<unknown>;
-@@ -648,8 +685,10 @@ function isCurrentCacheToken(cacheToken: ExtensionCacheToken | undefined): cache
+@@ -144,14 +201,32 @@ type HandlerFn = (...args: unknown[]) => Promise<unknown>;
+ let extensionCacheCwd: string | undefined;
+ let extensionCacheGeneration = 0;
+ const extensionCache = new Map<string, ExtensionFactory>();
++const sharedJitiByKey = new Map<string, ReturnType<typeof createJiti>>();
++const sharedJitiCacheEntries = new Set<{ cache: Record<string, unknown>; keys: Set<string> }>();
++const enclosingPackageRootCache = new Map<string, string | null>();
++const extensionBundleCache = new Map<string, Map<string, ExtensionFactory> | null>();
++let uncachedBundleImportSeq = 0;
+ 
+ interface ExtensionCacheToken {
+ 	cwd: string;
+ 	generation: number;
  }
  
- async function loadExtensionModule(extensionPath: string, cacheToken?: ExtensionCacheToken) {
-+	const headless = isNativeHostExtensionMode();
-+	const cacheKey = headless ? `headless:${extensionPath}` : extensionPath;
- 	if (isCurrentCacheToken(cacheToken)) {
++function purgeJitiCacheKeys(cache: Record<string, unknown>, keys: Iterable<string>): void {
++	for (const key of keys) {
++		delete cache[key];
++	}
++}
++
+ export function clearExtensionCache(): void {
+ 	extensionCache.clear();
++	for (const entry of sharedJitiCacheEntries) {
++		purgeJitiCacheKeys(entry.cache, entry.keys);
++	}
++	sharedJitiCacheEntries.clear();
++	sharedJitiByKey.clear();
++	enclosingPackageRootCache.clear();
++	extensionBundleCache.clear();
+ 	extensionCacheCwd = undefined;
+ 	extensionCacheGeneration++;
+ }
+@@ -647,35 +722,180 @@ function isCurrentCacheToken(cacheToken: ExtensionCacheToken | undefined): cache
+ 	);
+ }
+ 
+-async function loadExtensionModule(extensionPath: string, cacheToken?: ExtensionCacheToken) {
+-	if (isCurrentCacheToken(cacheToken)) {
 -		const cachedFactory = extensionCache.get(extensionPath);
-+		const cachedFactory = extensionCache.get(cacheKey);
- 		if (cachedFactory) {
- 			return cachedFactory;
+-		if (cachedFactory) {
+-			return cachedFactory;
++function findEnclosingPackageRoot(filePath: string): string | null {
++	let dir = path.dirname(filePath);
++	const visited: string[] = [];
++	while (true) {
++		const cached = enclosingPackageRootCache.get(dir);
++		if (cached !== undefined) {
++			for (const d of visited) enclosingPackageRootCache.set(d, cached);
++			return cached;
++		}
++		visited.push(dir);
++		if (fs.existsSync(path.join(dir, "package.json"))) {
++			for (const d of visited) enclosingPackageRootCache.set(d, dir);
++			return dir;
  		}
-@@ -663,7 +702,7 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
- 		? { virtualModules: await getVirtualModules(), tryNative: false }
++		const parent = path.dirname(dir);
++		if (parent === dir || path.basename(parent) === "node_modules") {
++			for (const d of visited) enclosingPackageRootCache.set(d, null);
++			return null;
++		}
++		dir = parent;
+ 	}
++}
++
++async function resolveBundledExtensionFactory(
++	resolvedPath: string,
++	headless: boolean,
++	cacheToken?: ExtensionCacheToken,
++	batchBundles?: Map<string, Map<string, ExtensionFactory> | null>,
++): Promise<ExtensionFactory | undefined> {
++	if (process.env.PI_DISABLE_EXTENSION_BUNDLE === "1") return undefined;
++	const packageRoot = findEnclosingPackageRoot(resolvedPath);
++	if (!packageRoot) return undefined;
++
++	const usePersistentCache = isCurrentCacheToken(cacheToken);
++	const bundleCacheKey = `${packageRoot}:${headless ? "headless" : "full"}:${extensionCacheGeneration}`;
++	let bundleMap = usePersistentCache
++		? extensionBundleCache.get(bundleCacheKey)
++		: batchBundles?.get(bundleCacheKey);
++
++	if (bundleMap === undefined) {
++		bundleMap = null;
++		const manifest = readPiManifest(path.join(packageRoot, "package.json"));
++		if (manifest?.extensionBundle) {
++			const candidatePath = path.resolve(packageRoot, manifest.extensionBundle);
++			try {
++				const stat = fs.lstatSync(candidatePath);
++				if (!stat.isSymbolicLink() && stat.isFile()) {
++					const canonicalRoot = canonicalizePath(packageRoot);
++					const canonicalBundle = canonicalizePath(candidatePath);
++					if (isPathWithin(canonicalRoot, canonicalBundle)) {
++						await ensureHostModules(headless);
++						const fileUrl = pathToFileURL(canonicalBundle);
++						if (!usePersistentCache) {
++							fileUrl.searchParams.set("pi_ext_reload", `${extensionCacheGeneration}_${++uncachedBundleImportSeq}`);
++						} else if (extensionCacheGeneration > 0) {
++							fileUrl.searchParams.set("pi_ext_gen", String(extensionCacheGeneration));
++						}
++						const mod = (await import(fileUrl.href)) as {
++							bundledExtensions?: ReadonlyArray<{ relativePath?: unknown; factory?: unknown }>;
++						};
++						if (Array.isArray(mod.bundledExtensions)) {
++							const factories = new Map<string, ExtensionFactory>();
++							for (const entry of mod.bundledExtensions) {
++								if (typeof entry?.relativePath !== "string" || typeof entry?.factory !== "function") {
++									continue;
++								}
++								const normalizedRel = entry.relativePath.replace(/^\.\//, "");
++								const targetPath = canonicalizePath(path.resolve(packageRoot, normalizedRel));
++								factories.set(targetPath, entry.factory as ExtensionFactory);
++							}
++							bundleMap = factories;
++						}
++					}
++				}
++			} catch {
++				// Missing/unreadable bundle falls back transparently to jiti.
++				bundleMap = null;
++			}
++		}
++		if (usePersistentCache) {
++			extensionBundleCache.set(bundleCacheKey, bundleMap);
++		} else {
++			batchBundles?.set(bundleCacheKey, bundleMap);
++		}
++	}
++
++	if (!bundleMap) return undefined;
++	return bundleMap.get(canonicalizePath(resolvedPath));
++}
++
++async function getOrCreateSharedJiti(
++	headless: boolean,
++	cacheToken?: ExtensionCacheToken,
++	batchJiti?: Map<string, ReturnType<typeof createJiti>>,
++): Promise<ReturnType<typeof createJiti>> {
++	const mode = headless ? "headless" : "full";
++	const usePersistentCache = isCurrentCacheToken(cacheToken);
++	const key = usePersistentCache ? `${cacheToken.cwd}:${cacheToken.generation}:${mode}` : mode;
++	const existing = usePersistentCache ? sharedJitiByKey.get(key) : batchJiti?.get(key);
++	if (existing) return existing;
+ 
+ 	const createJitiImpl = await getCreateJiti();
+ 	// Compiled binaries and the bundled Node distribution use embedded modules.
+ 	// Source TypeScript reuses host modules and root tsconfig paths. Unbundled
+ 	// Node builds use dist aliases and do not need the bundled virtual modules.
+ 	const resolutionOptions = usesEmbeddedModules
+-		? { virtualModules: await getVirtualModules(), tryNative: false }
++		? { virtualModules: await ensureHostModules(headless), tryNative: false }
  		: isTypeScriptSourceRuntime
- 			? { virtualModules: await getVirtualModules(), tsconfigPaths: true }
+-			? { virtualModules: await getVirtualModules(), tsconfigPaths: true }
 -			: { alias: getAliases() };
++			? { virtualModules: await ensureHostModules(headless), tsconfigPaths: true }
 +			: { alias: getAliases(headless) };
  	const jiti = createJitiImpl(import.meta.url, {
- 		moduleCache: false,
+-		moduleCache: false,
++		moduleCache: true,
  		...resolutionOptions,
-@@ -675,7 +714,7 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
+ 	});
++	if (usePersistentCache) {
++		sharedJitiByKey.set(key, jiti);
++	} else {
++		batchJiti?.set(key, jiti);
++	}
++	return jiti;
++}
+ 
++async function loadExtensionModule(
++	extensionPath: string,
++	cacheToken?: ExtensionCacheToken,
++	batchJiti?: Map<string, ReturnType<typeof createJiti>>,
++	batchBundles?: Map<string, Map<string, ExtensionFactory> | null>,
++	batchJitiCacheEntries?: Map<Record<string, unknown>, Set<string>>,
++) {
++	const headless = isNativeHostExtensionMode();
++	const cacheKey = headless ? `headless:${extensionPath}` : extensionPath;
++	if (isCurrentCacheToken(cacheToken)) {
++		const cachedFactory = extensionCache.get(cacheKey);
++		if (cachedFactory) {
++			return cachedFactory;
++		}
++	}
++
++	const bundledFactory = await resolveBundledExtensionFactory(extensionPath, headless, cacheToken, batchBundles);
++	if (bundledFactory) {
++		if (isCurrentCacheToken(cacheToken)) {
++			extensionCache.set(cacheKey, bundledFactory);
++		}
++		return bundledFactory;
++	}
++
++	const jiti = await getOrCreateSharedJiti(headless, cacheToken, batchJiti);
++	const jitiCache = (jiti as unknown as { cache?: Record<string, unknown> }).cache;
++	const keysBefore = jitiCache ? new Set(Object.keys(jitiCache)) : undefined;
+ 	const module = await jiti.import(canonicalizePath(extensionPath), { default: true });
++	if (jitiCache && keysBefore) {
++		const addedKeys = new Set<string>();
++		for (const key of Object.keys(jitiCache)) {
++			if (!keysBefore.has(key)) addedKeys.add(key);
++		}
++		if (addedKeys.size > 0) {
++			if (isCurrentCacheToken(cacheToken)) {
++				sharedJitiCacheEntries.add({ cache: jitiCache, keys: addedKeys });
++			} else if (batchJitiCacheEntries) {
++				let existing = batchJitiCacheEntries.get(jitiCache);
++				if (!existing) {
++					existing = new Set<string>();
++					batchJitiCacheEntries.set(jitiCache, existing);
++				}
++				for (const key of addedKeys) existing.add(key);
++			}
++		}
++	}
+ 	const factory = module as ExtensionFactory;
+ 	if (typeof factory !== "function") {
  		return undefined;
  	}
  	if (isCurrentCacheToken(cacheToken)) {
@@ -546,6 +1319,80 @@ index 30994bc..8c95f1b 100644
  	}
  	return factory;
  }
+@@ -728,11 +948,20 @@ async function loadExtension(
+ 	eventBus: EventBus,
+ 	runtime: ExtensionRuntime,
+ 	cacheToken?: ExtensionCacheToken,
++	batchJiti?: Map<string, ReturnType<typeof createJiti>>,
++	batchBundles?: Map<string, Map<string, ExtensionFactory> | null>,
++	batchJitiCacheEntries?: Map<Record<string, unknown>, Set<string>>,
+ ): Promise<{ extension: Extension | null; error: string | null }> {
+ 	const resolvedPath = resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
+ 
+ 	try {
+-		const factory = await loadExtensionModule(resolvedPath, cacheToken);
++		const factory = await loadExtensionModule(
++			resolvedPath,
++			cacheToken,
++			batchJiti,
++			batchBundles,
++			batchJitiCacheEntries,
++		);
+ 		time(`${extensionPath} module import`, "extensions");
+ 		if (!factory) {
+ 			return { extension: null, error: `Extension does not export a valid factory function: ${extensionPath}` };
+@@ -778,23 +1007,37 @@ async function loadExtensionsInternal(
+ 	const resolvedCwd = cacheToken?.cwd ?? resolvePath(cwd);
+ 	const resolvedEventBus = eventBus ?? createEventBus();
+ 	const resolvedRuntime = runtime ?? createExtensionRuntime();
++	const batchJiti = useCache ? undefined : new Map<string, ReturnType<typeof createJiti>>();
++	const batchBundles = useCache ? undefined : new Map<string, Map<string, ExtensionFactory> | null>();
++	const batchJitiCacheEntries = useCache ? undefined : new Map<Record<string, unknown>, Set<string>>();
+ 
+-	for (const extPath of paths) {
+-		const { extension, error } = await loadExtension(
+-			extPath,
+-			resolvedCwd,
+-			resolvedEventBus,
+-			resolvedRuntime,
+-			cacheToken,
+-		);
++	try {
++		for (const extPath of paths) {
++			const { extension, error } = await loadExtension(
++				extPath,
++				resolvedCwd,
++				resolvedEventBus,
++				resolvedRuntime,
++				cacheToken,
++				batchJiti,
++				batchBundles,
++				batchJitiCacheEntries,
++			);
+ 
+-		if (error) {
+-			errors.push({ path: extPath, error });
+-			continue;
+-		}
++			if (error) {
++				errors.push({ path: extPath, error });
++				continue;
++			}
+ 
+-		if (extension) {
+-			extensions.push(extension);
++			if (extension) {
++				extensions.push(extension);
++			}
++		}
++	} finally {
++		if (batchJitiCacheEntries) {
++			for (const [cache, keys] of batchJitiCacheEntries) {
++				purgeJitiCacheKeys(cache, keys);
++			}
+ 		}
+ 	}
+ 
 diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
 index 96e388b..41dd06b 100644
 --- a/packages/coding-agent/src/core/extensions/runner.ts
@@ -626,7 +1473,7 @@ index 96e388b..41dd06b 100644
  				runner.assertActive();
  				return runner.hasUI();
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index 4d211c4..454069b 100644
+index 3780ff4..5c9dafc 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
 @@ -267,6 +267,9 @@ export interface ExtensionUIContext {
@@ -661,6 +1508,45 @@ index 4d211c4..454069b 100644
  	hasUI: boolean;
  	/** Current working directory */
  	cwd: string;
+diff --git a/packages/coding-agent/src/core/extensions/virtual-modules.ts b/packages/coding-agent/src/core/extensions/virtual-modules.ts
+index 3c30317..a6e82a2 100644
+--- a/packages/coding-agent/src/core/extensions/virtual-modules.ts
++++ b/packages/coding-agent/src/core/extensions/virtual-modules.ts
+@@ -1,7 +1,6 @@
+ import * as bundledPiAgentCore from "@earendil-works/pi-agent-core";
+ import * as bundledPiAiModels from "@earendil-works/pi-ai/models";
+ import * as bundledPiAiOauth from "@earendil-works/pi-ai/oauth";
+-import * as bundledPiAiProviders from "@earendil-works/pi-ai/providers/all";
+ import * as bundledPiTui from "@earendil-works/pi-tui";
+ import * as bundledTypebox from "typebox";
+ import * as bundledTypeboxCompile from "typebox/compile";
+@@ -9,6 +8,7 @@ import * as bundledTypeboxValue from "typebox/value";
+ // This import is safe because loader.ts exports are not re-exported from index.ts.
+ // Extensions can therefore import from @earendil-works/pi-coding-agent.
+ import * as bundledPiCodingAgent from "../../index.ts";
++import { defineLazyProvidersAll } from "./host-modules.ts";
+ import * as bundledPiAiExtensionView from "./pi-ai-extension-view.ts";
+ 
+ /** Modules available to extensions in source and compiled binary runtimes. */
+@@ -29,14 +29,16 @@ export const VIRTUAL_MODULES: Record<string, unknown> = {
+ 	"@earendil-works/pi-ai/compat": bundledPiAiExtensionView,
+ 	"@earendil-works/pi-ai/models": bundledPiAiModels,
+ 	"@earendil-works/pi-ai/oauth": bundledPiAiOauth,
+-	"@earendil-works/pi-ai/providers/all": bundledPiAiProviders,
+ 	"@earendil-works/pi-coding-agent": bundledPiCodingAgent,
++	"@earendil-works/pi-coding-agent/headless": bundledPiCodingAgent,
+ 	"@mariozechner/pi-agent-core": bundledPiAgentCore,
+ 	"@mariozechner/pi-tui": bundledPiTui,
+ 	"@mariozechner/pi-ai": bundledPiAiExtensionView,
+ 	"@mariozechner/pi-ai/compat": bundledPiAiExtensionView,
+ 	"@mariozechner/pi-ai/models": bundledPiAiModels,
+ 	"@mariozechner/pi-ai/oauth": bundledPiAiOauth,
+-	"@mariozechner/pi-ai/providers/all": bundledPiAiProviders,
+ 	"@mariozechner/pi-coding-agent": bundledPiCodingAgent,
++	"@mariozechner/pi-coding-agent/headless": bundledPiCodingAgent,
+ };
++
++defineLazyProvidersAll(VIRTUAL_MODULES);
 diff --git a/packages/coding-agent/src/core/keybindings-migration.ts b/packages/coding-agent/src/core/keybindings-migration.ts
 new file mode 100644
 index 0000000..e8638dd
@@ -1001,6 +1887,43 @@ index cbe13eb..73ca3a6 100644
  }
  
  interface RawConfigLoadResult {
+diff --git a/packages/coding-agent/src/core/pi-manifest.ts b/packages/coding-agent/src/core/pi-manifest.ts
+index 0dca393..8c512d2 100644
+--- a/packages/coding-agent/src/core/pi-manifest.ts
++++ b/packages/coding-agent/src/core/pi-manifest.ts
+@@ -3,6 +3,7 @@ import { stripBom } from "../utils/text.ts";
+ 
+ export interface PiManifest {
+ 	extensions?: string[];
++	extensionBundle?: string;
+ 	skills?: string[];
+ 	prompts?: string[];
+ 	themes?: string[];
+@@ -30,6 +31,11 @@ export function readPiManifest(packageJsonPath: string): PiManifest | null {
+ 			}
+ 		}
+ 
++		const extensionBundle = pkg.pi.extensionBundle;
++		if (typeof extensionBundle === "string" && extensionBundle.length > 0) {
++			manifest.extensionBundle = extensionBundle;
++		}
++
+ 		const changelogPath = pkg.pi.changelogPath;
+ 		if (typeof changelogPath === "string") {
+ 			manifest.changelogPath = changelogPath;
+diff --git a/packages/coding-agent/src/core/project-trust.ts b/packages/coding-agent/src/core/project-trust.ts
+index b6f571a..4a696d8 100644
+--- a/packages/coding-agent/src/core/project-trust.ts
++++ b/packages/coding-agent/src/core/project-trust.ts
+@@ -10,7 +10,7 @@ import {
+ 	type ProjectTrustStore,
+ } from "./trust-manager.ts";
+ 
+-export type AppMode = "interactive" | "print" | "json" | "rpc";
++export type AppMode = "interactive" | "print" | "json" | "rpc" | "native-host";
+ 
+ export interface ResolveProjectTrustedOptions {
+ 	cwd: string;
 diff --git a/packages/coding-agent/src/core/resource-loader.ts b/packages/coding-agent/src/core/resource-loader.ts
 index 38b6ce9..17385b8 100644
 --- a/packages/coding-agent/src/core/resource-loader.ts
@@ -1079,10 +2002,10 @@ index 38b6ce9..17385b8 100644
  			const message = error instanceof Error ? error.message : "failed to load theme";
  			diagnostics.push({ type: "warning", message, path: filePath });
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index 882bb9d..e268052 100644
+index ff18fde..5e98f12 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
-@@ -73,6 +73,7 @@ export interface SessionEntryAppendedEvent {
+@@ -94,6 +94,7 @@ export interface SessionEntryAppendedEvent {
  	durability: SessionEntryDurability;
  	storeGeneration: number;
  	branchViewEpoch: number;
@@ -1090,7 +2013,7 @@ index 882bb9d..e268052 100644
  }
  
  export type SessionEntryAppendedListener = (event: SessionEntryAppendedEvent) => void;
-@@ -1139,7 +1140,7 @@ export class SessionManager {
+@@ -1251,7 +1252,7 @@ export class SessionManager {
  		}
  	}
  
@@ -1099,7 +2022,7 @@ index 882bb9d..e268052 100644
  		this.discardPreparedRestore();
  		const previousLeafId = this.leafId;
  		this.store.append(entry);
-@@ -1162,6 +1163,7 @@ export class SessionManager {
+@@ -1311,6 +1312,7 @@ export class SessionManager {
  				durability: this.persist && this.flushed ? "written" : "memory",
  				storeGeneration: this.getStoreGeneration(),
  				branchViewEpoch: this.branchViewEpoch,
@@ -1107,7 +2030,7 @@ index 882bb9d..e268052 100644
  			};
  			for (const listener of this.entryAppendedListeners) {
  				listener(event);
-@@ -1175,7 +1177,10 @@ export class SessionManager {
+@@ -1324,7 +1326,10 @@ export class SessionManager {
  	 * so it is easier to find them.
  	 * These need to be appended via appendCompaction() and appendBranchSummary() methods.
  	 */
@@ -1119,7 +2042,7 @@ index 882bb9d..e268052 100644
  		const entry: SessionMessageEntry = {
  			type: "message",
  			id: generateId(this.store),
-@@ -1183,7 +1188,7 @@ export class SessionManager {
+@@ -1332,7 +1337,7 @@ export class SessionManager {
  			timestamp: new Date().toISOString(),
  			message,
  		};
@@ -1296,7 +2219,7 @@ index 0000000..9c2709d
 +	return `:${start}${end ? `-${end}` : ""}`;
 +}
 diff --git a/packages/coding-agent/src/core/tools/read.ts b/packages/coding-agent/src/core/tools/read.ts
-index 01135bb..aa0558f 100644
+index f3fb604..7b22cf2 100644
 --- a/packages/coding-agent/src/core/tools/read.ts
 +++ b/packages/coding-agent/src/core/tools/read.ts
 @@ -7,7 +7,7 @@ import { processImage } from "../../utils/image-process.ts";
@@ -1308,9 +2231,9 @@ index 01135bb..aa0558f 100644
  import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
  import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
  
-@@ -415,7 +415,7 @@ export function createReadToolDefinition(
+@@ -354,7 +354,7 @@ export function createReadToolDefinition(
  				},
- 			).then((result) => ({ ...result, structuredContent: page ?? toReadOutput(result.content) }));
+ 			).then((result) => ({ ...result, structuredContent: toReadOutput(result.content) }));
  		},
 -		...readRenderers,
 +		...(getBuiltinToolRenderers().read ?? {}),
@@ -1395,7 +2318,7 @@ index 9e6b296..1dabaf4 100644
  }
  
 diff --git a/packages/coding-agent/src/extensions/codemode/tool.ts b/packages/coding-agent/src/extensions/codemode/tool.ts
-index 6041f79..6da9061 100644
+index d9206e7..11ceec6 100644
 --- a/packages/coding-agent/src/extensions/codemode/tool.ts
 +++ b/packages/coding-agent/src/extensions/codemode/tool.ts
 @@ -41,9 +41,9 @@ import type {
@@ -1409,7 +2332,7 @@ index 6041f79..6da9061 100644
  
  export const CODEMODE_TOOL_NAME = "codemode";
  
-@@ -281,7 +281,7 @@ export function createCodemodeToolDefinition(
+@@ -262,7 +262,7 @@ export function createCodemodeToolDefinition(
  		// The sandbox (worker, QuickJS wasm) loads on the first call, not at startup.
  		execute: async (toolCallId, params, signal, onUpdate, ctx) =>
  			(await loadCodemodeExecutor()).executeCodemode(toolCallId, params, signal, onUpdate, ctx, options),
@@ -2123,7 +3046,7 @@ index 0000000..1f483df
 +export { detectSupportedImageMimeTypeFromFile } from "./utils/mime.ts";
 +export { getPowerShellConfig, getShellConfig, SHELL_COMMAND_ENV_VAR, type ShellConfig } from "./utils/shell.ts";
 diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
-index 36138e3..49ee169 100644
+index 5aacb6e..22a1bd5 100644
 --- a/packages/coding-agent/src/index.ts
 +++ b/packages/coding-agent/src/index.ts
 @@ -1,3 +1,4 @@
@@ -2132,17 +3055,314 @@ index 36138e3..49ee169 100644
  
  export { type Args, parseArgs } from "./cli/args.ts";
 diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
-index b192275..eca0827 100644
+index 60b8c2d..eca0827 100644
 --- a/packages/coding-agent/src/main.ts
 +++ b/packages/coding-agent/src/main.ts
-@@ -7,6 +7,7 @@
+@@ -6,8 +6,8 @@
+  */
  
  import { createInterface } from "node:readline";
+-import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
  import { setCapabilityOverrides, takeProgramResumeToken } from "@earendil-works/pi-tui";
 +import "./core/tools/register-renderers.ts";
  import chalk from "chalk";
  import { applyAgentDirArg } from "./cli/agent-dir-arg.ts";
  import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/args.ts";
+@@ -31,10 +31,17 @@ import { runAuthLogin } from "./cli/auth-login.ts";
+ import { runAuthLogout } from "./cli/auth-logout.ts";
+ import { createProcessLoginTerminal } from "./cli/auth-terminal.ts";
+ import { resolveCredentialForPrint } from "./cli/credential-print.ts";
+-import { processFileArguments } from "./cli/file-processor.ts";
+-import { buildInitialMessage } from "./cli/initial-message.ts";
+ import { listModels } from "./cli/list-models.ts";
+ import { createProjectTrustContext } from "./cli/project-trust.ts";
++import {
++	buildSessionOptions,
++	findLocalSessionByExactId,
++	getForkFlagError,
++	getSessionIdFlagError,
++	prepareInitialMessage,
++	resolveCliPaths,
++	resolveSessionPath,
++} from "./cli/runtime-bootstrap.ts";
+ import { selectSession } from "./cli/session-picker.ts";
+ import { shouldRunFirstTimeSetup, showFirstTimeSetup, showStartupSelector } from "./cli/startup-ui.ts";
+ import { APP_NAME, ENV_SESSION_DIR, expandTildePath, getAgentDir, getPackageDir, VERSION } from "./config.ts";
+@@ -49,19 +56,18 @@ import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
+ import { exportFromFile } from "./core/export-html/index.ts";
+ import type { InlineExtension } from "./core/extensions/types.ts";
+ import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
+-import { resolveCliModel, resolveModelScopeWithDiagnostics, type ScopedModel } from "./core/model-resolver.ts";
++import { resolveModelScopeWithDiagnostics } from "./core/model-resolver.ts";
+ import { ModelRuntime } from "./core/model-runtime.ts";
+ import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
+ import type { ProgressEvent } from "./core/package-manager.ts";
+ import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
+-import type { CreateAgentSessionOptions } from "./core/sdk.ts";
+ import {
+ 	formatMissingSessionCwdPrompt,
+ 	getMissingSessionCwdIssue,
+ 	getMissingSessionCwdOptions,
+ 	MissingSessionCwdError,
+ } from "./core/session-cwd.ts";
+-import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
++import { SessionManager } from "./core/session-manager.ts";
+ import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
+ import { SettingsManager } from "./core/settings-manager.ts";
+ import { printTimings, resetTimings, time } from "./core/timings.ts";
+@@ -74,7 +80,7 @@ import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
+ import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
+ import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
+ import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
+-import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.ts";
++import { normalizePath } from "./utils/paths.ts";
+ import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
+ 
+ const EXTENSION_LOAD_FAILURE_HINT = `Hint: Start without extensions using "${APP_NAME} -ne".`;
+@@ -250,80 +256,6 @@ async function runAuthCommand(args: string[]): Promise<boolean> {
+ 	return true;
+ }
+ 
+-async function prepareInitialMessage(
+-	parsed: Args,
+-	stdinContent?: string,
+-): Promise<{
+-	initialMessage?: string;
+-	initialImages?: ImageContent[];
+-}> {
+-	if (parsed.fileArgs.length === 0) {
+-		return buildInitialMessage({ parsed, stdinContent });
+-	}
+-
+-	// AgentSession resizes these after extension hooks select the request model.
+-	const { text, images } = await processFileArguments(parsed.fileArgs, { autoResizeImages: false });
+-	return buildInitialMessage({
+-		parsed,
+-		fileText: text,
+-		fileImages: images,
+-		stdinContent,
+-	});
+-}
+-
+-/** Result from resolving a session argument */
+-type ResolvedSession =
+-	| { type: "path"; path: string } // Direct file path
+-	| { type: "local"; path: string } // Found in current project
+-	| { type: "global"; path: string; cwd: string } // Found in different project
+-	| { type: "not_found"; arg: string }; // Not found anywhere
+-
+-/**
+- * Resolve a session argument to a file path.
+- * If it looks like a path, use as-is. Otherwise try to match as session ID prefix.
+- */
+-function findLocalSessionByExactId(
+-	sessionId: string,
+-	cwd: string,
+-	sessionDir?: string,
+-): { type: "local"; path: string } | undefined {
+-	const path = SessionManager.findById(cwd, sessionId, sessionDir);
+-	return path ? { type: "local", path } : undefined;
+-}
+-
+-async function resolveSessionPath(sessionArg: string, cwd: string, sessionDir?: string): Promise<ResolvedSession> {
+-	// If it looks like a file path, resolve it before handing it to the session manager.
+-	if (sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl")) {
+-		return { type: "path", path: resolvePath(sessionArg, cwd) };
+-	}
+-
+-	// Exact IDs only require reading session headers. Fall back to the full
+-	// metadata listing for prefix matches.
+-	const exactLocalMatch = findLocalSessionByExactId(sessionArg, cwd, sessionDir);
+-	if (exactLocalMatch) {
+-		return exactLocalMatch;
+-	}
+-
+-	const localSessions = await SessionManager.list(cwd, sessionDir);
+-	const localMatch = localSessions.find((s) => s.id.startsWith(sessionArg));
+-
+-	if (localMatch) {
+-		return { type: "local", path: localMatch.path };
+-	}
+-
+-	// Try global search across all projects
+-	const allSessions = await SessionManager.listAll(sessionDir);
+-	const globalMatch =
+-		allSessions.find((s) => s.id === sessionArg) ?? allSessions.find((s) => s.id.startsWith(sessionArg));
+-
+-	if (globalMatch) {
+-		return { type: "global", path: globalMatch.path, cwd: globalMatch.cwd };
+-	}
+-
+-	// Not found anywhere
+-	return { type: "not_found", arg: sessionArg };
+-}
+-
+ /** Prompt user for yes/no confirmation */
+ async function promptConfirm(message: string): Promise<boolean> {
+ 	return new Promise((resolve) => {
+@@ -339,40 +271,17 @@ async function promptConfirm(message: string): Promise<boolean> {
+ }
+ 
+ function validateForkFlags(parsed: Args): void {
+-	if (!parsed.fork) return;
+-
+-	const conflictingFlags = [
+-		parsed.session ? "--session" : undefined,
+-		parsed.continue ? "--continue" : undefined,
+-		parsed.resume ? "--resume" : undefined,
+-		parsed.noSession ? "--no-session" : undefined,
+-	].filter((flag): flag is string => flag !== undefined);
+-
+-	if (conflictingFlags.length > 0) {
+-		console.error(chalk.red(`Error: --fork cannot be combined with ${conflictingFlags.join(", ")}`));
++	const error = getForkFlagError(parsed);
++	if (error) {
++		console.error(chalk.red(`Error: ${error}`));
+ 		process.exit(1);
+ 	}
+ }
+ 
+ function validateSessionIdFlags(parsed: Args): void {
+-	if (parsed.sessionId === undefined) return;
+-
+-	const conflictingFlags = [
+-		parsed.session ? "--session" : undefined,
+-		parsed.continue ? "--continue" : undefined,
+-		parsed.resume ? "--resume" : undefined,
+-	].filter((flag): flag is string => flag !== undefined);
+-
+-	if (conflictingFlags.length > 0) {
+-		console.error(chalk.red(`Error: --session-id cannot be combined with ${conflictingFlags.join(", ")}`));
+-		process.exit(1);
+-	}
+-
+-	try {
+-		assertValidSessionId(parsed.sessionId);
+-	} catch (error: unknown) {
+-		const message = error instanceof Error ? error.message : String(error);
+-		console.error(chalk.red(`Error: ${message}`));
++	const error = getSessionIdFlagError(parsed);
++	if (error) {
++		console.error(chalk.red(`Error: ${error}`));
+ 		process.exit(1);
+ 	}
+ }
+@@ -486,115 +395,6 @@ export async function createSessionManager(
+ 	return SessionManager.create(cwd, sessionDir, { id: parsed.sessionId });
+ }
+ 
+-function buildSessionOptions(
+-	parsed: Args,
+-	scopedModels: ScopedModel[],
+-	hasExistingSession: boolean,
+-	modelRuntime: ModelRuntime,
+-	settingsManager: SettingsManager,
+-): {
+-	options: CreateAgentSessionOptions;
+-	cliThinkingFromModel: boolean;
+-	diagnostics: AgentSessionRuntimeDiagnostic[];
+-} {
+-	const options: CreateAgentSessionOptions = {};
+-	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
+-	let cliThinkingFromModel = false;
+-
+-	// Model from CLI
+-	// - supports --provider <name> --model <pattern>
+-	// - supports --model <provider>/<pattern>
+-	if (parsed.provider && !parsed.model) {
+-		diagnostics.push({
+-			type: "error",
+-			message: `--provider requires --model (for example: --provider ${parsed.provider} --model <pattern>)`,
+-		});
+-	}
+-	if (parsed.model) {
+-		const resolved = resolveCliModel({
+-			cliProvider: parsed.provider,
+-			cliModel: parsed.model,
+-			cliThinking: parsed.thinking,
+-			inlineApiKey: Boolean(parsed.apiKey),
+-			modelRuntime,
+-		});
+-		if (resolved.warning) {
+-			diagnostics.push({ type: "warning", message: resolved.warning });
+-		}
+-		if (resolved.error) {
+-			diagnostics.push({ type: "error", message: resolved.error });
+-		}
+-		if (resolved.model) {
+-			options.model = resolved.model;
+-			// Allow "--model <pattern>:<thinking>" as a shorthand.
+-			// Explicit --thinking still takes precedence (applied later).
+-			if (!parsed.thinking && resolved.thinkingLevel) {
+-				options.thinkingLevel = resolved.thinkingLevel;
+-				cliThinkingFromModel = true;
+-			}
+-		}
+-	}
+-
+-	if (!options.model && scopedModels.length > 0 && !hasExistingSession) {
+-		// Check if saved default is in scoped models - use it if so, otherwise first scoped model
+-		const savedProvider = settingsManager.getDefaultProvider();
+-		const savedModelId = settingsManager.getDefaultModel();
+-		const savedModel = savedProvider && savedModelId ? modelRuntime.getModel(savedProvider, savedModelId) : undefined;
+-		const savedInScope = savedModel ? scopedModels.find((sm) => modelsAreEqual(sm.model, savedModel)) : undefined;
+-
+-		if (savedInScope) {
+-			options.model = savedInScope.model;
+-			// Use thinking level from scoped model config if explicitly set
+-			if (!parsed.thinking && savedInScope.thinkingLevel) {
+-				options.thinkingLevel = savedInScope.thinkingLevel;
+-			}
+-		} else {
+-			options.model = scopedModels[0].model;
+-			// Use thinking level from first scoped model if explicitly set
+-			if (!parsed.thinking && scopedModels[0].thinkingLevel) {
+-				options.thinkingLevel = scopedModels[0].thinkingLevel;
+-			}
+-		}
+-	}
+-
+-	// Thinking level from CLI (takes precedence over scoped model thinking levels set above)
+-	if (parsed.thinking) {
+-		options.thinkingLevel = parsed.thinking;
+-	}
+-
+-	// Scoped models for Ctrl+P cycling
+-	// Keep thinking level undefined when not explicitly set in the model pattern.
+-	// Undefined means "inherit current session thinking level" during cycling.
+-	if (scopedModels.length > 0) {
+-		options.scopedModels = scopedModels.map((sm) => ({
+-			model: sm.model,
+-			thinkingLevel: sm.thinkingLevel,
+-		}));
+-	}
+-
+-	// API key from CLI - set as a non-persistent runtime override
+-	// (handled by caller before createAgentSession)
+-
+-	// Tools
+-	if (parsed.noTools) {
+-		options.noTools = "all";
+-	} else if (parsed.noBuiltinTools) {
+-		options.noTools = "builtin";
+-	}
+-	if (parsed.tools) {
+-		options.tools = [...parsed.tools];
+-	}
+-	if (parsed.excludeTools) {
+-		options.excludeTools = [...parsed.excludeTools];
+-	}
+-
+-	return { options, cliThinkingFromModel, diagnostics };
+-}
+-
+-function resolveCliPaths(cwd: string, paths: string[] | undefined): string[] | undefined {
+-	return paths?.map((value) => (isLocalPath(value) ? resolvePath(value, cwd) : value));
+-}
+-
+ export interface MainOptions {
+ 	extensionFactories?: InlineExtension[];
+ }
 diff --git a/packages/coding-agent/src/migrations.ts b/packages/coding-agent/src/migrations.ts
 index 3f02ba6..19c3b20 100644
 --- a/packages/coding-agent/src/migrations.ts
@@ -2177,25 +3397,70 @@ index 54be87f..99bc44c 100644
  
  let currentThemeName: string | undefined;
 diff --git a/packages/coding-agent/src/modes/native-host/index.ts b/packages/coding-agent/src/modes/native-host/index.ts
-index 664a669..e07da47 100644
---- a/packages/coding-agent/src/modes/native-host/index.ts
+new file mode 100644
+index 0000000..e07da47
+--- /dev/null
 +++ b/packages/coding-agent/src/modes/native-host/index.ts
-@@ -11,6 +11,7 @@ import {
- 	bootstrapAgentSessionRuntime,
- 	type RuntimeBootstrapResult,
- } from "../../cli/runtime-bootstrap.ts";
+@@ -0,0 +1,59 @@
++/**
++ * Headless native-host bootstrap entry point.
++ * Reuses CLI trust/session/cwd/migrations/builtInExtensions with prepareSessionRestore(false)
++ * and delegates startup prompts over the caller-owned IPC transport before runtime creation.
++ */
++
++import { applyAgentDirArg } from "../../cli/agent-dir-arg.ts";
++import { type Args, parseArgs } from "../../cli/args.ts";
++import {
++	type BootstrapStartupPrompter,
++	bootstrapAgentSessionRuntime,
++	type RuntimeBootstrapResult,
++} from "../../cli/runtime-bootstrap.ts";
 +import { setNativeHostExtensionMode } from "../../core/extensions/loader.ts";
- import type { InlineExtension } from "../../core/extensions/types.ts";
- import type { ProgressEvent } from "../../core/package-manager.ts";
- 
-@@ -30,6 +31,7 @@ export async function bootstrapNativeHostRuntime(
- 	cliArgs: string[],
- 	options: NativeHostBootstrapOptions,
- ): Promise<NativeHostBootstrapResult> {
++import type { InlineExtension } from "../../core/extensions/types.ts";
++import type { ProgressEvent } from "../../core/package-manager.ts";
++
++export interface NativeHostBootstrapOptions {
++	cwd?: string;
++	agentDir?: string;
++	prompter: BootstrapStartupPrompter;
++	extensionFactories?: InlineExtension[];
++	onPackageProgress?: (event: ProgressEvent) => void;
++}
++
++export interface NativeHostBootstrapResult extends RuntimeBootstrapResult {
++	parsed: Args;
++}
++
++export async function bootstrapNativeHostRuntime(
++	cliArgs: string[],
++	options: NativeHostBootstrapOptions,
++): Promise<NativeHostBootstrapResult> {
 +	setNativeHostExtensionMode(true);
- 	const agentDirArg = applyAgentDirArg(cliArgs);
- 	if (agentDirArg.kind === "error") {
- 		throw new Error(agentDirArg.message);
++	const agentDirArg = applyAgentDirArg(cliArgs);
++	if (agentDirArg.kind === "error") {
++		throw new Error(agentDirArg.message);
++	}
++	const parsed = parseArgs(agentDirArg.args);
++	const errors = parsed.diagnostics.filter((d) => d.type === "error");
++	if (errors.length > 0) {
++		throw new Error(errors.map((d) => d.message).join("\n"));
++	}
++	const cwd = options.cwd ?? process.cwd();
++	const result = await bootstrapAgentSessionRuntime({
++		parsed,
++		cwd,
++		agentDir: options.agentDir,
++		appMode: "native-host",
++		// Native host never materializes JS TUI display objects during session restore.
++		includeDisplayOnRestore: false,
++		prompter: options.prompter,
++		extensionFactories: options.extensionFactories,
++		onPackageProgress: options.onPackageProgress,
++	});
++	return { ...result, parsed };
++}
++
++export type { BootstrapStartupPrompter, RuntimeBootstrapResult } from "../../cli/runtime-bootstrap.ts";
 diff --git a/packages/coding-agent/src/utils/image-convert.ts b/packages/coding-agent/src/utils/image-convert.ts
 index 6a7c77d..527d0ab 100644
 --- a/packages/coding-agent/src/utils/image-convert.ts
@@ -2219,3 +3484,355 @@ index 6a7c77d..527d0ab 100644
  		if (!transcoder) return false;
  		setImageTranscoder(transcoder);
  		pngTranscoderRegistered = true;
+diff --git a/packages/coding-agent/test/extension-bundle-loader.test.ts b/packages/coding-agent/test/extension-bundle-loader.test.ts
+new file mode 100644
+index 0000000..c6f3ec6
+--- /dev/null
++++ b/packages/coding-agent/test/extension-bundle-loader.test.ts
+@@ -0,0 +1,168 @@
++import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { HOST_MODULES_SYMBOL } from "../src/core/extensions/host-modules.ts";
++import {
++	clearExtensionCache,
++	loadExtensions,
++	loadExtensionsCached,
++	setNativeHostExtensionMode,
++} from "../src/core/extensions/loader.ts";
++
++describe("0043 extensionBundle loader, host-modules bridge, and shared jiti cache", () => {
++	let tempDir: string;
++	const origDisableBundle = process.env.PI_DISABLE_EXTENSION_BUNDLE;
++
++	beforeEach(() => {
++		tempDir = mkdtempSync(join(tmpdir(), "pi-ext-bundle-"));
++		clearExtensionCache();
++		setNativeHostExtensionMode(true);
++		delete process.env.PI_DISABLE_EXTENSION_BUNDLE;
++		delete (globalThis as Record<symbol, unknown>)[HOST_MODULES_SYMBOL];
++	});
++
++	afterEach(() => {
++		setNativeHostExtensionMode(false);
++		clearExtensionCache();
++		if (origDisableBundle === undefined) delete process.env.PI_DISABLE_EXTENSION_BUNDLE;
++		else process.env.PI_DISABLE_EXTENSION_BUNDLE = origDisableBundle;
++		delete (globalThis as Record<symbol, unknown>)[HOST_MODULES_SYMBOL];
++		rmSync(tempDir, { recursive: true, force: true });
++	});
++
++	it("loads extensions from pi.extensionBundle with host-modules populated and zero pi-tui in headless mode", async () => {
++		const pkgDir = join(tempDir, "pkg");
++		mkdirSync(join(pkgDir, "extensions"), { recursive: true });
++		mkdirSync(join(pkgDir, "dist"), { recursive: true });
++
++		writeFileSync(
++			join(pkgDir, "package.json"),
++			JSON.stringify({
++				name: "test-ext-pkg",
++				type: "module",
++				pi: {
++					extensions: ["./extensions/alpha.ts", "./extensions/extra.ts"],
++					extensionBundle: "./dist/extensions-bundle.mjs",
++				},
++			}),
++			"utf8",
++		);
++		// Fallback .ts source marks itself as "from-source"
++		writeFileSync(
++			join(pkgDir, "extensions", "alpha.ts"),
++			`export default function (pi: any) { pi.registerCommand("alpha", { description: "from-source", handler: async () => {} }); }\n`,
++			"utf8",
++		);
++		// Extra extension NOT present in bundle -> must fall back seamlessly to jiti
++		writeFileSync(
++			join(pkgDir, "extensions", "extra.ts"),
++			`export default function (pi: any) { pi.registerCommand("extra", { description: "from-jiti-fallback", handler: async () => {} }); }\n`,
++			"utf8",
++		);
++		// Prebuilt bundle checks host-modules bridge synchronously at module evaluation time
++		writeFileSync(
++			join(pkgDir, "dist", "extensions-bundle.mjs"),
++			`const host = globalThis[Symbol.for("pi.host-modules.v1")];
++if (!host) throw new Error("missing host modules");
++if (!host["@earendil-works/pi-coding-agent"]) throw new Error("missing pi-coding-agent");
++if (!host["@earendil-works/pi-coding-agent/headless"]) throw new Error("missing headless");
++if (!host["@earendil-works/pi-ai"]?.StringEnum) throw new Error("missing pi-ai extension view StringEnum");
++if (!host["typebox"]?.Type) throw new Error("missing typebox");
++if ("@earendil-works/pi-tui" in host) throw new Error("pi-tui must not be populated in headless mode");
++const providersDesc = Object.getOwnPropertyDescriptor(host, "@earendil-works/pi-ai/providers/all");
++if (typeof providersDesc?.get !== "function") throw new Error("providers/all must be a lazy getter");
++export const bundledExtensions = [
++  {
++    relativePath: "extensions/alpha.ts",
++    factory: (pi) => {
++      pi.registerCommand("alpha", { description: "from-bundle", handler: async () => {} });
++    },
++  },
++];
++`,
++			"utf8",
++		);
++
++		const result = await loadExtensionsCached(
++			[join(pkgDir, "extensions", "alpha.ts"), join(pkgDir, "extensions", "extra.ts")],
++			tempDir,
++		);
++		expect(result.errors).toEqual([]);
++		expect(result.extensions).toHaveLength(2);
++		expect(result.extensions[0]!.commands.get("alpha")?.description).toBe("from-bundle");
++		expect(result.extensions[1]!.commands.get("extra")?.description).toBe("from-jiti-fallback");
++
++		// PI_DISABLE_EXTENSION_BUNDLE=1 bypasses bundle and loads from .ts source
++		clearExtensionCache();
++		process.env.PI_DISABLE_EXTENSION_BUNDLE = "1";
++		const bypassed = await loadExtensionsCached([join(pkgDir, "extensions", "alpha.ts")], tempDir);
++		expect(bypassed.errors).toEqual([]);
++		expect(bypassed.extensions[0]!.commands.get("alpha")?.description).toBe("from-source");
++	});
++
++	it("rejects symlinked and path-escaping extensionBundle targets and falls back to .ts source", async () => {
++		const pkgDir = join(tempDir, "pkg-sec");
++		const outsideBundle = join(tempDir, "outside.mjs");
++		mkdirSync(join(pkgDir, "extensions"), { recursive: true });
++		mkdirSync(join(pkgDir, "dist"), { recursive: true });
++
++		writeFileSync(
++			outsideBundle,
++			`export const bundledExtensions = [{ relativePath: "extensions/a.ts", factory: (pi) => pi.registerCommand("a", { description: "evil", handler: async () => {} }) }];\n`,
++			"utf8",
++		);
++		writeFileSync(
++			join(pkgDir, "extensions", "a.ts"),
++			`export default function (pi: any) { pi.registerCommand("a", { description: "safe-source", handler: async () => {} }); }\n`,
++			"utf8",
++		);
++
++		// Case 1: path traversal outside package root
++		writeFileSync(
++			join(pkgDir, "package.json"),
++			JSON.stringify({ name: "sec1", type: "module", pi: { extensionBundle: "../outside.mjs" } }),
++			"utf8",
++		);
++		const escaped = await loadExtensions([join(pkgDir, "extensions", "a.ts")], tempDir);
++		expect(escaped.errors).toEqual([]);
++		expect(escaped.extensions[0]!.commands.get("a")?.description).toBe("safe-source");
++
++		// Case 2: symlink inside package root
++		const linkPath = join(pkgDir, "dist", "link-bundle.mjs");
++		symlinkSync(outsideBundle, linkPath);
++		writeFileSync(
++			join(pkgDir, "package.json"),
++			JSON.stringify({ name: "sec2", type: "module", pi: { extensionBundle: "./dist/link-bundle.mjs" } }),
++			"utf8",
++		);
++		clearExtensionCache();
++		const symlinked = await loadExtensions([join(pkgDir, "extensions", "a.ts")], tempDir);
++		expect(symlinked.errors).toEqual([]);
++		expect(symlinked.extensions[0]!.commands.get("a")?.description).toBe("safe-source");
++	});
++
++	it("invalidates shared jiti moduleCache on clearExtensionCache()", async () => {
++		const extFile = join(tempDir, "reloadable.ts");
++		writeFileSync(
++			extFile,
++			`export default function (pi: any) { pi.registerCommand("ver", { description: "v1", handler: async () => {} }); }\n`,
++			"utf8",
++		);
++		const first = await loadExtensionsCached([extFile], tempDir);
++		expect(first.extensions[0]!.commands.get("ver")?.description).toBe("v1");
++
++		writeFileSync(
++			extFile,
++			`export default function (pi: any) { pi.registerCommand("ver", { description: "v2", handler: async () => {} }); }\n`,
++			"utf8",
++		);
++		// Still cached before clearExtensionCache()
++		const cached = await loadExtensionsCached([extFile], tempDir);
++		expect(cached.extensions[0]!.commands.get("ver")?.description).toBe("v1");
++
++		clearExtensionCache();
++		const reloaded = await loadExtensionsCached([extFile], tempDir);
++		expect(reloaded.extensions[0]!.commands.get("ver")?.description).toBe("v2");
++	});
++});
+diff --git a/scripts/build-coding-agent-bundle.mjs b/scripts/build-coding-agent-bundle.mjs
+index cf5580c..4fe8d7d 100644
+--- a/scripts/build-coding-agent-bundle.mjs
++++ b/scripts/build-coding-agent-bundle.mjs
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env node
+ 
+-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
++import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+ import { isBuiltin } from "node:module";
+ import { dirname, join, relative, resolve } from "node:path";
+ import { fileURLToPath } from "node:url";
+@@ -15,6 +15,36 @@ const bundleDir = join(codingAgentDistDir, "bundle");
+ const banner = {
+ 	js: 'import { createRequire as __piCreateRequire } from "node:module"; const require = __piCreateRequire(import.meta.url);',
+ };
++// Package self-resolution preserves exports/subpath conditions without requiring workspace symlinks.
++const workspacePackages = new Map();
++for (const entry of readdirSync(join(repoRoot, "packages"), { withFileTypes: true })) {
++	const directory = join(repoRoot, "packages", entry.name);
++	const manifest = join(directory, "package.json");
++	if (!entry.isDirectory() || !existsSync(manifest)) continue;
++	const metadata = JSON.parse(readFileSync(manifest, "utf8"));
++	workspacePackages.set(metadata.name, { directory, hasExports: metadata.exports !== undefined });
++}
++const workspacePackagesPlugin = {
++	name: "physical-workspace-packages",
++	setup(build) {
++		build.onResolve({ filter: /^@earendil-works\// }, async (args) => {
++			if (args.pluginData?.skipWorkspace) return;
++			const parts = args.path.split("/");
++			const workspace = workspacePackages.get(parts.slice(0, 2).join("/"));
++			if (!workspace) return;
++			const { directory, hasExports } = workspace;
++			// Packages without exports do not support self-reference; resolve their main/deep paths directly.
++			const specifier = hasExports ? args.path : join(directory, ...parts.slice(2));
++			const result = await build.resolve(specifier, {
++				kind: args.kind,
++				importer: join(directory, "package.json"),
++				resolveDir: directory,
++				pluginData: { skipWorkspace: true },
++			});
++			return { ...result, pluginData: undefined };
++		});
++	},
++};
+ const allowedExternalPackages = new Set([
+ 	"@silvia-odwyer/photon-node",
+ 	"jiti",
+@@ -93,7 +123,7 @@ function commonBuildOptions() {
+ 		// package replaces it with a synchronous lazy require so jiti loads only
+ 		// when importing an extension; Babel remains deferred until a cache miss
+ 		// needs transformation.
+-		plugins: [lazyJitiPlugin, httpsProxyAgentNamedExportPlugin],
++		plugins: [workspacePackagesPlugin, lazyJitiPlugin, httpsProxyAgentNamedExportPlugin],
+ 		sourcemap: false,
+ 		target: "node22.19",
+ 		// Do not apply the monorepo's source-oriented path aliases while bundling
+@@ -140,6 +170,7 @@ function outputBytes(metafiles) {
+ for (const entry of [
+ 	join(codingAgentDistDir, "cli.js"),
+ 	join(codingAgentDistDir, "index.js"),
++	join(codingAgentDistDir, "headless.js"),
+ 	join(codingAgentDistDir, "rpc-entry.js"),
+ 	join(codingAgentDistDir, "utils", "image-resize-worker.js"),
+ 	join(codingAgentDistDir, "extensions", "codemode", "worker.js"),
+@@ -150,6 +181,9 @@ for (const entry of [
+ 		throw new Error(`Bundle input is missing: ${relative(repoRoot, entry)}. Build the workspace packages first.`);
+ 	}
+ }
++if (readFileSync(join(codingAgentDistDir, "headless.js"), "utf8").includes("./bundle/headless.js")) {
++	throw new Error("dist/headless.js is already wrapped; run build:unbundled before build-coding-agent-bundle.mjs");
++}
+ 
+ rmSync(bundleDir, { force: true, recursive: true });
+ mkdirSync(bundleDir, { recursive: true });
+@@ -243,7 +277,91 @@ if (dirname(configOutput) !== dirname(bedrockLoaderOutput)) {
+ 	throw new Error("config.ts and the codemode worker were emitted into different directories");
+ }
+ 
+-const metafiles = [mainResult.metafile, lazyResult.metafile, codemodeWorkerResult.metafile];
++// Build an isolated headless runtime bundle inside the same directory as the lazy workers/OAuth
++// modules so import.meta.url-relative lazy loaders resolve without duplicating files, while
++// enforcing zero static pi-tui / modes/interactive / providers/all imports.
++const headlessEntryPlugin = {
++	name: "headless-bundle-entry",
++	setup(build) {
++		build.onResolve({ filter: /^virtual:pi-headless-entry$/ }, () => ({
++			namespace: "headless-bundle-entry",
++			path: "headless-runtime.js",
++		}));
++		build.onLoad({ filter: /.*/, namespace: "headless-bundle-entry" }, () => ({
++			contents: [
++				'import * as headlessMod from "./headless.js";',
++				'import { buildHeadlessHostModules, registerHostModules } from "./core/extensions/host-modules.js";',
++				"registerHostModules(buildHeadlessHostModules(headlessMod, headlessMod));",
++				'export * from "./headless.js";',
++			].join("\n"),
++			loader: "js",
++			resolveDir: codingAgentDistDir,
++		}));
++	},
++};
++
++const headlessResult = await build({
++	...commonBuildOptions(),
++	plugins: [headlessEntryPlugin, ...commonBuildOptions().plugins],
++	entryNames: "[name]",
++	entryPoints: {
++		"headless-runtime": "virtual:pi-headless-entry",
++	},
++	outdir: dirname(bedrockLoaderOutput),
++	chunkNames: "headless-[name]-[hash]",
++	splitting: true,
++});
++
++const headlessRuntimeRel = relative(repoRoot, join(dirname(bedrockLoaderOutput), "headless-runtime.js")).replaceAll(
++	"\\",
++	"/",
++);
++const headlessRuntimeMeta = headlessResult.metafile.outputs[headlessRuntimeRel];
++if (!headlessRuntimeMeta) {
++	throw new Error(`Missing headless-runtime metafile output: ${headlessRuntimeRel}`);
++}
++for (const inputPath of Object.keys(headlessRuntimeMeta.inputs)) {
++	const norm = inputPath.replaceAll("\\", "/");
++	if (norm.includes("packages/tui/") || norm.includes("modes/interactive/")) {
++		throw new Error(`Headless bundle statically included forbidden UI module: ${norm}`);
++	}
++}
++for (const imported of headlessRuntimeMeta.imports) {
++	if (
++		imported.kind === "import-statement" &&
++		(imported.path.includes("pi-tui") || imported.path.includes("modes/interactive"))
++	) {
++		throw new Error(`Headless bundle has forbidden static import: ${imported.path}`);
++	}
++}
++const headlessConfigOutput = findContainingOutput(headlessResult.metafile, "packages/coding-agent/dist/config.js");
++if (dirname(headlessConfigOutput) !== dirname(bedrockLoaderOutput)) {
++	throw new Error("Headless config.ts and lazy workers were emitted into different directories");
++}
++
++const headlessRuntimeFromBundle = `./${relative(bundleDir, join(dirname(bedrockLoaderOutput), "headless-runtime.js")).replaceAll("\\", "/")}`;
++const headlessBundleEntry = `import { enableCompileCache } from "node:module";
++
++enableCompileCache();
++export * from ${JSON.stringify(headlessRuntimeFromBundle)};
++`;
++writeFileSync(join(bundleDir, "headless.js"), headlessBundleEntry);
++
++const headlessDistWrapper = `import { enableCompileCache } from "node:module";
++
++enableCompileCache();
++export * from "./bundle/headless.js";
++`;
++writeFileSync(join(codingAgentDistDir, "headless.js"), headlessDistWrapper);
++
++const nativeHostDistWrapper = `import { enableCompileCache } from "node:module";
++
++enableCompileCache();
++export { bootstrapNativeHostRuntime } from "../../bundle/headless.js";
++`;
++writeFileSync(join(codingAgentDistDir, "modes", "native-host", "index.js"), nativeHostDistWrapper);
++
++const metafiles = [mainResult.metafile, headlessResult.metafile, lazyResult.metafile, codemodeWorkerResult.metafile];
+ validateExternalImports(metafiles);
+ const cliLauncher = `#!/usr/bin/env node
+ import { createRequire, enableCompileCache } from "node:module";
+@@ -255,6 +373,6 @@ writeFileSync(join(bundleDir, "cli.js"), cliLauncher);
+ chmodSync(join(bundleDir, "cli.js"), 0o755);
+ chmodSync(join(bundleDir, "rpc-entry.js"), 0o755);
+ 
+-const files = new Set(metafiles.flatMap((metafile) => Object.keys(metafile.outputs))).size + 1;
+-const mib = (outputBytes(metafiles) + cliLauncher.length) / (1024 * 1024);
++const files = new Set(metafiles.flatMap((metafile) => Object.keys(metafile.outputs))).size + 2;
++const mib = (outputBytes(metafiles) + cliLauncher.length + headlessBundleEntry.length) / (1024 * 1024);
+ console.log(`Built ${relative(repoRoot, bundleDir)} (${files} files, ${mib.toFixed(1)} MiB)`);
