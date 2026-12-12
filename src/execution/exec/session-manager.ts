@@ -104,7 +104,7 @@ interface ExecSession {
   readonly exitCode: number | undefined;
   readonly terminating: boolean;
   readonly outputError: string | undefined;
-  readonly isShuttingDown: boolean;
+  readonly isClosed: boolean;
 }
 
 export type ExecSessionUpdateCallback = (result: UnifiedExecResult) => void;
@@ -363,6 +363,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
 
   function deleteSession(session: ExecSession): void {
     sessions.delete(session.id);
+    for (const listener of [...session.listeners]) listener();
     if (session.process.usesNativeArchive) {
       void session.process.finalizeArchive("close", session.outputError).catch(() => {});
     }
@@ -476,7 +477,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         get exitCode() { return processHandle.exitCode; },
         get terminating() { return processHandle.terminating; },
         get outputError() { return processHandle.outputError; },
-        get isShuttingDown() { return shuttingDown; },
+        get isClosed() { return shuttingDown || !sessions.has(id); },
       };
       sessions.set(session.id, session);
       const abortCleanup = registerAbortHandler(signal, () => {
@@ -509,10 +510,12 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         if (signal?.aborted) {
           throw signal.reason instanceof Error ? signal.reason : new Error("Command aborted");
         }
+        if (shuttingDown) throw new Error("exec manager is shut down");
         await settleProcessAfterWait(session, signal);
         if (signal?.aborted) {
           throw signal.reason instanceof Error ? signal.reason : new Error("Command aborted");
         }
+        if (shuttingDown) throw new Error("exec manager is shut down");
         if (session.exitCode === undefined)
           session.nextEmptyPollYieldMs = growEmptyPollYield(Math.max(execYieldMs, waitedMs), maxEmptyWriteYieldTimeMs);
         const finished = await finishResult(session, waitedMs, input.max_output_tokens);
@@ -555,6 +558,9 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
           throw new Error("stdin is closed for this session; rerun with tty: true to keep stdin open");
         }
         await session.process.write(chars);
+        if (signal?.aborted) throw new Error("Command aborted");
+        if (shuttingDown) throw new Error("exec manager is shut down");
+        if (!sessions.has(session.id)) return await finishResult(session, 0, input.max_output_tokens);
         session.nextEmptyPollYieldMs = undefined;
       }
       onUpdate?.(makeSnapshotSince(session, 0, updateBaseline, input.max_output_tokens));
@@ -589,9 +595,11 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
           : 0;
       if (signal?.aborted) throw new Error("Command aborted");
       if (shuttingDown) throw new Error("exec manager is shut down");
+      if (!sessions.has(session.id)) return await finishResult(session, waitedMs, input.max_output_tokens);
       await settleProcessAfterWait(session, signal);
       if (signal?.aborted) throw new Error("Command aborted");
       if (shuttingDown) throw new Error("exec manager is shut down");
+      if (!sessions.has(session.id)) return await finishResult(session, waitedMs, input.max_output_tokens);
       if (isEmptyPoll && session.exitCode === undefined && !hasUnread && session.buffer.endOffset === updateBaseline)
         session.nextEmptyPollYieldMs = growEmptyPollYield(effectiveYieldMs, maxEmptyWriteYieldTimeMs);
       return await finishResult(session, waitedMs, input.max_output_tokens);

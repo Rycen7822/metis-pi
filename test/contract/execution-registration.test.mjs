@@ -219,6 +219,18 @@ test("enhanced bash supports timeout yield to background, poll, kill, and tty st
 	assert.equal(replay5.structuredContent.output, "hello");
 	assert.equal(replay5.structuredContent.truncated, false, "completed replay must not overestimate length from token count");
 
+	// Concurrent write() waiter must wake promptly when kill() deletes the session instead of stalling for its timeout
+	const killRace = await tool.execute("kill-race", { command: "sleep 10", timeout: 0.1 }, undefined, undefined, ctx);
+	assert.equal(killRace.details.running, true);
+	const raceWait = manager.write({ session_id: killRace.details.session_id, chars: "", yield_time_ms: 15_000, exact_wait: true });
+	await new Promise((r) => setTimeout(r, 40));
+	const raceT0 = Date.now();
+	const raceKilled = await tool.execute("kill-race-stop", { session_id: killRace.details.session_id, kill: true }, undefined, undefined, ctx);
+	assert.equal(raceKilled.details.terminated, true);
+	const racePolled = await raceWait;
+	assert.ok(Date.now() - raceT0 < 4000, "concurrent waiter must wake promptly on kill()");
+	assert.equal(racePolled.session_id, undefined, "concurrent waiter must receive completed result, not dead session_id");
+
 	// In-flight write() must reject promptly on shutdown instead of falling through onto a disposed session
 	const sdManager = createExecSessionManager({ bridgeBinaryPath: () => bridgeBinary });
 	const sdTool = createEnhancedShellTool("bash", dir, sdManager, { toolSummaryEnabled: false });

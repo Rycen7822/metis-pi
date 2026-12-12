@@ -2,7 +2,7 @@ export interface WaitableSession {
 	exitCode: number | null | undefined;
 	outputVersion: number;
 	listeners: Set<() => void>;
-	readonly isShuttingDown?: boolean;
+	readonly isClosed?: boolean;
 }
 
 export function registerAbortHandler(signal: AbortSignal | undefined, onAbort: () => void): () => void {
@@ -24,7 +24,7 @@ export function waitForExitOrInactivity(
   onUpdate?: (elapsedMs: number) => void,
 ): Promise<number> {
   if (session.exitCode !== undefined && session.exitCode !== null) return Promise.resolve(0);
-  if (session.isShuttingDown || signal?.aborted) return Promise.resolve(0);
+  if (session.isClosed || signal?.aborted) return Promise.resolve(0);
 
   const startedAt = Date.now();
   const hardLimitMs = Math.max(idleTimeMs, maxWaitMs);
@@ -65,7 +65,7 @@ export function waitForExitOrInactivity(
       }
     };
     const onWake = () => {
-      if (session.isShuttingDown) {
+      if (session.isClosed) {
         finish();
         return;
       }

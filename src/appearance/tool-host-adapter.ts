@@ -302,10 +302,11 @@ export function installAdapter(prototype: object, options: AdapterOptions): Adap
     hook.patched.value = function (this: unknown): unknown {
       const renderers = select(this);
       if (renderers) {
-        if (key === "hasRendererDefinition") return true;
         if (key === "getCallRenderer") return renderers.renderCall;
         if (key === "getResultRenderer") return renderers.renderResult;
-        if (typeof this === "object" && this !== null && displayed.get(this)) return "self";
+        if (typeof this === "object" && this !== null && displayed.get(this)) {
+          return key === "hasRendererDefinition" ? true : "self";
+        }
       }
       return original.call(this);
     };
