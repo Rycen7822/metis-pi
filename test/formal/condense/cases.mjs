@@ -453,7 +453,7 @@ export default [
       ShareFinalizePromise: true, GuardPostShutdownReplay: true, GuardFailAfterExit: true,
     },
     invariants: ['TypeOK', 'NoStaleArchiveReceipt', 'NoEmptyCorruptReplay', 'NoPostShutdownReplay',
-      'NoReturnedDeadSid', 'NoExitCodeOverwrite'],
+      'NoDisposedBufferRead', 'NoReturnedDeadSid', 'NoExitCodeOverwrite'],
     properties: ['ExitedSessionEventuallyCleaned'],
     cases: [
       { name: 'lifecycle-safe' },
@@ -467,6 +467,8 @@ export default [
         invariants: ['TypeOK', 'NoStaleArchiveReceipt'], properties: [], expect: { invariant: 'NoStaleArchiveReceipt' } },
       { name: 'post-shutdown-replay', constants: { GuardPostShutdownReplay: false },
         invariants: ['TypeOK', 'NoPostShutdownReplay'], properties: [], expect: { invariant: 'NoPostShutdownReplay' } },
+      { name: 'post-shutdown-disposed-read', constants: { GuardPostShutdownReplay: false },
+        invariants: ['TypeOK', 'NoDisposedBufferRead'], properties: [], expect: { invariant: 'NoDisposedBufferRead' } },
       { name: 'late-fail-overwrite-exit', constants: { GuardFailAfterExit: false },
         invariants: ['TypeOK', 'NoExitCodeOverwrite'], properties: [], expect: { invariant: 'NoExitCodeOverwrite' } },
     ],

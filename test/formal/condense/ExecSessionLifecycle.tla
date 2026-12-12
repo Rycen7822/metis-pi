@@ -45,7 +45,7 @@ vars == <<procState, archiveState, archiveFlagSet, inSessions, exposed, bufferDi
           unreadOutput, completedReplay, shuttingDown, pc, snapCompleted,
           gotStaleArchive, readDisposedBuf, returnedDeadSid, exitOverwritten, lockHolder>>
 
-PCs == {"idle", "preserving", "finalizing", "force_killing", "done"}
+PCs == {"idle", "preserving", "finalizing", "force_terminating", "force_finalizing", "done"}
 
 TypeOK ==
     /\ procState \in {"running", "exited_ok", "exited_err"}
@@ -92,26 +92,41 @@ EnterForcedKill(c) ==
     /\ pc[c] = "idle" /\ procState = "running" /\ inSessions /\ ~shuttingDown
     /\ (SerializeFinishResult => lockHolder = "none")
     /\ lockHolder' = IF SerializeFinishResult THEN c ELSE lockHolder
-    /\ pc' = [pc EXCEPT ![c] = "force_killing"]
-    /\ procState' = "exited_err"
+    /\ pc' = [pc EXCEPT ![c] = "force_terminating"]
     /\ unreadOutput' = FALSE
-    /\ archiveFlagSet' = TRUE
-    /\ archiveState' = IF archiveState = "finalized" THEN "finalized" ELSE "finalizing"
-    /\ UNCHANGED <<inSessions, exposed, bufferDisposed, completedReplay, shuttingDown,
-                   snapCompleted, gotStaleArchive, readDisposedBuf, returnedDeadSid, exitOverwritten>>
+    /\ UNCHANGED <<procState, archiveState, archiveFlagSet, inSessions, exposed, bufferDisposed,
+                   completedReplay, shuttingDown, snapCompleted, gotStaleArchive, readDisposedBuf,
+                   returnedDeadSid, exitOverwritten>>
 
-\* Forced-kill resumes after await terminate + finalizeArchive; ManagerShutdown may interleave before this step
+\* Forced-kill resumes after await terminate(); slices tail buffer then awaits finalizeArchive
+AfterForcedTerminate(c) ==
+    /\ pc[c] = "force_terminating"
+    /\ IF GuardPostShutdownReplay /\ (shuttingDown \/ ~inSessions) THEN
+          /\ pc' = [pc EXCEPT ![c] = "done"]
+          /\ lockHolder' = IF lockHolder = c THEN "none" ELSE lockHolder
+          /\ UNCHANGED <<procState, archiveState, archiveFlagSet, readDisposedBuf>>
+       ELSE
+          /\ readDisposedBuf' = (readDisposedBuf \/ bufferDisposed)
+          /\ procState' = "exited_err"
+          /\ archiveFlagSet' = TRUE
+          /\ archiveState' = IF archiveState = "finalized" THEN "finalized" ELSE "finalizing"
+          /\ pc' = [pc EXCEPT ![c] = "force_finalizing"]
+          /\ UNCHANGED lockHolder
+    /\ UNCHANGED <<inSessions, exposed, bufferDisposed, unreadOutput, completedReplay, shuttingDown,
+                   snapCompleted, gotStaleArchive, returnedDeadSid, exitOverwritten>>
+
+\* Forced-kill resumes after await finalizeArchive; ManagerShutdown may interleave before this step
 CompleteForcedKill(c) ==
-    /\ pc[c] = "force_killing"
+    /\ pc[c] = "force_finalizing"
     /\ (ShareFinalizePromise => archiveState = "finalized")
-    /\ inSessions' = FALSE
-    /\ bufferDisposed' = TRUE
     /\ pc' = [pc EXCEPT ![c] = "done"]
     /\ lockHolder' = IF lockHolder = c THEN "none" ELSE lockHolder
     /\ IF GuardPostShutdownReplay /\ shuttingDown THEN
-          UNCHANGED completedReplay
+          UNCHANGED <<inSessions, bufferDisposed, completedReplay>>
        ELSE
-          completedReplay' = IF completedReplay = "none" THEN "full" ELSE "empty_corrupt"
+          /\ inSessions' = FALSE
+          /\ bufferDisposed' = TRUE
+          /\ completedReplay' = IF completedReplay = "none" THEN "full" ELSE "empty_corrupt"
     /\ UNCHANGED <<procState, archiveState, archiveFlagSet, exposed, unreadOutput, shuttingDown,
                    snapCompleted, gotStaleArchive, readDisposedBuf, returnedDeadSid, exitOverwritten>>
 
@@ -129,60 +144,78 @@ LateBridgeFail ==
                    unreadOutput, completedReplay, shuttingDown, pc, snapCompleted,
                    gotStaleArchive, readDisposedBuf, returnedDeadSid, lockHolder>>
 
-\* Caller enters finishResult (session-manager.ts:227-268)
+\* Caller enters finishResult (session-manager.ts:293-350), including queued callers waking after ManagerShutdown
 EnterFinish(c) ==
-    /\ pc[c] = "idle" /\ inSessions /\ ~shuttingDown
+    /\ pc[c] = "idle"
+    /\ (inSessions \/ shuttingDown)
     /\ (SerializeFinishResult => lockHolder = "none")
-    /\ lockHolder' = IF SerializeFinishResult THEN c ELSE lockHolder
-    /\ LET isDone == (procState # "running")
-       IN /\ snapCompleted' = [snapCompleted EXCEPT ![c] = isDone]
-          /\ readDisposedBuf' = (readDisposedBuf \/ bufferDisposed)
-          /\ IF ~isDone THEN
-                \* Running + truncated -> awaits preserveNativeArchive (L241)
-                /\ pc' = [pc EXCEPT ![c] = "preserving"]
-                /\ archiveState' = IF archiveState = "none" THEN "preserving" ELSE archiveState
-                /\ UNCHANGED <<archiveFlagSet, unreadOutput, gotStaleArchive>>
-             ELSE
-                \* Exited -> consumes buffer (emittedOffset = endOffset) then awaits finalizeArchive (L268)
-                /\ unreadOutput' = FALSE
-                /\ IF archiveFlagSet THEN
-                      \* Second concurrent finalizeArchive call! (bridge-session.ts:277)
-                      /\ gotStaleArchive' = (gotStaleArchive \/ (~ShareFinalizePromise /\ archiveState # "finalized"))
-                      /\ pc' = [pc EXCEPT ![c] = "finalizing"]
-                      /\ UNCHANGED <<archiveState, archiveFlagSet>>
+    /\ IF GuardPostShutdownReplay /\ (shuttingDown \/ ~inSessions) THEN
+          \* Guarded: throws immediately without reading disposed buffer or returning dead session_id
+          /\ pc' = [pc EXCEPT ![c] = "done"]
+          /\ UNCHANGED <<archiveState, archiveFlagSet, unreadOutput, snapCompleted,
+                         gotStaleArchive, readDisposedBuf, lockHolder>>
+       ELSE
+          /\ lockHolder' = IF SerializeFinishResult THEN c ELSE lockHolder
+          /\ LET isDone == (procState # "running")
+             IN /\ snapCompleted' = [snapCompleted EXCEPT ![c] = isDone]
+                /\ readDisposedBuf' = (readDisposedBuf \/ bufferDisposed)
+                /\ IF ~isDone THEN
+                      \* Running + truncated -> awaits preserveNativeArchive (L331)
+                      /\ pc' = [pc EXCEPT ![c] = "preserving"]
+                      /\ archiveState' = IF archiveState = "none" THEN "preserving" ELSE archiveState
+                      /\ UNCHANGED <<archiveFlagSet, unreadOutput, gotStaleArchive>>
                    ELSE
-                      /\ archiveFlagSet' = TRUE
-                      /\ archiveState' = "finalizing"
-                      /\ pc' = [pc EXCEPT ![c] = "finalizing"]
-                      /\ UNCHANGED gotStaleArchive
+                      \* Exited -> consumes buffer (emittedOffset = endOffset) then awaits finalizeArchive (L277)
+                      /\ unreadOutput' = FALSE
+                      /\ IF archiveFlagSet THEN
+                            \* Second concurrent finalizeArchive call! (bridge-session.ts:277)
+                            /\ gotStaleArchive' = (gotStaleArchive \/ (~ShareFinalizePromise /\ archiveState # "finalized"))
+                            /\ pc' = [pc EXCEPT ![c] = "finalizing"]
+                            /\ UNCHANGED <<archiveState, archiveFlagSet>>
+                         ELSE
+                            /\ archiveFlagSet' = TRUE
+                            /\ archiveState' = "finalizing"
+                            /\ pc' = [pc EXCEPT ![c] = "finalizing"]
+                            /\ UNCHANGED gotStaleArchive
     /\ UNCHANGED <<procState, inSessions, exposed, bufferDisposed, completedReplay,
                    shuttingDown, returnedDeadSid, exitOverwritten>>
 
-\* Caller resumes after await preserveNativeArchive (L241-245)
+\* Caller resumes after await preserveNativeArchive (L331-346)
 CompletePreserve(c) ==
     /\ pc[c] = "preserving"
-    /\ IF procState # "running" THEN
+    /\ IF GuardPostShutdownReplay /\ (shuttingDown \/ ~inSessions) THEN
+          /\ pc' = [pc EXCEPT ![c] = "done"]
+          /\ lockHolder' = IF lockHolder = c THEN "none" ELSE lockHolder
+          /\ UNCHANGED <<exposed, unreadOutput, archiveFlagSet, archiveState, returnedDeadSid, readDisposedBuf>>
+       ELSE IF procState # "running" THEN
           IF RecheckExitAfterPreserve THEN
-             \* Fixed: transition to finalization/cleanup instead of exposing dead session
+             \* Fixed: slice tail buffer and transition to finalization/cleanup instead of exposing dead session
+             /\ readDisposedBuf' = (readDisposedBuf \/ bufferDisposed)
              /\ pc' = [pc EXCEPT ![c] = "finalizing"]
              /\ unreadOutput' = FALSE
              /\ archiveFlagSet' = TRUE
              /\ archiveState' = IF archiveState = "finalized" THEN "finalized" ELSE "finalizing"
              /\ UNCHANGED <<exposed, returnedDeadSid, lockHolder>>
           ELSE
-             \* Current HEAD: exposeSession(session) bails out (exitCode != undefined),
+             \* Unchecked: exposeSession(session) bails out (exitCode != undefined),
              \* deleteSession NEVER runs, returns dead session_id & leaks session!
              /\ pc' = [pc EXCEPT ![c] = "done"]
              /\ returnedDeadSid' = (returnedDeadSid \/ (~exposed /\ inSessions))
              /\ lockHolder' = IF lockHolder = c THEN "none" ELSE lockHolder
-             /\ UNCHANGED <<exposed, unreadOutput, archiveFlagSet, archiveState>>
+             /\ UNCHANGED <<exposed, unreadOutput, archiveFlagSet, archiveState, readDisposedBuf>>
+       ELSE IF shuttingDown THEN
+          \* Unchecked post-shutdown: returned live session_id for a destroyed session
+          /\ pc' = [pc EXCEPT ![c] = "done"]
+          /\ returnedDeadSid' = TRUE
+          /\ lockHolder' = IF lockHolder = c THEN "none" ELSE lockHolder
+          /\ UNCHANGED <<exposed, unreadOutput, archiveFlagSet, archiveState, readDisposedBuf>>
        ELSE
           /\ exposed' = TRUE
           /\ pc' = [pc EXCEPT ![c] = "done"]
           /\ lockHolder' = IF lockHolder = c THEN "none" ELSE lockHolder
-          /\ UNCHANGED <<unreadOutput, archiveFlagSet, archiveState, returnedDeadSid>>
+          /\ UNCHANGED <<unreadOutput, archiveFlagSet, archiveState, returnedDeadSid, readDisposedBuf>>
     /\ UNCHANGED <<procState, inSessions, bufferDisposed, completedReplay, shuttingDown,
-                   snapCompleted, gotStaleArchive, readDisposedBuf, exitOverwritten>>
+                   snapCompleted, gotStaleArchive, exitOverwritten>>
 
 \* Bridge finishes finalizeArchive RPC
 BridgeCompleteFinalize ==
@@ -238,6 +271,7 @@ Next ==
     \/ ProcessExitOk
     \/ CallerKill
     \/ \E c \in Callers : EnterForcedKill(c)
+    \/ \E c \in Callers : AfterForcedTerminate(c)
     \/ \E c \in Callers : CompleteForcedKill(c)
     \/ LateBridgeFail
     \/ \E c \in Callers : EnterFinish(c)
@@ -252,6 +286,7 @@ Fairness ==
     /\ WF_vars(BridgeCompleteFinalize)
     /\ \A c \in Callers : WF_vars(CompletePreserve(c))
     /\ \A c \in Callers : WF_vars(CompleteFinalize(c))
+    /\ \A c \in Callers : WF_vars(AfterForcedTerminate(c))
     /\ \A c \in Callers : WF_vars(CompleteForcedKill(c))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -260,6 +295,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 NoStaleArchiveReceipt == ~gotStaleArchive
 NoEmptyCorruptReplay == completedReplay # "empty_corrupt"
 NoPostShutdownReplay == shuttingDown => completedReplay = "none"
+NoDisposedBufferRead == ~readDisposedBuf
 NoReturnedDeadSid == ~returnedDeadSid
 NoExitCodeOverwrite == ~exitOverwritten
 

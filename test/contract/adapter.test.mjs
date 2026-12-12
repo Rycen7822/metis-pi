@@ -306,6 +306,25 @@ test("sealed prototypes and unsupported host capabilities fail closed", (t) => {
   }
 });
 
+test("unregistered legacy exec_command and write_stdin replay compactly in Main Classic TUI", (t) => {
+  const taggedTheme = { fg: (role, text) => `<${role}:${text}>`, bold: (text) => text };
+  const { Host, handle } = setup(t, [toolInfo("bash")]);
+  const legacy = new Host("exec_command", undefined, { cmd: "npm test" });
+  assert.equal(legacy.hasRendererDefinition(), true);
+  assert.match(plain(legacy), /Running npm test/);
+  assert.equal(legacy.getRenderShell(), "self");
+  legacy.updateResult({ content: [{ type: "text", text: "running" }], details: { session_id: 4 } });
+  const bg = legacy.getCallRenderer()({ cmd: "npm test" }, taggedTheme, { isPartial: false }).render(80).join("\n");
+  assert.match(bg, /<dim:•>.*Ran.*npm test/, "legacy running exec_command keeps dim bullet");
+
+  const stdinRow = new Host("write_stdin", undefined, { session_id: 4, chars: "y\n" });
+  assert.equal(stdinRow.hasRendererDefinition(), true);
+  assert.match(plain(stdinRow), /Interacting with background shell #4/);
+
+  handle.dispose();
+  assert.equal(legacy.hasRendererDefinition(), false);
+});
+
 test("later plugin patches are neither overridden nor undone", (t) => {
   const { Host, handle } = setup(t);
   const retainedWrapper = Host.prototype.getCallRenderer;

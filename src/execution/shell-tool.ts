@@ -7,6 +7,7 @@ import {
 	getAgentDir,
 	getPowerShellConfig,
 	getShellConfig,
+	SettingsManager,
 	SHELL_COMMAND_ENV_VAR,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -229,9 +230,15 @@ export function createEnhancedShellTool(
 		async execute(toolCallId, rawParams, signal, onUpdate, ctx) {
 			const params = validateShellParams(rawParams);
 			const effectiveCwd = ctx?.cwd || cwd;
+			const rawSettings = kind === "bash" && options.getSettings ? options.getSettings() : undefined;
 			const settings = kind === "bash"
-				? options.getSettings
-					? { shellPath: options.getSettings().shellPath, commandPrefix: options.getSettings().shellCommandPrefix }
+				? rawSettings
+					? {
+							shellPath: rawSettings.shellPath
+								? SettingsManager.inMemory({ shellPath: rawSettings.shellPath }).getShellPath()
+								: undefined,
+							commandPrefix: rawSettings.shellCommandPrefix,
+						}
 					: typeof ctx?.isProjectTrusted === "function"
 						? getPiShellSettings(ctx)
 						: { shellPath: undefined, commandPrefix: undefined }
@@ -270,7 +277,9 @@ export function createEnhancedShellTool(
 					{
 						session_id: params.session_id,
 						chars,
-						...(yieldMs !== undefined ? { yield_time_ms: yieldMs, exact_wait: true } : { idle_time_ms: DEFAULT_STDIN_WAIT_MS }),
+						...(yieldMs !== undefined
+							? { yield_time_ms: yieldMs, exact_wait: true }
+							: { idle_time_ms: DEFAULT_STDIN_WAIT_MS, yield_time_ms: DEFAULT_TTY_MAX_MS, exact_wait: true }),
 					},
 					signal,
 					emitPartial,
@@ -299,7 +308,7 @@ export function createEnhancedShellTool(
 			const sessionDir = ctx?.sessionManager?.getSessionDir?.();
 			const archiveDirectory = ctx && sessionDir
 				? join(sessionDir, `${ctx.sessionManager.getSessionId()}-blobs`)
-				: join(tmpdir(), `metis-pi-exec-${process.pid}`);
+				: tmpdir();
 			const maxMs = params.timeout !== undefined ? Math.round(params.timeout * 1000) : DEFAULT_TTY_MAX_MS;
 			const idleMs = isTty ? Math.min(DEFAULT_TTY_IDLE_MS, maxMs) : maxMs;
 			const result = await sessions.exec(

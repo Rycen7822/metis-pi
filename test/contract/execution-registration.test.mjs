@@ -204,13 +204,41 @@ test("enhanced bash supports timeout yield to background, poll, kill, and tty st
 	assert.match(ttyDone.structuredContent.output, /ECHO:ping/);
 	assert.equal(ttyDone.structuredContent.exit_code, 0);
 	assert.equal(ttyDone.structuredContent.truncated, false);
+
+	// Replaying a short completed session (output length % 4 !== 0) must keep truncated: false
+	const shortRun = await tool.execute("short-5", { command: "printf hello", timeout: 3 }, undefined, undefined, ctx);
+	assert.equal(shortRun.structuredContent.output, "hello");
+	assert.equal(shortRun.structuredContent.truncated, false);
+	const shortBg = await tool.execute("short-bg", { command: "sleep 0.4; printf hello", timeout: 0.1 }, undefined, undefined, ctx);
+	assert.equal(shortBg.details.running, true);
+	const sid5 = shortBg.details.session_id;
+	const firstDone = await tool.execute("short-bg-done", { session_id: sid5, timeout: 2 }, undefined, undefined, ctx);
+	assert.equal(firstDone.structuredContent.output, "hello");
+	assert.equal(firstDone.structuredContent.truncated, false);
+	const replay5 = await tool.execute("short-bg-replay", { session_id: sid5 }, undefined, undefined, ctx);
+	assert.equal(replay5.structuredContent.output, "hello");
+	assert.equal(replay5.structuredContent.truncated, false, "completed replay must not overestimate length from token count");
+
+	// In-flight write() must reject promptly on shutdown instead of falling through onto a disposed session
+	const sdManager = createExecSessionManager({ bridgeBinaryPath: () => bridgeBinary });
+	const sdTool = createEnhancedShellTool("bash", dir, sdManager, { toolSummaryEnabled: false });
+	const sdStarted = await sdTool.execute("sd-start", { command: "sleep 5", timeout: 0.1 }, undefined, undefined, ctx);
+	assert.equal(sdStarted.details.running, true);
+	const pendingWrite = sdManager.write({ session_id: sdStarted.details.session_id, chars: "", yield_time_ms: 5000, exact_wait: true });
+	const writeDone = assert.rejects(() => pendingWrite, /shut down/);
+	await new Promise((r) => setTimeout(r, 40));
+	const t0 = Date.now();
+	await sdManager.shutdown();
+	await writeDone;
+	assert.ok(Date.now() - t0 < 2000, "shutdown must wake in-flight waiter promptly");
 });
 
-test("enhanced bash channel parity, abort guard, PI_* env scrubbing, and third-party override preservation", async (t) => {
+test("enhanced bash channel parity, abort guard, PI_* env scrubbing, bare poll bounds, and shellPath normalization", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "metis-bash-mock-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	let execCalls = 0;
 	let lastInput;
+	let lastWrite;
 	const mockSessions = {
 		async exec(input, _cwd, _signal, onUpdate) {
 			execCalls += 1;
@@ -232,7 +260,10 @@ test("enhanced bash channel parity, abort guard, PI_* env scrubbing, and third-p
 				exit_code: 2,
 			};
 		},
-		async write() { throw new Error("unexpected write"); },
+		async write(input) {
+			lastWrite = input;
+			return { chunk_id: "w1", wall_time_seconds: 0.1, output: "tick\n", session_id: input.session_id };
+		},
 		async kill() { throw new Error("unexpected kill"); },
 		hasSession: () => false,
 		listSessions: () => [],
@@ -245,6 +276,23 @@ test("enhanced bash channel parity, abort guard, PI_* env scrubbing, and third-p
 		getSettings: () => ({ shellPath: undefined, shellCommandPrefix: undefined }),
 	});
 	const ctx = { cwd: dir, isProjectTrusted: () => true, sessionManager: SessionManager.inMemory(dir) };
+
+	// Bare poll must bound hard wait alongside idle wait so chatty processes cannot stall 30s..30m
+	await tool.execute("bare-poll", { session_id: 9 }, undefined, undefined, ctx);
+	assert.equal(lastWrite.idle_time_ms, 2000);
+	assert.equal(lastWrite.yield_time_ms, 10_000);
+	assert.equal(lastWrite.exact_wait, true);
+
+	// Tilde shellPath from in-memory getSettings() must be normalized like SettingsManager.getShellPath()
+	const tildeTool = createEnhancedShellTool("bash", dir, mockSessions, {
+		toolSummaryEnabled: false,
+		hasBridgeBinary: () => true,
+		getSettings: () => ({ shellPath: "~/__nonexistent_metis_shell__", shellCommandPrefix: undefined }),
+	});
+	await assert.rejects(
+		() => tildeTool.execute("tilde", { command: "echo hi", timeout: 1 }, undefined, undefined, ctx),
+		(err) => err instanceof Error && !err.message.includes("~/__nonexistent_metis_shell__"),
+	);
 
 	const aborted = new AbortController();
 	aborted.abort();

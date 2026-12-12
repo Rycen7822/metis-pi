@@ -104,6 +104,7 @@ interface ExecSession {
   readonly exitCode: number | undefined;
   readonly terminating: boolean;
   readonly outputError: string | undefined;
+  readonly isShuttingDown: boolean;
 }
 
 export type ExecSessionUpdateCallback = (result: UnifiedExecResult) => void;
@@ -173,7 +174,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     const originalCharCount =
       result.original_token_count === undefined ? result.output.length : result.original_token_count * 4;
     const delivery = truncateOutput(result.output, maxOutputTokens, originalCharCount);
-    const truncated = Boolean(result.truncated || result.outputOmitted || delivery.output.length < originalCharCount);
+    const truncated = Boolean(result.truncated || result.outputOmitted || delivery.output.length < result.output.length);
     return { ...result, ...delivery, ...(truncated ? { truncated: true } : {}) };
   }
 
@@ -268,7 +269,11 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     const localArchive = (allowLocalArchive || options?.forceFinalize) && !usesNativeArchive ? session.buffer.archive : undefined;
     if (truncated) localArchive?.preserve();
     if (!options?.forceFinalize && allowLocalArchive && session.emittedOffset !== session.buffer.endOffset) {
-      if (usesNativeArchive && truncated) applyArchiveInfo(result, await preserveNativeArchive(session), session.outputError);
+      if (usesNativeArchive && truncated) {
+        const archive = await preserveNativeArchive(session);
+        if (shuttingDown) throw new Error("exec manager is shut down");
+        applyArchiveInfo(result, archive, session.outputError);
+      }
       return result;
     }
 
@@ -276,12 +281,13 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     const receipt = usesNativeArchive
       ? await session.process.finalizeArchive(archiveAction, session.outputError).catch(() => uncertainNativeArchive(session))
       : undefined;
+    if (shuttingDown) throw new Error("exec manager is shut down");
     // Close the local archive before reading its receipt; publish replay only after cleanup.
     deleteSession(session);
     const archive = usesNativeArchive ? archiveInfoFromNative(receipt) : localArchive?.info();
     applyArchiveInfo(result, archive, session.outputError);
     applyArchiveInfo(replaySnapshot, archive, session.outputError);
-    if (!shuttingDown) rememberCompletedResult(session.id, replaySnapshot);
+    rememberCompletedResult(session.id, replaySnapshot);
     return result;
   }
 
@@ -296,12 +302,14 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     maxOutputTokens?: number,
     options?: { forceTerminate?: boolean },
   ): Promise<UnifiedExecResult> {
+    if (shuttingDown) throw new Error("exec manager is shut down");
     if (!sessions.has(session.id)) {
       const completed = completedResults.get(session.id);
       if (completed) {
         const replayed = replayCompletedResult(completed, maxOutputTokens);
         return options?.forceTerminate ? { ...replayed, terminated: true } : replayed;
       }
+      throw new Error(`Unknown session_id ${session.id}`);
     }
     const forceTerminate = options?.forceTerminate === true;
     const completed = session.exitCode !== undefined;
@@ -313,6 +321,8 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     if (!completed) {
       if (forceTerminate) {
         await session.process.terminate().catch(() => {});
+        if (shuttingDown) throw new Error("exec manager is shut down");
+        if (!sessions.has(session.id)) throw new Error(`Unknown session_id ${session.id}`);
         const tailChars = session.buffer.endOffset - session.emittedOffset;
         if (tailChars > 0) {
           const tail = makeExecResult(session, waitMs, Math.max(maxOutputTokens ?? 0, MAX_COMPLETED_SESSION_OUTPUT_TOKENS));
@@ -329,10 +339,12 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
       const liveTruncated = result.output.length < originalChars;
       if (usesNativeArchive && (liveTruncated || session.nativeArchivePreserved || session.process.cachedArchive?.path)) {
         const archive = liveTruncated ? await preserveNativeArchive(session) : archiveInfoFromNative(session.process.cachedArchive);
+        if (shuttingDown) throw new Error("exec manager is shut down");
+        if (!sessions.has(session.id)) throw new Error(`Unknown session_id ${session.id}`);
         applyArchiveInfo(result, archive, session.outputError);
       }
       if (session.exitCode === undefined) {
-        if (!shuttingDown) exposeSession(session);
+        exposeSession(session);
         return result;
       }
       // Process exited while preserveNativeArchive awaited: finalize and clean up instead of leaking an unexposed session.
@@ -464,6 +476,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         get exitCode() { return processHandle.exitCode; },
         get terminating() { return processHandle.terminating; },
         get outputError() { return processHandle.outputError; },
+        get isShuttingDown() { return shuttingDown; },
       };
       sessions.set(session.id, session);
       const abortCleanup = registerAbortHandler(signal, () => {
@@ -497,11 +510,19 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
           throw signal.reason instanceof Error ? signal.reason : new Error("Command aborted");
         }
         await settleProcessAfterWait(session, signal);
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error ? signal.reason : new Error("Command aborted");
+        }
         if (session.exitCode === undefined)
           session.nextEmptyPollYieldMs = growEmptyPollYield(Math.max(execYieldMs, waitedMs), maxEmptyWriteYieldTimeMs);
-        return await finishResult(session, waitedMs, input.max_output_tokens);
+        const finished = await finishResult(session, waitedMs, input.max_output_tokens);
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error ? signal.reason : new Error("Command aborted");
+        }
+        return finished;
       } catch (error) {
         if (!signal?.aborted) void session.process.terminate().catch(() => {});
+        else completedResults.delete(session.id);
         try { deleteSession(session); } catch { /* Preserve the execution failure if cleanup also fails. */ }
         throw error;
       } finally {
@@ -567,7 +588,10 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
             )
           : 0;
       if (signal?.aborted) throw new Error("Command aborted");
+      if (shuttingDown) throw new Error("exec manager is shut down");
       await settleProcessAfterWait(session, signal);
+      if (signal?.aborted) throw new Error("Command aborted");
+      if (shuttingDown) throw new Error("exec manager is shut down");
       if (isEmptyPoll && session.exitCode === undefined && !hasUnread && session.buffer.endOffset === updateBaseline)
         session.nextEmptyPollYieldMs = growEmptyPollYield(effectiveYieldMs, maxEmptyWriteYieldTimeMs);
       return await finishResult(session, waitedMs, input.max_output_tokens);
@@ -597,8 +621,10 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
           clearTimeout(escalate);
         }
         if (signal?.aborted) throw new Error("Command aborted");
+        if (shuttingDown) throw new Error("exec manager is shut down");
         await settleProcessAfterWait(session, signal).catch(() => {});
         if (signal?.aborted) throw new Error("Command aborted");
+        if (shuttingDown) throw new Error("exec manager is shut down");
       }
       return await finishResult(session, waitedMs, input.max_output_tokens, { forceTerminate: true });
     },
@@ -619,6 +645,9 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     shutdown: () =>
       (shutdownPromise ??= (async () => {
         shuttingDown = true;
+        for (const session of sessions.values()) {
+          for (const listener of [...session.listeners]) listener();
+        }
         const failures: unknown[] = [];
         try {
           await bridgeSessions.shutdown();

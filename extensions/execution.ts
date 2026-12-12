@@ -60,7 +60,6 @@ export default function execution(pi: ExtensionAPI): void {
 		let config = mods.readExecutionConfig();
 		const bridgePath = () => mods.getBundledToolBinaryPath("metis_exec_bridge", {}, config.tools.customRustBinariesDir);
 		const sessions = mods.createExecSessionManager({ bridgeBinaryPath: bridgePath });
-		const ownedShells = new Set<EnhancedShellKind>();
 		let toolSummaryEnabled = mods.readToolSummaryConfig().enabled;
 		const getSettings = typeof pi.getSettings === "function" ? () => pi.getSettings() : undefined;
 		const registerShells = (cwd: string) => {
@@ -68,11 +67,8 @@ export default function execution(pi: ExtensionAPI): void {
 			for (const kind of ENHANCED_SHELLS) {
 				const existing = allTools.find((tool) => tool.name === kind);
 				const isBuiltin = existing?.sourceInfo?.source === "builtin" && existing.sourceInfo.path === `builtin:${kind}`;
-				const isOwn = ownedShells.has(kind) && existing?.sourceInfo?.path === mods.OWNED_EXECUTION_ENTRY;
-				if (!isBuiltin && !isOwn) {
-					ownedShells.delete(kind);
-					continue;
-				}
+				const isOwn = existing?.sourceInfo?.path === mods.OWNED_EXECUTION_ENTRY;
+				if (!isBuiltin && !isOwn) continue;
 				pi.registerTool(
 					mods.createEnhancedShellTool(kind, cwd, sessions, {
 						toolSummaryEnabled,
@@ -80,7 +76,6 @@ export default function execution(pi: ExtensionAPI): void {
 						getSettings,
 					}),
 				);
-				ownedShells.add(kind);
 			}
 		};
 

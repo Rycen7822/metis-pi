@@ -10,7 +10,7 @@ import type { NestedRendererLookup } from "./transcript/codemode-view.ts";
 // Compact presentation for Pi’s native ToolExecutionComponent, with observation-only codemode helper metadata.
 // No tool registration, source rewriting, replacement executor, context middleware or TUI root patch.
 const SLOT = Symbol.for("Rycen7822.metis-pi.tool-view.v2");
-const SELECTORS = ["getCallRenderer", "getResultRenderer", "getRenderShell"] as const;
+const SELECTORS = ["getCallRenderer", "getResultRenderer", "getRenderShell", "hasRendererDefinition"] as const;
 const METHODS = [...SELECTORS, "render"] as const;
 type UiMethod = (this: unknown, ...args: any[]) => any;
 type Hook = { target: object; original: PropertyDescriptor; patched: PropertyDescriptor };
@@ -76,10 +76,13 @@ function nestedResult(
   return component;
 }
 function supportsSelector(key: typeof SELECTORS[number], select: UiMethod): boolean {
-  const field = ({ getCallRenderer: "renderCall", getResultRenderer: "renderResult", getRenderShell: "renderShell" } as const)[key];
   const definition = { renderCall() {}, renderResult() {}, renderShell: "self" };
   const definitions: (Partial<typeof definition> | undefined)[] = [undefined, {}, definition];
   try {
+    if (key === "hasRendererDefinition") {
+      return definitions.every(toolDefinition => select.call({ toolDefinition }) === (toolDefinition !== undefined));
+    }
+    const field = ({ getCallRenderer: "renderCall", getResultRenderer: "renderResult", getRenderShell: "renderShell" } as const)[key];
     return definitions.every(toolDefinition => select.call({ toolDefinition }) ===
       (toolDefinition?.[field] ?? (key === "getRenderShell" ? "default" : undefined)));
   } catch { return false; }
@@ -213,6 +216,13 @@ export function installAdapter(prototype: object, options: AdapterOptions): Adap
     const current = asRecord(row);
     const name = current.toolName;
     if (typeof name !== "string") return;
+    if (current.toolDefinition === undefined) {
+      if (name !== "exec_command" && name !== "write_stdin") return;
+      if (hooks.get("hasRendererDefinition")!.original.value.call(row) !== false) return;
+      if (definitionPrototype && registeredRenderers(LOOKUP_CONTEXTS.get(definitionPrototype)?.deref(), name)) return;
+      if (options.getTools().some((tool) => asRecord(tool).name === name)) return;
+      return selectToolPresentation({ name, kind: undefined, result: () => current.result }, options);
+    }
     const definition = asRecord(current.toolDefinition);
     if (Object.keys(definition).length === 0) return;
     // A compatible wrapper may still override a particular row. Check actual
@@ -243,7 +253,11 @@ export function installAdapter(prototype: object, options: AdapterOptions): Adap
     const context = definitionPrototype && LOOKUP_CONTEXTS.get(definitionPrototype)?.deref();
     if (!context) return;
     const definition = lookupWrapper.call(context, name);
-    if (!definition || typeof definition !== "object") return;
+    if (!definition || typeof definition !== "object") {
+      return name === "exec_command" || name === "write_stdin"
+        ? replacement({ toolName: name, toolDefinition: undefined, result })
+        : undefined;
+    }
     const resolveOwned = nestedSelection(name, definition);
     const owned = resolveOwned(result);
     // Vendor execution results may own interactive state; only our compact
@@ -288,6 +302,7 @@ export function installAdapter(prototype: object, options: AdapterOptions): Adap
     hook.patched.value = function (this: unknown): unknown {
       const renderers = select(this);
       if (renderers) {
+        if (key === "hasRendererDefinition") return true;
         if (key === "getCallRenderer") return renderers.renderCall;
         if (key === "getResultRenderer") return renderers.renderResult;
         if (typeof this === "object" && this !== null && displayed.get(this)) return "self";

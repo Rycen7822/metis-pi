@@ -33,18 +33,17 @@ export function selectToolPresentation(input: {
 	}
 	if ((name === "exec_command" || name === "write_stdin") && kind === undefined && !native?.renderCall && !native?.renderResult) {
 		const base = renderers.bash;
-		return {
-			renderCall: (args, theme, ctx) => {
-				const rec = asRecord(args);
-				const details = asRecord(asRecord(result()).details);
-				const isBackground = details.running === true || (details.session_id !== undefined && details.exit_code === undefined);
-				const mapped = name === "exec_command"
-					? { ...rec, command: rec.cmd ?? rec.command }
-					: { session_id: rec.session_id, ...(typeof rec.chars === "string" ? { stdin: rec.chars } : {}) };
-				return base.renderCall(mapped, theme, isBackground ? { ...ctx, isBackground: true } : ctx);
-			},
-			renderResult: base.renderResult,
+		const renderCall: Renderers["renderCall"] = (args, theme, ctx) => {
+			const rec = asRecord(args);
+			const details = asRecord(asRecord(result()).details);
+			const isBackground = details.running === true || (details.session_id !== undefined && details.exit_code === undefined);
+			const mapped = name === "exec_command"
+				? { ...rec, command: rec.cmd ?? rec.command }
+				: { session_id: rec.session_id, ...(typeof rec.chars === "string" ? { stdin: rec.chars } : {}) };
+			return base.renderCall(mapped, theme, isBackground ? { ...ctx, isBackground: true } : ctx);
 		};
+		ownedShellCallWrappers.add(renderCall as (...args: never[]) => unknown);
+		return { renderCall, renderResult: base.renderResult };
 	}
 	if (name === "codemode" && kind === "builtin" && codemode) {
 		return {
@@ -68,5 +67,11 @@ export function selectToolPresentation(input: {
 				isExplorationTool(name, ctx.args) ? search.renderResult(value, opts, theme, ctx) : renderResult(value, opts, theme, ctx),
 		};
 	}
-	if (TOOL_NAMES.includes(name as ToolName) && (kind === "builtin" || kind === "fff")) return renderers[name as ToolName];
+	if (TOOL_NAMES.includes(name as ToolName) && (kind === "builtin" || kind === "fff")) {
+		const selected = renderers[name as ToolName];
+		if ((name === "bash" || name === "powershell") && kind === "builtin") {
+			ownedShellCallWrappers.add(selected.renderCall as (...args: never[]) => unknown);
+		}
+		return selected;
+	}
 }

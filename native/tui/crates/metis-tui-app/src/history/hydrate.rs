@@ -98,8 +98,17 @@ pub(super) fn hydrate_from_history_item(
         let language = args_summary.as_deref().and_then(infer_language_from_summary);
         let diff = extract_tool_diff(details, language.clone());
         let exit_code = details.and_then(|d| i32_field(d, &["exitCode", "exit_code"]));
+        let is_legacy_exec = matches!(
+            tool_name.to_ascii_lowercase().as_str(),
+            "exec_command" | "exec-command" | "write_stdin"
+        );
+        let terminated = details.and_then(|d| bool_field(d, &["terminated"])).unwrap_or(false);
+        let has_session_id = details
+            .and_then(|d| d.get("session_id").or_else(|| d.get("sessionId")))
+            .is_some();
         let background = !is_error
-            && details.and_then(|d| bool_field(d, &["running"])).unwrap_or(false);
+            && (details.and_then(|d| bool_field(d, &["running"])).unwrap_or(false)
+                || (is_legacy_exec && has_session_id && exit_code.is_none() && !terminated));
         let duration_ms = if is_codemode {
             details
                 .and_then(|d| d.get("wallTimeMs").or_else(|| d.get("durationMs")).and_then(Value::as_u64))
@@ -1396,5 +1405,26 @@ mod tests {
         );
         let trunc = parse_truncated_json_object(r#"{"session_id":7,"stdin":"long input truncated"#).unwrap();
         assert_eq!(format_tool_args_summary("bash", &trunc).as_deref(), Some("#7 (input)"));
+
+        let mut ids = KittyIdAllocator::default();
+        let legacy_bg = make_history_item(
+            "e-legacy-bg",
+            "message",
+            None,
+            Some("running...".into()),
+            Some(json!({
+                "type": "message",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "tc-legacy-bg",
+                    "toolName": "exec_command",
+                    "isError": false,
+                    "content": [{ "type": "text", "text": "running..." }],
+                    "details": { "session_id": 7, "chunk_id": "c1", "wall_time_seconds": 1.0 }
+                }
+            })),
+        );
+        let hydrated = hydrate_from_history_item(&legacy_bg, &EntryKind::ToolResult, &mut ids).unwrap();
+        assert!(hydrated.tool_card.unwrap().card.background, "legacy running exec_command must hydrate background=true");
     }
 }
