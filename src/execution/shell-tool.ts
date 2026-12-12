@@ -1,10 +1,13 @@
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { Type, type Static } from "typebox";
 import {
 	createBashToolDefinition,
 	createPowerShellToolDefinition,
+	getAgentDir,
 	getPowerShellConfig,
 	getShellConfig,
+	SHELL_COMMAND_ENV_VAR,
 	type ExtensionAPI,
 	type ExtensionContext,
 	type ToolDefinition,
@@ -63,15 +66,23 @@ export const ENHANCED_SHELL_OUTPUT_SCHEMA = Type.Object({
 export interface EnhancedShellToolOptions {
 	toolSummaryEnabled?: boolean | undefined;
 	hasBridgeBinary?: (() => boolean) | undefined;
+	getSettings?: (() => { shellPath?: string | undefined; shellCommandPrefix?: string | undefined }) | undefined;
 }
 
 function resolveShellEnv(ctx?: ExtensionContext): NodeJS.ProcessEnv {
-	const env: NodeJS.ProcessEnv = { ...process.env };
-	delete env["PI_SESSION_ID"];
-	delete env["PI_SESSION_FILE"];
-	delete env["PI_PROVIDER"];
-	delete env["PI_MODEL"];
-	delete env["PI_REASONING_LEVEL"];
+	const binDir = join(getAgentDir(), "bin");
+	const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+	const currentPath = process.env[pathKey] ?? "";
+	const hasBinDir = currentPath.split(delimiter).filter(Boolean).includes(binDir);
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		[pathKey]: hasBinDir ? currentPath : [binDir, currentPath].filter(Boolean).join(delimiter),
+		PI_SESSION_ID: undefined,
+		PI_SESSION_FILE: undefined,
+		PI_PROVIDER: undefined,
+		PI_MODEL: undefined,
+		PI_REASONING_LEVEL: undefined,
+	};
 	if (ctx?.sessionManager) {
 		env["PI_SESSION_ID"] = ctx.sessionManager.getSessionId();
 		const sessionFile = ctx.sessionManager.getSessionFile();
@@ -124,7 +135,7 @@ function validateShellParams(raw: unknown): EnhancedShellParams {
 function formatEnhancedShellResult(kind: EnhancedShellKind, result: UnifiedExecResult, partial: boolean) {
 	const output = renderTerminalOutput(result.output);
 	const running = result.exit_code === undefined && result.session_id !== undefined;
-	const truncated = Boolean(result.outputOmitted || result.original_token_count !== undefined);
+	const truncated = Boolean(result.truncated || result.outputOmitted);
 	const wallTimeSeconds = Math.round(result.wall_time_seconds * 10) / 10;
 	const notes: string[] = [];
 	if (result.outputOmitted) notes.push(`[${result.outputOmitted}]`);
@@ -218,8 +229,12 @@ export function createEnhancedShellTool(
 		async execute(toolCallId, rawParams, signal, onUpdate, ctx) {
 			const params = validateShellParams(rawParams);
 			const effectiveCwd = ctx?.cwd || cwd;
-			const settings = kind === "bash" && typeof ctx?.isProjectTrusted === "function"
-				? getPiShellSettings(ctx)
+			const settings = kind === "bash"
+				? options.getSettings
+					? { shellPath: options.getSettings().shellPath, commandPrefix: options.getSettings().shellCommandPrefix }
+					: typeof ctx?.isProjectTrusted === "function"
+						? getPiShellSettings(ctx)
+						: { shellPath: undefined, commandPrefix: undefined }
 				: { shellPath: undefined, commandPrefix: undefined };
 
 			// Fast path: plain non-interactive command without timeout stays on Pi's native shell tool.
@@ -228,6 +243,8 @@ export function createEnhancedShellTool(
 				const nativeArgs = withSummary ? { command: params.command, toolSummary: params.toolSummary ?? "" } : { command: params.command };
 				return native.execute(toolCallId, nativeArgs, signal, onUpdate, ctx);
 			}
+
+			if (signal?.aborted) throw new Error("Command aborted");
 
 			if (options.hasBridgeBinary && !options.hasBridgeBinary()) {
 				throw new Error(
@@ -253,7 +270,7 @@ export function createEnhancedShellTool(
 					{
 						session_id: params.session_id,
 						chars,
-						...(yieldMs !== undefined ? { yield_time_ms: yieldMs, exact_wait: true } : {}),
+						...(yieldMs !== undefined ? { yield_time_ms: yieldMs, exact_wait: true } : { idle_time_ms: DEFAULT_STDIN_WAIT_MS }),
 					},
 					signal,
 					emitPartial,
@@ -263,10 +280,26 @@ export function createEnhancedShellTool(
 
 			const isTty = params.tty === true;
 			const prefixed = kind === "bash" && settings.commandPrefix ? `${settings.commandPrefix}\n${params.command!}` : params.command!;
-			const shell = kind === "powershell" ? getPowerShellConfig().shell : getShellConfig(settings.shellPath).shell;
-			const cmd = kind === "powershell" ? wrapPowerShellCommand(shell, prefixed, isTty) : prefixed;
+			const env = resolveShellEnv(ctx);
+			let shell: string;
+			let cmd: string;
+			if (kind === "powershell") {
+				shell = getPowerShellConfig().shell;
+				cmd = wrapPowerShellCommand(shell, prefixed, isTty);
+			} else {
+				const shellConfig = getShellConfig(settings.shellPath);
+				shell = shellConfig.shell;
+				if (shellConfig.commandTransport === "env" && shellConfig.args.length >= 2) {
+					env[SHELL_COMMAND_ENV_VAR] = prefixed;
+					cmd = shellConfig.args[shellConfig.args.length - 1]!;
+				} else {
+					cmd = prefixed;
+				}
+			}
 			const sessionDir = ctx?.sessionManager?.getSessionDir?.();
-			const archiveDirectory = ctx && sessionDir ? join(sessionDir, `${ctx.sessionManager.getSessionId()}-blobs`) : undefined;
+			const archiveDirectory = ctx && sessionDir
+				? join(sessionDir, `${ctx.sessionManager.getSessionId()}-blobs`)
+				: join(tmpdir(), `metis-pi-exec-${process.pid}`);
 			const maxMs = params.timeout !== undefined ? Math.round(params.timeout * 1000) : DEFAULT_TTY_MAX_MS;
 			const idleMs = isTty ? Math.min(DEFAULT_TTY_IDLE_MS, maxMs) : maxMs;
 			const result = await sessions.exec(
@@ -274,14 +307,14 @@ export function createEnhancedShellTool(
 					cmd,
 					shell,
 					defaultShell: shell,
-					env: resolveShellEnv(ctx),
+					env,
 					tty: isTty,
 					login: false,
 					yield_time_ms: maxMs,
 					idle_time_ms: idleMs,
 					max_yield_time_ms: maxMs,
 					exact_wait: true,
-					...(archiveDirectory ? { archiveDirectory } : {}),
+					archiveDirectory,
 				},
 				effectiveCwd,
 				signal,
@@ -289,7 +322,18 @@ export function createEnhancedShellTool(
 			);
 			return formatEnhancedShellResult(kind, result, false);
 		},
-		...(baseSample.renderCall ? { renderCall: baseSample.renderCall } : {}),
+		...(baseSample.renderCall
+			? {
+					renderCall: ((args, theme, ctx) => {
+						const rec = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : undefined;
+						if (rec && !rec["command"] && typeof rec["session_id"] === "number") {
+							const op = rec["kill"] === true ? "kill" : typeof rec["stdin"] === "string" && rec["stdin"].length > 0 ? "input" : "poll";
+							return baseSample.renderCall!({ ...rec, command: `#${rec["session_id"]} (${op})` } as never, theme, ctx);
+						}
+						return baseSample.renderCall!(args as never, theme, ctx);
+					}) as NonNullable<ToolDefinition["renderCall"]>,
+				}
+			: {}),
 		...(baseSample.renderResult ? { renderResult: baseSample.renderResult } : {}),
 	};
 }

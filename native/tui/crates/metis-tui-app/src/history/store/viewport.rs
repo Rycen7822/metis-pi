@@ -497,6 +497,7 @@ impl DocStore {
                                     | "edit"
                                     | "write"
                                     | "bash"
+                                    | "powershell"
                                     | "exec_command"
                                     | "write_stdin"
                                     | "find"
@@ -689,7 +690,8 @@ impl DocStore {
             return false;
         }
         body.tool_card.as_ref().is_some_and(|t| {
-            t.card.tool_summary.as_deref().map(str::trim).is_none_or(str::is_empty)
+            !t.card.background
+                && t.card.tool_summary.as_deref().map(str::trim).is_none_or(str::is_empty)
                 && is_exploration_tool_name(&t.card.tool_name, t.card.args_summary.as_deref())
         })
     }

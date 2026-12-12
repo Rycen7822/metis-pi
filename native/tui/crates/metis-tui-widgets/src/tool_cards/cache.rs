@@ -187,6 +187,7 @@ impl DualHasher {
         }
         self.write_opt_str(card.language.as_deref());
         self.write_u64(u64::from(card.truncated));
+        self.write_u64(u64::from(card.background));
         self.write_u64(u64::from(card.history_missing_result));
         self.write_u64(card.total_lines.unwrap_or(usize::MAX) as u64);
         match &card.custom_rendered_lines {

@@ -109,8 +109,6 @@ fs.writeFileSync(path.join(AGENT_DIR, "settings.json"), JSON.stringify({
   // Metis owns discovery; explicitly disable the replaced builtin in this isolated profile.
   extensions: ["-builtin:tool-search"],
 }));
-// Avoid the vendor alt+q/Pi built-in collision, which adds an extension-issues banner.
-fs.writeFileSync(path.join(AGENT_DIR, "metis-pi.toml"), '[execution.ui]\nbackgroundShellPrevShortcut="alt+u"\n');
 // Install THIS repo (the code under test), not the published one.
 execFileSync(PI_BIN, ["install", path.resolve(new URL("..", import.meta.url).pathname)], {
   env: ISOLATED_ENV,

@@ -355,7 +355,9 @@ export function makeRenderers(
                 ctx,
               );
             }
-            const summary = name === "bash" && record.tty !== true ? summarizeShellCommand(command) : undefined;
+            const summary = name === "bash" && record.tty !== true && merged.isBackground !== true
+              ? summarizeShellCommand(command)
+              : undefined;
             if (summary && summary.actions.length
                 && summary.actions.every(action => action.kind === "read" || action.kind === "search" || action.kind === "find")) {
               const rows: ExplorationRow[] = summary.actions.map(action => action.kind === "read"

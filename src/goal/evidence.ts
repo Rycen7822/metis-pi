@@ -165,8 +165,14 @@ function normalizeUnifiedExecHeader(header: string): string {
     .replace(/^Captured output archive:.*$/gm, "")
     .replace(/^Session \d+ still running\b/gm, "Session <id> still running")
     .replace(/^Process running with session ID \d+\b/gm, "Process running with session ID <id>")
-    .replace(/\[Command still running in background \(session_id: \d+, elapsed [0-9.]+s\)\.[^\]]*\]/g, "[Command still running in background]")
     .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function normalizeEnhancedShellFooter(text: string): string {
+  return text
+    .replace(/\[Command still running in background \(session_id: \d+, elapsed [0-9.]+s\)\.[^\]]*\]/g, "[Command still running in background]")
+    .replace(/\[Full output: [^\]]+\]/g, "[Full output: <path>]")
     .trim();
 }
 
@@ -177,7 +183,8 @@ export function normalizeToolResultSignature(
   details?: unknown,
 ): string {
   const det = asRecord(details);
-  const isStatefulShell = UNIFIED_EXEC_TOOLS.has(toolName)
+  const isLegacyUnified = UNIFIED_EXEC_TOOLS.has(toolName);
+  const isStatefulShell = isLegacyUnified
     || ((toolName === "bash" || toolName === "powershell")
       && (det["running"] === true || det["session_id"] !== undefined || det["terminated"] === true));
   if (!isStatefulShell) {
@@ -191,6 +198,9 @@ export function normalizeToolResultSignature(
     return `${isError ? "1" : "0"}|${state}|${interrupted}|${det["output"].slice(0, 4096)}`;
   }
   const normalized = resultText.replace(/\r\n/g, "\n");
+  if (!isLegacyUnified) {
+    return `${isError ? "1" : "0"}|${state}|${interrupted}|${normalizeEnhancedShellFooter(normalized).slice(0, 4096)}`;
+  }
   const splitIdx = normalized.indexOf("\nOutput:\n");
   const stableText = splitIdx >= 0
     ? `${normalizeUnifiedExecHeader(normalized.slice(0, splitIdx))}\nOutput:\n${normalized.slice(splitIdx + 9)}`
@@ -252,6 +262,7 @@ export function toolResultDigest(
 export function isToolResultFailed(toolName: string, isError: boolean, details: unknown, text: string): boolean {
   if (isError) return true;
   const det = asRecord(details);
+  if (det["terminated"] === true) return false;
   const code = execExitCode(det);
   if (code !== undefined) return code !== 0;
   if (det["interrupted"] === true) return true;

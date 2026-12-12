@@ -519,6 +519,7 @@ impl DocStore {
                 } else {
                     ToolCardStatus::Succeeded { duration_ms }
                 };
+                data.card.background = !payload.is_error && payload.background == Some(true);
                 if !payload.preview_text.is_empty() || data.card.output_preview.is_empty() {
                     data.card.output_preview = payload.preview_text;
                 }

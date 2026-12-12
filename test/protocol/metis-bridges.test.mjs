@@ -1427,7 +1427,6 @@ test("fresh Node process: all guarded Metis extension entrypoints have zero Meti
 					(specifier.includes("pi-tui") ||
 						specifier.includes("embedded-view") ||
 						specifier.includes("tui-entry") ||
-						specifier.includes("background-shell-widget") ||
 						specifier.includes("btw/view") ||
 						specifier.includes("subagents/ui/viewer"))
 				) {

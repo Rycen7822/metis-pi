@@ -1097,6 +1097,11 @@ export class NativeHostServer {
 				})
 			: undefined;
 		const codemodeGroups = extractCodemodeGroups(event.result);
+		const isBackground =
+			!fusionReceipt &&
+			resultObj?.details !== null &&
+			typeof resultObj?.details === "object" &&
+			(resultObj.details as { running?: unknown }).running === true;
 		this.emit("data", "tool.finished", {
 			runId,
 			liveId: event.liveId ?? event.toolCallId,
@@ -1104,6 +1109,7 @@ export class NativeHostServer {
 			...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
 			toolName: event.toolName,
 			isError: mutationIsError,
+			...(isBackground ? { background: true } : {}),
 			previewText: preview.previewText,
 			truncated: preview.truncated || imgRes.truncated,
 			...(totalBytes > 0 ? { bodyRef: { entryId: event.toolCallId, totalBytes } } : {}),

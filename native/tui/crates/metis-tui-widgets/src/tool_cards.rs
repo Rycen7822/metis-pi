@@ -281,6 +281,7 @@ pub struct CompactToolCard {
     pub codemode_script: Option<String>,
     pub codemode_groups: Vec<CodemodeSummaryGroup>,
     pub status: ToolCardStatus,
+    pub background: bool,
     pub output_preview: String,
     pub diff: Option<ToolDiffPayload>,
     pub language: Option<String>,

@@ -84,15 +84,25 @@ test("manager.kill terminates running session, flushes final output, and is idem
   assert.equal(started.exit_code, undefined);
   assert.match(started.output, /tick/);
 
+  await assert.rejects(
+    manager.write({ session_id: started.session_id, chars: "hello\n" }),
+    /rerun with tty: true/,
+  );
+
   const killed = await manager.kill({ session_id: started.session_id, grace_ms: 500 });
   assert.equal(killed.terminated, true);
   assert.equal(killed.session_id, undefined);
-  assert.equal(typeof killed.exit_code, "number");
+  assert.ok(killed.exit_code > 0, "killed exit_code must not leak -1");
   assert.equal(manager.hasSession(started.session_id), false);
 
+  const replayed = await manager.write({ session_id: started.session_id });
+  assert.equal(replayed.terminated, true, "completed replay preserves terminated flag");
   const again = await manager.kill({ session_id: started.session_id });
   assert.equal(again.terminated, true);
   assert.equal(again.exit_code, killed.exit_code);
+  await assert.rejects(manager.kill({ session_id: 999 }), /Unknown session_id 999/);
+  await manager.shutdown();
+  await assert.rejects(manager.kill({ session_id: started.session_id }), /shut down/);
 });
 
 test("a failed snapshot rejects and releases its wait callback without declaring the process exited", async () => {

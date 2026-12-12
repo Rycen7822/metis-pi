@@ -1261,6 +1261,7 @@ mod tests {
                 parent_tool_call_id: None,
                 tool_name: "bash".into(),
                 is_error: false,
+                background: None,
                 preview_text: big_body.clone(),
                 truncated: false,
                 body_ref: None,

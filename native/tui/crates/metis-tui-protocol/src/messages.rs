@@ -608,6 +608,8 @@ pub struct ToolFinishedPayload {
     pub parent_tool_call_id: Option<String>,
     pub tool_name: String,
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
     pub preview_text: String,
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

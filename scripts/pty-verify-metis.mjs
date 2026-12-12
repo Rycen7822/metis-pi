@@ -226,7 +226,6 @@ fs.writeFileSync(path.join(dirs.agent, "settings.json"), JSON.stringify({
 	extensions: ["-builtin:tool-search"],
 }, null, 2) + "\n");
 fs.writeFileSync(path.join(dirs.agent, "metis-pi.toml"), [
-	"[execution.ui]", 'backgroundShellPrevShortcut = "alt+u"', "",
 	"[contextPrune]", "enabled = false", "opportunisticCompaction = false",
 	"showPruneStatusLine = false", "showOccStatusLine = false", "",
 	"[sessionRecall]", "backgroundIndex = false", "",

@@ -1287,6 +1287,9 @@ fn merge_tool_card_display(old: ToolCardData, new: &mut ToolCardData, is_child: 
         new.card.output_preview = old.card.output_preview;
         new.card.truncated = old.card.truncated;
         new.card.total_lines = old.card.total_lines;
+        if restored_missing {
+            new.card.background = old.card.background;
+        }
         if !old.card.history_missing_result {
             new.card.history_missing_result = false;
         }

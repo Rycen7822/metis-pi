@@ -206,6 +206,28 @@ test("extractEvidenceWindow classifies nonzero exec_command details.exit_code as
   const win = extractEvidenceWindow(entries);
   assert.equal(win.recentTurns.length, 3);
   assert.ok(win.recentTurns.every(turn => turn.isOnlyFailedExec && !turn.hasRealProgress));
+
+  const killWin = extractEvidenceWindow([
+    {
+      type: "message", id: "ka1", parentId: null, timestamp: new Date(5000).toISOString(),
+      message: {
+        role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
+        stopReason: "toolUse", usage, timestamp: 5000,
+        content: [{ type: "toolCall", id: "k1", name: "bash", arguments: { session_id: 7, kill: true } }],
+      },
+    },
+    {
+      type: "message", id: "kr1", parentId: "ka1", timestamp: new Date(5050).toISOString(),
+      message: {
+        role: "toolResult", toolCallId: "k1", toolName: "bash", isError: false,
+        content: [{ type: "text", text: "[Session terminated (exit code 137)]" }],
+        details: { exit_code: 137, terminated: true, wall_time_seconds: 0.1 },
+        timestamp: 5050,
+      },
+    },
+  ] as unknown as SessionEntry[]);
+  assert.equal(killWin.latestTurn?.isOnlyFailedExec, false, "intentional kill: true must not count as failed exec");
+  assert.equal(killWin.latestTurn?.hasRealProgress, true);
 });
 
 test("runQualityGates awaits POSIX process-group cleanup before resolving so descendants cannot outlive resolution", {

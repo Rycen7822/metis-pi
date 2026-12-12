@@ -119,11 +119,16 @@ export function summaryRequestCost(primary: Model | undefined, model: Model, inp
   };
 }
 
-export function isIdleShellPoll(toolName: string, args: Record<string, unknown> | undefined): boolean {
-  return (toolName === "bash" || toolName === "powershell")
-    && args?.session_id !== undefined
-    && !(typeof args.stdin === "string" && args.stdin.length > 0)
-    && args.kill !== true;
+export function isIdleShellPoll(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+  exitCode?: number,
+): boolean {
+  if (toolName !== "bash" && toolName !== "powershell") return false;
+  if (args?.session_id === undefined) return false;
+  if (typeof args.stdin === "string" && args.stdin.length > 0) return false;
+  if (args.kill === true) return false;
+  return exitCode !== 0;
 }
 
 /** A completed useful tool round, not polling, a failed request, or a maintenance callback. */
@@ -131,11 +136,20 @@ export function isUsefulWork(message: any, results: any[]): boolean {
   if (message?.role !== "assistant" || ["error", "aborted", "length"].includes(message.stopReason)) return false;
   const calls = new Map<string, Record<string, unknown> | undefined>();
   for (const block of message.content ?? []) {
-    if (block?.type === "toolCall") calls.set(block.id, block.arguments);
+    if (block?.type === "toolCall") calls.set(block.id, block.input ?? block.args ?? block.arguments);
   }
-  return results.some(result => calls.has(result.toolCallId) && !result.isError && !idleTools.has(result.toolName)
-    && !isIdleShellPoll(result.toolName, calls.get(result.toolCallId))
-    && (result.toolName !== "exec_command" || result.details?.exit_code === 0));
+  return results.some(result => {
+    const details = result.details;
+    const exitCode = typeof details?.exit_code === "number" ? details.exit_code : undefined;
+    return calls.has(result.toolCallId)
+      && !result.isError
+      && !idleTools.has(result.toolName)
+      && details?.running !== true
+      && details?.terminated !== true
+      && (exitCode === undefined || exitCode === 0)
+      && !isIdleShellPoll(result.toolName, calls.get(result.toolCallId), exitCode)
+      && (result.toolName !== "exec_command" || exitCode === 0);
+  });
 }
 
 function* usefulRounds(raw: any[]) {

@@ -234,6 +234,7 @@ impl CompactToolCard {
             codemode_script: None,
             codemode_groups: Vec::new(),
             status: ToolCardStatus::Running,
+            background: false,
             output_preview: String::new(),
             diff: None,
             language: None,
@@ -799,7 +800,11 @@ impl CompactToolCard {
         let width = ctx.width;
         let theme = ctx.theme;
         let dim = theme.fg(ThemeToken::Dim);
-        let bullet_style = self.status.bullet_style(theme);
+        let bullet_style = if self.background && !is_err && !running {
+            dim
+        } else {
+            self.status.bullet_style(theme)
+        };
         let decor_n = usize::from(!header_prefix.is_empty()) + 1;
 
         let summary_raw = self.args_summary.as_deref().unwrap_or("").trim();
@@ -1077,7 +1082,11 @@ impl CompactToolCard {
         let width = ctx.width;
         let theme = ctx.theme;
         let dim = theme.fg(ThemeToken::Dim);
-        let bullet_style = self.status.bullet_style(theme);
+        let bullet_style = if self.background && !is_err && !running {
+            dim
+        } else {
+            self.status.bullet_style(theme)
+        };
         let (active, complete) = subagent_tool_titles(&self.tool_name);
         let title_text = if is_err {
             format!("{active} failed")

@@ -68,6 +68,11 @@ export function resolveExecution(
 ): { shell: string; command: string; env: NodeJS.ProcessEnv } {
   const shell = resolveShell(requestedShell);
   const env: NodeJS.ProcessEnv = { ...baseEnv, ...extraEnv };
+  if (extraEnv) {
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (value === undefined) delete env[key];
+    }
+  }
   // Shared checkouts should not acquire Git's optional index lock for read-only commands.
   // Git mutations still take their required locks, and an explicit caller value wins.
   env["GIT_OPTIONAL_LOCKS"] ??= "0";

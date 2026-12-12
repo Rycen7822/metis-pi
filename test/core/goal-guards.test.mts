@@ -36,7 +36,7 @@ test("ToolCallLoopGuard steers on first repeated-call breach and aborts on secon
 
 test("ToolCallLoopGuard tracks consecutive repeats so interleaved edit/test cycles and changing outputs never trigger", () => {
   const guard = new ToolCallLoopGuard(3, 3);
-  const known = new Set(["edit", "exec_command", "read"]);
+  const known = new Set(["edit", "exec_command", "bash", "read"]);
   for (let i = 0; i < 6; i++) {
     assert.equal(guard.observe("edit", { path: "app.ts", text: `v${i}` }, known).action, "ok");
     assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "ok");
@@ -94,6 +94,31 @@ test("ToolCallLoopGuard tracks consecutive repeats so interleaved edit/test cycl
     guard.observeResult("exec_command", false, execOut(`c${i}`, "0.10", `Wall time: ${i} seconds`));
   }
   assert.equal(guard.abortedReason, undefined);
+
+  // Enhanced bash footer normalization ignores elapsed/archive UUIDs without stripping stdout lines.
+  guard.reset();
+  for (let i = 1; i <= 4; i++) {
+    assert.equal(guard.observe("bash", { session_id: 7 }, known).action, "ok");
+    guard.observeResult(
+      "bash",
+      false,
+      `Wall time: ${i} seconds\n\n[Full output: /tmp/exec-${i}.log]\n[Command still running in background (session_id: 7, elapsed ${i}.0s). Call bash({ session_id: 7 })]`,
+      { running: true, session_id: 7 },
+    );
+  }
+  assert.equal(guard.abortedReason, undefined, "distinct stdout Wall time lines on running bash must not trigger false stall");
+  guard.reset();
+  for (let i = 1; i <= 3; i++) {
+    const decision = guard.observe("bash", { session_id: 8 }, known);
+    assert.equal(decision.action, i === 3 ? "steer" : "ok");
+    guard.observeResult(
+      "bash",
+      false,
+      `same output\n\n[Full output: /tmp/exec-${i}.log]\n[Command still running in background (session_id: 8, elapsed ${i}.5s). Call bash({ session_id: 8 })]`,
+      { running: true, session_id: 8 },
+    );
+  }
+  assert.equal(guard.observe("bash", { session_id: 8 }, known).action, "abort");
 });
 
 test("evaluateCrossTurnGuards escalates first stall to Judge breakout and pauses on second stall", () => {

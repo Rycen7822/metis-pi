@@ -1,5 +1,6 @@
 import { CODEMODE_HELPERS, readCodemodeActions, type CodemodeAction } from "./codemode-actions.ts";
 import { readStoredChanges } from "../codemode-stored-changes.ts";
+import { isOwnedShellCall } from "./tool-presentation.ts";
 import { asRecord } from "../../presentation/tool-names.ts";
 import { safeText, shellTitle } from "../../presentation/terminal-text.ts";
 import type { Component, DiffFactory, Highlight, Palette, Renderers, TextFactory, ViewContext, ViewOptions } from "../../presentation/contracts.ts";
@@ -474,9 +475,10 @@ export function makeCodemodeRenderers(input: {
         const isError = captured?.isError ?? ["error", "cancelled", "unfinished"].includes(String(call.status));
         let callComponent: Component, resultComponent: Component | undefined;
         if (!renderers || args === undefined) {
-          if (renderers?.renderCall === input.shell.renderCall) {
+          if (isOwnedShellCall(renderers?.renderCall, input.shell.renderCall)) {
             // The builtin owner/status is known, but a truncated command isn't.
-            const { bullet, title } = shellTitle({ isPartial: partial, isError }, theme);
+            const isBackground = asRecord(asRecord(viewResult).details).running === true;
+            const { bullet, title } = shellTitle({ isPartial: partial, isError, isBackground }, theme);
             callComponent = input.makeText(`${bullet} ${theme.fg("toolTitle", title)} ${theme.fg("dim", "[command unavailable]")}`);
             if (expanded && call.error)
               resultComponent = toolResultBody(theme.fg("error", safeText(String(call.error))), theme);

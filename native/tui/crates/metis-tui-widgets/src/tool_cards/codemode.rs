@@ -768,6 +768,7 @@ fn format_codemode_duration(ms: u64) -> String {
 
 fn is_codemode_exploration_leaf(node: &CodemodeTreeCard) -> bool {
     node.children.is_empty()
+        && !node.root.background
         && node.root.tool_summary.as_deref().map(str::trim).is_none_or(str::is_empty)
         && is_exploration_tool_name(&node.root.tool_name, node.root.args_summary.as_deref())
 }

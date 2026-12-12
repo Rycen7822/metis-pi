@@ -182,6 +182,7 @@ export function captureToolResult(
       ? { exitCode: match.details.exit_code }
       : {}),
     ...(match?.details?.running === true ? { running: true } : {}),
+    ...(match?.details?.terminated === true ? { terminated: true } : {}),
     ...(["bash", "powershell", "exec_command", "write_stdin"].includes(toolName) && typeof match?.details?.fullOutputPath === "string"
       ? {
           outputArchive: {

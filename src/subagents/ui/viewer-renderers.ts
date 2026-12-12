@@ -24,7 +24,7 @@ export function makeViewerRenderers(
 		makeText, expandHint, highlight, colorLevel, makeDiff: bindings.makeDiff,
 		store: new CodemodeViewStore(), shell: renderers.bash, resolve: (name, result) => resolve(name, () => result),
 	});
-	const options = { renderers, codemode };
+	const options = { renderers, codemode, lazy: true };
 	function resolve(name: string, result: () => unknown): Renderers | undefined {
 		const kind = sources()[name];
 		if (kind === "subagents" || isSubagentTool(name)) return subagentToolRenderers(name);

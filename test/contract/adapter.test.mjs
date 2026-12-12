@@ -114,19 +114,27 @@ for (const [owner, names, builtin] of [
 test("execution-wrapped bash preserves ownership boundaries and background bullet state", (t) => {
   let sourceInfo = { source: "git:metis", path: OWNED_EXECUTION_ENTRY };
   let enabled = true;
+  const taggedTheme = { fg: (role, text) => `<${role}:${text}>`, bold: (text) => text };
   const commandDefinition = {
     renderCall: () => bindings.makeText("native command"),
     renderResult: () => bindings.makeText("native result"),
   };
   const { Host, handle } = setup(t, [], {
-    getTools: () => [{ name: "bash", sourceInfo }],
+    getTools: () => [{ name: "bash", sourceInfo }, { name: "powershell", sourceInfo }],
     enabled: () => enabled,
   });
   const command = new Host("bash", commandDefinition, { command: "printf hi" });
   assert.match(plain(command), /Running printf hi/);
   assert.equal(command.getRenderShell(), "self");
   command.updateResult({ content: [{ type: "text", text: "still running" }], details: { running: true, session_id: 3 } });
-  assert.match(plain(command), /Ran printf hi/);
+  const bgHeader = command.getCallRenderer()({ command: "printf hi" }, taggedTheme, { isPartial: false }).render(80).join("\n");
+  assert.match(bgHeader, /<dim:•>.*Ran/, "background handoff must render dim bullet");
+  command.updateResult({ content: [{ type: "text", text: "done" }], details: { exit_code: 0 } });
+  const doneHeader = command.getCallRenderer()({ command: "printf hi" }, taggedTheme, { isPartial: false }).render(80).join("\n");
+  assert.match(doneHeader, /<success:•>.*Ran/, "completed command must transition to success bullet");
+  const ps = new Host("powershell", commandDefinition, { command: "Write-Output hi" });
+  assert.match(plain(ps), /Running Write-Output hi/);
+  assert.equal(ps.getRenderShell(), "self");
   assert.equal(command.toolDefinition, commandDefinition);
   enabled = false;
   assertNative(command);

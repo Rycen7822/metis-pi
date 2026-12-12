@@ -45,7 +45,7 @@ vars == <<procState, archiveState, archiveFlagSet, inSessions, exposed, bufferDi
           unreadOutput, completedReplay, shuttingDown, pc, snapCompleted,
           gotStaleArchive, readDisposedBuf, returnedDeadSid, exitOverwritten, lockHolder>>
 
-PCs == {"idle", "preserving", "finalizing", "done"}
+PCs == {"idle", "preserving", "finalizing", "force_killing", "done"}
 
 TypeOK ==
     /\ procState \in {"running", "exited_ok", "exited_err"}
@@ -87,21 +87,33 @@ CallerKill ==
                    unreadOutput, completedReplay, shuttingDown, pc, snapCompleted,
                    gotStaleArchive, readDisposedBuf, returnedDeadSid, exitOverwritten, lockHolder>>
 
-\* Caller kill() forced-cleanup fallback when process ignores termination past escalation grace (serialized on finishQueue)
-CallerForcedKill(c) ==
+\* Caller kill() forced-cleanup enters serialized finishQueue when process ignores termination past grace
+EnterForcedKill(c) ==
     /\ pc[c] = "idle" /\ procState = "running" /\ inSessions /\ ~shuttingDown
     /\ (SerializeFinishResult => lockHolder = "none")
+    /\ lockHolder' = IF SerializeFinishResult THEN c ELSE lockHolder
+    /\ pc' = [pc EXCEPT ![c] = "force_killing"]
     /\ procState' = "exited_err"
+    /\ unreadOutput' = FALSE
+    /\ archiveFlagSet' = TRUE
+    /\ archiveState' = IF archiveState = "finalized" THEN "finalized" ELSE "finalizing"
+    /\ UNCHANGED <<inSessions, exposed, bufferDisposed, completedReplay, shuttingDown,
+                   snapCompleted, gotStaleArchive, readDisposedBuf, returnedDeadSid, exitOverwritten>>
+
+\* Forced-kill resumes after await terminate + finalizeArchive; ManagerShutdown may interleave before this step
+CompleteForcedKill(c) ==
+    /\ pc[c] = "force_killing"
+    /\ (ShareFinalizePromise => archiveState = "finalized")
     /\ inSessions' = FALSE
     /\ bufferDisposed' = TRUE
     /\ pc' = [pc EXCEPT ![c] = "done"]
+    /\ lockHolder' = IF lockHolder = c THEN "none" ELSE lockHolder
     /\ IF GuardPostShutdownReplay /\ shuttingDown THEN
           UNCHANGED completedReplay
        ELSE
           completedReplay' = IF completedReplay = "none" THEN "full" ELSE "empty_corrupt"
-    /\ UNCHANGED <<archiveState, archiveFlagSet, exposed, unreadOutput, shuttingDown,
-                   snapCompleted, gotStaleArchive, readDisposedBuf, returnedDeadSid,
-                   exitOverwritten, lockHolder>>
+    /\ UNCHANGED <<procState, archiveState, archiveFlagSet, exposed, unreadOutput, shuttingDown,
+                   snapCompleted, gotStaleArchive, readDisposedBuf, returnedDeadSid, exitOverwritten>>
 
 \* Late poll/startup error invokes bridge-session fail(error) (L164-169).
 \* NOTE: Code-level repro proved `pollQueue` serialization + L101 (`if (exitCode !== undefined) return`)
@@ -225,7 +237,8 @@ TerminalDone ==
 Next ==
     \/ ProcessExitOk
     \/ CallerKill
-    \/ \E c \in Callers : CallerForcedKill(c)
+    \/ \E c \in Callers : EnterForcedKill(c)
+    \/ \E c \in Callers : CompleteForcedKill(c)
     \/ LateBridgeFail
     \/ \E c \in Callers : EnterFinish(c)
     \/ \E c \in Callers : CompletePreserve(c)
@@ -239,6 +252,7 @@ Fairness ==
     /\ WF_vars(BridgeCompleteFinalize)
     /\ \A c \in Callers : WF_vars(CompletePreserve(c))
     /\ \A c \in Callers : WF_vars(CompleteFinalize(c))
+    /\ \A c \in Callers : WF_vars(CompleteForcedKill(c))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 

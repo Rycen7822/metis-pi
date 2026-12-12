@@ -605,6 +605,7 @@ export interface ToolFinishedPayload {
 	parentToolCallId?: string;
 	toolName: string;
 	isError: boolean;
+	background?: boolean;
 	previewText: string;
 	truncated: boolean;
 	bodyRef?: BodyRef;

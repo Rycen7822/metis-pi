@@ -507,8 +507,11 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
     const calls = captureBatch(event.message, event.toolResults, 0, 0).toolCalls.filter(
       (call) =>
         !call.isError &&
+        !call.running &&
+        !call.terminated &&
+        (call.exitCode === undefined || call.exitCode === 0) &&
         !["context_tree_query", "write_stdin"].includes(call.toolName) &&
-        !isIdleShellPoll(call.toolName, call.args) &&
+        !isIdleShellPoll(call.toolName, call.args, call.exitCode) &&
         !(call.toolName === "goal" && call.args.action === "get") &&
         (call.toolName !== "exec_command" || call.exitCode === 0) &&
         event.toolResults.some((result) => result.toolCallId === call.toolCallId && result.isError === false),

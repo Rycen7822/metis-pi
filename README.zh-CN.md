@@ -31,7 +31,7 @@ metis -p "解释这个仓库"      # 非交互参数自动直通底层 Pi CLI
 
 - **与 `pi` CLI 无缝兼容**：在交互式终端中运行 `metis` 会启动预编译的原生 Rust 全屏界面（Linux x64 / Windows x64）并托管无头 Node 宿主；遇到非交互调用（`-p`/`--print`、`--mode rpc|json`、`--export`、`--list-models`、`-h`/`--help`、`install`/`update`/`auth`/`mcp`/`config` 等子命令或非 TTY 管道）会自动直通底层 `pi` CLI，不输出任何 TUI 控制码。
 - **零 Node 启动与 `/hibernate`**：`metis -r` 基于本地 `.v1.idx` 毫秒级渲染历史列表并在后台预热 Node 宿主；对话空闲时执行 `/hibernate` 可关闭后台 Node 宿主（释放至 `0 MiB` Node 内存）同时保持终端界面与历史可浏览，发送下一条消息时自动唤醒重连。
-- **原生面板与终端交互**：`/providers`、`/usage`、`/context`、`/goal`、`/btw`、`/mcp`、`/metis-subagents`、`/pruner settings`、后台 shell（`Alt+W`）与 `ask_user_question` 均提供原生 Rust 面板/弹窗（第三方 Pi 扩展继续通过 `ExtRenderHost` 兜底显示）；输入 `@` 直连 `metis_search_daemon` 模糊搜文件，并原生支持 LaTeX、Mermaid、Kitty 图片与全屏选区精确复制（含 GFM 表格还原）。
+- **原生面板与终端交互**：`/providers`、`/usage`、`/context`、`/goal`、`/btw`、`/mcp`、`/metis-subagents`、`/pruner settings` 与 `ask_user_question` 均提供原生 Rust 面板/弹窗（第三方 Pi 扩展继续通过 `ExtRenderHost` 兜底显示）；输入 `@` 直连 `metis_search_daemon` 模糊搜文件，并原生支持 LaTeX、Mermaid、Kitty 图片与全屏选区精确复制（含 GFM 表格还原）。
 - **常用操作与传统前端回退**：`/hotkeys` 查看当前快捷键、`/tree` 切换分支、`/debug` 查看原生 TUI 与会话诊断（有选区时 `Ctrl+C` 直接复制，`Ctrl+O` / `Ctrl+T` / `Ctrl+End` 分别展开工具输出、切换思考块、跳到最新消息）。如需终端原生滚动缓冲区或使用传统前端，可运行 `metis --tui-mode regular` 或直接使用 `pi`（选择 `metis-pi` 主题）。
 
 ## 功能
@@ -68,7 +68,7 @@ metis -p "解释这个仓库"      # 非交互参数自动直通底层 Pi CLI
 
 | 功能 | 行为 |
 | --- | --- |
-| [执行会话与 Action Fusion](docs/execution.md) | deferred PTY 会话（`metis_exec_bridge`），以及 `edit`/`write` 的 [`then_run`](docs/features/action-fusion.md) 修改后命令（分别保留状态、diff 与日志）。 |
+| [执行会话与 Action Fusion](docs/execution.md) | 原地增强内置 `bash` / `powershell`，支持交互式 PTY（`tty: true`）与后台会话（`timeout` / `session_id` / `stdin` / `kill`，由 `metis_exec_bridge` 支撑），以及 `edit`/`write` 的 [`then_run`](docs/features/action-fusion.md) 修改后命令（分别保留状态、diff 与日志）。 |
 | [LSP、MCP 与网页访问](docs/features/lsp.md) | direct `lsp` 诊断/修复（`write: true` 才写入）；默认关闭的懒连接 [MCP](docs/configuration.md#mcp)（缓存发现、共用原生 CLI/OAuth）；由 `metis_web_worker` 支撑的 [`web_access`](docs/features/managed-plugins.md#网页访问)。 |
 | [提供商与模型目录](docs/commands.md) | `/providers` 自定义 LLM 提供商工作台（网关探测与 `models.dev` 元数据同步），以及按当前登录账号[刷新 OpenAI / `openai-codex` 模型目录](docs/configuration.md#模型目录与预热)。 |
 | [Skills 与动态指令](docs/features/skills.md) | 单次展开多 skill 并合并折叠、随包 `ast-grep`/`commit`/`github`/`uv` skills，以及[按 provider/模型切换全局指令](docs/features/dynamic-agents.md)。 |

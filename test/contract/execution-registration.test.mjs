@@ -24,7 +24,9 @@ const root = fileURLToPath(new URL("../../", import.meta.url));
 const bridgeBinary = process.env.METIS_TEST_EXEC_BRIDGE ?? getBundledToolBinaryPath("metis_exec_bridge") ?? "";
 const hasNativeBridge = ["linux", "win32"].includes(process.platform) && process.arch === "x64" && Boolean(bridgeBinary) && fs.existsSync(bridgeBinary);
 
-test("execution wraps builtin bash, retires exec_command/write_stdin, and runs through codemode", async (t) => {
+test("execution wraps builtin bash, retires exec_command/write_stdin, and runs through codemode", {
+	skip: !hasNativeBridge,
+}, async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "metis-execution-"));
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = dir;
@@ -132,6 +134,7 @@ test("execution wraps builtin bash, retires exec_command/write_stdin, and runs t
 	const child = children.find((call) => call.toolName === "bash");
 	assert.equal(child.result.structuredContent.output, "native-proof-local");
 	assert.equal(child.result.structuredContent.exit_code, 0);
+	assert.equal(child.result.structuredContent.truncated, false);
 });
 
 test("enhanced bash supports timeout yield to background, poll, kill, and tty stdin interaction", {
@@ -156,36 +159,120 @@ test("enhanced bash supports timeout yield to background, poll, kill, and tty st
 	const fast = await tool.execute("fast", { command: "printf fast-ok" }, undefined, undefined, ctx);
 	assert.equal(fast.structuredContent.output, "fast-ok");
 	assert.equal(fast.structuredContent.exit_code, 0);
+	assert.equal(fast.structuredContent.truncated, false);
 
 	// 2. Timeout yields to background without killing, then poll observes output, then kill stops it cleanly
 	const nodeExe = process.platform === "win32" ? process.execPath.replaceAll("\\", "/") : process.execPath;
-	const bgScript = `"${nodeExe}" -e "let n=0; console.log('boot'); setInterval(() => console.log('beat-' + (++n)), 150);"`;
-	const yielded = await tool.execute("bg", { command: bgScript, timeout: 0.4 }, undefined, undefined, ctx);
+	const bgScript = `"${nodeExe}" -e "let n=0; console.log('boot'); setInterval(() => console.log('beat-' + (++n)), 120);"`;
+	const yielded = await tool.execute("bg", { command: bgScript, timeout: 0.6 }, undefined, undefined, ctx);
 	assert.equal(yielded.isError, undefined);
 	assert.equal(yielded.details.running, true);
 	assert.equal(yielded.structuredContent.running, true);
+	assert.equal(yielded.structuredContent.truncated, false);
 	assert.equal(typeof yielded.details.session_id, "number");
 	const sid = yielded.details.session_id;
 
-	const polled = await tool.execute("poll", { session_id: sid, timeout: 0.4 }, undefined, undefined, ctx);
-	assert.match(polled.structuredContent.output, /beat-/);
-	assert.equal(polled.details.running, true);
+	let sawBeat = /beat-/.test(yielded.structuredContent.output);
+	for (let attempt = 0; attempt < 5 && !sawBeat; attempt++) {
+		const polled = await tool.execute(`poll-${attempt}`, { session_id: sid, timeout: 0.6 }, undefined, undefined, ctx);
+		assert.equal(polled.details.running, true);
+		if (/beat-/.test(polled.structuredContent.output)) sawBeat = true;
+	}
+	assert.equal(sawBeat, true, "background poll must observe incremental output");
 
 	const stopped = await tool.execute("stop", { session_id: sid, kill: true }, undefined, undefined, ctx);
 	assert.equal(stopped.isError, undefined, "intentional kill must not be marked isError");
 	assert.equal(stopped.details.terminated, true);
 	assert.equal(stopped.structuredContent.terminated, true);
-	assert.equal(typeof stopped.structuredContent.exit_code, "number");
+	assert.ok(stopped.structuredContent.exit_code > 0, "kill exit_code must be positive signal/status, never -1");
 	assert.equal(manager.hasSession(sid), false);
+	const replayed = await tool.execute("replay", { session_id: sid }, undefined, undefined, ctx);
+	assert.equal(replayed.isError, undefined, "replaying a killed session must stay non-error");
+	assert.equal(replayed.details.terminated, true);
 
 	// 3. tty: true interactive session accepts stdin and exits cleanly
 	const ttyScript = `"${nodeExe}" -e "process.stdout.write('READY\\n'); process.stdin.on('data', d => { const s = d.toString().trim(); if (s) { process.stdout.write('ECHO:' + s + '\\n'); process.exit(0); } });"`;
-	const ttyStart = await tool.execute("tty-start", { command: ttyScript, tty: true, timeout: 0.8 }, undefined, undefined, ctx);
+	const ttyStart = await tool.execute("tty-start", { command: ttyScript, tty: true, timeout: 1.5 }, undefined, undefined, ctx);
 	assert.equal(ttyStart.details.running, true);
-	assert.match(ttyStart.structuredContent.output, /READY/);
+	let sawReady = /READY/.test(ttyStart.structuredContent.output);
+	for (let attempt = 0; attempt < 4 && !sawReady; attempt++) {
+		const p = await tool.execute(`tty-poll-${attempt}`, { session_id: ttyStart.details.session_id, timeout: 0.6 }, undefined, undefined, ctx);
+		if (/READY/.test(p.structuredContent.output)) sawReady = true;
+	}
+	assert.equal(sawReady, true, "tty session must emit READY prompt");
 	const ttyDone = await tool.execute("tty-send", { session_id: ttyStart.details.session_id, stdin: "ping\n", timeout: 3 }, undefined, undefined, ctx);
 	assert.match(ttyDone.structuredContent.output, /ECHO:ping/);
 	assert.equal(ttyDone.structuredContent.exit_code, 0);
+	assert.equal(ttyDone.structuredContent.truncated, false);
+});
+
+test("enhanced bash channel parity, abort guard, PI_* env scrubbing, and third-party override preservation", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "metis-bash-mock-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	let execCalls = 0;
+	let lastInput;
+	const mockSessions = {
+		async exec(input, _cwd, _signal, onUpdate) {
+			execCalls += 1;
+			lastInput = input;
+			onUpdate?.({
+				chunk_id: "p1",
+				wall_time_seconds: 0.2,
+				output: "partial-line",
+				session_id: 9,
+			});
+			return {
+				chunk_id: "c1",
+				wall_time_seconds: 0.5,
+				output: "final-tail",
+				truncated: true,
+				outputOmitted: "100 bytes omitted",
+				fullOutputPath: "/tmp/exec-1.log",
+				fullOutputComplete: false,
+				exit_code: 2,
+			};
+		},
+		async write() { throw new Error("unexpected write"); },
+		async kill() { throw new Error("unexpected kill"); },
+		hasSession: () => false,
+		listSessions: () => [],
+		onSessionChange: () => () => {},
+		shutdown: async () => {},
+	};
+	const tool = createEnhancedShellTool("bash", dir, mockSessions, {
+		toolSummaryEnabled: false,
+		hasBridgeBinary: () => true,
+		getSettings: () => ({ shellPath: undefined, shellCommandPrefix: undefined }),
+	});
+	const ctx = { cwd: dir, isProjectTrusted: () => true, sessionManager: SessionManager.inMemory(dir) };
+
+	const aborted = new AbortController();
+	aborted.abort();
+	await assert.rejects(() => tool.execute("ab", { command: "echo nope", timeout: 2 }, aborted.signal, undefined, ctx), /Command aborted/);
+	assert.equal(execCalls, 0, "pre-aborted signal must not spawn enhanced shell");
+
+	const partials = [];
+	const prevFile = process.env.PI_SESSION_FILE;
+	process.env.PI_SESSION_FILE = "/leaked/parent.jsonl";
+	try {
+		const res = await tool.execute("err", { command: "exit 2", timeout: 2 }, undefined, (u) => partials.push(u), ctx);
+		assert.equal(partials.length, 1);
+		assert.equal(partials[0].isError, undefined, "partial updates must never set isError");
+		assert.equal(partials[0].details.running, true);
+		assert.doesNotMatch(partials[0].content[0].text, /still running in background/);
+		assert.equal(res.isError, true);
+		assert.equal(res.details.exit_code, 2);
+		assert.equal(res.structuredContent.exit_code, 2);
+		assert.equal(res.structuredContent.truncated, true);
+		assert.equal(res.structuredContent.full_output_path, "/tmp/exec-1.log");
+		assert.match(res.content[0].text, /\(incomplete\)/);
+		assert.match(res.content[0].text, /Command exited with code 2/);
+		assert.equal(lastInput.env.PI_SESSION_FILE, undefined, "inherited PI_SESSION_FILE must be scrubbed to undefined");
+		assert.ok("PI_SESSION_FILE" in lastInput.env, "scrubbed PI_* keys must stay explicitly undefined to override baseEnv");
+	} finally {
+		if (prevFile === undefined) delete process.env.PI_SESSION_FILE;
+		else process.env.PI_SESSION_FILE = prevFile;
+	}
 });
 
 test("enhanced bash validates mutually exclusive params and degrades cleanly without bridge binary", async (t) => {

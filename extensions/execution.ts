@@ -15,6 +15,7 @@ type ExecutionModules = {
 	createAutoReasoning: (typeof import("../src/execution/auto-reasoning.ts"))["createAutoReasoning"];
 	METIS_EVENTS: (typeof import("../src/collaboration.ts"))["METIS_EVENTS"];
 	isExecutionStatusRequest: (typeof import("../src/collaboration.ts"))["isExecutionStatusRequest"];
+	OWNED_EXECUTION_ENTRY: string;
 };
 
 const ENHANCED_SHELLS: readonly EnhancedShellKind[] = process.platform === "win32" ? ["bash", "powershell"] : ["bash"];
@@ -28,7 +29,8 @@ const loadExecutionModules = lazyModule<ExecutionModules>(() =>
 		import("../src/execution/auto-reasoning.ts"),
 		import("../src/collaboration.ts"),
 		import("../src/configuration/tool-summary.ts"),
-	]).then(([config, manager, binary, shellTool, autoReasoning, collaboration, toolSummary]) => ({
+		import("../src/presentation/tool-source.mjs"),
+	]).then(([config, manager, binary, shellTool, autoReasoning, collaboration, toolSummary, toolSource]) => ({
 		readExecutionConfig: config.readExecutionConfig,
 		executionConfigStamp: config.executionConfigStamp,
 		readToolSummaryConfig: toolSummary.readToolSummaryConfig,
@@ -38,6 +40,7 @@ const loadExecutionModules = lazyModule<ExecutionModules>(() =>
 		createAutoReasoning: autoReasoning.createAutoReasoning,
 		METIS_EVENTS: collaboration.METIS_EVENTS,
 		isExecutionStatusRequest: collaboration.isExecutionStatusRequest,
+		OWNED_EXECUTION_ENTRY: toolSource.OWNED_EXECUTION_ENTRY,
 	})),
 );
 
@@ -59,16 +62,22 @@ export default function execution(pi: ExtensionAPI): void {
 		const sessions = mods.createExecSessionManager({ bridgeBinaryPath: bridgePath });
 		const ownedShells = new Set<EnhancedShellKind>();
 		let toolSummaryEnabled = mods.readToolSummaryConfig().enabled;
+		const getSettings = typeof pi.getSettings === "function" ? () => pi.getSettings() : undefined;
 		const registerShells = (cwd: string) => {
 			const allTools = pi.getAllTools();
 			for (const kind of ENHANCED_SHELLS) {
 				const existing = allTools.find((tool) => tool.name === kind);
 				const isBuiltin = existing?.sourceInfo?.source === "builtin" && existing.sourceInfo.path === `builtin:${kind}`;
-				if (!isBuiltin && !ownedShells.has(kind)) continue;
+				const isOwn = ownedShells.has(kind) && existing?.sourceInfo?.path === mods.OWNED_EXECUTION_ENTRY;
+				if (!isBuiltin && !isOwn) {
+					ownedShells.delete(kind);
+					continue;
+				}
 				pi.registerTool(
 					mods.createEnhancedShellTool(kind, cwd, sessions, {
 						toolSummaryEnabled,
 						hasBridgeBinary: () => Boolean(bridgePath()),
+						getSettings,
 					}),
 				);
 				ownedShells.add(kind);

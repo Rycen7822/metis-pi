@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use metis_tui_render::{
     CellBuffer, ColorCapability, Rect, RowBreakKind, SelectionExtractor,
-    SelectionRange, Style, StyledRow, StyledSpan, Theme,
+    SelectionRange, Style, StyledRow, StyledSpan, Theme, ThemeToken,
 };
 use metis_tui_widgets::*;
 use serde_json::{Value, json};
@@ -1537,21 +1537,25 @@ fn parity_exec_command_write_stdin_subagent_and_codemode_missing_result() {
         stdin_text
     );
 
-    for (summary, expected) in [
-        ("#42 (poll)", "Waited for background shell #42"),
-        ("#42 (input)", "↳ Interacted with background shell #42"),
-        ("#42 (kill)", "Stopped background shell #42"),
+    for (tool_name, summary, running, expected) in [
+        ("bash", "#42 (poll)", false, "Waited for background shell #42"),
+        ("bash", "#42 (poll)", true, "Waiting for background shell #42"),
+        ("bash", "#42 (input)", false, "↳ Interacted with background shell #42"),
+        ("bash", "#42 (input)", true, "↳ Interacting with background shell #42"),
+        ("bash", "#42 (kill)", false, "Stopped background shell #42"),
+        ("powershell", "#42 (kill)", true, "Stopping background shell #42"),
     ] {
-        let mut bg_bash = CompactToolCard::new("tc-bg", "bash");
-        bg_bash.args_summary = Some(summary.into());
-        bg_bash.status = ToolCardStatus::Succeeded { duration_ms: None };
-        bg_bash.output_preview = "ok\n".into();
-        let rows: Vec<String> = bg_bash
-            .render_rows(90, &theme, false, ColorCapability::TrueColor)
-            .iter()
-            .map(|r| r.plain_text())
-            .collect();
-        assert!(rows[0].contains(expected), "summary={summary} got: {:?}", rows);
+        let mut bg_card = CompactToolCard::new("tc-bg", tool_name);
+        bg_card.args_summary = Some(summary.into());
+        bg_card.status = if running { ToolCardStatus::Running } else { ToolCardStatus::Succeeded { duration_ms: None } };
+        bg_card.background = !running && summary.ends_with("(poll)");
+        bg_card.output_preview = "ok\n".into();
+        let rows = bg_card.render_rows(90, &theme, false, ColorCapability::TrueColor);
+        let text: Vec<String> = rows.iter().map(|r| r.plain_text()).collect();
+        assert!(text[0].contains(expected), "tool={tool_name} summary={summary} got: {:?}", text);
+        if bg_card.background {
+            assert_eq!(rows[0].cells[0].style, theme.fg(ThemeToken::Dim), "background handoff keeps dim bullet");
+        }
     }
 
     let mut wait_card = CompactToolCard::new("tc-wait", "subagents_wait_agent");
@@ -1700,6 +1704,11 @@ fn parity_batch2_exploration_cards_diff_cap_and_uncapped_thinking() {
     assert!(!is_exploration_tool_name("neural_search", Some("search semantic")));
     assert!(is_exploration_tool_name("bash", Some("git status && rg foo src/")));
     assert!(!is_exploration_tool_name("bash", Some("git status && rm -rf tmp")));
+    assert!(!is_exploration_tool_name("bash", Some("[tty] cat foo")));
+    assert!(!is_exploration_tool_name("bash", Some("#42 (poll)")));
+    assert!(!is_exploration_tool_name("bash", Some("#42 (input)")));
+    assert!(!is_exploration_tool_name("bash", Some("#42 (kill)")));
+    assert!(!is_exploration_tool_name("powershell", Some("cat foo")));
 
     let mut ts = CompactToolCard::new("ts-1", "tool_search");
     ts.args_summary = Some("browser".into());

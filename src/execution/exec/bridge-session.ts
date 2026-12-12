@@ -37,7 +37,7 @@ export interface BridgeExecProcess {
 	poll(waitMs?: number): Promise<void>;
 	waitForStartup(signal?: AbortSignal): Promise<void>;
 	write(chars: string): Promise<void>;
-	terminate(): Promise<void>;
+	terminate(signal?: AbortSignal): Promise<void>;
 	preserveArchive(incompleteReason?: string): Promise<BridgeArchiveResponse | undefined>;
 	finalizeArchive(action: "preserve" | "close", incompleteReason?: string): Promise<BridgeArchiveResponse | undefined>;
 }
@@ -91,7 +91,7 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 		function setExitCode(code: number | null | undefined, signal?: string | null): void {
 			if (exitCode !== undefined) return;
 			if (terminating) {
-				exitCode = code && code !== 0 ? code : signal ? 128 + signalNumber(signal) : 143;
+				exitCode = code != null && code > 0 ? code : signal ? 128 + signalNumber(signal) : 137;
 				return;
 			}
 			exitCode = code ?? (signal ? 128 + signalNumber(signal) : 1);
@@ -185,6 +185,10 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 
 		// Return the handle before startup can notify the manager that publishes it.
 		startup = Promise.resolve().then(async () => {
+			if (signal?.aborted) {
+				terminating = true;
+				return;
+			}
 			try {
 				const shellArgs = getCodexShellArgs(shell, input.executionCommand, input.login ?? false, Boolean(input.tty));
 				await bridge.request({
@@ -266,9 +270,9 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 				});
 				if (status !== "accepted") throw new Error(`Process stdin write not accepted: ${status}`);
 			},
-			terminate: async () => {
+			terminate: async (terminateSignal?: AbortSignal) => {
 				terminating = true;
-				await startup;
+				await waitForStartup(terminateSignal);
 				if (started && exitCode === undefined) await bridge.request({ op: "terminate", process_id: processId });
 			},
 			preserveArchive: async reason => usesNativeArchive ? requestArchive("preserve_open", reason) : undefined,

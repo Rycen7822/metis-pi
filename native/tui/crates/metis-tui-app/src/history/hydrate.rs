@@ -98,6 +98,8 @@ pub(super) fn hydrate_from_history_item(
         let language = args_summary.as_deref().and_then(infer_language_from_summary);
         let diff = extract_tool_diff(details, language.clone());
         let exit_code = details.and_then(|d| i32_field(d, &["exitCode", "exit_code"]));
+        let background = !is_error
+            && details.and_then(|d| bool_field(d, &["running"])).unwrap_or(false);
         let duration_ms = if is_codemode {
             details
                 .and_then(|d| d.get("wallTimeMs").or_else(|| d.get("durationMs")).and_then(Value::as_u64))
@@ -170,6 +172,7 @@ pub(super) fn hydrate_from_history_item(
                 codemode_script: None,
                 codemode_groups,
                 status,
+                background,
                 output_preview: preview,
                 diff,
                 language,
@@ -256,6 +259,7 @@ pub(super) fn hydrate_from_history_item(
                                 codemode_script,
                                 codemode_groups: Vec::new(),
                                 status: ToolCardStatus::Pending,
+                                background: false,
                                 output_preview: String::new(),
                                 diff: None,
                                 language,
@@ -469,6 +473,7 @@ fn hydrate_codemode_nested_calls(
                 codemode_script: None,
                 codemode_groups: Vec::new(),
                 status,
+                background: false,
                 output_preview,
                 diff: None,
                 language,
@@ -540,6 +545,7 @@ fn hydrate_codemode_nested_calls(
                     codemode_script: None,
                     codemode_groups: Vec::new(),
                     status,
+                    background: false,
                     output_preview,
                     diff: None,
                     language: None,
@@ -584,6 +590,7 @@ fn hydrate_codemode_nested_calls(
                     codemode_script: None,
                     codemode_groups: Vec::new(),
                     status: ToolCardStatus::Succeeded { duration_ms: None },
+                    background: false,
                     output_preview: String::new(),
                     diff,
                     language,
@@ -654,6 +661,7 @@ fn hydrate_action_fusion_command(
             codemode_script: None,
             codemode_groups: Vec::new(),
             status,
+            background: false,
             output_preview: cmd_output,
             diff: None,
             language: None,
@@ -685,12 +693,16 @@ fn format_tool_args_summary(tool_name: &str, args: &Value) -> Option<String> {
         return Some(format!("{p}{suffix}"));
     }
     if lower == "bash" || lower == "powershell" || lower == "exec_command" || lower == "exec-command" {
-        if let Some(cmd) = str_field(args, &["command", "cmd"]) {
-            return Some(if args.get("tty").and_then(Value::as_bool) == Some(true) {
-                format!("[tty] {cmd}")
-            } else {
-                cmd
-            });
+        if let Some(raw_cmd) = str_field(args, &["command", "cmd"]) {
+            let cmd = raw_cmd.replace("\r\n", "\n").replace('\r', "\n");
+            let trimmed = cmd.trim();
+            if !trimmed.is_empty() {
+                return Some(if args.get("tty").and_then(Value::as_bool) == Some(true) {
+                    format!("[tty] {trimmed}")
+                } else {
+                    trimmed.to_string()
+                });
+            }
         }
         let sid = args
             .get("session_id")
@@ -821,6 +833,7 @@ const TRUNCATED_ARG_KEYS: &[&str] = &[
     "file_path",
     "command",
     "cmd",
+    "stdin",
     "pattern",
     "query",
     "url",
@@ -1361,5 +1374,27 @@ mod tests {
             body.child_tools[2].card.args_summary.as_deref(),
             Some("node --check santa-voxel-town/src/world/props.js && echo ok")
         );
+    }
+
+    #[test]
+    fn format_tool_args_summary_handles_tty_whitespace_and_background_ops() {
+        assert_eq!(
+            format_tool_args_summary("bash", &json!({ "command": "\r\npython3 -i\r\n", "tty": true })).as_deref(),
+            Some("[tty] python3 -i")
+        );
+        assert_eq!(
+            format_tool_args_summary("bash", &json!({ "command": "   ", "session_id": 7 })).as_deref(),
+            Some("#7 (poll)")
+        );
+        assert_eq!(
+            format_tool_args_summary("powershell", &json!({ "session_id": 9, "stdin": "y\n" })).as_deref(),
+            Some("#9 (input)")
+        );
+        assert_eq!(
+            format_tool_args_summary("bash", &json!({ "session_id": 9, "kill": true })).as_deref(),
+            Some("#9 (kill)")
+        );
+        let trunc = parse_truncated_json_object(r#"{"session_id":7,"stdin":"long input truncated"#).unwrap();
+        assert_eq!(format_tool_args_summary("bash", &trunc).as_deref(), Some("#7 (input)"));
     }
 }

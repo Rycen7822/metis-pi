@@ -1530,7 +1530,7 @@ test("OCC work ignores recall, polling, goal queries, failures and repeated iden
     {},
     { value: { ...DEFAULT_CONFIG, enabled: true, opportunisticCompaction: true } },
   );
-  const observe = (id, name, isError, text, args = { path: "same.txt" }) =>
+  const observe = (id, name, isError, text, args = { path: "same.txt" }, details = undefined) =>
     hooks.get("turn_end")(
       {
         message: {
@@ -1545,6 +1545,7 @@ test("OCC work ignores recall, polling, goal queries, failures and repeated iden
             toolCallId: String(id),
             toolName: name,
             isError,
+            details,
             timestamp: id + 1,
             content: [{ type: "text", text }],
           },
@@ -1556,6 +1557,9 @@ test("OCC work ignores recall, polling, goal queries, failures and repeated iden
   observe(10, "write_stdin", false, "still running");
   observe(11, "read", true, "missing");
   observe(12, "goal", false, "no active goal", { action: "get" });
+  observe(13, "bash", false, "still running", { command: "npm run dev", timeout: 1 }, { running: true, session_id: 1 });
+  observe(14, "bash", false, "polling", { session_id: 1 }, { running: true, session_id: 1 });
+  observe(15, "bash", false, "stopped", { session_id: 1, kill: true }, { terminated: true, exit_code: 137 });
   assert.equal(states.length, 0);
   for (let i = 20; i < 24; i++) observe(i, "read", false, "unchanged evidence");
   assert.equal(states.at(-1).work, 1);

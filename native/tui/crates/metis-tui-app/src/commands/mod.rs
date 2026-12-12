@@ -1902,7 +1902,6 @@ fn default_hotkeys(kb: &crate::keybindings::KeybindingsConfig) -> Vec<HotkeyEntr
             "Yank / yank-pop / undo",
         ),
         ("Metis", "Ctrl+]".to_string(), "Hide or reopen active Questionnaire modal"),
-        ("Metis", "Alt+W / Alt+Q / Alt+E / Alt+R".to_string(), "Background shells: fold / prev / next / close"),
         ("Session", kb.display_keys("app.interrupt"), "Cancel modal, selection, autocomplete, or active run"),
         (
             "Session",

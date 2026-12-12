@@ -331,7 +331,6 @@ const INLINE_DYNAMIC_TARGETS = new Set([
 
 const IMPORT_CALL_RE = /\bimport\(\s*(["'])([^"']+)\1\s*\)/g;
 const CLASSIC_TUI_FILES = new Set([
-  "src/execution/ui/background-shell.ts",
   "src/goal/view.ts",
   "src/btw/view.ts",
   "src/appearance/transcript/embedded-host.ts",

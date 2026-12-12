@@ -32,6 +32,7 @@ export interface UnifiedExecResult {
 	chunk_id: string;
 	wall_time_seconds: number;
 	output: string;
+	truncated?: boolean | undefined;
 	outputOmitted?: string | undefined;
 	exit_code?: number | undefined;
 	session_id?: number | undefined;
@@ -73,6 +74,7 @@ export interface WriteStdinInput {
 	session_id: number;
 	chars?: string | undefined;
 	yield_time_ms?: number | undefined;
+	idle_time_ms?: number | undefined;
 	exact_wait?: boolean | undefined;
 	max_output_tokens?: number | undefined;
 }
@@ -170,7 +172,9 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
   function replayCompletedResult(result: UnifiedExecResult, maxOutputTokens?: number): UnifiedExecResult {
     const originalCharCount =
       result.original_token_count === undefined ? result.output.length : result.original_token_count * 4;
-    return { ...result, ...truncateOutput(result.output, maxOutputTokens, originalCharCount) };
+    const delivery = truncateOutput(result.output, maxOutputTokens, originalCharCount);
+    const truncated = Boolean(result.truncated || result.outputOmitted || delivery.output.length < originalCharCount);
+    return { ...result, ...delivery, ...(truncated ? { truncated: true } : {}) };
   }
 
   function archiveInfoFromNative(resp: BridgeArchiveResponse | undefined) {
@@ -221,10 +225,11 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     session: ExecSession,
     waitMs: number,
     maxOutputTokens?: number,
+    options?: { forceTerminate?: boolean },
   ): Promise<UnifiedExecResult> {
     const run = session.finishQueue
       .catch(() => {})
-      .then(() => finishResultSerialized(session, waitMs, maxOutputTokens));
+      .then(() => finishResultSerialized(session, waitMs, maxOutputTokens, options));
     session.finishQueue = run.catch(() => {});
     return run;
   }
@@ -235,6 +240,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     totalChars: number,
     maxOutputTokens: number | undefined,
     allowLocalArchive: boolean,
+    options?: { terminated?: boolean; forceFinalize?: boolean },
   ): Promise<UnifiedExecResult> {
     const usesNativeArchive = session.process.usesNativeArchive;
     const replaySnapshot = {
@@ -248,10 +254,20 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     Object.assign(result, delivery);
     // Keep the bounded replay independent of a possibly much larger delivery string.
     replaySnapshot.output = Buffer.from(replaySnapshot.output, "utf16le").toString("utf16le");
-    const truncated = result.output.length < totalChars || replaySnapshot.output.length < totalChars;
-    const localArchive = allowLocalArchive && !usesNativeArchive ? session.buffer.archive : undefined;
+    const deliveryTruncated = result.output.length < totalChars || Boolean(result.outputOmitted);
+    const replayTruncated = replaySnapshot.output.length < totalChars || Boolean(replaySnapshot.outputOmitted);
+    if (deliveryTruncated) result.truncated = true;
+    else delete result.truncated;
+    if (replayTruncated) replaySnapshot.truncated = true;
+    else delete replaySnapshot.truncated;
+    if (options?.terminated) {
+      result.terminated = true;
+      replaySnapshot.terminated = true;
+    }
+    const truncated = deliveryTruncated || replayTruncated;
+    const localArchive = (allowLocalArchive || options?.forceFinalize) && !usesNativeArchive ? session.buffer.archive : undefined;
     if (truncated) localArchive?.preserve();
-    if (allowLocalArchive && session.emittedOffset !== session.buffer.endOffset) {
+    if (!options?.forceFinalize && allowLocalArchive && session.emittedOffset !== session.buffer.endOffset) {
       if (usesNativeArchive && truncated) applyArchiveInfo(result, await preserveNativeArchive(session), session.outputError);
       return result;
     }
@@ -278,25 +294,45 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     session: ExecSession,
     waitMs: number,
     maxOutputTokens?: number,
+    options?: { forceTerminate?: boolean },
   ): Promise<UnifiedExecResult> {
     if (!sessions.has(session.id)) {
       const completed = completedResults.get(session.id);
-      if (completed) return replayCompletedResult(completed, maxOutputTokens);
+      if (completed) {
+        const replayed = replayCompletedResult(completed, maxOutputTokens);
+        return options?.forceTerminate ? { ...replayed, terminated: true } : replayed;
+      }
     }
+    const forceTerminate = options?.forceTerminate === true;
     const completed = session.exitCode !== undefined;
     const originalChars = session.buffer.endOffset - session.emittedOffset;
-    const result = makeExecResult(session, waitMs, completed
+    const result = makeExecResult(session, waitMs, completed || forceTerminate
       ? Math.max(maxOutputTokens ?? 0, MAX_COMPLETED_SESSION_OUTPUT_TOKENS)
       : maxOutputTokens);
     const usesNativeArchive = session.process.usesNativeArchive;
     if (!completed) {
+      if (forceTerminate) {
+        await session.process.terminate().catch(() => {});
+        const tailChars = session.buffer.endOffset - session.emittedOffset;
+        if (tailChars > 0) {
+          const tail = makeExecResult(session, waitMs, Math.max(maxOutputTokens ?? 0, MAX_COMPLETED_SESSION_OUTPUT_TOKENS));
+          result.output += tail.output;
+        }
+        result.exit_code = session.exitCode ?? 137;
+        delete result.session_id;
+        notify(session, "terminate");
+        return finalizeCompletedResult(session, result, originalChars + Math.max(0, tailChars), maxOutputTokens, false, {
+          terminated: true,
+          forceFinalize: true,
+        });
+      }
       const liveTruncated = result.output.length < originalChars;
       if (usesNativeArchive && (liveTruncated || session.nativeArchivePreserved || session.process.cachedArchive?.path)) {
         const archive = liveTruncated ? await preserveNativeArchive(session) : archiveInfoFromNative(session.process.cachedArchive);
         applyArchiveInfo(result, archive, session.outputError);
       }
       if (session.exitCode === undefined) {
-        exposeSession(session);
+        if (!shuttingDown) exposeSession(session);
         return result;
       }
       // Process exited while preserveNativeArchive awaited: finalize and clean up instead of leaking an unexposed session.
@@ -309,7 +345,8 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
       }
       return finalizeCompletedResult(session, result, originalChars + Math.max(0, tailChars), maxOutputTokens, false);
     }
-    return finalizeCompletedResult(session, result, originalChars, maxOutputTokens, true);
+    return finalizeCompletedResult(session, result, originalChars, maxOutputTokens, true,
+      forceTerminate ? { terminated: true, forceFinalize: true } : undefined);
   }
 
   function deleteSession(session: ExecSession): void {
@@ -360,6 +397,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
   return {
     exec: async (input, cwd, signal, onUpdate) => {
       if (shuttingDown) throw new Error("exec manager is shut down");
+      if (signal?.aborted) throw new Error("Command aborted");
       const requestedShell = input.shell ?? input.defaultShell;
       const execution = resolveExecution(requestedShell, input.cmd, input.env, baseEnv);
       const workdir = resolveWorkdir(cwd, input.workdir);
@@ -511,11 +549,15 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
       const effectiveYieldMs = isEmptyPoll && !(input.exact_wait && input.yield_time_ms !== undefined)
         ? Math.max(requestedYieldMs, session.nextEmptyPollYieldMs ?? 0)
         : requestedYieldMs;
+      const hasUnread = isEmptyPoll && input.idle_time_ms !== undefined && session.buffer.endOffset > session.emittedOffset;
+      const idleWaitMs = isEmptyPoll && input.idle_time_ms !== undefined
+        ? Math.min(Math.max(100, input.idle_time_ms), effectiveYieldMs)
+        : effectiveYieldMs;
       const waitedMs =
-        session.exitCode === undefined
+        session.exitCode === undefined && !hasUnread
           ? await waitForExitOrInactivity(
               session,
-              effectiveYieldMs,
+              idleWaitMs,
               effectiveYieldMs,
               signal,
               onUpdate
@@ -526,7 +568,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
           : 0;
       if (signal?.aborted) throw new Error("Command aborted");
       await settleProcessAfterWait(session, signal);
-      if (isEmptyPoll && session.exitCode === undefined)
+      if (isEmptyPoll && session.exitCode === undefined && !hasUnread && session.buffer.endOffset === updateBaseline)
         session.nextEmptyPollYieldMs = growEmptyPollYield(effectiveYieldMs, maxEmptyWriteYieldTimeMs);
       return await finishResult(session, waitedMs, input.max_output_tokens);
     },
@@ -542,7 +584,8 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
       const graceMs = Math.max(100, input.grace_ms ?? TERMINATE_ESCALATE_MS);
       let waitedMs = 0;
       if (session.exitCode === undefined) {
-        await session.process.terminate().catch(() => {});
+        await session.process.terminate(signal).catch(() => {});
+        if (signal?.aborted) throw new Error("Command aborted");
         const escalate = setTimeout(() => {
           if (!shuttingDown && session.exitCode === undefined) void session.process.terminate().catch(() => {});
         }, graceMs);
@@ -555,24 +598,9 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         }
         if (signal?.aborted) throw new Error("Command aborted");
         await settleProcessAfterWait(session, signal).catch(() => {});
+        if (signal?.aborted) throw new Error("Command aborted");
       }
-      const result = await finishResult(session, waitedMs, input.max_output_tokens);
-      if (result.exit_code !== undefined) return { ...result, terminated: true };
-      const forced = session.finishQueue.catch(() => {}).then(async () => {
-        if (!sessions.has(session.id)) {
-          const completed = completedResults.get(session.id);
-          return completed ? { ...replayCompletedResult(completed, input.max_output_tokens), terminated: true }
-            : { ...result, exit_code: 137, session_id: undefined, terminated: true };
-        }
-        await session.process.terminate().catch(() => {});
-        notify(session, "terminate");
-        deleteSession(session);
-        const done: UnifiedExecResult = { ...result, exit_code: session.exitCode ?? 137, session_id: undefined, terminated: true };
-        if (!shuttingDown) rememberCompletedResult(session.id, done);
-        return done;
-      });
-      session.finishQueue = forced.catch(() => {});
-      return forced;
+      return await finishResult(session, waitedMs, input.max_output_tokens, { forceTerminate: true });
     },
     hasSession: (sessionId) => sessions.has(sessionId),
     listSessions: (maxOutputChars) => {

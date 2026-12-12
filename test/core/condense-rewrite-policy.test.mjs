@@ -589,4 +589,11 @@ test("polling and failures do not age evidence, including incomplete command exe
   assert.equal(isUsefulWork(message, [{ ...result, toolName: "write_stdin" }]), false);
   assert.equal(isUsefulWork({ ...message, stopReason: "aborted" }, [result]), false);
   assert.equal(isUsefulWork(message, [{ ...result, isError: true }]), false);
+
+  const bashMsg = (args) => ({ role: "assistant", content: [{ type: "toolCall", id: "b", name: "bash", arguments: args }], stopReason: "toolUse" });
+  const bashRes = (details) => ({ role: "toolResult", toolCallId: "b", toolName: "bash", isError: false, details });
+  assert.equal(isUsefulWork(bashMsg({ command: "npm run dev", timeout: 1 }), [bashRes({ running: true, session_id: 1 })]), false);
+  assert.equal(isUsefulWork(bashMsg({ session_id: 1 }), [bashRes({ running: true, session_id: 1 })]), false);
+  assert.equal(isUsefulWork(bashMsg({ session_id: 1, kill: true }), [bashRes({ terminated: true, exit_code: 137 })]), false);
+  assert.equal(isUsefulWork(bashMsg({ session_id: 1 }), [bashRes({ exit_code: 0 })]), true, "completion poll with exit_code 0 earns work");
 });
