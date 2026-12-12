@@ -293,7 +293,7 @@ test("execution archives survive display eviction, and recall pins append-only s
   const info = archive.info();
   assert.ok(info);
   const assistant = {
-    content: [{ type: "toolCall", id: "exec-original", name: "exec_command", arguments: { cmd: "producer" } }],
+    content: [{ type: "toolCall", id: "exec-original", name: "bash", arguments: { command: "producer" } }],
   };
   const batch = captureBatch(
     assistant,

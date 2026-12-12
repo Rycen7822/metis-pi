@@ -1554,7 +1554,6 @@ test("OCC work ignores recall, polling, goal queries, failures and repeated iden
       {},
     );
   for (let i = 0; i < 4; i++) observe(i, "context_tree_query", true, "missing");
-  observe(10, "write_stdin", false, "still running");
   observe(11, "read", true, "missing");
   observe(12, "goal", false, "no active goal", { action: "get" });
   observe(13, "bash", false, "still running", { command: "npm run dev", timeout: 1 }, { running: true, session_id: 1 });

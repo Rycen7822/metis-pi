@@ -582,16 +582,11 @@ test("a long open task spends the same reference budget as a closed task without
 });
 
 test("polling and failures do not age evidence, including incomplete command executions", () => {
-  const message = { role: "assistant", content: [{ type: "toolCall", id: "t", name: "exec_command" }], stopReason: "toolUse" };
-  const result = { role: "toolResult", toolCallId: "t", toolName: "exec_command", isError: false, details: { exit_code: 0 } };
-  assert.equal(isUsefulWork(message, [result]), true);
-  assert.equal(isUsefulWork(message, [{ ...result, details: {} }]), false);
-  assert.equal(isUsefulWork(message, [{ ...result, toolName: "write_stdin" }]), false);
-  assert.equal(isUsefulWork({ ...message, stopReason: "aborted" }, [result]), false);
-  assert.equal(isUsefulWork(message, [{ ...result, isError: true }]), false);
-
   const bashMsg = (args) => ({ role: "assistant", content: [{ type: "toolCall", id: "b", name: "bash", arguments: args }], stopReason: "toolUse" });
-  const bashRes = (details) => ({ role: "toolResult", toolCallId: "b", toolName: "bash", isError: false, details });
+  const bashRes = (details, isError = false) => ({ role: "toolResult", toolCallId: "b", toolName: "bash", isError, details });
+  assert.equal(isUsefulWork(bashMsg({ command: "npm test" }), [bashRes({ exit_code: 0 })]), true);
+  assert.equal(isUsefulWork({ ...bashMsg({ command: "npm test" }), stopReason: "aborted" }, [bashRes({ exit_code: 0 })]), false);
+  assert.equal(isUsefulWork(bashMsg({ command: "npm test" }), [bashRes({ exit_code: 1 }, true)]), false);
   assert.equal(isUsefulWork(bashMsg({ command: "npm run dev", timeout: 1 }), [bashRes({ running: true, session_id: 1 })]), false);
   assert.equal(isUsefulWork(bashMsg({ session_id: 1 }), [bashRes({ running: true, session_id: 1 })]), false);
   assert.equal(isUsefulWork(bashMsg({ session_id: 1, kill: true }), [bashRes({ terminated: true, exit_code: 137 })]), false);

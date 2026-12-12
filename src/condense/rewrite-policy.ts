@@ -51,7 +51,7 @@ const MIN_CACHE_HIT = 0.9;
 const FORECAST_CACHE_HIT = 0.98;
 const FORECAST_GROWTH_TOKENS = 2000;
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
-const idleTools = new Set(["context_tree_query", "write_stdin", "goal", "subagents_wait_agent", "subagents_inspect_agent",
+const idleTools = new Set(["context_tree_query", "goal", "subagents_wait_agent", "subagents_inspect_agent",
   "subagents_list_agents"]);
 const knownPrices = (model: Model | undefined): Prices | undefined => {
   const price = model?.cost;
@@ -147,8 +147,7 @@ export function isUsefulWork(message: any, results: any[]): boolean {
       && details?.running !== true
       && details?.terminated !== true
       && (exitCode === undefined || exitCode === 0)
-      && !isIdleShellPoll(result.toolName, calls.get(result.toolCallId), exitCode)
-      && (result.toolName !== "exec_command" || exitCode === 0);
+      && !isIdleShellPoll(result.toolName, calls.get(result.toolCallId), exitCode);
   });
 }
 

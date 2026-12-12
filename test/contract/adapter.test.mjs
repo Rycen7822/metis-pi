@@ -306,37 +306,7 @@ test("sealed prototypes and unsupported host capabilities fail closed", (t) => {
   }
 });
 
-test("unregistered legacy exec_command and write_stdin replay compactly in Main Classic TUI", (t) => {
-  const taggedTheme = { fg: (role, text) => `<${role}:${text}>`, bold: (text) => text };
-  let enabled = true;
-  const { Host, handle } = setup(t, [toolInfo("bash")], { enabled: () => enabled });
-  const legacy = new Host("exec_command", undefined, { cmd: "npm test" });
-  assert.equal(legacy.hasRendererDefinition(), false, "deferred until first render so native fallback tree stays attached");
-  assert.match(plain(legacy), /Running npm test/);
-  assert.equal(legacy.hasRendererDefinition(), true);
-  assert.equal(legacy.getRenderShell(), "self");
-  legacy.updateResult({ content: [{ type: "text", text: "ALL_TESTS_PASSED_MARKER" }], details: { session_id: 4 } });
-  const bg = legacy.getCallRenderer()({ cmd: "npm test" }, taggedTheme, { isPartial: false }).render(80).join("\n");
-  assert.match(bg, /<dim:•>.*Ran.*npm test/, "legacy running exec_command keeps dim bullet");
-
-  enabled = false;
-  const disabledOut = plain(legacy);
-  assert.match(disabledOut, /exec_command/, "disabling restores Pi native fallback header");
-  assert.match(disabledOut, /ALL_TESTS_PASSED_MARKER/, "disabling preserves output in native fallback");
-  enabled = true;
-  assert.match(plain(legacy), /Ran npm test/);
-
-  const stdinRow = new Host("write_stdin", undefined, { session_id: 4, chars: "y\n" });
-  assert.match(plain(stdinRow), /Interacting with background shell #4/);
-  assert.equal(stdinRow.hasRendererDefinition(), true);
-
-  handle.dispose();
-  assert.equal(legacy.hasRendererDefinition(), false);
-  const disposedOut = plain(legacy);
-  assert.match(disposedOut, /exec_command/, "disposal restores Pi native fallback header");
-  assert.match(disposedOut, /ALL_TESTS_PASSED_MARKER/, "disposal preserves output in native fallback");
-
-  // Third-party registered exec_command/write_stdin without custom renderers must NOT be hijacked
+test("third-party registered exec_command and write_stdin without custom renderers are never hijacked", (t) => {
   const thirdParty = setup(t, [
     { name: "exec_command", sourceInfo: { source: "npm:third-party-ssh", path: "/ext/ssh/index.js" } },
     { name: "write_stdin", sourceInfo: { source: "npm:third-party-ssh", path: "/ext/ssh/index.js" } },

@@ -180,7 +180,7 @@ test("generation streams a bounded source preview, then folds it without overwri
       super(name, parent, args, { showImages: false }, definition, { requestRender() {} }, process.cwd());
     }
   }
-  for (const key of ["getCallRenderer", "getResultRenderer", "getRenderShell", "hasRendererDefinition", "render"])
+  for (const key of ["getCallRenderer", "getResultRenderer", "getRenderShell", "render"])
     Object.defineProperty(StreamingHost.prototype, key, Object.getOwnPropertyDescriptor(ToolExecutionComponent.prototype, key));
   const { row, context } = setup(t, {}, false, {}, {
     host: StreamingHost, bindings: { makeText: text => new Tui.Text(text, 0, 0) },

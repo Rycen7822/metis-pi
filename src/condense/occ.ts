@@ -510,10 +510,9 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
         !call.running &&
         !call.terminated &&
         (call.exitCode === undefined || call.exitCode === 0) &&
-        !["context_tree_query", "write_stdin"].includes(call.toolName) &&
+        call.toolName !== "context_tree_query" &&
         !isIdleShellPoll(call.toolName, call.args, call.exitCode) &&
         !(call.toolName === "goal" && call.args.action === "get") &&
-        (call.toolName !== "exec_command" || call.exitCode === 0) &&
         event.toolResults.some((result) => result.toolCallId === call.toolCallId && result.isError === false),
     );
     if (!calls.length) return;

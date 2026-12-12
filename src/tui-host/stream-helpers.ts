@@ -138,8 +138,8 @@ export function summarizeToolArgsFor(
 			return boundSingleLine(`${p}${suffix}`, maxChars);
 		}
 	}
-	if (lower === "bash" || lower === "powershell" || lower === "exec_command" || lower === "exec-command") {
-		const rawCmd = typeof rec.command === "string" ? rec.command : typeof rec.cmd === "string" ? rec.cmd : "";
+	if (lower === "bash" || lower === "powershell") {
+		const rawCmd = typeof rec.command === "string" ? rec.command : "";
 		const cmd = rawCmd.replace(/\r\n?/g, "\n").trim();
 		if (cmd) {
 			const cap = Math.max(maxChars, 600);
@@ -153,13 +153,6 @@ export function summarizeToolArgsFor(
 			return stdin.length > 0 ? `#${sid} (input)` : `#${sid} (poll)`;
 		}
 		return undefined;
-	}
-	if (lower === "write_stdin") {
-		const sid = rec.session_id ?? rec.sessionId;
-		const chars = typeof rec.chars === "string" ? rec.chars : "";
-		if (sid !== undefined) {
-			return chars.length > 0 ? `#${sid} (input)` : `#${sid}`;
-		}
 	}
 	if (lower.startsWith("subagents_") || lower.startsWith("pi_")) {
 		const canonical = lower.replace(/^pi_/, "subagents_");

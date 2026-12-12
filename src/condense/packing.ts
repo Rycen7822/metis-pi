@@ -17,11 +17,10 @@ export function splitPackingRuns(batches: CapturedBatch[]): CapturedBatch[] {
 // Restrict lossy packing to recognizable successful build/test output. Reads,
 // searches, arbitrary shell programs and failed tools retain the existing path.
 function isBuildOutput(call: CapturedToolCall): boolean {
-  if (call.isError || call.running || !["bash", "powershell", "exec_command"].includes(call.toolName)) return false;
+  if (call.isError || call.running || !["bash", "powershell"].includes(call.toolName)) return false;
   if (call.args.session_id !== undefined) return false;
-  if (call.toolName === "exec_command" && call.exitCode !== 0) return false;
   if (call.exitCode !== undefined && call.exitCode !== 0) return false;
-  const command = call.args.command ?? call.args.cmd;
+  const command = call.args.command;
   if (typeof command !== "string" || /[;|&\n]/.test(command)) return false;
   return new RegExp(
     "^(?:rtk\\s+)?(?:" +

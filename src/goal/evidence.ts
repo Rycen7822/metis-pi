@@ -79,7 +79,7 @@ const EXTERNAL_FACT_TOOLS = new Set([
   "lsp",
 ]);
 
-const EXEC_TOOLS = new Set(["bash", "powershell", "exec_command", "write_stdin"]);
+const EXEC_TOOLS = new Set(["bash", "powershell"]);
 
 const SYNTHETIC_USER_PREFIXES = [
   "<environment_context>",
@@ -156,19 +156,6 @@ function execExitCode(details: unknown): number | undefined {
   return undefined;
 }
 
-const UNIFIED_EXEC_TOOLS = new Set(["exec_command", "write_stdin"]);
-
-function normalizeUnifiedExecHeader(header: string): string {
-  return header
-    .replace(/^Chunk ID:.*$/gm, "")
-    .replace(/^Wall time:.*$/gm, "")
-    .replace(/^Captured output archive:.*$/gm, "")
-    .replace(/^Session \d+ still running\b/gm, "Session <id> still running")
-    .replace(/^Process running with session ID \d+\b/gm, "Process running with session ID <id>")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
 function normalizeEnhancedShellFooter(text: string): string {
   return text
     .replace(/\[Command still running in background \(session_id: \d+, elapsed [0-9.]+s\)\.[^\]]*\]/g, "[Command still running in background]")
@@ -183,10 +170,8 @@ export function normalizeToolResultSignature(
   details?: unknown,
 ): string {
   const det = asRecord(details);
-  const isLegacyUnified = UNIFIED_EXEC_TOOLS.has(toolName);
-  const isStatefulShell = isLegacyUnified
-    || ((toolName === "bash" || toolName === "powershell")
-      && (det["running"] === true || det["session_id"] !== undefined || det["terminated"] === true));
+  const isStatefulShell = EXEC_TOOLS.has(toolName)
+    && (det["running"] === true || det["session_id"] !== undefined || det["terminated"] === true);
   if (!isStatefulShell) {
     return `${isError ? "1" : "0"}|${resultText.slice(0, 4096)}`;
   }
@@ -198,14 +183,7 @@ export function normalizeToolResultSignature(
     return `${isError ? "1" : "0"}|${state}|${interrupted}|${det["output"].slice(0, 4096)}`;
   }
   const normalized = resultText.replace(/\r\n/g, "\n");
-  if (!isLegacyUnified) {
-    return `${isError ? "1" : "0"}|${state}|${interrupted}|${normalizeEnhancedShellFooter(normalized).slice(0, 4096)}`;
-  }
-  const splitIdx = normalized.indexOf("\nOutput:\n");
-  const stableText = splitIdx >= 0
-    ? `${normalizeUnifiedExecHeader(normalized.slice(0, splitIdx))}\nOutput:\n${normalized.slice(splitIdx + 9)}`
-    : normalizeUnifiedExecHeader(normalized);
-  return `${isError ? "1" : "0"}|${state}|${interrupted}|${stableText.slice(0, 4096)}`;
+  return `${isError ? "1" : "0"}|${state}|${interrupted}|${normalizeEnhancedShellFooter(normalized).slice(0, 4096)}`;
 }
 
 export function hasNonTextContent(content: unknown): boolean {

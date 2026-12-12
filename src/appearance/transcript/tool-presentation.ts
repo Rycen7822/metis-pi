@@ -31,20 +31,6 @@ export function selectToolPresentation(input: {
 		ownedShellCallWrappers.add(renderCall as (...args: never[]) => unknown);
 		return { renderCall, renderResult: base.renderResult };
 	}
-	if ((name === "exec_command" || name === "write_stdin") && kind === undefined && native === undefined) {
-		const base = renderers.bash;
-		const renderCall: Renderers["renderCall"] = (args, theme, ctx) => {
-			const rec = asRecord(args);
-			const details = asRecord(asRecord(result()).details);
-			const isBackground = details.running === true || (details.session_id !== undefined && details.exit_code === undefined);
-			const mapped = name === "exec_command"
-				? { ...rec, command: rec.cmd ?? rec.command }
-				: { session_id: rec.session_id, ...(typeof rec.chars === "string" ? { stdin: rec.chars } : {}) };
-			return base.renderCall(mapped, theme, isBackground ? { ...ctx, isBackground: true } : ctx);
-		};
-		ownedShellCallWrappers.add(renderCall as (...args: never[]) => unknown);
-		return { renderCall, renderResult: base.renderResult };
-	}
 	if (name === "codemode" && kind === "builtin" && codemode) {
 		return {
 			renderCall: (args, theme, ctx) => codemode.renderCall(args, theme, { ...ctx, hasResult: result() !== undefined }),

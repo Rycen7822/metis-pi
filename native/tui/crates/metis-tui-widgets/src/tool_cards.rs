@@ -123,7 +123,6 @@ pub enum KnownToolKind {
     Ls,
     Codemode,
     ToolSearch,
-    ExecCommand,
     NeuralSearch,
     SessionRecall,
     WebAccess,
@@ -145,7 +144,6 @@ impl KnownToolKind {
             "ls" => Self::Ls,
             "codemode" => Self::Codemode,
             "tool_search" | "tool-search" => Self::ToolSearch,
-            "exec_command" | "exec-command" | "write_stdin" => Self::ExecCommand,
             "neural-search" | "neural_search" => Self::NeuralSearch,
             "session_recall" | "session-recall" | "session_search" | "session_query" => {
                 Self::SessionRecall
@@ -170,7 +168,6 @@ impl KnownToolKind {
             Self::Ls => if running { "Listing" } else { "Listed" },
             Self::Codemode => if running { "Running codemode" } else { "Codemode" },
             Self::ToolSearch => if running { "Searching tools" } else { "Tool search" },
-            Self::ExecCommand => if running { "Executing" } else { "Executed" },
             Self::NeuralSearch => if running { "Searching (neural)" } else { "Neural search" },
             Self::SessionRecall => if running { "Recalling session" } else { "Recalled" },
             Self::WebAccess => if running { "Fetching web" } else { "Web" },

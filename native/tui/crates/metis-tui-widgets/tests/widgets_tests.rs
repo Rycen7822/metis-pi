@@ -223,8 +223,8 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
 fn tool_cards_all_builtin_verbs_generic_cap_and_nested_codemode_tree() {
     let theme = Theme::metis_default();
     let known = [
-        "read", "edit", "write", "bash", "find", "grep", "ls", "codemode", "tool_search",
-        "exec_command", "neural-search", "session_recall", "web-access", "condense", "subagents",
+        "read", "edit", "write", "bash", "powershell", "find", "grep", "ls", "codemode", "tool_search",
+        "neural-search", "session_recall", "web-access", "condense", "subagents",
     ];
     for name in known {
         assert_ne!(KnownToolKind::classify(name), KnownToolKind::Generic, "{name}");
@@ -1509,33 +1509,8 @@ fn perf_24_batch_paste_helpers_match_char_by_char_input() {
 }
 
 #[test]
-fn parity_exec_command_write_stdin_subagent_and_codemode_missing_result() {
+fn parity_background_shell_subagent_and_codemode_missing_result() {
     let theme = Theme::metis_default();
-
-    let mut exec_card = CompactToolCard::new("tc-exec", "exec_command");
-    exec_card.status = ToolCardStatus::Succeeded { duration_ms: Some(120) };
-    exec_card.output_preview =
-        "Command: set -euo pipefail\necho hi\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nhi\n".into();
-    let exec_rows = exec_card.render_rows(90, &theme, false, ColorCapability::TrueColor);
-    let exec_text: Vec<String> = exec_rows.iter().map(|r| r.plain_text()).collect();
-    assert!(exec_text[0].contains("Ran set -euo pipefail"), "got: {:?}", exec_text);
-    assert!(!exec_text.iter().any(|l| l.contains("Command:")), "got: {:?}", exec_text);
-    assert!(exec_text.iter().any(|l| l.contains("hi")), "got: {:?}", exec_text);
-
-    let mut stdin_card = CompactToolCard::new("tc-stdin", "write_stdin");
-    stdin_card.args_summary = Some("session 42 (input)".into());
-    stdin_card.status = ToolCardStatus::Succeeded { duration_ms: None };
-    stdin_card.output_preview = "Output:\ncontinued\n".into();
-    let stdin_text: Vec<String> = stdin_card
-        .render_rows(90, &theme, false, ColorCapability::TrueColor)
-        .iter()
-        .map(|r| r.plain_text())
-        .collect();
-    assert!(
-        stdin_text[0].contains("↳ Interacted with background shell session 42"),
-        "got: {:?}",
-        stdin_text
-    );
 
     for (tool_name, summary, running, expected) in [
         ("bash", "#42 (poll)", false, "Waited for background shell #42"),

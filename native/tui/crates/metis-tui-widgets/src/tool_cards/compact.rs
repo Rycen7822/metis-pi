@@ -13,7 +13,7 @@ use crate::ui::{format_duration_ms, paint_rows_clamped};
 
 use super::cache::{cache_key_compact, cached_rows_or_build};
 use super::summarize::{
-    split_exec_command_output, subagent_tool_titles, summarize_session_recall,
+    subagent_tool_titles, summarize_session_recall,
     summarize_subagent_json, summarize_tool_search_json, summarize_web_access,
 };
 use super::{
@@ -377,7 +377,7 @@ impl CompactToolCard {
         let bullet_style = self.status.bullet_style(theme);
 
         match kind {
-            KnownToolKind::Bash | KnownToolKind::ExecCommand => {
+            KnownToolKind::Bash => {
                 return self.render_shell_card(ctx, header_prefix, body_prefix, expanded, running, is_err);
             }
             KnownToolKind::Write if running => {
@@ -808,12 +808,11 @@ impl CompactToolCard {
         let decor_n = usize::from(!header_prefix.is_empty()) + 1;
 
         let summary_raw = self.args_summary.as_deref().unwrap_or("").trim();
-        let is_bg_session_op = self.tool_name.eq_ignore_ascii_case("write_stdin")
-            || (self.kind() == KnownToolKind::Bash
-                && summary_raw.starts_with('#')
-                && (summary_raw.ends_with("(poll)")
-                    || summary_raw.ends_with("(input)")
-                    || summary_raw.ends_with("(kill)")));
+        let is_bg_session_op = self.kind() == KnownToolKind::Bash
+            && summary_raw.starts_with('#')
+            && (summary_raw.ends_with("(poll)")
+                || summary_raw.ends_with("(input)")
+                || summary_raw.ends_with("(kill)"));
         if is_bg_session_op {
             let (marker, title, subject) = if let Some(s) = summary_raw.strip_suffix("(kill)") {
                 ("• ", if running { "Stopping background shell" } else { "Stopped background shell" }, s.trim())
@@ -843,7 +842,7 @@ impl CompactToolCard {
             } else {
                 vec![header_row_with_decor(header_spans, decor_n, width)]
             };
-            let (_, body_out) = split_exec_command_output(&self.output_preview);
+            let body_out = self.output_preview.as_str();
             if !body_out.trim().is_empty() {
                 let style = if is_err {
                     theme.fg(ThemeToken::Error)
@@ -864,16 +863,11 @@ impl CompactToolCard {
         }
 
         let verb = if is_err { "Failed" } else if running { "Running" } else { "Ran" };
-        let (parsed_cmd, stripped_out) = if self.kind() == KnownToolKind::ExecCommand {
-            split_exec_command_output(&self.output_preview)
-        } else {
-            (None, self.output_preview.as_str())
-        };
+        let stripped_out = self.output_preview.as_str();
         let raw_cmd = self
             .args_summary
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .or(parsed_cmd)
             .unwrap_or("")
             .trim();
         let clean_cmd = sanitize_untrusted(raw_cmd, SanitizeMode::Multiline);

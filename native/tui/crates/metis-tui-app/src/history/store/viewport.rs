@@ -498,8 +498,6 @@ impl DocStore {
                                     | "write"
                                     | "bash"
                                     | "powershell"
-                                    | "exec_command"
-                                    | "write_stdin"
                                     | "find"
                                     | "grep"
                                     | "ls"

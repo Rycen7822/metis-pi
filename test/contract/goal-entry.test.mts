@@ -1452,14 +1452,14 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   // Start cm-race/1 (slow success) first, finish 2..258 failing before 1 succeeds; Pi recorder keeps 1..256.
   for (let i = 2; i <= 258; i++) {
     await h8.fire("tool_result", {
-      toolName: "exec_command", toolCallId: `cm-race/${i}`, isError: false,
-      content: [{ type: "text", text: `Process exited with code 127\nOutput:\nmissing ${i}` }],
+      toolName: "bash", toolCallId: `cm-race/${i}`, isError: false,
+      content: [{ type: "text", text: `missing ${i}\n\nCommand exited with code 127` }],
       details: { exit_code: 127, output: `missing ${i}` },
     }, h8.ctx);
   }
   await h8.fire("tool_result", {
-    toolName: "exec_command", toolCallId: "cm-race/1", isError: false,
-    content: [{ type: "text", text: "Process exited with code 0\nOutput:\nok" }],
+    toolName: "bash", toolCallId: "cm-race/1", isError: false,
+    content: [{ type: "text", text: "ok" }],
     details: { exit_code: 0, output: "ok" },
   }, h8.ctx);
   const raceToolRes = await h8.fire("tool_result", {
@@ -1471,7 +1471,7 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
     content: [{ type: "text", text: "ok" }], details: raceToolRes?.details ?? { ok: true }, timestamp: 1050,
     nestedCalls: {
       calls: Array.from({ length: 256 }, (_, k) => ({
-        id: `cm-race/${k + 1}`, name: "exec_command", arguments: { cmd: `c${k + 1}` }, status: "ok",
+        id: `cm-race/${k + 1}`, name: "bash", arguments: { command: `c${k + 1}` }, status: "ok",
       })),
     },
   };
@@ -1502,8 +1502,8 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   // even though 2..258 and 1/1 arrived before 1. message_start filters against authoritative message.nestedCalls!
   for (let i = 2; i <= 258; i++) {
     await h8.fire("tool_result", {
-      toolName: "exec_command", toolCallId: `cm-delay/${i}`, isError: false,
-      content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail" }],
+      toolName: "bash", toolCallId: `cm-delay/${i}`, isError: false,
+      content: [{ type: "text", text: "fail\n\nCommand exited with code 1" }],
       details: { exit_code: 1, output: "fail" },
     }, h8.ctx);
   }
@@ -1511,8 +1511,8 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
     toolName: "read", toolCallId: "cm-delay/1/1", isError: false, content: [{ type: "text", text: "late nested" }],
   }, h8.ctx);
   await h8.fire("tool_result", {
-    toolName: "exec_command", toolCallId: "cm-delay/1", isError: false,
-    content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail 1" }],
+    toolName: "bash", toolCallId: "cm-delay/1", isError: false,
+    content: [{ type: "text", text: "fail 1\n\nCommand exited with code 1" }],
     details: { exit_code: 1, output: "fail 1" },
   }, h8.ctx);
   const delayToolRes = await h8.fire("tool_result", {
@@ -1523,7 +1523,7 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
     content: [{ type: "text", text: "ok" }], details: delayToolRes?.details ?? {}, timestamp: 2050,
     nestedCalls: {
       calls: Array.from({ length: 256 }, (_, k) => ({
-        id: `cm-delay/${k + 1}`, name: "exec_command", arguments: { cmd: `c${k + 1}` }, status: "ok",
+        id: `cm-delay/${k + 1}`, name: "bash", arguments: { command: `c${k + 1}` }, status: "ok",
       })),
     },
   };
@@ -1552,16 +1552,16 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   // Flood past 4,096 later short calls (firing both tool_execution_start and tool_result):
   // slot #1 finishing LAST must still retain its failure marker and image digest, and seqSum>256 skips blockedSubtrees.
   for (let i = 2; i <= 4200; i++) {
-    await h8.fire("tool_execution_start", { toolName: "exec_command", toolCallId: `cm-flood/${i}`, parentToolCallId: "cm-flood" }, h8.ctx);
+    await h8.fire("tool_execution_start", { toolName: "bash", toolCallId: `cm-flood/${i}`, parentToolCallId: "cm-flood" }, h8.ctx);
     await h8.fire("tool_result", {
-      toolName: "exec_command", toolCallId: `cm-flood/${i}`, isError: false,
-      content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail" }],
+      toolName: "bash", toolCallId: `cm-flood/${i}`, isError: false,
+      content: [{ type: "text", text: "fail\n\nCommand exited with code 1" }],
       details: { exit_code: 1, output: "fail" },
     }, h8.ctx);
   }
   await h8.fire("tool_result", {
-    toolName: "exec_command", toolCallId: "cm-flood/1", isError: false,
-    content: [{ type: "text", text: "Process exited with code 2\nOutput:\nfail 1" }, { type: "image", mimeType: "image/png", data: "SLOT1_PNG" }],
+    toolName: "bash", toolCallId: "cm-flood/1", isError: false,
+    content: [{ type: "text", text: "fail 1\n\nCommand exited with code 2" }, { type: "image", mimeType: "image/png", data: "SLOT1_PNG" }],
     details: { exit_code: 2, output: "fail 1" },
   }, h8.ctx);
   const floodToolRes = await h8.fire("tool_result", {
@@ -1572,7 +1572,7 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
     content: [{ type: "text", text: "ok" }], details: floodToolRes?.details ?? {}, timestamp: 3050,
     nestedCalls: {
       calls: Array.from({ length: 256 }, (_, k) => ({
-        id: `cm-flood/${k + 1}`, name: "exec_command", arguments: { cmd: `c${k + 1}` }, status: "ok",
+        id: `cm-flood/${k + 1}`, name: "bash", arguments: { command: `c${k + 1}` }, status: "ok",
       })),
     },
   };

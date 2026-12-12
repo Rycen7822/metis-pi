@@ -18,7 +18,7 @@ function makeTurn(partial: Partial<TurnEvidence> & { turnIndex: number }): TurnE
 
 test("ToolCallLoopGuard steers on first repeated-call breach and aborts on second breach", () => {
   const guard = new ToolCallLoopGuard(3, 3);
-  const known = new Set(["read", "exec_command"]);
+  const known = new Set(["read", "bash"]);
   assert.equal(guard.observe("read", { path: "a.ts", b: 1, a: 2 }, known).action, "ok");
   assert.equal(guard.observe("read", { a: 2, path: "a.ts", b: 1 }, known).action, "ok");
   const first = guard.observe("read", { path: "a.ts", a: 2, b: 1 }, known);
@@ -36,10 +36,10 @@ test("ToolCallLoopGuard steers on first repeated-call breach and aborts on secon
 
 test("ToolCallLoopGuard tracks consecutive repeats so interleaved edit/test cycles and changing outputs never trigger", () => {
   const guard = new ToolCallLoopGuard(3, 3);
-  const known = new Set(["edit", "exec_command", "bash", "read"]);
+  const known = new Set(["edit", "bash", "read"]);
   for (let i = 0; i < 6; i++) {
     assert.equal(guard.observe("edit", { path: "app.ts", text: `v${i}` }, known).action, "ok");
-    assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "ok");
+    assert.equal(guard.observe("bash", { command: "npm test" }, known).action, "ok");
   }
   assert.equal(guard.abortedReason, undefined);
 
@@ -67,33 +67,6 @@ test("ToolCallLoopGuard tracks consecutive repeats so interleaved edit/test cycl
   assert.equal(guard.observe("read", { path: "same.txt" }, known).action, "steer");
   guard.observeResult("read", false, "stale output");
   assert.equal(guard.observe("read", { path: "same.txt" }, known).action, "abort");
-
-  // Unified exec structured details.output ignores volatile chunk_id/wall_time_seconds without altering stdout.
-  guard.reset();
-  const execOut = (chunk: string, wall: string, body = "AssertionError: expected 1 to equal 2") => [
-    "Command: npm test",
-    `Chunk ID: ${chunk}`,
-    `Wall time: ${wall} seconds`,
-    "Process exited with code 1",
-    `Captured output archive: /tmp/exec-${chunk}.log (120 bytes)`,
-    "Output:",
-    body,
-  ].join("\n");
-  assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "ok");
-  guard.observeResult("exec_command", false, execOut("c1", "0.10"), { output: "err", chunk_id: "c1", wall_time_seconds: 0.1, exit_code: 1 });
-  assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "ok");
-  guard.observeResult("exec_command", false, execOut("c2", "0.24"), { output: "err", chunk_id: "c2", wall_time_seconds: 0.24, exit_code: 1 });
-  assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "steer");
-  guard.observeResult("exec_command", false, execOut("c3", "0.31"), { output: "err", chunk_id: "c3", wall_time_seconds: 0.31, exit_code: 1 });
-  assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "abort");
-
-  // Text fallback for exec_command strips wrapper header only, never stdout lines.
-  guard.reset();
-  for (let i = 1; i <= 4; i++) {
-    assert.equal(guard.observe("exec_command", { cmd: "cat build.log" }, known).action, "ok");
-    guard.observeResult("exec_command", false, execOut(`c${i}`, "0.10", `Wall time: ${i} seconds`));
-  }
-  assert.equal(guard.abortedReason, undefined);
 
   // Enhanced bash footer normalization ignores elapsed/archive UUIDs without stripping stdout lines.
   guard.reset();
@@ -188,7 +161,7 @@ test("evaluateCrossTurnGuards pauses on noProgressTurns>=3, maxRounds, failed-ex
     turnIndex: i,
     hasRealProgress: false,
     isOnlyFailedExec: true,
-    tools: [{ name: "exec_command", argsPreview: `{"cmd":"test ${i}"}`, normalizedKey: `exec:${i}`, proofKind: "execution_output", isError: true }],
+    tools: [{ name: "bash", argsPreview: `{"command":"test ${i}"}`, normalizedKey: `exec:${i}`, proofKind: "execution_output", isError: true }],
   }));
   const failedExec = evaluateCrossTurnGuards({
     rounds: 3,
@@ -204,7 +177,7 @@ test("evaluateCrossTurnGuards pauses on noProgressTurns>=3, maxRounds, failed-ex
   assert.ok(failedExec.triggers.includes("same_judge_reason"));
 });
 
-test("evaluateCrossTurnGuards distinguishes progressing write_stdin polls from stalled identical polls", () => {
+test("evaluateCrossTurnGuards distinguishes progressing background bash polls from stalled identical polls", () => {
   const usage = {
     input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
@@ -216,15 +189,18 @@ test("evaluateCrossTurnGuards distinguishes progressing write_stdin polls from s
         message: {
           role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
           stopReason: "toolUse", usage, timestamp: (idx + 1) * 1000,
-          content: [{ type: "toolCall", id: `tc${idx}`, name: "write_stdin", arguments: { session_id: 7, chars: "" } }],
+          content: [{ type: "toolCall", id: `tc${idx}`, name: "bash", arguments: { session_id: 7 } }],
         },
       },
       {
         type: "message", id: `r${idx}`, parentId: `a${idx}`, timestamp: new Date((idx + 1) * 1000 + 50).toISOString(),
         message: {
-          role: "toolResult", toolCallId: `tc${idx}`, toolName: "write_stdin", isError: false,
-          content: [{ type: "text", text: `Chunk ID: c${idx}\nWall time: ${(idx + 1) * 1.5} seconds\nSession 7 still running\nOutput:\n${out}` }],
-          details: { session_id: 7, running: true, chunk_id: `c${idx}`, wall_time_seconds: (idx + 1) * 1.5 },
+          role: "toolResult", toolCallId: `tc${idx}`, toolName: "bash", isError: false,
+          content: [{
+            type: "text",
+            text: `${out}\n\n[Command still running in background (session_id: 7, elapsed ${(idx + 1) * 1.5}s). Call bash({ session_id: 7 })]`,
+          }],
+          details: { session_id: 7, running: true, wall_time_seconds: (idx + 1) * 1.5 },
           timestamp: (idx + 1) * 1000 + 50,
         },
       },
@@ -240,7 +216,7 @@ test("evaluateCrossTurnGuards distinguishes progressing write_stdin polls from s
     rounds: 3, maxRounds: 50, previousNoProgressTurns: 0, previousStallStreak: 0, breakoutUsed: false,
     recentTurns: progressing.recentTurns, recentJudgeContinueReasons: [],
   });
-  assert.equal(decProgress.disposition, "normal", "progressing write_stdin polls must not trigger identical_activity_digest");
+  assert.equal(decProgress.disposition, "normal", "progressing bash polls must not trigger identical_activity_digest");
   assert.deepEqual(decProgress.triggers, []);
 
   const stalled = extractEvidenceWindow(buildPollEntries(["Still waiting...", "Still waiting..."]));
@@ -248,7 +224,7 @@ test("evaluateCrossTurnGuards distinguishes progressing write_stdin polls from s
     rounds: 2, maxRounds: 50, previousNoProgressTurns: 0, previousStallStreak: 0, breakoutUsed: false,
     recentTurns: stalled.recentTurns, recentJudgeContinueReasons: [],
   });
-  assert.equal(decStalled.disposition, "breakout", "identical write_stdin polls differing only in volatile headers still trigger stall");
+  assert.equal(decStalled.disposition, "breakout", "identical bash polls differing only in volatile footers still trigger stall");
   assert.deepEqual(decStalled.triggers, ["identical_activity_digest"]);
 
   // Direct read of changing image bytes at the same path must not stall, while identical PNG bytes still stall.

@@ -289,8 +289,8 @@ test("importOutputArchive preserves permissions, zero-byte copies, append-only s
   writeFileSync(execLog, "append-only-body", "utf8");
   const sharedCall: CapturedToolCall = {
     toolCallId: "call-exec",
-    toolName: "exec_command",
-    args: { cmd: "run" },
+    toolName: "bash",
+    args: { command: "run" },
     resultText: "tail",
     isError: false,
     resultTimestamp: 13,

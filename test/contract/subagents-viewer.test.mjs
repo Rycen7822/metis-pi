@@ -329,13 +329,22 @@ test("archived custom evidence and result-only tools remain available through th
 
 test("conversation respects registration and appearance opt-outs", async t => {
   const { rows } = popup(t, { inspect: async () => inspection("reader", [
-    { role: "assistant", content: [{ type: "toolCall", id: "foreign", name: "write", arguments: { path: "note.md", content: "text" } }] },
+    { role: "assistant", content: [
+      { type: "toolCall", id: "foreign", name: "write", arguments: { path: "note.md", content: "text" } },
+      { type: "toolCall", id: "foreign-exec", name: "exec_command", arguments: { host: "prod-1", script: "uptime" } },
+    ] },
     { role: "toolResult", toolCallId: "foreign", toolName: "write", isError: true,
       content: [{ type: "text", text: "FOREIGN_ERROR" }] },
+    { role: "toolResult", toolCallId: "foreign-exec", toolName: "exec_command", isError: false,
+      content: [{ type: "text", text: "UPTIME_OK" }] },
   ], { tool_renderers: {} }) });
   await nextTurn();
-  assert.match(rows().join("\n"), /FOREIGN_ERROR/);
-  assert.doesNotMatch(rows().join("\n"), /write failed|not written|Wrote note.md/);
+  const out = rows().join("\n");
+  assert.match(out, /FOREIGN_ERROR/);
+  assert.doesNotMatch(out, /write failed|not written|Wrote note.md/);
+  assert.match(out, /exec_command/);
+  assert.match(out, /prod-1/);
+  assert.doesNotMatch(out, /• Ran\b/, "unowned exec_command must not be hijacked in SubagentViewer");
   const native = popup(t, { appearance: { ...DEFAULT_CONFIG, enabled: false }, messages: { reader: [
     { role: "assistant", content: [{ type: "thinking", thinking: "VISIBLE_NATIVE_THOUGHT" },
       { type: "toolCall", id: "native", name: "codemode", arguments: { code: "text(1)" } }] },

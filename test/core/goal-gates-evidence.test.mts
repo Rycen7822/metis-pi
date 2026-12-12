@@ -174,7 +174,7 @@ test("extractEvidenceWindow flushes turns on goal-continuation custom messages s
   assert.equal(window.recentTurns[2]?.isEmptyReply, true);
 });
 
-test("extractEvidenceWindow classifies nonzero exec_command details.exit_code as failed exec even when isError is false", () => {
+test("extractEvidenceWindow classifies nonzero bash details.exit_code as failed exec even when isError is false", () => {
   const usage = {
     input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
@@ -185,15 +185,15 @@ test("extractEvidenceWindow classifies nonzero exec_command details.exit_code as
       message: {
         role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
         stopReason: "toolUse", usage, timestamp: i * 1000,
-        content: [{ type: "toolCall", id: `tc${i}`, name: "exec_command", arguments: { cmd: `missing_${i}` } }],
+        content: [{ type: "toolCall", id: `tc${i}`, name: "bash", arguments: { command: `missing_${i}` } }],
       },
     },
     {
       type: "message", id: `r${i}`, parentId: `a${i}`, timestamp: new Date(i * 1000 + 50).toISOString(),
       message: {
-        role: "toolResult", toolCallId: `tc${i}`, toolName: "exec_command", isError: false,
-        content: [{ type: "text", text: "Process exited with code 127\nOutput:\nnot found" }],
-        details: { output: "not found", exit_code: 127, chunk_id: `c${i}`, wall_time_seconds: 0.01 },
+        role: "toolResult", toolCallId: `tc${i}`, toolName: "bash", isError: false,
+        content: [{ type: "text", text: "not found\n\nCommand exited with code 127" }],
+        details: { output: "not found", exit_code: 127, wall_time_seconds: 0.01 },
         timestamp: i * 1000 + 50,
       },
     },
@@ -314,8 +314,8 @@ test("extractEvidenceWindow correlates sibling tool results before codemode expa
     const execResult = {
       type: "message", id: "r-ex", parentId: "a1", timestamp: new Date(1020).toISOString(),
       message: {
-        role: "toolResult", toolCallId: "ex1", toolName: "exec_command", isError: false,
-        content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail" }],
+        role: "toolResult", toolCallId: "ex1", toolName: "bash", isError: false,
+        content: [{ type: "text", text: "fail\n\nCommand exited with code 1" }],
         details: { exit_code: 1, output: "fail" }, timestamp: 1020,
       },
     };
@@ -327,7 +327,7 @@ test("extractEvidenceWindow correlates sibling tool results before codemode expa
           stopReason: "toolUse", usage, timestamp: 1000,
           content: [
             { type: "toolCall", id: "cm1", name: "codemode", arguments: { code: "r()" } },
-            { type: "toolCall", id: "ex1", name: "exec_command", arguments: { cmd: "false" } },
+            { type: "toolCall", id: "ex1", name: "bash", arguments: { command: "false" } },
           ],
         },
       },
@@ -339,12 +339,12 @@ test("extractEvidenceWindow correlates sibling tool results before codemode expa
     const turn = extractEvidenceWindow(makeSiblingEntries(order)).latestTurn!;
     assert.deepEqual(
       turn.tools.map(t => `${t.name}:${t.isError ? "err" : "ok"}`),
-      ["read:ok", "read:ok", "exec_command:err"],
+      ["read:ok", "read:ok", "bash:err"],
       `sibling correlation must be exact regardless of completion order (codemodeFirst=${order})`,
     );
   }
 
-  // Two sibling codemode calls whose Pi-1.7.0-shaped nested exec_command calls all failed via goalFailedNestedIds.
+  // Two sibling codemode calls whose nested bash calls all failed via goalFailedNestedIds.
   const doubleCm = [
     {
       type: "message", id: "a2", parentId: null, timestamp: new Date(2000).toISOString(),
@@ -364,8 +364,8 @@ test("extractEvidenceWindow correlates sibling tool results before codemode expa
         content: [{ type: "text", text: "done" }], details: { goalFailedNestedIds: ["cmA/1", "cmA/2"] }, timestamp: 2010,
         nestedCalls: {
           calls: [
-            { id: "cmA/1", name: "exec_command", arguments: { cmd: "bad1" }, status: "ok" },
-            { id: "cmA/2", name: "exec_command", arguments: { cmd: "bad2" }, status: "ok" },
+            { id: "cmA/1", name: "bash", arguments: { command: "bad1" }, status: "ok" },
+            { id: "cmA/2", name: "bash", arguments: { command: "bad2" }, status: "ok" },
           ],
         },
       },
@@ -376,7 +376,7 @@ test("extractEvidenceWindow correlates sibling tool results before codemode expa
         role: "toolResult", toolCallId: "cmB", toolName: "codemode", isError: false,
         content: [{ type: "text", text: "done" }], details: { goalFailedNestedIds: ["cmB/1"] }, timestamp: 2020,
         nestedCalls: {
-          calls: [{ id: "cmB/1", name: "exec_command", arguments: { cmd: "bad3" }, status: "ok" }],
+          calls: [{ id: "cmB/1", name: "bash", arguments: { command: "bad3" }, status: "ok" }],
         },
       },
     },

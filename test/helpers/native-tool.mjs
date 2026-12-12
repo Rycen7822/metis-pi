@@ -9,7 +9,7 @@ export function isolatedToolHost(ui = { requestRender() {} }) {
       this.markExecutionStarted();
     }
   }
-  for (const key of ["getCallRenderer", "getResultRenderer", "getRenderShell", "hasRendererDefinition", "render"]) {
+  for (const key of ["getCallRenderer", "getResultRenderer", "getRenderShell", "render"]) {
     Object.defineProperty(Host.prototype, key, Object.getOwnPropertyDescriptor(ToolExecutionComponent.prototype, key));
   }
   return Host;
