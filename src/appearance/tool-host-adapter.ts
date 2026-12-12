@@ -240,6 +240,7 @@ export function installAdapter(prototype: object, options: AdapterOptions): Adap
     // Unknown origin is not interpreted as permission to take over a renderer.
     const info = asRecord(options.getTools().find((tool) => asRecord(tool).name === name));
     const kind = toolPresentation(name, info.sourceInfo);
+    if (!kind) return;
     return selectToolPresentation({ name, kind, native: definition, result: () => current.result },
       { ...options, codemode: name === "codemode" && kind === "builtin" ? codemode : undefined });
   }

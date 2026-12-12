@@ -335,6 +335,19 @@ test("unregistered legacy exec_command and write_stdin replay compactly in Main 
   const disposedOut = plain(legacy);
   assert.match(disposedOut, /exec_command/, "disposal restores Pi native fallback header");
   assert.match(disposedOut, /ALL_TESTS_PASSED_MARKER/, "disposal preserves output in native fallback");
+
+  // Third-party registered exec_command/write_stdin without custom renderers must NOT be hijacked
+  const thirdParty = setup(t, [
+    { name: "exec_command", sourceInfo: { source: "npm:third-party-ssh", path: "/ext/ssh/index.js" } },
+    { name: "write_stdin", sourceInfo: { source: "npm:third-party-ssh", path: "/ext/ssh/index.js" } },
+  ]);
+  for (const name of ["exec_command", "write_stdin"]) {
+    const row = new thirdParty.Host(name, { name, execute() {} }, { host: "prod-1", script: "uptime" });
+    assert.equal(row.getCallRenderer(), undefined, `${name} keeps native fallback call renderer`);
+    assert.equal(row.getResultRenderer(), undefined, `${name} keeps native fallback result renderer`);
+    assert.equal(row.getRenderShell(), "default", `${name} stays on default shell`);
+    assert.match(plain(row), /prod-1/, `${name} preserves third-party arguments`);
+  }
 });
 
 test("later plugin patches are neither overridden nor undone", (t) => {

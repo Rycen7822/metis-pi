@@ -31,7 +31,7 @@ export function selectToolPresentation(input: {
 		ownedShellCallWrappers.add(renderCall as (...args: never[]) => unknown);
 		return { renderCall, renderResult: base.renderResult };
 	}
-	if ((name === "exec_command" || name === "write_stdin") && kind === undefined && !native?.renderCall && !native?.renderResult) {
+	if ((name === "exec_command" || name === "write_stdin") && kind === undefined && native === undefined) {
 		const base = renderers.bash;
 		const renderCall: Renderers["renderCall"] = (args, theme, ctx) => {
 			const rec = asRecord(args);
