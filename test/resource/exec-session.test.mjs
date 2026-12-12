@@ -8,8 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { getBundledToolBinaryPath } from "../../src/execution/native/binary.ts";
 import { createExecSessionManager } from "../../src/execution/exec/session-manager.ts";
 import { createBridgeSessionRuntime } from "../../src/execution/exec/bridge-session.ts";
-import { createExecCommandTool } from "../../src/execution/exec/command-tool.ts";
-import { selectToolPresentation } from "../../src/appearance/transcript/tool-presentation.ts";
+import { createEnhancedShellTool } from "../../src/execution/shell-tool.ts";
 import { temporaryDirectory } from "../helpers/temp-dir.mjs";
 import { captureBatch } from "../../src/condense/batch-capture.ts";
 import { packToolResult } from "../../src/condense/packing.ts";
@@ -69,32 +68,31 @@ test(
 
 
 
-test("exec call summaries follow the native receipt's shell without changing structured output", {
+test("manager.kill terminates running session, flushes final output, and is idempotent", {
   timeout: 15_000, skip: !nativeTest,
 }, async t => {
   const dir = temporaryDirectory(t);
-  fs.writeFileSync(join(dir, "sample.txt"), "SAMPLE\n");
   const { manager } = nativeExec(t);
-  const windows = process.platform === "win32";
-  const shell = windows ? join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "/bin/sh";
-  const args = { cmd: "cat ./sample.txt", shell, login: false };
-  const tool = createExecCommandTool(manager);
-  let partial;
-  const result = await tool.execute("shell-summary", args, undefined, update => { partial = update; }, { cwd: dir });
-  assert.equal(result.details.exit_code, 0);
-  assert.equal(result.details.output.trim(), "SAMPLE");
-  assert.ok(partial, "native execution publishes a partial receipt");
-  const theme = { fg: (_role, text) => text, bold: text => text };
-  for (const receipt of [undefined, partial, result]) {
-    if (receipt) assert.equal(Object.hasOwn(receipt.structuredContent, "posixShell"), false);
-    const view = selectToolPresentation({ name: tool.name, kind: "execution", native: tool, result: () => receipt }, {
-      renderers: {}, highlightOwnedCommand: lines => lines,
-    });
-    const call = view.renderCall(args, theme, { isPartial: receipt === partial }).render(100).join("\n");
-    const header = receipt === partial ? /Running|Exploring/ : /Ran|Explored/;
-    assert.match(call, header);
-    assert.match(call, windows || !receipt ? /cat .\/sample\.txt/ : /Read sample\.txt/);
-  }
+  const started = await manager.exec(
+    command(
+      "process.stdout.write('tick\\n'); setInterval(() => process.stdout.write('tick\\n'), 50);",
+      { yield_time_ms: 400, max_yield_time_ms: 400, exact_wait: true },
+    ),
+    dir,
+  );
+  assert.ok(started.session_id, "wall-clock exact_wait must yield even while stdout is chatty");
+  assert.equal(started.exit_code, undefined);
+  assert.match(started.output, /tick/);
+
+  const killed = await manager.kill({ session_id: started.session_id, grace_ms: 500 });
+  assert.equal(killed.terminated, true);
+  assert.equal(killed.session_id, undefined);
+  assert.equal(typeof killed.exit_code, "number");
+  assert.equal(manager.hasSession(started.session_id), false);
+
+  const again = await manager.kill({ session_id: started.session_id });
+  assert.equal(again.terminated, true);
+  assert.equal(again.exit_code, killed.exit_code);
 });
 
 test("a failed snapshot rejects and releases its wait callback without declaring the process exited", async () => {
@@ -306,26 +304,20 @@ createInterface({ input: process.stdin }).on("line", line => {
           (status === "running" ? "setInterval(()=>{},1000)" : `process.exitCode=${status}`),
       );
       fs.writeFileSync(join(directory, "package.json"), JSON.stringify({ scripts: { build: "node build.cjs" } }));
-      const tool = createExecCommandTool(manager);
-      const args = {
-        cmd: "npm run build",
-        workdir: directory,
-        shell: "/bin/sh",
-        login: false,
-        yield_time_ms: status === "running" ? 250 : 10_000,
-      };
-      const returned = await tool.execute(`status-${status}`, args, undefined, undefined, { cwd: directory });
+      const tool = createEnhancedShellTool("bash", directory, manager, { toolSummaryEnabled: false });
+      const args = { command: "npm run build", timeout: status === "running" ? 0.3 : 10 };
+      const returned = await tool.execute(`status-${status}`, args, undefined, undefined, { cwd: directory, isProjectTrusted: () => true });
       assert.equal(returned.details.exit_code, status === "running" ? undefined : status);
       const batch = captureBatch(
-        { content: [{ type: "toolCall", id: `status-${status}`, name: "exec_command", arguments: args }] },
+        { content: [{ type: "toolCall", id: `status-${status}`, name: "bash", arguments: args }] },
         [{ ...returned, toolCallId: `status-${status}`, timestamp: 1 }],
         1,
         1,
       );
       const packed = packToolResult(batch.toolCalls[0]);
-      if (status === 0) assert.ok(packed, "successful exec still takes the local packing path");
-      else assert.equal(packed, undefined, `${status} exec must preserve its diagnostics`);
-      if (returned.details.session_id) manager.terminateSession(returned.details.session_id);
+      if (status === 0) assert.ok(packed, "successful bash still takes the local packing path");
+      else assert.equal(packed, undefined, `${status} bash must preserve its diagnostics`);
+      if (returned.details.session_id) await manager.kill({ session_id: returned.details.session_id, grace_ms: 500 });
     }
     const small = await manager.exec(
       command("process.stdout.write('small')", { archiveDirectory: directory, yield_time_ms: 10_000 }),
@@ -403,7 +395,7 @@ createInterface({ input: process.stdin }).on("line", line => {
             manager.write({ session_id: running.session_id, yield_time_ms: 5000 }, controller.signal, () => {
               if (directories.length) controller.abort();
             }),
-            /write_stdin aborted|exec_command aborted/,
+            /Command aborted/,
           );
           assert.equal(manager.listSessions().length, 1, "cancelling the wait leaves the actual process running");
           assert.ok(directories.some((path) => fs.existsSync(path)));
@@ -458,7 +450,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       );
       assert.equal(failed, true);
       assert.equal(manager.hasSession(1), false);
-      await assert.rejects(manager.write({ session_id: 1 }), /Unknown process id 1/);
+      await assert.rejects(manager.write({ session_id: 1 }), /Unknown session_id 1/);
     },
   );
 

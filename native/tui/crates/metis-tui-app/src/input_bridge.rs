@@ -21,8 +21,8 @@ pub fn tty_seq_to_widget_key(seq: &str, ctx: KeyContext) -> Option<KeyEvent> {
         return None;
     }
 
-    // Preserve literal legacy ESC+<letter> Alt chords (e.g. Alt+P in BtwPanel, Alt+W/Q/E/R in
-    // BackgroundShellWidget) before `parse_key`'s readline `alt+up`/`alt+down` aliases.
+    // Preserve literal legacy ESC+<letter> Alt chords (e.g. Alt+P in BtwPanel) before
+    // `parse_key`'s readline `alt+up`/`alt+down` aliases.
     let raw_bytes = seq.as_bytes();
     if !ctx.kitty_active
         && raw_bytes.len() == 2

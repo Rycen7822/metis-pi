@@ -8,7 +8,7 @@ use metis_tui_protocol::{
     ViewOpenPayload, ViewStatePatchPayload, WidgetPlacement, WireEnvelope, WireLimits,
 };
 use metis_tui_widgets::{
-    ActivityPhase, BackgroundShellWidget, CodexFooter, CodexHeader, CondenseProgressWidget,
+    ActivityPhase, CodexFooter, CodexHeader, CondenseProgressWidget,
     ContextUsageDisplay, ContextUsageSource, ExtensionStatus, FooterSnapshot, GitChangeSummary,
     OutputSpeedKind, OutputSpeedSample, OutputSpeedTracker, SubagentWidget, ThinkingDisplayMode,
     WorkingIndicator, WorkingSnapshot,
@@ -17,7 +17,7 @@ use metis_tui_widgets::{
 use crate::history::{DocStore, EntryKind, PageApplyOutcome};
 use crate::json_util::{bool_field, f64_field, str_field, u64_field};
 use crate::panels::{
-    parse_bg_shell_lines, parse_condense_progress, parse_subagent_widget_lines,
+    parse_condense_progress, parse_subagent_widget_lines,
 };
 
 const MAX_NOTIFICATIONS: usize = 8;
@@ -149,7 +149,6 @@ pub struct AppStore {
     pub widgets_above: Vec<(String, Vec<String>)>,
     pub widgets_below: Vec<(String, Vec<String>)>,
     pub subagent_widget: SubagentWidget,
-    pub bg_shell: BackgroundShellWidget,
     pub condense_progress: CondenseProgressWidget,
     pub notifications: VecDeque<ToastNotification>,
     pub transient_banner: Option<(String, Instant)>,
@@ -210,7 +209,6 @@ impl AppStore {
             widgets_above: Vec::new(),
             widgets_below: Vec::new(),
             subagent_widget: SubagentWidget::new(),
-            bg_shell: BackgroundShellWidget::new(),
             condense_progress: CondenseProgressWidget {
                 active: false,
                 phase: String::new(),
@@ -490,7 +488,6 @@ impl AppStore {
         self.reset_active_run_state();
         self.pending_steering.clear();
         self.pending_follow_up.clear();
-        self.bg_shell.sessions.clear();
         self.subagent_widget.agents.clear();
         self.doc.close_active_thinking(Instant::now());
         let summary = summarize_disconnect_diagnostics(&diagnostics);
@@ -1057,13 +1054,6 @@ impl AppStore {
                     .lines
                     .as_deref()
                     .map(parse_subagent_widget_lines)
-                    .unwrap_or_default();
-            }
-            "codex-background-bashes" | "metis-background-shells" => {
-                self.bg_shell.sessions = p
-                    .lines
-                    .as_deref()
-                    .map(parse_bg_shell_lines)
                     .unwrap_or_default();
             }
             "context-prune-progress" | "metis-condense-progress" | "pruner-progress" => match p.lines {

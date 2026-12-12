@@ -1021,36 +1021,6 @@ fn metis_feature_panels_key_and_mouse_interactions() {
         })
     );
 
-    let mut bg = BackgroundShellWidget::new();
-    bg.sessions = vec![
-        BgShellSession {
-            id: 1,
-            command: "npm run dev".into(),
-            running: true,
-            terminating: false,
-            exit_code: None,
-            output_tail: "ready on :3000".into(),
-            updated_ago_secs: 5,
-        },
-        BgShellSession {
-            id: 2,
-            command: "cargo watch".into(),
-            running: false,
-            terminating: false,
-            exit_code: Some(0),
-            output_tail: "ok".into(),
-            updated_ago_secs: 120,
-        },
-    ];
-    let mut bbuf = CellBuffer::new(90, 10);
-    let bb_bounds = bbuf.bounds();
-    bg.render(&mut bbuf, bb_bounds, &theme);
-    assert_eq!(bg.handle_key(KeyEvent::alt('w')), Some(BgShellAction::ToggledFold(false)));
-    assert_eq!(bg.handle_key(KeyEvent::alt('e')), Some(BgShellAction::SelectedSession(2)));
-    assert_eq!(bg.handle_key(KeyEvent::alt('q')), Some(BgShellAction::SelectedSession(1)));
-    assert_eq!(bg.handle_key(KeyEvent::alt('r')), Some(BgShellAction::CloseSession(1)));
-    assert_eq!(bg.handle_mouse(MouseEvent::left_click(2, 0)), Some(BgShellAction::ToggledFold(true)));
-
     let mut cf = CondenseFormModal::default_pruner_form();
     cf.handle_key(KeyEvent::named(KeyCode::Enter));
     match cf.handle_key(KeyEvent::ctrl('s')) {
@@ -1562,10 +1532,27 @@ fn parity_exec_command_write_stdin_subagent_and_codemode_missing_result() {
         .map(|r| r.plain_text())
         .collect();
     assert!(
-        stdin_text[0].contains("↳ Interacted with background terminal session 42"),
+        stdin_text[0].contains("↳ Interacted with background shell session 42"),
         "got: {:?}",
         stdin_text
     );
+
+    for (summary, expected) in [
+        ("#42 (poll)", "Waited for background shell #42"),
+        ("#42 (input)", "↳ Interacted with background shell #42"),
+        ("#42 (kill)", "Stopped background shell #42"),
+    ] {
+        let mut bg_bash = CompactToolCard::new("tc-bg", "bash");
+        bg_bash.args_summary = Some(summary.into());
+        bg_bash.status = ToolCardStatus::Succeeded { duration_ms: None };
+        bg_bash.output_preview = "ok\n".into();
+        let rows: Vec<String> = bg_bash
+            .render_rows(90, &theme, false, ColorCapability::TrueColor)
+            .iter()
+            .map(|r| r.plain_text())
+            .collect();
+        assert!(rows[0].contains(expected), "summary={summary} got: {:?}", rows);
+    }
 
     let mut wait_card = CompactToolCard::new("tc-wait", "subagents_wait_agent");
     wait_card.args_summary = Some("worker-1".into());

@@ -31,7 +31,7 @@
 | 工具 | 参考 |
 | --- | --- |
 | `tool_search` | [发现工具和读取参数定义](features/tool-discovery.md) |
-| `exec_command`、`write_stdin`、`change_reasoning` | [执行与会话](execution.md) |
+| `bash` / `powershell`（增强 `tty`、后台 `session_id`、`stdin`、`kill`）、`change_reasoning` | [执行与会话](execution.md) |
 | `edit`、`write` 的 `then_run` | [修改后执行命令](features/action-fusion.md) |
 | `context_tree_query` | [原文查询](features/condense.md#原文与分页恢复) |
 | `goal`、`update_plan`、`subagents_*`、`ask_user_question` | [目标](features/goal.md)、[委派](subagents/native.md)、[提问](features/ask-user-question.md) |
@@ -44,7 +44,6 @@
 | --- | --- |
 | Ctrl+C | 全屏有应用选区时[复制](features/selection-copy.md)；无选区时交给 Pi。 |
 | Ctrl+O、Ctrl+T、Esc | 展开工具输出、切换思考显示、中断。 |
-| Alt+W、Alt+Q、Alt+E、Alt+R | 展开后台 shell、上一项、下一项、关闭。可在 `[execution.ui]` 修改。 |
 | 单击工具行或 skill 标题 | 切换展开。思考块另有[鼠标操作](features/display.md#思考块)。 |
 | Ctrl+End | 在全屏[跳到最新消息](features/interface.md#全屏历史与留白)。 |
 

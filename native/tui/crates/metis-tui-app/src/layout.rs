@@ -202,8 +202,6 @@ pub fn render_fullscreen_frame_into(
         .subagent_widget
         .render_rows_at(content_x, 0, usize::from(content_w), theme);
     let subagent_h = (subagent_rows.len() as u16).min(6);
-    let bg_shell_rows = ctx.store.bg_shell.render_rows(usize::from(content_w), theme);
-    let bg_shell_h = (bg_shell_rows.len() as u16).min(10);
 
     let disconnected_h = u16::from(ctx.store.connection.is_disconnected());
     let toast_lines = ctx
@@ -269,7 +267,6 @@ pub fn render_fullscreen_frame_into(
         + working_h
         + condense_h
         + subagent_h
-        + bg_shell_h
         + above_widget_h
         + composer_box_h
         + autocomplete_h
@@ -476,20 +473,6 @@ pub fn render_fullscreen_frame_into(
     }
     if !subagent_painted {
         ctx.store.subagent_widget.clear_hits();
-    }
-    let mut bg_shell_painted = false;
-    if bg_shell_h > 0 && y < dock.bottom().saturating_sub(footer_h + 1) {
-        let avail = dock.bottom().saturating_sub(y + footer_h + 1).min(bg_shell_h);
-        if avail > 0 {
-            y += ctx
-                .store
-                .bg_shell
-                .paint_precomputed(buf, Rect::new(content_x, y, content_w, avail), &bg_shell_rows);
-            bg_shell_painted = true;
-        }
-    }
-    if !bg_shell_painted {
-        ctx.store.bg_shell.clear_area();
     }
 
     y = paint_extension_widgets(

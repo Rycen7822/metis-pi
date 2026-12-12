@@ -54,6 +54,7 @@ export interface ViewContext {
   /** Persisted final tool duration; available after execution ends. */
   readonly durationMs?: number;
   readonly isError?: boolean;
+  readonly isBackground?: boolean;
   /** Host lifecycle: a final result exists (call slot may collapse). */
   readonly hasResult?: boolean;
   readonly expanded?: boolean;

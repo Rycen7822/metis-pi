@@ -84,8 +84,8 @@
     "1b882e173fcdb1f508c298c444bd54046b9429ae7ce0254e911c21a689ae8e0f"
   ],
   "native/tui/crates/metis-tui-app/src/input_bridge.rs": [
-    "e3d63047f0b495c9c56f1272906d40a0748b08a9c658ea7d77656a3cb4581b65",
-    "b1f254efd449f9518dcf43ee98fa29dee9a2cba6dc46dab132ae1191261cb2d7"
+    "2032ae99316952e1a6bcd6e8d3eea8ea0a68d485a9cb5088bbbc7c78536141fe",
+    "807b3af572e6f316c5f03f6c6da7e1503c90ba7c21ed7a271a1ab52558957253"
   ],
   "native/tui/crates/metis-tui-app/src/ipc.rs": [
     "b9f5676517090560156dba704585c03710ae19b37d5c39ee3a1b7364be3ff6be",
@@ -759,10 +759,6 @@
     "e0df4102180aecf1c3bcfade959ad0e9c4b49b99d25f8bfb72b374d6b168374e",
     "2286dac286336bd0e004608a225179193dc30131232dc097a681088a0b858cc4",
     "d3c0076082add2b222ed25dbd5c370b99f83775423c93f9da10b6f5c711c783f"
-  ],
-  "native/tui/crates/metis-tui-widgets/src/metis_panels/bg_shell.rs": [
-    "9b0ae0163f48c573bc7487b2bdcc2ba67a1af7e700e8e18575bf2efed033c114",
-    "75ab86bb0a585d59afc428de03316206b1b9cdfdb31fbfbb1275253570493053"
   ],
   "native/tui/crates/metis-tui-widgets/src/metis_panels/btw.rs": [
     "5d7332276720b8f6cfbdcdf6cdf59506e0d872a96091d05538486a3ce9beaf85"

@@ -177,17 +177,6 @@ autoReasoning = false
 # 原生 helper 目录；空字符串使用包内默认路径。
 customRustBinariesDir = ""
 
-# 工具显示与后台 shell 面板；快捷键修改后重启。
-[execution.ui]
-toolRenaming = true
-backgroundShellWidget = true
-# 面板：展开 / 上一项 / 下一项 / 关闭。
-# 上一项若与宿主冲突，可将 alt+q 改成 alt+u。
-backgroundShellToggleShortcut = "alt+w"
-backgroundShellPrevShortcut = "alt+q"
-backgroundShellNextShortcut = "alt+e"
-backgroundShellCloseShortcut = "alt+r"
-
 
 # =============================================================================
 # 3. MCP 连接策略

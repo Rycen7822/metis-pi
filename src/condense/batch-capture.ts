@@ -178,10 +178,11 @@ export function captureToolResult(
     ...(hasProtectedNestedResults(match?.details)
       ? { nestedProtected: true, nestedRootToolCallId: match?.details?.cellParentToolCallId ?? toolCallId }
       : {}),
-    ...(toolName === "exec_command" && typeof match?.details?.exit_code === "number"
+    ...(["bash", "powershell", "exec_command"].includes(toolName) && typeof match?.details?.exit_code === "number"
       ? { exitCode: match.details.exit_code }
       : {}),
-    ...(["bash", "exec_command", "write_stdin"].includes(toolName) && typeof match?.details?.fullOutputPath === "string"
+    ...(match?.details?.running === true ? { running: true } : {}),
+    ...(["bash", "powershell", "exec_command", "write_stdin"].includes(toolName) && typeof match?.details?.fullOutputPath === "string"
       ? {
           outputArchive: {
             path: match.details.fullOutputPath,

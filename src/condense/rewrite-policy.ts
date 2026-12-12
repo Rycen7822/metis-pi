@@ -119,11 +119,22 @@ export function summaryRequestCost(primary: Model | undefined, model: Model, inp
   };
 }
 
+export function isIdleShellPoll(toolName: string, args: Record<string, unknown> | undefined): boolean {
+  return (toolName === "bash" || toolName === "powershell")
+    && args?.session_id !== undefined
+    && !(typeof args.stdin === "string" && args.stdin.length > 0)
+    && args.kill !== true;
+}
+
 /** A completed useful tool round, not polling, a failed request, or a maintenance callback. */
 export function isUsefulWork(message: any, results: any[]): boolean {
   if (message?.role !== "assistant" || ["error", "aborted", "length"].includes(message.stopReason)) return false;
-  const calls = new Set((message.content ?? []).filter((block: any) => block.type === "toolCall").map((block: any) => block.id));
+  const calls = new Map<string, Record<string, unknown> | undefined>();
+  for (const block of message.content ?? []) {
+    if (block?.type === "toolCall") calls.set(block.id, block.arguments);
+  }
   return results.some(result => calls.has(result.toolCallId) && !result.isError && !idleTools.has(result.toolName)
+    && !isIdleShellPoll(result.toolName, calls.get(result.toolCallId))
     && (result.toolName !== "exec_command" || result.details?.exit_code === 0));
 }
 

@@ -1,7 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { installAdapter, type AdapterHandle } from "./tool-host-adapter.ts";
 import { makeCodemodeRenderers } from "./transcript/codemode-view.ts";
-import { createOwnedCommandStyle } from "./transcript/tool-presentation.ts";
 import { installTranscriptDecorations, type DecorationHandle, type ThinkingPolicy, type TranscriptAdapterInput } from "./transcript/adapter.ts";
 import { createTranscriptSurface } from "./transcript/surface.ts";
 import { provideEmbeddedTranscripts, type EmbeddedSource } from "./transcript/embedded.ts";
@@ -306,7 +305,6 @@ export function activate(pi: AppearanceAPI, bindings: Bindings): { whenReady(): 
           expandHint: bindings.expandHint,
           resolve,
         }),
-      ...createOwnedCommandStyle(bindings, session.colorLevel),
     });
     if (!handle.installed)
       ctx.ui.notify(`metis-pi: ${handle.reason}. Compact transcript was not installed.`, "warning");

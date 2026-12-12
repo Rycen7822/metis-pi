@@ -55,10 +55,6 @@ pub struct AppearanceConfig {
     pub selection_copy_ctrl_c: bool,
     pub glyphs_text_presentation: bool,
     pub glyphs_include: Vec<char>,
-    pub bg_shell_toggle_shortcut: String,
-    pub bg_shell_prev_shortcut: String,
-    pub bg_shell_next_shortcut: String,
-    pub bg_shell_close_shortcut: String,
 }
 
 impl Default for AppearanceConfig {
@@ -96,10 +92,6 @@ impl Default for AppearanceConfig {
             selection_copy_ctrl_c: true,
             glyphs_text_presentation: true,
             glyphs_include: Vec::new(),
-            bg_shell_toggle_shortcut: "alt+w".to_string(),
-            bg_shell_prev_shortcut: "alt+q".to_string(),
-            bg_shell_next_shortcut: "alt+e".to_string(),
-            bg_shell_close_shortcut: "alt+r".to_string(),
         }
     }
 }
@@ -323,26 +315,6 @@ impl AppearanceConfig {
                         }
                     }
                     self.glyphs_include = chars;
-                }
-            }
-            ("execution.ui", "backgroundShellToggleShortcut") => {
-                if let Some(s) = parse_string(val) {
-                    self.bg_shell_toggle_shortcut = s.to_ascii_lowercase();
-                }
-            }
-            ("execution.ui", "backgroundShellPrevShortcut") => {
-                if let Some(s) = parse_string(val) {
-                    self.bg_shell_prev_shortcut = s.to_ascii_lowercase();
-                }
-            }
-            ("execution.ui", "backgroundShellNextShortcut") => {
-                if let Some(s) = parse_string(val) {
-                    self.bg_shell_next_shortcut = s.to_ascii_lowercase();
-                }
-            }
-            ("execution.ui", "backgroundShellCloseShortcut") => {
-                if let Some(s) = parse_string(val) {
-                    self.bg_shell_close_shortcut = s.to_ascii_lowercase();
                 }
             }
             _ => {}
@@ -606,8 +578,6 @@ peekLines = 10
 [appearance.glyphs]
 textPresentation = true
 include = ["★", "⚙", "a"]
-[execution.ui]
-backgroundShellPrevShortcut = "alt+u"
 "#;
         let cfg = AppearanceConfig::parse_toml(toml);
         assert_eq!(cfg.fullscreen_margin_x, 4);
@@ -620,7 +590,6 @@ backgroundShellPrevShortcut = "alt+u"
         assert_eq!(cfg.thinking_completed, ThinkingCompletedPolicy::Full);
         assert_eq!(cfg.thinking_peek_lines, 10);
         assert_eq!(cfg.glyphs_include, vec!['★', '⚙']);
-        assert_eq!(cfg.bg_shell_prev_shortcut, "alt+u");
     }
 
     #[test]

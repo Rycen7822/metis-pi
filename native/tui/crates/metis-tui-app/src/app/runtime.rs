@@ -374,9 +374,6 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         if !self.state.store.subagent_widget.agents.is_empty() {
             return Some("subagent widget active");
         }
-        if !self.state.store.bg_shell.sessions.is_empty() {
-            return Some("background shell session running");
-        }
         if self.state.store.condense_progress.active {
             return Some("condense operation in progress");
         }

@@ -684,8 +684,29 @@ fn format_tool_args_summary(tool_name: &str, args: &Value) -> Option<String> {
         };
         return Some(format!("{p}{suffix}"));
     }
-    if lower == "exec_command" || lower == "exec-command" {
-        return str_field(args, &["cmd", "command"]);
+    if lower == "bash" || lower == "powershell" || lower == "exec_command" || lower == "exec-command" {
+        if let Some(cmd) = str_field(args, &["command", "cmd"]) {
+            return Some(if args.get("tty").and_then(Value::as_bool) == Some(true) {
+                format!("[tty] {cmd}")
+            } else {
+                cmd
+            });
+        }
+        let sid = args
+            .get("session_id")
+            .or_else(|| args.get("sessionId"))
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(ToString::to_string)));
+        if let Some(id) = sid {
+            if args.get("kill").and_then(Value::as_bool) == Some(true) {
+                return Some(format!("#{id} (kill)"));
+            }
+            let has_input = args
+                .get("stdin")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            return Some(if has_input { format!("#{id} (input)") } else { format!("#{id} (poll)") });
+        }
+        return None;
     }
     if lower == "write_stdin" {
         let sid = args

@@ -141,9 +141,18 @@ export function summarizeToolArgsFor(
 	if (lower === "bash" || lower === "powershell" || lower === "exec_command" || lower === "exec-command") {
 		const rawCmd = typeof rec.command === "string" ? rec.command : typeof rec.cmd === "string" ? rec.cmd : "";
 		const cmd = rawCmd.replace(/\r\n?/g, "\n").trim();
-		if (!cmd) return undefined;
-		const cap = Math.max(maxChars, 600);
-		return cmd.length > cap ? `${cmd.slice(0, cap - 1)}…` : cmd;
+		if (cmd) {
+			const cap = Math.max(maxChars, 600);
+			const text = cmd.length > cap ? `${cmd.slice(0, cap - 1)}…` : cmd;
+			return rec.tty === true ? `[tty] ${text}` : text;
+		}
+		const sid = rec.session_id ?? rec.sessionId;
+		if (typeof sid === "number" || typeof sid === "string") {
+			if (rec.kill === true) return `#${sid} (kill)`;
+			const stdin = typeof rec.stdin === "string" ? rec.stdin : "";
+			return stdin.length > 0 ? `#${sid} (input)` : `#${sid} (poll)`;
+		}
+		return undefined;
 	}
 	if (lower === "write_stdin") {
 		const sid = rec.session_id ?? rec.sessionId;

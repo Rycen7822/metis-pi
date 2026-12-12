@@ -62,18 +62,12 @@ Metis 偏好只存全局 `<agentDir>/metis-pi.toml`（默认 `~/.pi/agent`，跟
 | `glyphs.textPresentation` | `true` | 为指定符号请求文字字形，语义文本保持原样。 |
 | `glyphs.include` | `[]` | 额外单个非 ASCII 字符；去重后最多 32 项。 |
 
-## `[execution.tools]` / `[execution.ui]`
+## `[execution.tools]`
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
 | `tools.autoReasoning` | `false` | 可选 run 内推理等级调整。 |
 | `tools.customRustBinariesDir` | `""` | 自定义命令执行桥目录，文件名为 `metis_exec_bridge`（Windows 加 `.exe`）；空字符串使用包内路径。 |
-| `ui.toolRenaming` | `true` | 执行工具的自定义显示。 |
-| `ui.backgroundShellWidget` | `true` | 后台 shell 面板。 |
-| `ui.backgroundShellToggleShortcut` | `"alt+w"` | 展开面板。 |
-| `ui.backgroundShellPrevShortcut` | `"alt+q"` | 上一项；与宿主冲突时可改 `"alt+u"`。 |
-| `ui.backgroundShellNextShortcut` | `"alt+e"` | 下一项。 |
-| `ui.backgroundShellCloseShortcut` | `"alt+r"` | 关闭面板。 |
 
 ## `[mcp]`
 
@@ -423,4 +417,4 @@ provider 缓存用 `/reload` 刷新；独立 MCP 需重启。普通环境变量�
 | `[usage].enabled` / `rememberView` / `rememberPeriod` / `exportDir` | 启用 `/usage` 用量仪表盘；可选跨会话记忆上次视图与时间窗口，并指定 `[e]` 导出 CSV/JSON 的目录（留空默认系统临时目录）。 |
 | `[contextView].enabled` / `iconStyle` / `mapCols` / `mapRows` | 启用 `/context [usage\|injections]` 上下文透视；`iconStyle` 支持 `Square` / `Circle` / `CC` / `Nerd`（面板内按 `i` 自动保存），网格维度范围 `4..64`。 |
 | `[sessionStorage].format` / `synchronous` | 新建会话存储格式：`format` 支持 `"jsonl"`（默认）或 `"sqlite"`（单文件 `.db`，启用 Zstd 字典、冷区合块与二进制附件内联）；`synchronous` 支持 `"normal"`（默认，WAL + 空闲 `PASSIVE` checkpoint）或 `"full"`。已有 `.jsonl` 与 `.db` 均透明可读，亦可用 `metis session dump / export / migrate` 处理。 |
-| `[toolSummary].enabled` | 默认 `true`。开启后为 `bash`、`exec_command`、`codemode` 注入必填 `toolSummary` 参数，在 `codemode` 内启用 `toolSummary("目的", async (s) => { ... })` 多阶段分组，Rust TUI 对分组显示 `⬩` 黄色摘要（全成功绿、全失败红、部分成败深灰）；任意自定义工具传入 `toolSummary` 也会自动识别。关闭时不注入参数与提示词，历史会话仍只读兼容。 |
+| `[toolSummary].enabled` | 默认 `true`。开启后为 `bash`、`codemode` 注入必填 `toolSummary` 参数，在 `codemode` 内启用 `toolSummary("目的", async (s) => { ... })` 多阶段分组，Rust TUI 对分组显示 `⬩` 黄色摘要（全成功绿、全失败红、部分成败深灰）；任意自定义工具传入 `toolSummary` 也会自动识别。关闭时不注入参数与提示词，历史会话仍只读兼容。 |

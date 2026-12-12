@@ -4,7 +4,7 @@ import { asRecord, TOOL_NAMES, type ToolName } from "../presentation/tool-names.
 import type { Component, Palette, Renderers, ViewContext, ViewOptions } from "../presentation/contracts.ts";
 import { decorationRow, copySourceFor, publishRows, publishedRowsOf, registerProduct, releaseCopyCache } from "../selection-copy/model.ts";
 import { toolPresentation } from "../presentation/tool-source.mjs";
-import { selectToolPresentation, type OwnedCommandStyle } from "./transcript/tool-presentation.ts";
+import { selectToolPresentation } from "./transcript/tool-presentation.ts";
 import type { NestedRendererLookup } from "./transcript/codemode-view.ts";
 
 // Compact presentation for Pi’s native ToolExecutionComponent, with observation-only codemode helper metadata.
@@ -20,7 +20,7 @@ const CONTEXTS_KEY = Symbol.for("metis-pi.native-renderer-contexts.v1");
 const shared = globalThis as unknown as Record<symbol, unknown>;
 const LOOKUP_CONTEXTS = (shared[CONTEXTS_KEY] ??= new WeakMap<object, WeakRef<object>>()) as WeakMap<object, WeakRef<object>>;
 type RegisteredRenderers = { name: string; call: unknown; result: unknown; shell: unknown };
-export interface AdapterOptions extends OwnedCommandStyle {
+export interface AdapterOptions {
   getTools(): readonly unknown[];
   enabled(): boolean;
   renderers: Record<ToolName, Renderers>;

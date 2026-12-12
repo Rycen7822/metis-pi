@@ -392,6 +392,7 @@ export interface CapturedToolCall {
 	fusionCommand?: { command: string; output: string };
   /** Undefined for running or legacy exec results; only a confirmed zero exit permits packing. */
   exitCode?: number;
+  running?: boolean;
   /** Provenance of an execution-layer archive, distinct from captured display text. */
   archiveSource?: "command-output" | "fused-command-output" | "fusion-journal";
   archiveComplete?: boolean;

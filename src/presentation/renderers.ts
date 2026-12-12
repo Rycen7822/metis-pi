@@ -339,8 +339,23 @@ export function makeRenderers(
           // Pi passes the same args in both slots; merge so title builders can read args from either source.
           const merged: ViewContext = ctx.args === undefined ? { ...ctx, args } : ctx;
           if (SHELL.has(name)) {
-            const command = string(asRecord(args).command);
-            const summary = name === "bash" ? summarizeShellCommand(command) : undefined;
+            const record = asRecord(args);
+            const command = string(record.command);
+            const sessionId = typeof record.session_id === "number" ? record.session_id : undefined;
+            if (!command && sessionId !== undefined) {
+              const bullet = toolBullet(merged, theme);
+              const partial = merged.isPartial !== false;
+              const action = record.kill === true
+                ? (partial ? "Stopping" : "Stopped")
+                : typeof record.stdin === "string" && record.stdin.length > 0
+                  ? (partial ? "Interacting with" : "Interacted with")
+                  : (partial ? "Waiting for" : "Waited for");
+              return component(
+                `${bullet} ${theme.fg("toolTitle", theme.bold(`${action} background shell`))} ${theme.fg("muted", `#${sessionId}`)}`,
+                ctx,
+              );
+            }
+            const summary = name === "bash" && record.tty !== true ? summarizeShellCommand(command) : undefined;
             if (summary && summary.actions.length
                 && summary.actions.every(action => action.kind === "read" || action.kind === "search" || action.kind === "find")) {
               const rows: ExplorationRow[] = summary.actions.map(action => action.kind === "read"
@@ -361,7 +376,7 @@ export function makeRenderers(
                 name,
                 bullet,
                 title,
-                args: asRecord(args),
+                args: record,
                 options: { isPartial: merged.isPartial, expanded: merged.expanded },
                 theme,
                 context: merged,
@@ -369,7 +384,7 @@ export function makeRenderers(
                 colorLevel: colorFor(merged),
               });
             }
-            return component(shellCallText(bullet, title, asRecord(args), merged, theme, paint), ctx);
+            return component(shellCallText(bullet, title, record, merged, theme, paint), ctx);
           }
           if (name === "write") {
             // Call slot ALWAYS owns a structured header: it stays visible through

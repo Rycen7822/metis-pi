@@ -82,8 +82,8 @@ for (const reverseOrder of [false, true])
       }
       const tools = session.extensionRunner.getAllRegisteredTools().map((tool) => tool.definition);
       assert.ok(
-        tools.find((tool) => tool.name === "exec_command"),
-        "terminal remains available when fusion is disabled",
+        tools.find((tool) => tool.name === "bash" && tool.parameters?.properties?.tty),
+        "enhanced bash remains available when fusion is disabled",
       );
       for (const name of ["edit", "write"])
         assert.equal(Boolean(tools.find((tool) => tool.name === name)?.parameters.properties.then_run), !disabled);

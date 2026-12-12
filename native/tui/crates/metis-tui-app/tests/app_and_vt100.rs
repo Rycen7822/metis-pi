@@ -1136,24 +1136,6 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
 
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
-        Some(6),
-        Message::Widget(WidgetPayload {
-            key: "codex-background-bashes".into(),
-            lines: Some(vec![
-                json!([{ "id": 7, "command": "cargo watch", "running": true, "outputTail": "ok" }]).to_string(),
-            ]),
-            placement: WidgetPlacement::AboveEditor,
-        }),
-    ));
-    let bg_cmds = app.handle_key_sequence("\x1bw", ctx, t0);
-    assert!(matches!(
-        bg_cmds.as_slice(),
-        [AppCommand::SendEnvelope(e)]
-            if matches!(&e.message, Message::Action(a) if a.target == "bg_shell" && a.kind == "toggle")
-    ));
-
-    let _ = app.handle_host_envelope(WireEnvelope::control(
-        None,
         Some(7),
         Message::Widget(WidgetPayload {
             key: "metis-condense-progress".into(),
@@ -1430,39 +1412,6 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
             )
     ));
     let _ = app.handle_key_sequence("\x1b", ctx, t0);
-
-    let _ = app.handle_host_envelope(WireEnvelope::control(
-        None,
-        Some(3),
-        Message::ViewOpen(ViewOpenPayload {
-            view_id: "bg_shell".into(),
-            kind: NativeViewKind::BgShell,
-            title: "Background Shell".into(),
-            generation: 1,
-            state: json!({
-                "open": true,
-                "folded": false,
-                "activeSessionId": 2,
-                "sessions": [
-                    { "id": 1, "command": "make", "status": "exited", "exitCode": 0, "tailLines": ["ok"] },
-                    { "id": 2, "command": "watch", "status": "running", "tailLines": ["l1", "l2"] }
-                ]
-            }),
-        }),
-    ));
-    assert!(!app.store.bg_shell.folded);
-    assert_eq!(app.store.bg_shell.active_session_id, Some(2));
-    assert!(!app.store.bg_shell.sessions[0].running);
-    assert_eq!(app.store.bg_shell.sessions[1].output_tail, "l1\nl2");
-    let _ = app.handle_host_envelope(WireEnvelope::control(
-        None,
-        Some(4),
-        Message::ViewClose(ViewClosePayload {
-            view_id: "bg_shell".into(),
-            reason: Some("empty".into()),
-        }),
-    ));
-    assert!(app.store.bg_shell.sessions.is_empty());
 
     let parsed_lines = parse_subagent_widget_lines(&[
         "Subagents · 2 active".into(),

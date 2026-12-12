@@ -802,14 +802,21 @@ impl CompactToolCard {
         let bullet_style = self.status.bullet_style(theme);
         let decor_n = usize::from(!header_prefix.is_empty()) + 1;
 
-        if self.tool_name.eq_ignore_ascii_case("write_stdin") {
-            let summary_raw = self.args_summary.as_deref().unwrap_or("").trim();
-            let interacted = summary_raw.ends_with("(input)");
-            let subject = summary_raw.strip_suffix("(input)").unwrap_or(summary_raw).trim();
-            let (marker, title) = if interacted {
-                ("↳ ", "Interacted with background terminal")
+        let summary_raw = self.args_summary.as_deref().unwrap_or("").trim();
+        let is_bg_session_op = self.tool_name.eq_ignore_ascii_case("write_stdin")
+            || (self.kind() == KnownToolKind::Bash
+                && summary_raw.starts_with('#')
+                && (summary_raw.ends_with("(poll)")
+                    || summary_raw.ends_with("(input)")
+                    || summary_raw.ends_with("(kill)")));
+        if is_bg_session_op {
+            let (marker, title, subject) = if let Some(s) = summary_raw.strip_suffix("(kill)") {
+                ("• ", if running { "Stopping background shell" } else { "Stopped background shell" }, s.trim())
+            } else if let Some(s) = summary_raw.strip_suffix("(input)") {
+                ("↳ ", if running { "Interacting with background shell" } else { "Interacted with background shell" }, s.trim())
             } else {
-                ("• ", "Waited for background terminal")
+                let s = summary_raw.strip_suffix("(poll)").unwrap_or(summary_raw).trim();
+                ("• ", if running { "Waiting for background shell" } else { "Waited for background shell" }, s)
             };
             let mut header_spans: Vec<StyledSpan> = Vec::new();
             if !header_prefix.is_empty() {

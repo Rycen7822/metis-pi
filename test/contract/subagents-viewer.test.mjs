@@ -5,7 +5,6 @@ import { stripVTControlCharacters } from "node:util";
 import { initTheme, AssistantMessageComponent, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, Text, Container, Spacer } from "@earendil-works/pi-tui";
 import { SubagentViewer } from "../../src/subagents/ui/viewer.ts";
-import { execToolResult } from "../../src/execution/exec/results.ts";
 import { DEFAULT_CONFIG } from "../../src/appearance/config.ts";
 import { theme } from "../helpers/presentation.mjs";
 import { sgr } from "../helpers/terminal.mjs";
@@ -43,9 +42,9 @@ after(() => decorations?.dispose());
 const defaultAgents = ["reader", "writer", "tester"].map(name => ({ id: name, name, state: "running" }));
 const textMessage = text => ({ role: "assistant", content: [{ type: "text", text }] });
 // Trusted registration metadata supplied separately from serialized messages.
-const toolRenderers = { bash: "builtin", read: "builtin", grep: "builtin", find: "builtin", ls: "builtin",
-  codemode: "builtin", tool_search: "builtin", write: "fusion", edit: "fusion", exec_command: "execution",
-  write_stdin: "execution", neural_search: "neural", subagents_wait_agent: "subagents", pi_wait_agent: "subagents" };
+const toolRenderers = { bash: "builtin", powershell: "builtin", read: "builtin", grep: "builtin", find: "builtin", ls: "builtin",
+  codemode: "builtin", tool_search: "builtin", write: "fusion", edit: "fusion",
+  neural_search: "neural", subagents_wait_agent: "subagents", pi_wait_agent: "subagents" };
 const inspection = (agentId, messages = [], options = {}) => ({
   agent: { name: agentId, state: "running" },
   messages: messages.map((message, id) => ({ id: String(id), message })),
@@ -292,10 +291,10 @@ test("conversation preserves mutation evidence, follow-up commands and native ex
     ["edit", { path: "note.md", edits: [{ oldText: "BEFORE_LINE", newText: "AFTER_LINE" }], then_run: { command: "verify" } },
       { diff: "-1 BEFORE_LINE\n+1 AFTER_LINE", metisActionFusion: { version: 1, mutationStatus: "success",
         command: { command: "verify", status: "succeeded", exitCode: 0, outputBlock: 2 } } }, false, /AFTER_LINE[\s\S]*COMMAND_MARKER/],
-    ["exec_command", { cmd: "verify" }, { output: "RESULT\n".repeat(12), session_id: 17, wall_time_seconds: 1.25 },
-      false, /^▏ • Ran verify[\s\S]*Session 17 still running/m],
-    ["write_stdin", { session_id: 17 }, { output: "", session_id: 17, wall_time_seconds: 1.25 },
-      false, /^▏ • Waited for background terminal.*#17/m],
+    ["bash", { command: "verify", timeout: 5 }, { running: true, session_id: 17, wall_time_seconds: 1.25 },
+      false, /^▏ • Ran verify[\s\S]*COMMAND_MARKER/m],
+    ["bash", { session_id: 17 }, { running: true, session_id: 17, wall_time_seconds: 1.25 },
+      false, /^▏ • Waited for background shell #17/m],
   ];
   for (const [
     name, args, details, isError, expected,
@@ -303,7 +302,7 @@ test("conversation preserves mutation evidence, follow-up commands and native ex
     const { rows } = popup(t, { messages: { reader: [
       { role: "assistant", content: [{ type: "toolCall", id: "call", name, arguments: args }] },
       { role: "toolResult", toolCallId: "call", toolName: name, isError, details,
-        content: name === "exec_command" || name === "write_stdin" ? execToolResult(details, args.cmd).content : [
+        content: [
           { type: "text", text: "Successfully changed note.md" }, { type: "text", text: "COMMAND_MARKER" },
         ] },
     ] } });

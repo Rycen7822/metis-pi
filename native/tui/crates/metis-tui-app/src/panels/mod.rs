@@ -9,7 +9,7 @@ use metis_tui_protocol::{
 };
 use metis_tui_render::Theme;
 use metis_tui_widgets::{
-    BackgroundShellWidget, BgShellAction, BtwAccess, BtwAction, BtwPanel, CondenseField,
+    BtwAccess, BtwAction, BtwPanel, CondenseField,
     CondenseFormAction, CondenseFormModal, CondenseOption, ContextViewAction, ContextViewPanel,
     CustomProvidersAction,
     CustomProvidersPanel, GoalAction, GoalJudgeAction, GoalJudgeViewer, GoalPopup, JudgeTurnView,
@@ -20,7 +20,7 @@ use metis_tui_widgets::{
 use serde_json::{Map, Value, json};
 
 use crate::app::{AppCommand, AppState};
-use crate::json_util::{bool_field, str_field, u64_field};
+use crate::json_util::{str_field, u64_field};
 use crate::modals::{ExtCustomOverlay, NativeOverlayView};
 
 use parse::{
@@ -30,8 +30,7 @@ use parse::{
     parse_question_params, parse_subagent_viewer, parse_usage_state, plain_styled_row,
 };
 pub use parse::{
-    parse_bg_shell_lines, parse_bg_shells_json, parse_condense_progress,
-    parse_subagent_widget_lines,
+    parse_condense_progress, parse_subagent_widget_lines,
 };
 
 #[derive(Debug, Clone)]
@@ -747,38 +746,6 @@ fn encode_key_to_vt(key: KeyEvent) -> Option<String> {
         KeyCode::PageDown => csi_tilde(6),
     };
     Some(s)
-}
-
-pub fn handle_bg_shell_action(app: &mut AppState, action: BgShellAction) -> Vec<AppCommand> {
-    if app.store.connection.is_disconnected() {
-        return Vec::new();
-    }
-    match action {
-        BgShellAction::ToggledFold(_) => {
-            vec![build_action_cmd(app, "bg_shell", 0, "toggle", json!({}))]
-        }
-        BgShellAction::SelectedSession(id) => {
-            vec![build_action_cmd(app, "bg_shell", 0, "select", json!({ "sessionId": id }))]
-        }
-        BgShellAction::CloseSession(id) => {
-            vec![build_action_cmd(app, "bg_shell", 0, "close", json!({ "sessionId": id }))]
-        }
-    }
-}
-
-pub fn apply_bg_shell_state(widget: &mut BackgroundShellWidget, state: &Value) {
-    if state.get("sessions").is_some() || state.is_array() {
-        widget.sessions = parse_bg_shells_json(state);
-    }
-    if let Some(folded) = bool_field(state, &["folded"]) {
-        widget.folded = folded;
-    }
-    if let Some(active_val) = state
-        .get("activeSessionId")
-        .or_else(|| state.get("active_session_id"))
-    {
-        widget.active_session_id = active_val.as_u64().map(|id| id as u32);
-    }
 }
 
 pub fn open_goal_judge_from_entry(app: &mut AppState, entry_id: &str) -> Vec<AppCommand> {

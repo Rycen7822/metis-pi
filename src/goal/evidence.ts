@@ -79,7 +79,7 @@ const EXTERNAL_FACT_TOOLS = new Set([
   "lsp",
 ]);
 
-const EXEC_TOOLS = new Set(["bash", "exec_command", "write_stdin"]);
+const EXEC_TOOLS = new Set(["bash", "powershell", "exec_command", "write_stdin"]);
 
 const SYNTHETIC_USER_PREFIXES = [
   "<environment_context>",
@@ -165,6 +165,7 @@ function normalizeUnifiedExecHeader(header: string): string {
     .replace(/^Captured output archive:.*$/gm, "")
     .replace(/^Session \d+ still running\b/gm, "Session <id> still running")
     .replace(/^Process running with session ID \d+\b/gm, "Process running with session ID <id>")
+    .replace(/\[Command still running in background \(session_id: \d+, elapsed [0-9.]+s\)\.[^\]]*\]/g, "[Command still running in background]")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -175,13 +176,16 @@ export function normalizeToolResultSignature(
   resultText: string,
   details?: unknown,
 ): string {
-  if (!UNIFIED_EXEC_TOOLS.has(toolName)) {
+  const det = asRecord(details);
+  const isStatefulShell = UNIFIED_EXEC_TOOLS.has(toolName)
+    || ((toolName === "bash" || toolName === "powershell")
+      && (det["running"] === true || det["session_id"] !== undefined || det["terminated"] === true));
+  if (!isStatefulShell) {
     return `${isError ? "1" : "0"}|${resultText.slice(0, 4096)}`;
   }
-  const det = asRecord(details);
   const exitCode = execExitCode(det);
   const running = det["running"] === true || (det["session_id"] !== undefined && exitCode === undefined);
-  const state = exitCode !== undefined ? `exit:${exitCode}` : running ? "running" : "done";
+  const state = det["terminated"] === true ? "terminated" : exitCode !== undefined ? `exit:${exitCode}` : running ? "running" : "done";
   const interrupted = det["interrupted"] === true ? "1" : "0";
   if (typeof det["output"] === "string") {
     return `${isError ? "1" : "0"}|${state}|${interrupted}|${det["output"].slice(0, 4096)}`;

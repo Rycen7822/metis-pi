@@ -387,9 +387,7 @@ impl AppState {
         if self.matches_action("app.model.cycleForward", seq, ctx) {
             return Some(commands::cycle_model(self, CycleDirection::Forward));
         }
-        if self.matches_action("app.message.dequeue", seq, ctx)
-            && (matches_key(seq, "alt+up", ctx) || self.store.bg_shell.sessions.is_empty())
-        {
+        if self.matches_action("app.message.dequeue", seq, ctx) {
             self.store
                 .push_notification(NotifyLevel::Info, "No queued messages to restore");
             return Some(Vec::new());
@@ -476,22 +474,6 @@ impl AppState {
             return Some(vec![AppCommand::Suspend]);
         }
         if !self.store.connection.is_disconnected() {
-            if !self.store.bg_shell.sessions.is_empty() {
-                let act = if matches_key(seq, &self.appearance.bg_shell_toggle_shortcut, ctx) {
-                    self.store.bg_shell.trigger_toggle()
-                } else if matches_key(seq, &self.appearance.bg_shell_prev_shortcut, ctx) {
-                    self.store.bg_shell.trigger_step(-1)
-                } else if matches_key(seq, &self.appearance.bg_shell_next_shortcut, ctx) {
-                    self.store.bg_shell.trigger_step(1)
-                } else if matches_key(seq, &self.appearance.bg_shell_close_shortcut, ctx) {
-                    self.store.bg_shell.trigger_close()
-                } else {
-                    None
-                };
-                if let Some(act) = act {
-                    return Some(panels::handle_bg_shell_action(self, act));
-                }
-            }
             if self.extension_shortcuts.is_empty() {
                 for ext_key in ["ctrl+shift+s", "ctrl+shift+w", "ctrl+shift+g", "ctrl+shift+b"] {
                     if matches_key(seq, ext_key, ctx) {

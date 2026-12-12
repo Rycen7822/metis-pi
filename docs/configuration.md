@@ -7,7 +7,7 @@ Metis 读取全局的 `<agentDir>/metis-pi.toml`。`agentDir` 默认为 `~/.pi/a
 | 设置 | TOML 表 | 何时读取 |
 | --- | --- | --- |
 | 界面、思考与复制 | `[appearance]` | `/reload` 或重启。`enabled` 只控制显示。 |
-| 执行工具与快捷键 | `[execution.tools]`、`[execution.ui]` | 运行边界刷新工具设置；快捷键改动需要重启。 |
+| 执行工具 | `[execution.tools]` | 运行边界刷新工具设置。 |
 | 自动压缩上限 | `[compactionPolicy]` | `/reload`；首次加载补丁版 SDK 需要重启。 |
 | Metis 上下文压缩 | `[ContextCompaction].enabled` | `/reload`；OpenAI 远端压缩优先。 |
 | 历史整理与 OCC | `[contextPrune]` | `/pruner` 保存时生效；手动编辑后执行 `/reload`。 |
@@ -54,7 +54,7 @@ autoCompactTokenLimit = 400000
 
 ## 执行字段
 
-`/execution` 保存 `[execution.tools]` 与 `[execution.ui]`。执行工具的参数与示例见[进程会话](execution.md)。
+`/execution` 保存 `[execution.tools]`。增强 `bash`/`powershell` 的参数与示例见[进程会话](execution.md)。
 
 ## LSP
 

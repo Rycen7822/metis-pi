@@ -79,6 +79,30 @@ ProcessExitOk ==
                    unreadOutput, completedReplay, shuttingDown, pc, snapCompleted,
                    gotStaleArchive, readDisposedBuf, returnedDeadSid, exitOverwritten, lockHolder>>
 
+\* Caller kill() terminates a running process before entering finishResult
+CallerKill ==
+    /\ procState = "running" /\ inSessions /\ ~shuttingDown
+    /\ procState' = "exited_err"
+    /\ UNCHANGED <<archiveState, archiveFlagSet, inSessions, exposed, bufferDisposed,
+                   unreadOutput, completedReplay, shuttingDown, pc, snapCompleted,
+                   gotStaleArchive, readDisposedBuf, returnedDeadSid, exitOverwritten, lockHolder>>
+
+\* Caller kill() forced-cleanup fallback when process ignores termination past escalation grace (serialized on finishQueue)
+CallerForcedKill(c) ==
+    /\ pc[c] = "idle" /\ procState = "running" /\ inSessions /\ ~shuttingDown
+    /\ (SerializeFinishResult => lockHolder = "none")
+    /\ procState' = "exited_err"
+    /\ inSessions' = FALSE
+    /\ bufferDisposed' = TRUE
+    /\ pc' = [pc EXCEPT ![c] = "done"]
+    /\ IF GuardPostShutdownReplay /\ shuttingDown THEN
+          UNCHANGED completedReplay
+       ELSE
+          completedReplay' = IF completedReplay = "none" THEN "full" ELSE "empty_corrupt"
+    /\ UNCHANGED <<archiveState, archiveFlagSet, exposed, unreadOutput, shuttingDown,
+                   snapCompleted, gotStaleArchive, readDisposedBuf, returnedDeadSid,
+                   exitOverwritten, lockHolder>>
+
 \* Late poll/startup error invokes bridge-session fail(error) (L164-169).
 \* NOTE: Code-level repro proved `pollQueue` serialization + L101 (`if (exitCode !== undefined) return`)
 \* prevents fail() from running after exitCode is committed in current HEAD!
@@ -200,6 +224,8 @@ TerminalDone ==
 
 Next ==
     \/ ProcessExitOk
+    \/ CallerKill
+    \/ \E c \in Callers : CallerForcedKill(c)
     \/ LateBridgeFail
     \/ \E c \in Callers : EnterFinish(c)
     \/ \E c \in Callers : CompletePreserve(c)

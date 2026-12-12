@@ -17,17 +17,16 @@ test("execution is global only and section writes preserve other values", t => {
   });
   const global = executionConfigPath();
   mkdirSync(join(cwd, ".pi"), { recursive: true });
-  writeFileSync(global, '[appearance]\nenabled=false\n[future]\nvalue=7\n[execution.tools]\ncustomRustBinariesDir="/global/bin"\nfuture="keep"\n');
+  writeFileSync(global, '[appearance]\nenabled=false\n[future]\nvalue=7\n[execution.tools]\ncustomRustBinariesDir="/global/bin"\nfuture="keep"\n[execution.ui]\ntoolRenaming=true\n');
   writeFileSync(join(cwd, ".pi", "metis-pi.toml"), '[execution.tools]\ncustomRustBinariesDir="/project/bin"\nautoReasoning=true\n');
   assert.equal(readExecutionConfig().tools.customRustBinariesDir, "/global/bin");
   assert.equal(readExecutionConfig().tools.autoReasoning, false);
-  writeExecutionConfig({ ui: { toolRenaming: true } });
+  writeExecutionConfig({ tools: { autoReasoning: true } });
   const saved = parseMetisConfig(readFileSync(global, "utf8"));
   assert.equal(saved.execution.tools.customRustBinariesDir, "/global/bin");
   assert.equal(saved.execution.tools.future, "keep");
-  assert.equal(saved.execution.ui.toolRenaming, true);
+  assert.equal(saved.execution.tools.autoReasoning, true);
   assert.equal(saved.appearance.enabled, false); assert.equal(saved.future.value, 7);
-  writeExecutionConfig({ tools: { autoReasoning: true } });
   assert.equal(readExecutionConfig().tools.autoReasoning, true);
 });
 

@@ -13,10 +13,8 @@ import {
 	APPEARANCE_SUMMARY_STATUS_KEY,
 	APPEARANCE_TELEMETRY_STATUS_KEY,
 	AppearanceMetricsBridge,
-	BG_SHELL_VIEW_ID,
 	BTW_RESET_TYPE,
 	BTW_VIEW_ID,
-	BgShellBridge,
 	BtwBridge,
 	CompletionBridge,
 	GOAL_JUDGE_SUMMARY_TARGET,
@@ -1058,55 +1056,8 @@ test("SubagentsBridge streams incremental pi_view(agent_id, after) without consu
 	await harness.nextFrame((f) => f.type === "view.close" && f.payload.viewId === SUBAGENTS_VIEW_ID);
 });
 
-test("Workspace panel bridges cover BgShell, Condense form, UTF-8/Abort completions, and /mcp panel", async (t) => {
+test("Workspace panel bridges cover Condense form, UTF-8/Abort completions, and /mcp panel", async (t) => {
 	const harness = await createBridgeHarness(t);
-
-	const sessions = [
-		{
-			id: 101,
-			command: "npm run dev",
-			running: true,
-			startedAt: 1000,
-			updatedAt: 2000,
-			outputTail: "\u001b[32mready\u001b[0m\nlistening :3000\n",
-		},
-		{
-			id: 102,
-			command: "cargo watch",
-			running: false,
-			exitCode: 0,
-			startedAt: 1100,
-			updatedAt: 2100,
-			outputTail: "compiled ok\n",
-		},
-	];
-	const terminated = [];
-	const bgBridge = new BgShellBridge({
-		listSessions: () => sessions,
-		terminateSession: (id) => {
-			terminated.push(id);
-			const idx = sessions.findIndex((s) => s.id === id);
-			if (idx >= 0) sessions.splice(idx, 1);
-		},
-	});
-	harness.server.bridges.register(bgBridge);
-	bgBridge.sync();
-
-	const bgOpen = await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === BG_SHELL_VIEW_ID);
-	assert.equal(bgOpen.payload.state.activeSessionId, 101);
-	assert.deepEqual(bgOpen.payload.state.sessions[0].tailLines, ["ready", "listening :3000"]);
-	assert.equal(bgOpen.payload.state.folded, true);
-
-	const bgToggle = await harness.request("action", { target: BG_SHELL_VIEW_ID, kind: "toggle" });
-	assert.equal(bgToggle.payload.result.folded, false);
-	const bgNext = await harness.request("action", { target: BG_SHELL_VIEW_ID, kind: "next" });
-	assert.equal(bgNext.payload.result.activeSessionId, 102);
-	const bgPrev = await harness.request("action", { target: BG_SHELL_VIEW_ID, kind: "prev" });
-	assert.equal(bgPrev.payload.result.activeSessionId, 101);
-	await harness.request("action", { target: BG_SHELL_VIEW_ID, kind: "close" });
-	await harness.request("action", { target: BG_SHELL_VIEW_ID, kind: "close" });
-	assert.deepEqual(terminated, [101, 102]);
-	await harness.nextFrame((f) => f.type === "view.close" && f.payload.viewId === BG_SHELL_VIEW_ID);
 
 	let savedConfig = null;
 	let appliedConfig = null;
@@ -1397,7 +1348,6 @@ test("fresh Node process: activating all Metis bridges + native-ui extensions lo
 		server.bridges.register(new host.BtwBridge());
 		server.bridges.register(new host.GoalBridge());
 		server.bridges.register(new host.SubagentsBridge());
-		server.bridges.register(new host.BgShellBridge());
 		server.bridges.register(new host.CompletionBridge());
 		server.bridges.register(new host.McpPanelBridge());
 

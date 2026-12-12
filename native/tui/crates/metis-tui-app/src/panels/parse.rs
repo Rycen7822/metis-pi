@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use metis_tui_protocol::DecisionOpenPayload;
 use metis_tui_render::{CopySpanKind, RowBreakKind, Style, StyledRow, StyledSpan, Theme, ThemeToken};
 use metis_tui_widgets::{
-    BgShellSession, BtwAccess, BtwPanel, BtwRowKind, CondenseFormModal, CondenseProgressWidget,
+    BtwAccess, BtwPanel, BtwRowKind, CondenseFormModal, CondenseProgressWidget,
     ContextViewState, CustomProvidersState, GoalGateView,
     GoalJudgeViewer, GoalPopup, GoalSnapshot, GoalStatus, GoalWaitBarrier, JudgeTurnView,
     McpServerItem, McpServerStatus, QuestionData, QuestionMode, QuestionOption, QuestionParams,
@@ -11,7 +11,7 @@ use metis_tui_widgets::{
 };
 use serde_json::Value;
 
-use crate::json_util::{array_field, bool_field, i32_field, parse_lines_json, str_field, u64_field};
+use crate::json_util::{array_field, bool_field, parse_lines_json, str_field, u64_field};
 
 use super::{ActiveMetisPanel, now_epoch_ms};
 
@@ -57,72 +57,6 @@ pub fn parse_subagent_widget_lines(lines: &[String]) -> Vec<SubagentSummary> {
                 elapsed_secs: 0,
                 running_elapsed_ms: 0,
             })
-        })
-        .collect()
-}
-
-pub fn parse_bg_shell_lines(lines: &[String]) -> Vec<BgShellSession> {
-    if let Some(val) = parse_lines_json(lines) {
-        return parse_bg_shells_json(&val);
-    }
-    lines
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, line)| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            Some(BgShellSession {
-                id: (idx + 1) as u32,
-                command: trimmed.to_string(),
-                running: !trimmed.contains("exited") && !trimmed.contains("failed"),
-                terminating: trimmed.contains("terminating"),
-                exit_code: if trimmed.contains("exited 0") { Some(0) } else { None },
-                output_tail: String::new(),
-                updated_ago_secs: 0,
-            })
-        })
-        .collect()
-}
-
-pub fn parse_bg_shells_json(val: &Value) -> Vec<BgShellSession> {
-    let Some(items) = array_field(val, &["sessions", "items"]) else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .enumerate()
-        .map(|(idx, item)| {
-            let (running, terminating) = match item.get("status").and_then(Value::as_str) {
-                Some("running") => (true, false),
-                Some("terminating") => (true, true),
-                Some("exited" | "failed") => (false, false),
-                _ => (
-                    bool_field(item, &["running"]).unwrap_or(true),
-                    bool_field(item, &["terminating"]).unwrap_or(false),
-                ),
-            };
-            let output_tail = item
-                .get("tailLines")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
-                .or_else(|| str_field(item, &["outputTail", "output_tail", "output"]))
-                .unwrap_or_default();
-            let updated_ago_secs = u64_field(item, &["updatedAgoSecs", "updated_ago_secs"]).unwrap_or_else(|| {
-                u64_field(item, &["updatedAt", "updated_at"])
-                    .map(|ts| now_epoch_ms().saturating_sub(ts) / 1000)
-                    .unwrap_or(0)
-            });
-            BgShellSession {
-                id: u64_field(item, &["id", "sessionId"]).unwrap_or((idx + 1) as u64) as u32,
-                command: str_field(item, &["command", "cmd"]).unwrap_or_default(),
-                running,
-                terminating,
-                exit_code: i32_field(item, &["exitCode", "exit_code"]),
-                output_tail,
-                updated_ago_secs,
-            }
         })
         .collect()
 }

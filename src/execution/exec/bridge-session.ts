@@ -186,7 +186,7 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 		// Return the handle before startup can notify the manager that publishes it.
 		startup = Promise.resolve().then(async () => {
 			try {
-				const shellArgs = getCodexShellArgs(shell, input.executionCommand, input.login ?? true);
+				const shellArgs = getCodexShellArgs(shell, input.executionCommand, input.login ?? false, Boolean(input.tty));
 				await bridge.request({
 					op: "exec",
 					process_id: processId,
@@ -216,10 +216,10 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 
 		async function waitForStartup(signal?: AbortSignal): Promise<void> {
 			if (!signal) return startup;
-			if (signal.aborted) throw new Error("exec_command aborted");
+			if (signal.aborted) throw new Error("Command aborted");
 			let removeAbortListener = () => {};
 			const aborted = new Promise<never>((_, reject) => {
-				const onAbort = () => reject(new Error("exec_command aborted"));
+				const onAbort = () => reject(new Error("Command aborted"));
 				signal.addEventListener("abort", onAbort, { once: true });
 				removeAbortListener = () => signal.removeEventListener("abort", onAbort);
 			});

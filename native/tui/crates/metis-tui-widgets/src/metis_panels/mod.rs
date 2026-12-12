@@ -1,4 +1,3 @@
-mod bg_shell;
 mod btw;
 mod condense;
 mod context_view;
@@ -19,7 +18,6 @@ use metis_tui_render::{
 
 use crate::ui::HitTarget;
 
-pub use bg_shell::{BackgroundShellWidget, BgShellAction, BgShellSession};
 pub use btw::{BtwAccess, BtwAction, BtwPanel, BtwRowKind};
 pub use condense::{
     CondenseField, CondenseFormAction, CondenseFormModal, CondenseOption, CondenseProgressWidget,

@@ -103,7 +103,6 @@ open_string_enum!(NativeViewKind {
     Btw => "btw",
     Agents => "agents",
     Goal => "goal",
-    BgShell => "bg_shell",
     Mcp => "mcp",
     CustomProviders => "custom_providers",
     Usage => "usage",

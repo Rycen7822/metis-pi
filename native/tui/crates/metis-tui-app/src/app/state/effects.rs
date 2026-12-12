@@ -163,16 +163,10 @@ impl AppState {
                 self.modals.close_decision(&close.request_id);
             }
             StoreEffect::OpenView(payload) => {
-                if payload.kind == NativeViewKind::BgShell || payload.view_id == "bg_shell" {
-                    panels::apply_bg_shell_state(&mut self.store.bg_shell, &payload.state);
-                } else {
-                    self.modals.open_overlay(payload, &self.theme);
-                }
+                self.modals.open_overlay(payload, &self.theme);
             }
             StoreEffect::PatchView(patch) => {
-                if patch.view_id == "bg_shell" {
-                    panels::apply_bg_shell_state(&mut self.store.bg_shell, &patch.patch);
-                } else if self.modals.overlays.iter().any(|v| v.view_id == patch.view_id) {
+                if self.modals.overlays.iter().any(|v| v.view_id == patch.view_id) {
                     if patch.view_id == "btw"
                         && (patch.patch.get("busy").and_then(|v| v.as_bool()) == Some(false)
                             || patch.patch.get("rows").is_some()
@@ -191,22 +185,14 @@ impl AppState {
                         cmds.push(AppCommand::CopyToClipboard(copy.to_string()));
                     }
                     self.modals.patch_overlay(patch, &self.theme);
-                } else if patch.patch.get("sessions").is_some() {
-                    panels::apply_bg_shell_state(&mut self.store.bg_shell, &patch.patch);
                 }
             }
             StoreEffect::CloseView(close) => {
-                if close.view_id == "bg_shell" {
-                    self.store.bg_shell.sessions.clear();
-                    self.store.bg_shell.active_session_id = None;
-                    self.store.bg_shell.folded = true;
-                } else {
-                    if close.view_id == "btw" {
-                        self.btw_stream_tail.clear();
-                        self.btw_stream_row_count = 0;
-                    }
-                    self.modals.close_overlay(&close.view_id);
+                if close.view_id == "btw" {
+                    self.btw_stream_tail.clear();
+                    self.btw_stream_row_count = 0;
                 }
+                self.modals.close_overlay(&close.view_id);
             }
             StoreEffect::ReadEditorText(req) => {
                 let mut reply = EditorReadTextReplyPayload {

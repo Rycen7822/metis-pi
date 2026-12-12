@@ -23,6 +23,7 @@ const ACTIVE = new Set(["starting", "running", "needs_input", "stopping"]);
 const ACTIONS: Record<string, string> = {
 	read: "reading",
 	bash: "running command",
+	powershell: "running command",
 	exec_command: "running command",
 	write_stdin: "waiting for command",
 	edit: "editing",

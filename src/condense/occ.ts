@@ -19,6 +19,7 @@ import { occKey } from "./occurrence-key.ts";
 import { ARGUMENT_HISTORY } from "./argument-history.ts";
 import { createJsonSizeMeasurer } from "./json-size.ts";
 import { isDerived, retainSources, type Obligation } from "./occ-protection.ts";
+import { isIdleShellPoll } from "./rewrite-policy.ts";
 import type { ContextPruneConfig } from "./types.ts";
 import { fitHandoff } from "../context-compaction/handoff.ts";
 import {
@@ -507,6 +508,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       (call) =>
         !call.isError &&
         !["context_tree_query", "write_stdin"].includes(call.toolName) &&
+        !isIdleShellPoll(call.toolName, call.args) &&
         !(call.toolName === "goal" && call.args.action === "get") &&
         (call.toolName !== "exec_command" || call.exitCode === 0) &&
         event.toolResults.some((result) => result.toolCallId === call.toolCallId && result.isError === false),

@@ -3418,7 +3418,11 @@ test("NativeHostServer controlled GC requires bounded semi-space unless forced",
 	assert.equal(gcCalls, 1);
 });
 
-test("stream-helpers summarize exec_command, write_stdin, subagents, and extract metisWriteDiff", () => {
+test("stream-helpers summarize enhanced bash, legacy exec_command/write_stdin, subagents, and extract metisWriteDiff", () => {
+	assert.equal(summarizeToolArgsFor("bash", { command: "python3 -i", tty: true }), "[tty] python3 -i");
+	assert.equal(summarizeToolArgsFor("bash", { session_id: 7 }), "#7 (poll)");
+	assert.equal(summarizeToolArgsFor("bash", { session_id: 7, stdin: "y\n" }), "#7 (input)");
+	assert.equal(summarizeToolArgsFor("bash", { session_id: 7, kill: true }), "#7 (kill)");
 	assert.equal(summarizeToolArgsFor("exec_command", { cmd: "set -euo pipefail\nls -la" }), "set -euo pipefail\nls -la");
 	assert.equal(summarizeToolArgsFor("write_stdin", { session_id: 7, chars: "y\n" }), "#7 (input)");
 	assert.equal(summarizeToolArgsFor("write_stdin", { session_id: 7, chars: "" }), "#7");

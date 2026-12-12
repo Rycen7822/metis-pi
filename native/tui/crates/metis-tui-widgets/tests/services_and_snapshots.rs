@@ -495,7 +495,6 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
         GoalJudgeViewer::new("Judge", Vec::new(), None).render(&mut buf, area, &theme);
         SubagentWidget::new().render(&mut buf, area, &theme);
         SubagentViewer::new(Vec::new(), None).render(&mut buf, area, &theme);
-        BackgroundShellWidget::new().render(&mut buf, area, &theme);
         CondenseFormModal::default_pruner_form().render(&mut buf, area, &theme);
         CondenseProgressWidget {
             active: true,

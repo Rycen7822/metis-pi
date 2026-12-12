@@ -307,67 +307,42 @@ test("shipped entry owns grouped read rows and images without changing the nativ
   });
 });
 
-test("exec headers and output align with Bash in the real Pi transcript", async (t) => {
+test("enhanced bash headers and background states align with Pi transcript", async (t) => {
   const h = entry(t);
-  const { createExecCommandTool } = await import("../../src/execution/exec/command-tool.ts");
+  const { createEnhancedShellTool } = await import("../../src/execution/shell-tool.ts");
   const { highlightBashScript } = await import("../../src/presentation/bash-lexer.ts");
   const { detectColorLevel } = await import("../../src/presentation/palette.ts");
-  const tool = createExecCommandTool({});
-  h.definitions.push({ name: "exec_command", sourceInfo: {
-    source: "local", path: resolve(import.meta.dirname, "../../extensions/execution.ts"),
-  } });
-  const args = { cmd: "node --version && printf '%s' 中文" };
-  const row = h.row("exec_command", "exec-entry", args, tool);
+  const tool = createEnhancedShellTool("bash", process.cwd(), {});
+  const bashDef = h.definitions.find((d) => d.name === "bash");
+  if (bashDef) bashDef.sourceInfo = { source: "local", path: resolve(import.meta.dirname, "../../extensions/execution.ts") };
+  else h.definitions.push({ name: "bash", sourceInfo: { source: "local", path: resolve(import.meta.dirname, "../../extensions/execution.ts") } });
+  const args = { command: "node --version && printf '%s' 中文" };
+  const row = h.row("bash", "exec-entry", args, tool);
   row.setArgsComplete();
   row.markExecutionStarted();
-  const bash = h.row("bash", "bash-entry", { command: args.cmd }, Core.createBashToolDefinition(process.cwd()));
-  const header = row => row.render(80).find(line => line.includes("•"));
-  const marker = row => header(row).split("•")[0];
+  const header = (r) => r.render(80).find((line) => line.includes("•"));
+  const marker = (r) => header(r).split("•")[0];
   assert.match(plain(row.render(80)), /^• Running /m);
-  assert.equal(marker(row), marker(bash));
+  const runningMarker = marker(row);
   const output = "output-".repeat(12);
   const content = [{ type: "text", text: output }];
-  const display = (details) => row.updateResult({ content, details: { output, ...details }, isError: false });
-  display({ session_id: 123 });
-  assert.match(plain(row.render(80)), /^• Ran [\s\S]*Session 123 still running/m);
-  assert.equal(marker(row), marker(bash), "handing off a live process is not an exit");
-  for (const exit_code of [0, 1]) {
-    display({ exit_code });
-    bash.updateResult({ content, isError: exit_code !== 0 });
-    assert.match(plain(row.render(80)), /^• Ran /m);
-    assert.equal(marker(row), marker(bash), "the process exit code, not the tool transport, determines the color");
-  }
+  row.updateResult({ content, details: { running: true, session_id: 123 }, isError: false });
+  assert.match(plain(row.render(80)), /^• Ran /m);
+  assert.equal(marker(row), runningMarker, "handing off a live background process keeps dim bullet");
+  row.updateResult({ content, details: { exit_code: 0 }, isError: false });
+  assert.notEqual(marker(row), runningMarker, "successful exit transitions bullet color");
   const rendered = row.render(80);
-  assert.ok(rendered.join("\n").includes(highlightBashScript([args.cmd], detectColorLevel())[0]));
-  assert.match(plain(rendered), /^  └ output-/m);
-  assert.match(plain(rendered), /^    Exit code: 1/m);
-  row.setExpanded(true);
-  const narrow = plain(row.render(24));
-  assert.match(narrow, /^  └ output-[^\n]*\n    \S/m);
+  assert.ok(rendered.join("\n").includes(highlightBashScript([args.command], detectColorLevel())[0]));
   assert.ok(rendered.every((line) => visibleWidth(line) <= 80));
-  const callRows = row.getCallRenderer()(args, { fg: (_role, text) => text, bold: (text) => text },
-    { expanded: false, toolCallId: "exec-entry" }).render(80);
-  assert.equal(productFor(callRows)?.rows.length, callRows.length, "owned exec preserves copy rows");
-  assert.equal(row.toolDefinition, tool);
+  const pollRow = h.row("bash", "poll-entry", { session_id: 123 }, tool);
+  assert.match(plain(pollRow.render(80)), /^• Waiting for background shell #123/m);
+  pollRow.updateResult({ content, details: { running: true, session_id: 123 }, isError: false });
+  assert.match(plain(pollRow.render(80)), /^• Waited for background shell #123/m);
+  const killRow = h.row("bash", "kill-entry", { session_id: 123, kill: true }, tool);
+  killRow.updateResult({ content, details: { terminated: true, exit_code: 143 }, isError: false });
+  assert.match(plain(killRow.render(80)), /^• Stopped background shell #123/m);
+  assert.equal(row.toolDefinition.execute, tool.execute);
   assert.equal(row.getRenderShell(), "self");
-});
-
-test("background terminal output keeps its gutter across soft wraps", async t => {
-  const h = entry(t);
-  const { createWriteStdinTool } = await import("../../src/execution/exec/write-stdin-tool.ts");
-  const tool = createWriteStdinTool({ getSessionCommand: () => "printf background" });
-  const row = h.row("write_stdin", "stdin-entry", { session_id: 123 }, tool);
-  const output = "stdout-".repeat(10);
-  const receipt = { content: [{ type: "text", text: output }], details: { output, session_id: 123 } };
-  row.updateResult(receipt, true);
-  assert.match(plain(row.render(80)), /^• Waited for background terminal/m);
-  const region = /[^\n]*└ stdout-[^\n]*\n    \S/;
-  assert.match(plain(row.render(28)), region);
-  row.updateResult(receipt, false);
-  assert.doesNotMatch(plain(row.render(28)), /stdout-/);
-  row.setExpanded(true);
-  assert.match(plain(row.render(28)), region);
-  assert.ok(row.render(28).every(line => visibleWidth(line) <= 28));
 });
 
 test("streamed write executes through the entry and real padded edits reach the diff surface", async (t) => {

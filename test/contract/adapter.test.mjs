@@ -111,43 +111,28 @@ for (const [owner, names, builtin] of [
   });
 }
 
-test("packaged command rows preserve ownership boundaries, native results and theme", (t) => {
+test("execution-wrapped bash preserves ownership boundaries and background bullet state", (t) => {
   let sourceInfo = { source: "git:metis", path: OWNED_EXECUTION_ENTRY };
   let enabled = true;
-  let receivedTheme;
   const commandDefinition = {
-    renderCall(_args, theme) {
-      receivedTheme = theme;
-      return bindings.makeText(theme.highlightCommandLines?.(["printf hi"])[0] ?? "native command");
-    },
+    renderCall: () => bindings.makeText("native command"),
     renderResult: () => bindings.makeText("native result"),
   };
   const { Host, handle } = setup(t, [], {
-    getTools: () => [{ name: "exec_command", sourceInfo }],
+    getTools: () => [{ name: "bash", sourceInfo }],
     enabled: () => enabled,
-    highlightOwnedCommand: (lines) => lines.map((line) => `colored:${line}`),
-    renderOwnedCommand: (command, { title, expanded }, originalTheme) => {
-      assert.equal(originalTheme, theme);
-      return bindings.makeText(`${title}:${expanded}:${command}`);
-    },
   });
-  const command = new Host("exec_command", commandDefinition);
-  assert.match(plain(command), /colored:printf hi/);
+  const command = new Host("bash", commandDefinition, { command: "printf hi" });
+  assert.match(plain(command), /Running printf hi/);
   assert.equal(command.getRenderShell(), "self");
-  command.getCallRenderer()({}, theme, {});
-  assert.equal(receivedTheme.fg("accent", "x"), theme.fg("accent", "x"));
-  assert.equal(theme.highlightCommandLines, undefined);
-  assert.equal(theme.renderCommandCall, undefined);
-  assert.deepEqual(receivedTheme.renderCommandCall("raw command", { title: "Ran", expanded: true }).render(80), ["Ran:true:raw command"]);
-  command.updateResult({ content: [] });
-  assert.match(plain(command), /native result/);
+  command.updateResult({ content: [{ type: "text", text: "still running" }], details: { running: true, session_id: 3 } });
+  assert.match(plain(command), /Ran printf hi/);
   assert.equal(command.toolDefinition, commandDefinition);
   enabled = false;
   assertNative(command);
   enabled = true;
   for (const source of [
     { source: "npm:other", path: "/other/dist/index.js" },
-    { source: "builtin", path: "builtin:exec_command" },
     { path: OWNED_EXECUTION_ENTRY },
   ]) {
     sourceInfo = source;

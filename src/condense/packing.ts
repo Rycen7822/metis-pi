@@ -17,8 +17,10 @@ export function splitPackingRuns(batches: CapturedBatch[]): CapturedBatch[] {
 // Restrict lossy packing to recognizable successful build/test output. Reads,
 // searches, arbitrary shell programs and failed tools retain the existing path.
 function isBuildOutput(call: CapturedToolCall): boolean {
-  if (call.isError || !["bash", "exec_command"].includes(call.toolName)) return false;
+  if (call.isError || call.running || !["bash", "powershell", "exec_command"].includes(call.toolName)) return false;
+  if (call.args.session_id !== undefined) return false;
   if (call.toolName === "exec_command" && call.exitCode !== 0) return false;
+  if (call.exitCode !== undefined && call.exitCode !== 0) return false;
   const command = call.args.command ?? call.args.cmd;
   if (typeof command !== "string" || /[;|&\n]/.test(command)) return false;
   return new RegExp(
@@ -35,7 +37,7 @@ function isBuildOutput(call: CapturedToolCall): boolean {
 export function packToolResult(call: CapturedToolCall): string | undefined {
   if (call.fusionCommand) {
     const { fusionCommand, ...rest } = call;
-    const packed = packToolResult({ ...rest, toolName: "exec_command", args: { cmd: fusionCommand.command }, resultText: fusionCommand.output });
+    const packed = packToolResult({ ...rest, toolName: "bash", args: { command: fusionCommand.command }, resultText: fusionCommand.output });
     return packed === undefined ? undefined : `${call.resultPrefix ?? ""}\n${packed}`;
   }
   if (!isBuildOutput(call) || call.resultText.length < 2000) return undefined;

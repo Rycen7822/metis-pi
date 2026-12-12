@@ -87,15 +87,6 @@ export {
 	type SubagentsViewState,
 } from "./subagents.ts";
 export {
-	BG_SHELL_BRIDGE_ID,
-	BG_SHELL_VIEW_ID,
-	BgShellBridge,
-	type BgShellPanelState,
-	type BgShellSessionSnapshot,
-	type BgShellSessionSource,
-	type BgShellSessionState,
-} from "./bg-shell.ts";
-export {
 	applyCondenseFormReply,
 	buildCondenseSettingsFormPayload,
 	openCondenseSettingsForm,

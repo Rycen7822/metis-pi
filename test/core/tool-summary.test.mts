@@ -9,7 +9,7 @@ import {
   getPackageDir,
 } from "@earendil-works/pi-coding-agent";
 import { readToolSummaryConfig } from "../../src/configuration/tool-summary.ts";
-import { createExecCommandTool } from "../../src/execution/exec/command-tool.ts";
+import { createEnhancedShellTool } from "../../src/execution/shell-tool.ts";
 import { extractCodemodeGroups, extractToolSummary, summarizeToolArgs, summarizeToolArgsFor } from "../../src/tui-host/stream-helpers.ts";
 import { createWorkDirectory } from "../helpers/temp-dir.mjs";
 
@@ -18,7 +18,7 @@ function schemaRequired(tool: { parameters: unknown }): string[] {
   return Array.isArray(req) ? req.filter((x): x is string => typeof x === "string") : [];
 }
 
-test("metis-pi.toml [toolSummary].enabled gates bash, exec_command, and codemode schemas", async (t) => {
+test("metis-pi.toml [toolSummary].enabled gates bash and codemode schemas", async (t) => {
   const { createCodemodeToolDefinition } = await import(
     pathToFileURL(join(getPackageDir(), "dist/extensions/codemode/tool.js")).href
   );
@@ -48,19 +48,21 @@ test("metis-pi.toml [toolSummary].enabled gates bash, exec_command, and codemode
   process.env["METIS_TOOL_SUMMARY_ENABLED"] = "1";
   const bashOn = createBashToolDefinition(dir);
   const cmOn = createCodemodeToolDefinition();
-  const execOn = createExecCommandTool({} as never, { customRendering: false });
+  const enhancedBashOn = createEnhancedShellTool("bash", dir, {} as never);
+  const enhancedPsOn = createEnhancedShellTool("powershell", dir, {} as never);
   assert.ok(schemaRequired(bashOn).includes("toolSummary"));
   assert.ok(schemaRequired(cmOn).includes("toolSummary"));
-  assert.ok(schemaRequired(execOn).includes("toolSummary"));
+  assert.ok(schemaRequired(enhancedBashOn).includes("toolSummary"));
+  assert.ok(!schemaRequired(enhancedPsOn).includes("toolSummary"));
   assert.deepEqual(cmOn.constrainedSampling, { type: "json_schema", strict: "prefer" });
 
   process.env["METIS_TOOL_SUMMARY_ENABLED"] = "0";
   const bashOff = createBashToolDefinition(dir);
   const cmOff = createCodemodeToolDefinition();
-  const execOff = createExecCommandTool({} as never, { customRendering: false });
+  const enhancedBashOff = createEnhancedShellTool("bash", dir, {} as never);
   assert.ok(!schemaRequired(bashOff).includes("toolSummary"));
   assert.ok(!schemaRequired(cmOff).includes("toolSummary"));
-  assert.ok(!schemaRequired(execOff).includes("toolSummary"));
+  assert.ok(!schemaRequired(enhancedBashOff).includes("toolSummary"));
   assert.equal((cmOff.constrainedSampling as { type?: string } | undefined)?.type, "grammar");
 });
 

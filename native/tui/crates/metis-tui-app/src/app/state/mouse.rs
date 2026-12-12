@@ -623,9 +623,6 @@ impl AppState {
             {
                 return panels::open_subagent_viewer_for(self, agent_id);
             }
-            if let Some(act) = self.store.bg_shell.handle_mouse(click_ev) {
-                return panels::handle_bg_shell_action(self, act);
-            }
             if transcript.contains(event.x, event.y) {
                 if let Some(cell) = self.front_buf.get(event.x, event.y)
                     && cell.hyperlink_id != 0
