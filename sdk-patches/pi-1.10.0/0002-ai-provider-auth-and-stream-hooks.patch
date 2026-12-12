@@ -1,5 +1,5 @@
 diff --git a/packages/ai/src/api/lazy.ts b/packages/ai/src/api/lazy.ts
-index fad2116..f4ba635 100644
+index fad21164e..f4ba635c6 100644
 --- a/packages/ai/src/api/lazy.ts
 +++ b/packages/ai/src/api/lazy.ts
 @@ -67,9 +67,10 @@ export function lazyStream(
@@ -15,7 +15,7 @@ index fad2116..f4ba635 100644
  	const observeResult = (result: AssistantMessage | undefined): void => {
  		if (observedResult) return;
 diff --git a/packages/ai/src/auth/resolve.ts b/packages/ai/src/auth/resolve.ts
-index dfeb030..2b1dd2a 100644
+index dfeb0300e..2b1dd2afa 100644
 --- a/packages/ai/src/auth/resolve.ts
 +++ b/packages/ai/src/auth/resolve.ts
 @@ -16,6 +16,36 @@ import type {
@@ -80,7 +80,7 @@ index dfeb030..2b1dd2a 100644
  		throw new ModelsError("oauth", `OAuth auth derivation failed for ${providerId}`, { cause: error });
  	}
 diff --git a/packages/ai/src/auth/types.ts b/packages/ai/src/auth/types.ts
-index cb343ec..a09d533 100644
+index cb343ec3a..a09d5335a 100644
 --- a/packages/ai/src/auth/types.ts
 +++ b/packages/ai/src/auth/types.ts
 @@ -31,6 +31,8 @@ export interface OAuthCredentials {
@@ -103,7 +103,7 @@ index cb343ec..a09d533 100644
  	env?: ProviderEnv;
  	/** Human-readable label for status UI: "ANTHROPIC_API_KEY", "OAuth", "~/.aws/credentials". */
 diff --git a/packages/ai/src/models.ts b/packages/ai/src/models.ts
-index d89c77f..9d4fc5d 100644
+index d89c77f35..9d4fc5d5c 100644
 --- a/packages/ai/src/models.ts
 +++ b/packages/ai/src/models.ts
 @@ -6,6 +6,7 @@ import {
@@ -198,7 +198,7 @@ index d89c77f..9d4fc5d 100644
  
  	streamDeferred(
 diff --git a/packages/ai/src/utils/event-stream.ts b/packages/ai/src/utils/event-stream.ts
-index eb968c0..480c4c1 100644
+index eb968c016..480c4c100 100644
 --- a/packages/ai/src/utils/event-stream.ts
 +++ b/packages/ai/src/utils/event-stream.ts
 @@ -31,10 +31,16 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
@@ -253,7 +253,7 @@ index eb968c0..480c4c1 100644
  	}
  
 diff --git a/packages/ai/test/event-stream.test.ts b/packages/ai/test/event-stream.test.ts
-index 39d3248..b57ae9c 100644
+index 39d324873..b57ae9cc9 100644
 --- a/packages/ai/test/event-stream.test.ts
 +++ b/packages/ai/test/event-stream.test.ts
 @@ -4,6 +4,19 @@ import { AssistantMessageEventStream, EventStream } from "../src/utils/event-str
@@ -278,7 +278,7 @@ index 39d3248..b57ae9c 100644
  			(event) => event === 3,
 diff --git a/packages/ai/test/oauth-continuity.test.ts b/packages/ai/test/oauth-continuity.test.ts
 new file mode 100644
-index 0000000..15c0615
+index 000000000..15c061586
 --- /dev/null
 +++ b/packages/ai/test/oauth-continuity.test.ts
 @@ -0,0 +1,123 @@
@@ -406,7 +406,7 @@ index 0000000..15c0615
 +	});
 +});
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 0eb60b2..75805ac 100644
+index 0eb60b207..75805ac14 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -124,8 +124,8 @@ import type { ModelRuntime } from "./model-runtime.ts";
@@ -420,7 +420,7 @@ index 0eb60b2..75805ac 100644
  	type BranchSummaryEntry,
  	type CompactionEntry,
 diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
-index 880ecfb..c2bed56 100644
+index 880ecfb05..c2bed56ca 100644
 --- a/packages/coding-agent/src/core/extensions/loader.ts
 +++ b/packages/coding-agent/src/core/extensions/loader.ts
 @@ -288,23 +288,28 @@ function createExtensionAPI(
@@ -468,7 +468,7 @@ index 880ecfb..c2bed56 100644
  
  		registerTool(tool: ToolDefinition): void {
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index 4741dd2..74d0526 100644
+index 4741dd23a..74d052635 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
 @@ -950,6 +950,14 @@ export interface BeforeProviderRequestEvent {
@@ -505,7 +505,7 @@ index 4741dd2..74d0526 100644
  	on(
  		event: "resources_discover",
 diff --git a/packages/coding-agent/src/core/model-registry.ts b/packages/coding-agent/src/core/model-registry.ts
-index ffd3175..ebdcfd9 100644
+index ffd317564..ebdcfd941 100644
 --- a/packages/coding-agent/src/core/model-registry.ts
 +++ b/packages/coding-agent/src/core/model-registry.ts
 @@ -37,6 +37,8 @@ export type ResolvedRequestAuth =
@@ -527,7 +527,7 @@ index ffd3175..ebdcfd9 100644
  		} catch (error) {
  			const cause = error instanceof Error ? error.cause : undefined;
 diff --git a/packages/coding-agent/src/core/model-runtime.ts b/packages/coding-agent/src/core/model-runtime.ts
-index 08d6474..dda3333 100644
+index 08d6474f7..dda333347 100644
 --- a/packages/coding-agent/src/core/model-runtime.ts
 +++ b/packages/coding-agent/src/core/model-runtime.ts
 @@ -934,7 +934,8 @@ export class ModelRuntime implements Models {
@@ -550,7 +550,7 @@ index 08d6474..dda3333 100644
  
  	/**
 diff --git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agent/src/core/sdk.ts
-index ec10db7..e73ca34 100644
+index ec10db754..e73ca34af 100644
 --- a/packages/coding-agent/src/core/sdk.ts
 +++ b/packages/coding-agent/src/core/sdk.ts
 @@ -415,8 +415,27 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
@@ -582,7 +582,7 @@ index ec10db7..e73ca34 100644
  			return modelRuntime.streamSimple(model, context, requestOptions);
  		},
 diff --git a/packages/coding-agent/src/package-manager-cli.ts b/packages/coding-agent/src/package-manager-cli.ts
-index ce7e282..6005bf2 100644
+index ce7e28251..6005bf295 100644
 --- a/packages/coding-agent/src/package-manager-cli.ts
 +++ b/packages/coding-agent/src/package-manager-cli.ts
 @@ -32,6 +32,7 @@ import {
@@ -660,7 +660,7 @@ index ce7e282..6005bf2 100644
  			const message = error instanceof Error ? error.message : "Unknown model catalog refresh error";
  			console.error(chalk.red(`Error: ${message}`));
 diff --git a/packages/coding-agent/test/model-registry.test.ts b/packages/coding-agent/test/model-registry.test.ts
-index 8911433..a7a2882 100644
+index 89114333e..a7a28820b 100644
 --- a/packages/coding-agent/test/model-registry.test.ts
 +++ b/packages/coding-agent/test/model-registry.test.ts
 @@ -1293,6 +1293,7 @@ describe("ModelRegistry", () => {

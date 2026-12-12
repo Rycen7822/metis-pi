@@ -1,5 +1,5 @@
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 75805ac..da2cf61 100644
+index 75805ac14..da2cf61a9 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -851,13 +851,116 @@ export class AgentSession {
@@ -170,7 +170,7 @@ index 75805ac..da2cf61 100644
  				refreshTools: () => this._refreshToolRegistry(),
  				getCommands,
 diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
-index c2bed56..30994bc 100644
+index c2bed56ca..30994bc56 100644
 --- a/packages/coding-agent/src/core/extensions/loader.ts
 +++ b/packages/coding-agent/src/core/extensions/loader.ts
 @@ -399,6 +399,15 @@ function createExtensionAPI(
@@ -214,7 +214,7 @@ index c2bed56..30994bc 100644
  			assertActive();
  			runtime.setActiveTools(toolNames);
 diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
-index 0d034ce..96e388b 100644
+index 0d034ceef..96e388b25 100644
 --- a/packages/coding-agent/src/core/extensions/runner.ts
 +++ b/packages/coding-agent/src/core/extensions/runner.ts
 @@ -441,6 +441,9 @@ export class ExtensionRunner {
@@ -245,7 +245,7 @@ index 0d034ce..96e388b 100644
  		for (const ext of this.extensions) {
  			const renderer = ext.entryRenderers?.get(customType);
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index 74d0526..3780ff4 100644
+index 74d052635..3780ff43c 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
 @@ -1813,6 +1813,9 @@ export interface ExtensionAPI {

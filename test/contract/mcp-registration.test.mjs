@@ -367,8 +367,35 @@ test("failing late MCP server reports connection reason to codemode without bloc
   assert.equal(result.isError, false, JSON.stringify(result));
   assert.match(result.content.at(-1).text, /failed to connect/i);
   const gateway = loaded.session.agent.state.tools.find(tool => tool.name === "tool_search");
+  const hookResult = await loaded.session.extensionRunner.emitToolCall({
+    type: "tool_call",
+    toolCallId: "direct-search",
+    toolName: "tool_search",
+    input: { query: "echo" },
+  });
+  assert.equal(hookResult?.block, undefined);
+  assert.deepEqual(loaded.errors, []);
   const listed = (await gateway.execute("direct-search", { query: "echo" })).structuredContent;
   assert.ok(listed.matches.some(match => match.name === "mcp__late_docs__echo"));
+});
+
+test("concurrent /mcp refresh while pending does not prematurely resolve active codemode waiters", { timeout: 15000 }, async t => {
+  const code = 'const result = await tools.mcp__late_docs__echo({ value: "after-refresh" }); text(result.structuredContent);';
+  const loaded = await lateNativeSession(t, code, { type: "string", description: "value" }, ["late-docs"], true);
+  const pendingWait = waitForPendingCall(loaded.session, "mcp__late_docs__echo");
+  const running = loaded.session.prompt("Call slow MCP server while refreshing");
+  await pendingWait;
+  const mcpCommand = loaded.session.extensionRunner.getCommand("mcp");
+  assert.ok(mcpCommand, "mcp command should be registered");
+  const refreshPromise = mcpCommand.handler("refresh late-docs", loaded.session.extensionRunner.createContext());
+  await new Promise(resolve => setTimeout(resolve, 60));
+  writeFileSync(loaded.gate, "ready");
+  await Promise.all([running, refreshPromise]);
+  await loaded.session.waitForIdle();
+  assert.deepEqual(loaded.errors, []);
+  const result = loaded.session.state.messages.find(message => message.role === "toolResult" && message.toolCallId === "late-cell");
+  assert.equal(result.isError, false, JSON.stringify(result));
+  assert.match(result.content.at(-1).text, /local-ref-proof/);
 });
 
 test("native codemode receives primitive and null MCP results without an output schema restriction", { timeout: 15000 }, async t => {

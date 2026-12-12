@@ -1,5 +1,5 @@
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 64d94e1..0eb60b2 100644
+index 64d94e1e3..0eb60b207 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -156,7 +156,6 @@ import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapp
@@ -180,7 +180,7 @@ index 64d94e1..0eb60b2 100644
  
  		if (latestCompaction) {
 diff --git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agent/src/core/sdk.ts
-index 2d843fb..ec10db7 100644
+index 2d843fbf1..ec10db754 100644
 --- a/packages/coding-agent/src/core/sdk.ts
 +++ b/packages/coding-agent/src/core/sdk.ts
 @@ -38,7 +38,6 @@ import {
@@ -210,10 +210,10 @@ index 2d843fb..ec10db7 100644
  
 diff --git a/packages/coding-agent/src/core/session-binary-index.ts b/packages/coding-agent/src/core/session-binary-index.ts
 new file mode 100644
-index 0000000..f7ba8d5
+index 000000000..10932ca1f
 --- /dev/null
 +++ b/packages/coding-agent/src/core/session-binary-index.ts
-@@ -0,0 +1,1171 @@
+@@ -0,0 +1,1194 @@
 +import { createHash } from "node:crypto";
 +import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 +import { join, resolve, win32 } from "node:path";
@@ -948,10 +948,23 @@ index 0000000..f7ba8d5
 +
 +	/** Read exact JSON entry via pread for sparse usage/paid entries whose cost/usage isn't inline in Record64. */
 +	private readJsonlEntry(fileOffset: number, lineLen: number): Record<string, unknown> | undefined {
-+		const fd = this.acquireJsonlFd();
-+		const buf = Buffer.allocUnsafe(lineLen);
-+		readExactAt(fd, buf, fileOffset, lineLen);
-+		return JSON.parse(buf.toString("utf8")) as Record<string, unknown>;
++		try {
++			const fd = this.acquireJsonlFd();
++			const buf = Buffer.allocUnsafe(lineLen);
++			readExactAt(fd, buf, fileOffset, lineLen);
++			return JSON.parse(buf.toString("utf8")) as Record<string, unknown>;
++		} catch {
++			if (this.jsonlFd !== undefined) {
++				const jfd = this.jsonlFd;
++				this.jsonlFd = undefined;
++				try {
++					closeSync(jfd);
++				} catch {
++					// ignore
++				}
++			}
++			return undefined;
++		}
 +	}
 +
 +	close(): void {
@@ -1036,7 +1049,7 @@ index 0000000..f7ba8d5
 +			}
 +			if (model && sawThinking) break;
 +		}
-+		return { thinkingLevel, model: model ?? this.activeSettings.model };
++		return { thinkingLevel, model };
 +	}
 +
 +	getPreTailActiveBranchSparseRecords(specialKind: number, customType?: string): MaterializedBinaryRecord[] {
@@ -1112,13 +1125,13 @@ index 0000000..f7ba8d5
 +							: null;
 +					const hasUsage = (raw.flags & RFLAG_HAS_USAGE) !== 0;
 +					const stopReason = STOP_REASON_NAMES[(raw.flags >>> RFLAG_STOP_REASON_SHIFT) & 0x7];
++					const parsed = this.readJsonlEntry(raw.fileOffset, raw.lineLen);
++					const parsedMsg = parsed?.message as
++						| { api?: string; responseModel?: string; responseId?: string; timestamp?: number; usage?: Usage }
++						| undefined;
 +					let usage: Usage | undefined;
 +					if (hasUsage) {
-+						if (this.header.rollup.cost > 0) {
-+							const parsed = this.readJsonlEntry(raw.fileOffset, raw.lineLen);
-+							usage = (parsed?.message as { usage?: Usage } | undefined)?.usage;
-+						}
-+						usage ??= {
++						usage = parsedMsg?.usage ?? {
 +							input: raw.aux0,
 +							output: raw.aux1,
 +							cacheRead: raw.aux2,
@@ -1132,10 +1145,14 @@ index 0000000..f7ba8d5
 +						type: "message",
 +						message: {
 +							role: "assistant",
-+							api: "",
++							api: typeof parsedMsg?.api === "string" ? parsedMsg.api : "",
 +							provider: pm?.provider ?? "",
 +							model: pm?.modelId ?? "",
-+							timestamp: raw.timestampMs,
++							...(typeof parsedMsg?.responseModel === "string" && parsedMsg.responseModel.length > 0
++								? { responseModel: parsedMsg.responseModel }
++								: {}),
++							...(typeof parsedMsg?.responseId === "string" ? { responseId: parsedMsg.responseId } : {}),
++							timestamp: typeof parsedMsg?.timestamp === "number" ? parsedMsg.timestamp : raw.timestampMs,
 +							toolCallCount: raw.toolCallCount,
 +							...(stopReason ? { stopReason } : {}),
 +							...(usage ? { usage } : {}),
@@ -1361,7 +1378,10 @@ index 0000000..f7ba8d5
 +	}
 +
 +	/** Bounded backwards scan over cold entries [0 .. hotTailStartIdx) in 64 KiB chunks. */
-+	scanPreTailBackwards(visit: (metadata: SessionEntryMetadata) => boolean): void {
++	scanPreTailBackwards(
++		visit: (metadata: SessionEntryMetadata) => boolean,
++		entryTypeFilter?: SessionEntryMetadata["type"],
++	): void {
 +		const end = this.header.hotTailStartIdx;
 +		if (end === 0) return;
 +		this.verifyCurrent();
@@ -1374,6 +1394,9 @@ index 0000000..f7ba8d5
 +			this.readIdxExactAt(buf, this.header.recordsOffset + lo * IDX_RECORD_STRIDE, count * IDX_RECORD_STRIDE);
 +			for (let i = count - 1; i >= 0; i--) {
 +				const raw = decodeRawRecord(buf, i * IDX_RECORD_STRIDE);
++				if (entryTypeFilter !== undefined && (ETYPE_NAMES[raw.entryType] ?? "unknown") !== entryTypeFilter) {
++					continue;
++				}
 +				const rec = this.materializeRecord(lo + i, raw);
 +				if (visit(rec.metadata)) return;
 +			}
@@ -1386,7 +1409,7 @@ index 0000000..f7ba8d5
 +	}
 +}
 diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
-index cb55859..5a8b49c 100644
+index cb5585910..86a51b577 100644
 --- a/packages/coding-agent/src/core/session-entry-store.ts
 +++ b/packages/coding-agent/src/core/session-entry-store.ts
 @@ -1,6 +1,13 @@
@@ -1426,12 +1449,13 @@ index cb55859..5a8b49c 100644
  }
  
  type StoredRecord = StoredSessionEntry | { kind: "header"; header: SessionHeader };
-@@ -79,6 +94,14 @@ export class SessionEntryStore {
+@@ -79,6 +94,15 @@ export class SessionEntryStore {
  	private rewriteEpoch = 0;
  	private retainTreePreviews = true;
  	private sourceIsCurrent?: () => boolean;
 +	private binaryIdx?: BinarySessionIndex;
 +	private sqlite?: SqliteSessionHandle;
++	private sqliteSource?: () => SqliteSessionHandle | undefined;
 +	private sqliteOwner = true;
 +	private _preTailCount = 0;
 +	private hotTailOnly = false;
@@ -1441,7 +1465,7 @@ index cb55859..5a8b49c 100644
  
  	constructor(entries: FileEntry[] = [], path?: string, options?: SessionEntryStoreOpenOptions) {
  		this.path = path;
-@@ -89,7 +112,21 @@ export class SessionEntryStore {
+@@ -89,7 +113,31 @@ export class SessionEntryStore {
  	static open(path: string, options?: SessionEntryStoreOpenOptions): SessionEntryStore {
  		const retainTreePreviews = options?.retainTreePreviews ?? true;
  		const store = new SessionEntryStore([], path, { retainTreePreviews });
@@ -1452,18 +1476,28 @@ index cb55859..5a8b49c 100644
  		if (!retainTreePreviews) {
 +			const binIdx = BinarySessionIndex.open(path);
 +			if (binIdx) {
-+				store.loadFromBinaryIndex(binIdx);
-+				if (binIdx.fileSize > binIdx.header.indexedBytes) {
-+					scanSessionFile(path, (entry, location) => store.add(entry, location), {
-+						startOffset: binIdx.header.indexedBytes,
-+					});
++				try {
++					store.loadFromBinaryIndex(binIdx);
++					if (binIdx.fileSize > binIdx.header.indexedBytes) {
++						scanSessionFile(path, (entry, location) => store.add(entry, location), {
++							startOffset: binIdx.header.indexedBytes,
++						});
++					}
++					return store;
++				} catch {
++					binIdx.close();
++					store.binaryIdx = undefined;
++					store.records = [];
++					store.byId.clear();
++					store._preTailCount = 0;
++					store.hotTailOnly = false;
++					store.postIndexRecords = [];
 +				}
-+				return store;
 +			}
  			const cached = readSessionIndexCache(path);
  			if (cached) {
  				store.loadFromIndexCache(cached.header, cached.offsets, cached.lengths, cached.metadata);
-@@ -111,6 +148,138 @@ export class SessionEntryStore {
+@@ -111,6 +159,144 @@ export class SessionEntryStore {
  		return store;
  	}
  
@@ -1475,116 +1509,122 @@ index cb55859..5a8b49c 100644
 +		const handle = new SqliteSessionHandle(bridge, path, { create: false, readOnly: true });
 +		this.sqlite = handle;
 +		this.sqliteOwner = true;
-+		const header = handle.getHeader();
-+		if (header) {
-+			this.records.push({ kind: "header", header });
-+		}
-+		const rows = handle.readMetaAll();
-+		if (rows.length === 0) return;
-+
-+		const seqToId = new Map<number, string>();
-+		for (const row of rows) seqToId.set(row.seq, row.id);
-+		const toRecord = (row: (typeof rows)[number], metadata: StoredSessionEntry["metadata"]): StoredSessionEntry => ({
-+			kind: "entry",
-+			metadata,
-+			length: row.rawLen,
-+			sqliteSeq: row.seq,
-+		});
-+
-+		const pendingIndices: number[] = [];
-+		const records: StoredSessionEntry[] = new Array(rows.length);
-+		for (let i = 0; i < rows.length; i++) {
-+			const row = rows[i]!;
-+			if ((row.flags & FLAG_HAS_META_EXTRA) !== 0) {
-+				records[i] = toRecord(row, rowMetaToSessionEntryMetadata(row, seqToId, row.metaExtra));
-+			} else {
-+				pendingIndices.push(i);
++		try {
++			const header = handle.getHeader();
++			if (header) {
++				this.records.push({ kind: "header", header });
 +			}
-+		}
++			const rows = handle.readMetaAll();
++			if (rows.length === 0) return;
 +
-+		// Legacy v1 DB rows or rare >4 KiB meta_extra rows: prefer Rust-side metadata extraction
-+		// so full payloads never cross N-API or enter V8 JSON.parse.
-+		const rawHydrateIndices: number[] = [];
-+		if (pendingIndices.length > 0) {
-+			if (handle.hasReadMetaExtras) {
-+				const batchSize = 1024;
-+				for (let i = 0; i < pendingIndices.length; i += batchSize) {
-+					const idxBatch = pendingIndices.slice(i, i + batchSize);
-+					const seqs = idxBatch.map((idx) => rows[idx]!.seq);
-+					let extras: (Record<string, unknown> | null)[] | undefined;
-+					try {
-+						extras = handle.readMetaExtras(seqs);
-+					} catch {
-+						extras = undefined;
-+					}
-+					for (let k = 0; k < idxBatch.length; k++) {
-+						const rowIdx = idxBatch[k]!;
-+						const row = rows[rowIdx]!;
-+						const extra = extras?.[k];
-+						if (extra !== null && extra !== undefined) {
-+							records[rowIdx] = toRecord(row, rowMetaToSessionEntryMetadata(row, seqToId, extra));
-+						} else {
-+							rawHydrateIndices.push(rowIdx);
-+						}
-+					}
-+				}
-+			} else {
-+				rawHydrateIndices.push(...pendingIndices);
-+			}
-+		}
++			const seqToId = new Map<number, string>();
++			for (const row of rows) seqToId.set(row.seq, row.id);
++			const toRecord = (row: (typeof rows)[number], metadata: StoredSessionEntry["metadata"]): StoredSessionEntry => ({
++				kind: "entry",
++				metadata,
++				length: row.rawLen,
++				sqliteSeq: row.seq,
++			});
 +
-+		const MAX_HYDRATE_ROW_BYTES = 16 * 1024 * 1024;
-+		const chunkSize = 512;
-+		for (let i = 0; i < rawHydrateIndices.length; i += chunkSize) {
-+			const idxChunk = rawHydrateIndices.slice(i, i + chunkSize);
-+			const eligiblePos: number[] = [];
-+			const eligibleSeqs: number[] = [];
-+			for (let j = 0; j < idxChunk.length; j++) {
-+				const row = rows[idxChunk[j]!]!;
-+				if (row.rawLen <= MAX_HYDRATE_ROW_BYTES) {
-+					eligiblePos.push(j);
-+					eligibleSeqs.push(row.seq);
++			const pendingIndices: number[] = [];
++			const records: StoredSessionEntry[] = new Array(rows.length);
++			for (let i = 0; i < rows.length; i++) {
++				const row = rows[i]!;
++				if ((row.flags & FLAG_HAS_META_EXTRA) !== 0) {
++					records[i] = toRecord(row, rowMetaToSessionEntryMetadata(row, seqToId, row.metaExtra));
++				} else {
++					pendingIndices.push(i);
 +				}
 +			}
-+			const lines: (string | null)[] = new Array(idxChunk.length).fill(null);
-+			if (eligibleSeqs.length > 0) {
-+				let batchLines: (string | null)[];
-+				try {
-+					batchLines = handle.readEntriesBySeqs(eligibleSeqs, false);
-+				} catch {
-+					batchLines = eligibleSeqs.map((seq) => {
++
++			// Legacy v1 DB rows or rare >4 KiB meta_extra rows: prefer Rust-side metadata extraction
++			// so full payloads never cross N-API or enter V8 JSON.parse.
++			const rawHydrateIndices: number[] = [];
++			if (pendingIndices.length > 0) {
++				if (handle.hasReadMetaExtras) {
++					const batchSize = 1024;
++					for (let i = 0; i < pendingIndices.length; i += batchSize) {
++						const idxBatch = pendingIndices.slice(i, i + batchSize);
++						const seqs = idxBatch.map((idx) => rows[idx]!.seq);
++						let extras: (Record<string, unknown> | null)[] | undefined;
 +						try {
-+							return handle.readEntryBySeq(seq, false);
++							extras = handle.readMetaExtras(seqs);
 +						} catch {
-+							return null;
++							extras = undefined;
 +						}
-+					});
-+				}
-+				for (let k = 0; k < eligiblePos.length; k++) {
-+					lines[eligiblePos[k]!] = batchLines[k] ?? null;
++						for (let k = 0; k < idxBatch.length; k++) {
++							const rowIdx = idxBatch[k]!;
++							const row = rows[rowIdx]!;
++							const extra = extras?.[k];
++							if (extra !== null && extra !== undefined) {
++								records[rowIdx] = toRecord(row, rowMetaToSessionEntryMetadata(row, seqToId, extra));
++							} else {
++								rawHydrateIndices.push(rowIdx);
++							}
++						}
++					}
++				} else {
++					rawHydrateIndices.push(...pendingIndices);
 +				}
 +			}
-+			for (let j = 0; j < idxChunk.length; j++) {
-+				const rowIdx = idxChunk[j]!;
-+				const row = rows[rowIdx]!;
-+				const raw = lines[j];
-+				let parsed: SessionEntry | undefined;
-+				if (raw) {
-+					try {
-+						parsed = JSON.parse(raw) as SessionEntry;
-+					} catch {
-+						// Keep thin metadata if entry contains malformed JSON.
++
++			const MAX_HYDRATE_ROW_BYTES = 16 * 1024 * 1024;
++			const chunkSize = 512;
++			for (let i = 0; i < rawHydrateIndices.length; i += chunkSize) {
++				const idxChunk = rawHydrateIndices.slice(i, i + chunkSize);
++				const eligiblePos: number[] = [];
++				const eligibleSeqs: number[] = [];
++				for (let j = 0; j < idxChunk.length; j++) {
++					const row = rows[idxChunk[j]!]!;
++					if (row.rawLen <= MAX_HYDRATE_ROW_BYTES) {
++						eligiblePos.push(j);
++						eligibleSeqs.push(row.seq);
 +					}
 +				}
-+				const metadata = parsed ? toSessionEntryMetadata(parsed) : rowMetaToSessionEntryMetadata(row, seqToId);
-+				records[rowIdx] = toRecord(row, metadata);
++				const lines: (string | null)[] = new Array(idxChunk.length).fill(null);
++				if (eligibleSeqs.length > 0) {
++					let batchLines: (string | null)[];
++					try {
++						batchLines = handle.readEntriesBySeqs(eligibleSeqs, false);
++					} catch {
++						batchLines = eligibleSeqs.map((seq) => {
++							try {
++								return handle.readEntryBySeq(seq, false);
++							} catch {
++								return null;
++							}
++						});
++					}
++					for (let k = 0; k < eligiblePos.length; k++) {
++						lines[eligiblePos[k]!] = batchLines[k] ?? null;
++					}
++				}
++				for (let j = 0; j < idxChunk.length; j++) {
++					const rowIdx = idxChunk[j]!;
++					const row = rows[rowIdx]!;
++					const raw = lines[j];
++					let parsed: SessionEntry | undefined;
++					if (raw) {
++						try {
++							parsed = JSON.parse(raw) as SessionEntry;
++						} catch {
++							// Keep thin metadata if entry contains malformed JSON.
++						}
++					}
++					const metadata = parsed ? toSessionEntryMetadata(parsed) : rowMetaToSessionEntryMetadata(row, seqToId);
++					records[rowIdx] = toRecord(row, metadata);
++				}
 +			}
-+		}
 +
-+		for (let i = 0; i < records.length; i++) {
-+			const record = records[i]!;
-+			this.records.push(record);
-+			this.byId.set(record.metadata.id, record);
++			for (let i = 0; i < records.length; i++) {
++				const record = records[i]!;
++				this.records.push(record);
++				this.byId.set(record.metadata.id, record);
++			}
++		} catch (error) {
++			handle.close(false);
++			this.sqlite = undefined;
++			throw error;
 +		}
 +	}
 +
@@ -1602,7 +1642,7 @@ index cb55859..5a8b49c 100644
  	private loadFromIndexCache(
  		header: SessionHeader,
  		offsets: number[],
-@@ -132,7 +301,7 @@ export class SessionEntryStore {
+@@ -132,7 +318,7 @@ export class SessionEntryStore {
  	}
  
  	private persistIndexCache(): void {
@@ -1611,7 +1651,7 @@ index cb55859..5a8b49c 100644
  		const header = this.getHeader();
  		if (!header || (header.version ?? 1) < 3) return;
  		try {
-@@ -168,20 +337,202 @@ export class SessionEntryStore {
+@@ -168,20 +354,209 @@ export class SessionEntryStore {
  		};
  		this.records.push(record);
  		this.byId.set(entry.id, record);
@@ -1737,7 +1777,14 @@ index cb55859..5a8b49c 100644
 +	 * hot-tail, post-index, and unflushed entries along with their cached bodies.
 +	 */
 +	private hydratePreTailFromJsonl(): boolean {
-+		if (!this.hotTailOnly || !this.binaryIdx || !this.path) return false;
++		if (!this.binaryIdx) return false;
++		if (!this.hotTailOnly) {
++			this.binaryIdx.close();
++			this.binaryIdx = undefined;
++			this.postIndexRecords = [];
++			return true;
++		}
++		if (!this.path) return false;
 +		const indexedBytes = this.binaryIdx.header.indexedBytes;
 +		const hotTailCount = this.binaryIdx.header.hotTailCount;
 +		let preTailEndOffset = indexedBytes;
@@ -1790,7 +1837,7 @@ index cb55859..5a8b49c 100644
 +	private resolveRecord(id: string): StoredSessionEntry | undefined {
 +		const hot = this.byId.get(id);
 +		if (hot) return hot;
-+		if (!this.binaryIdx) return undefined;
++		if (!this.hotTailOnly || !this.binaryIdx) return undefined;
 +		this.coldLookupCount++;
 +		return this.withBinaryIdx(
 +			(idx) => idx.lookupColdRecord(id),
@@ -1817,18 +1864,25 @@ index cb55859..5a8b49c 100644
  	}
  
  	getHeader(): SessionHeader | null {
-@@ -192,6 +543,10 @@ export class SessionEntryStore {
+@@ -189,9 +564,17 @@ export class SessionEntryStore {
+ 		return record?.kind === "header" ? record.header : null;
+ 	}
+ 
++	private getActiveSqlite(): SqliteSessionHandle | undefined {
++		return this.sqliteSource ? this.sqliteSource() : this.sqlite;
++	}
++
  	/** A non-persistent branch fork keeps locations and currently cached bodies, not the complete history. */
  	createBranchPreview(branch: readonly SessionEntryMetadata[], sourceCurrent?: () => boolean): SessionEntryStore {
  		const preview = new SessionEntryStore([], this.path);
-+		if (this.sqlite) {
-+			preview.sqlite = this.sqlite;
++		if (this.sqlite || this.sqliteSource) {
++			preview.sqliteSource = () => this.getActiveSqlite();
 +			preview.sqliteOwner = false;
 +		}
  		const epoch = this.rewriteEpoch;
  		preview.sourceIsCurrent = () =>
  			epoch === this.rewriteEpoch &&
-@@ -200,7 +555,7 @@ export class SessionEntryStore {
+@@ -200,7 +583,7 @@ export class SessionEntryStore {
  		const header = this.getHeader();
  		if (header) preview.records.push({ kind: "header", header });
  		for (const metadata of branch) {
@@ -1837,7 +1891,7 @@ index cb55859..5a8b49c 100644
  			if (!record) throw new Error(`Session entry not found: ${metadata.id}`);
  			// Copy envelopes: later persistence must not rebind this preview's source locations.
  			const snapshot = { ...record, body: record.body ?? this.cache.get(record)?.entry };
-@@ -211,12 +566,16 @@ export class SessionEntryStore {
+@@ -211,12 +594,16 @@ export class SessionEntryStore {
  	}
  
  	getMetadata(id: string): SessionEntryMetadata | undefined {
@@ -1855,7 +1909,7 @@ index cb55859..5a8b49c 100644
  	}
  
  	/**
-@@ -229,8 +588,22 @@ export class SessionEntryStore {
+@@ -229,8 +616,24 @@ export class SessionEntryStore {
  		byteOffset: number,
  		maxBytes: number,
  	): { bytes: Buffer; totalBytes: number; eof: boolean } | undefined {
@@ -1863,9 +1917,11 @@ index cb55859..5a8b49c 100644
 -		if (!record || !this.path || record.offset === undefined || record.length === undefined) return undefined;
 +		const record = this.resolveRecord(id);
 +		if (!record) return undefined;
-+		if (this.sqlite && record.sqliteSeq !== undefined) {
++		if (record.sqliteSeq !== undefined) {
 +			this.assertReadableSource();
-+			const raw = this.sqlite.readEntryBySeq(record.sqliteSeq, true);
++			const sqlite = this.getActiveSqlite();
++			if (!sqlite || sqlite.isClosed) throw new SessionEntryStoreChangedError();
++			const raw = sqlite.readEntryBySeq(record.sqliteSeq, true);
 +			if (raw === null) return undefined;
 +			const full = Buffer.from(raw, "utf8");
 +			const totalBytes = full.length;
@@ -1880,7 +1936,7 @@ index cb55859..5a8b49c 100644
  		this.assertReadableSource();
  		const totalBytes = record.length;
  		const start = Math.max(0, Math.min(Math.floor(byteOffset), totalBytes));
-@@ -246,7 +619,7 @@ export class SessionEntryStore {
+@@ -246,7 +649,7 @@ export class SessionEntryStore {
  	}
  
  	getTreeMessagePreview(id: string): SessionTreeMessagePreview | undefined {
@@ -1889,7 +1945,7 @@ index cb55859..5a8b49c 100644
  		if (!record) return undefined;
  		if (record.treePreview) return record.treePreview;
  		if (record.metadata.type !== "message") return undefined;
-@@ -254,34 +627,89 @@ export class SessionEntryStore {
+@@ -254,34 +657,89 @@ export class SessionEntryStore {
  		return entry.type === "message" ? createSessionTreeMessagePreview(entry.message) : undefined;
  	}
  
@@ -1965,7 +2021,7 @@ index cb55859..5a8b49c 100644
 +					if (meta.type !== type) return false;
 +					found = meta;
 +					return true;
-+				});
++				}, type);
 +				return found;
 +			},
 +			() => {
@@ -1985,7 +2041,7 @@ index cb55859..5a8b49c 100644
  			if (!record) throw new Error(`Session entry not found: ${entry.id}`);
  			return this.read(record);
  		});
-@@ -293,9 +721,9 @@ export class SessionEntryStore {
+@@ -293,9 +751,9 @@ export class SessionEntryStore {
  		const admitted = new Set<StoredSessionEntry>();
  		let remaining = MAX_CACHED_SESSION_ENTRY_BYTES;
  		for (let i = path.length - 1; i >= 0 && selected.size; i--) {
@@ -1998,7 +2054,7 @@ index cb55859..5a8b49c 100644
  			const bytes = record.body ? 0 : (record.length ?? 0);
  			if (bytes > MAX_CACHED_SESSION_ENTRY_BYTES) continue;
  			if (bytes > remaining) break;
-@@ -311,14 +739,14 @@ export class SessionEntryStore {
+@@ -311,14 +769,14 @@ export class SessionEntryStore {
  	): SessionEntry[] {
  		if (
  			metadata.every((entry) => {
@@ -2015,7 +2071,7 @@ index cb55859..5a8b49c 100644
  			if (!record) throw new Error(`Session entry not found: ${entry.id}`);
  			return this.read(record, "transient");
  		});
-@@ -329,7 +757,7 @@ export class SessionEntryStore {
+@@ -329,7 +787,7 @@ export class SessionEntryStore {
  	private publishProjectionCache(entries: readonly SessionEntry[], admitted: ReadonlySet<StoredSessionEntry>): void {
  		// A miss must not evict a still-unread hit from this same projection.
  		for (const entry of entries) {
@@ -2024,7 +2080,7 @@ index cb55859..5a8b49c 100644
  			if (record && record.length !== undefined && admitted.has(record) && !this.cachedEntry(record)) {
  				this.remember(record, entry, record.length);
  			}
-@@ -360,11 +788,18 @@ export class SessionEntryStore {
+@@ -360,11 +818,20 @@ export class SessionEntryStore {
  		try {
  			for (const reference of metadata) {
  				assertCurrent();
@@ -2034,9 +2090,11 @@ index cb55859..5a8b49c 100644
  				const cached = this.cachedEntry(record);
  				if (cached) entries.push(cached);
 -				else {
-+				else if (this.sqlite && record.sqliteSeq !== undefined) {
++				else if (record.sqliteSeq !== undefined) {
 +					this.assertReadableSource();
-+					const raw = this.sqlite.readEntryBySeq(record.sqliteSeq, true);
++					const sqlite = this.getActiveSqlite();
++					if (!sqlite || sqlite.isClosed) throw new SessionEntryStoreChangedError();
++					const raw = sqlite.readEntryBySeq(record.sqliteSeq, true);
 +					if (raw === null) throw new Error(`Session entry missing from SQLite store: ${record.metadata.id}`);
 +					const rawBuf = Buffer.from(raw, "utf8");
 +					admitMisses ||= admitted.has(record);
@@ -2045,7 +2103,7 @@ index cb55859..5a8b49c 100644
  					if (!this.path || record.offset === undefined || record.length === undefined)
  						throw new Error(`Session entry has no body: ${record.metadata.id}`);
  					const offset = record.offset;
-@@ -415,24 +850,42 @@ export class SessionEntryStore {
+@@ -415,24 +882,42 @@ export class SessionEntryStore {
  	}
  
  	getEntry(id: string): SessionEntry | undefined {
@@ -2092,7 +2150,7 @@ index cb55859..5a8b49c 100644
  	}
  
  	append(entry: SessionEntry): void {
-@@ -446,6 +899,7 @@ export class SessionEntryStore {
+@@ -446,6 +931,7 @@ export class SessionEntryStore {
  			throw new Error("Cannot roll back a non-tail session entry");
  		this.records.pop();
  		this.byId.delete(id);
@@ -2100,7 +2158,7 @@ index cb55859..5a8b49c 100644
  		const cached = this.cache.get(record);
  		if (cached) {
  			this.cache.delete(record);
-@@ -466,6 +920,23 @@ export class SessionEntryStore {
+@@ -466,6 +952,24 @@ export class SessionEntryStore {
  		if (this.sourceIsCurrent && !this.sourceIsCurrent()) throw new SessionEntryStoreChangedError();
  	}
  
@@ -2111,6 +2169,7 @@ index cb55859..5a8b49c 100644
 +			this.sqlite.close(true);
 +		}
 +		this.sqlite = undefined;
++		this.sqliteSource = undefined;
 +	}
 +
 +	checkpointSqlite(mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE" = "PASSIVE"): void {
@@ -2124,12 +2183,14 @@ index cb55859..5a8b49c 100644
  	closeReadFd(): void {
  		if (this.readFdTimer) {
  			clearTimeout(this.readFdTimer);
-@@ -515,6 +986,12 @@ export class SessionEntryStore {
+@@ -515,6 +1019,14 @@ export class SessionEntryStore {
  		const cached = this.cachedEntry(record);
  		if (cached) return cached;
  		this.assertReadableSource();
-+		if (this.sqlite && record.sqliteSeq !== undefined) {
-+			const raw = this.sqlite.readEntryBySeq(record.sqliteSeq, true);
++		if (record.sqliteSeq !== undefined) {
++			const sqlite = this.getActiveSqlite();
++			if (!sqlite || sqlite.isClosed) throw new SessionEntryStoreChangedError();
++			const raw = sqlite.readEntryBySeq(record.sqliteSeq, true);
 +			if (raw === null) throw new Error(`Session entry missing from SQLite store: ${record.metadata.id}`);
 +			const bytes = Buffer.from(raw, "utf8");
 +			return this.decode(record, bytes, bytes.length, cacheMiss);
@@ -2137,16 +2198,18 @@ index cb55859..5a8b49c 100644
  		if (!this.path || record.offset === undefined || record.length === undefined) {
  			throw new Error(`Session entry has no body: ${record.metadata.id}`);
  		}
-@@ -578,6 +1055,18 @@ export class SessionEntryStore {
+@@ -578,6 +1090,20 @@ export class SessionEntryStore {
  
  	/** Rewrites explicitly materialize before truncation, so old offsets cannot refer into an overwritten source. */
  	writeToFile(path: string, flag: "w" | "wx"): void {
 +		const preTail = this.readPreTailRecords((rec) => rec);
-+		if (preTail && this.binaryIdx) {
++		if (preTail) {
 +			const headerIdx = this.records.findIndex((rec) => rec.kind === "header");
 +			const insertAt = headerIdx >= 0 ? headerIdx + 1 : 0;
 +			for (const preRec of preTail) this.byId.set(preRec.metadata.id, preRec);
 +			this.records.splice(insertAt, 0, ...preTail);
++		}
++		if (this.binaryIdx) {
 +			this.binaryIdx.close();
 +			this.binaryIdx = undefined;
 +			this._preTailCount = 0;
@@ -2156,7 +2219,7 @@ index cb55859..5a8b49c 100644
  		const files = this.records.map((record) =>
  			record.kind === "header"
  				? { kind: "header" as const, entry: record.header }
-@@ -585,6 +1074,64 @@ export class SessionEntryStore {
+@@ -585,6 +1111,61 @@ export class SessionEntryStore {
  		);
  		this.rewriteEpoch++;
  		this.closeReadFd();
@@ -2184,10 +2247,6 @@ index cb55859..5a8b49c 100644
 +				handle = prevSqlite;
 +				reusedHandle = true;
 +			} else {
-+				if (samePath && prevSqlite && prevOwner && prevSqlite.readOnly) {
-+					prevSqlite.close(false);
-+					this.sqlite = undefined;
-+				}
 +				handle = new SqliteSessionHandle(bridge, path, { create: !existed, readOnly: false });
 +			}
 +			let seqs: number[];
@@ -2203,6 +2262,7 @@ index cb55859..5a8b49c 100644
 +				prevSqlite.close(false);
 +			}
 +			this.sqlite = handle;
++			this.sqliteSource = undefined;
 +			this.sqliteOwner = true;
 +			this.path = path;
 +			this.cache.clear();
@@ -2221,7 +2281,26 @@ index cb55859..5a8b49c 100644
  		const written: { record: StoredSessionEntry; entry: SessionEntry; offset: number; length: number }[] = [];
  		let offset = 0;
  		const fd = openSync(path, flag);
-@@ -619,6 +1166,26 @@ export class SessionEntryStore {
+@@ -604,11 +1185,18 @@ export class SessionEntryStore {
+ 		} finally {
+ 			closeSync(fd);
+ 		}
++		if (this.sqlite && this.sqliteOwner && !this.sqlite.isClosed) {
++			this.sqlite.close(false);
++		}
++		this.sqlite = undefined;
++		this.sqliteSource = undefined;
++		this.sqliteOwner = true;
+ 		this.path = path;
+ 		this.cache.clear();
+ 		this.cachedBytes = 0;
+ 		for (const { record, entry, offset: recOffset, length: recLength } of written) {
+ 			record.offset = recOffset;
++			record.sqliteSeq = undefined;
+ 			record.length = recLength;
+ 			record.body = undefined;
+ 			this.remember(record, entry, recLength);
+@@ -619,6 +1207,33 @@ export class SessionEntryStore {
  	appendToFile(entry: SessionEntry): void {
  		const record = this.byId.get(entry.id);
  		if (!this.path || !record) throw new Error(`Session entry is not ready to persist: ${entry.id}`);
@@ -2229,10 +2308,17 @@ index cb55859..5a8b49c 100644
 +			if (!this.sqlite || this.sqlite.readOnly || this.sqlite.isClosed) {
 +				const bridge = resolveSessionStoreBridge();
 +				if (!bridge) throw new Error(`Native SQLite session bridge unavailable for ${this.path}`);
-+				if (this.sqlite && this.sqliteOwner && !this.sqlite.isClosed) {
-+					this.sqlite.close(false);
++				const prevSqlite = this.sqlite;
++				const prevOwner = this.sqliteOwner;
++				const nextHandle = new SqliteSessionHandle(bridge, this.path, {
++					create: !existsSync(this.path),
++					readOnly: false,
++				});
++				if (prevSqlite && prevOwner && !prevSqlite.isClosed) {
++					prevSqlite.close(false);
 +				}
-+				this.sqlite = new SqliteSessionHandle(bridge, this.path, { create: !existsSync(this.path), readOnly: false });
++				this.sqlite = nextHandle;
++				this.sqliteSource = undefined;
 +				this.sqliteOwner = true;
 +			}
 +			const rawLine = JSON.stringify(entry);
@@ -2249,7 +2335,7 @@ index cb55859..5a8b49c 100644
  		const offset = statSync(this.path).size;
  		appendFileSync(this.path, bytes);
 diff --git a/packages/coding-agent/src/core/session-file-reader.ts b/packages/coding-agent/src/core/session-file-reader.ts
-index 3d039d0..b47f458 100644
+index 3d039d061..b47f4583b 100644
 --- a/packages/coding-agent/src/core/session-file-reader.ts
 +++ b/packages/coding-agent/src/core/session-file-reader.ts
 @@ -24,6 +24,8 @@ export function parseSessionEntryLine(line: string): FileEntry | null {
@@ -2292,7 +2378,7 @@ index 3d039d0..b47f458 100644
  	return count;
  }
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index cca5783..ff18fde 100644
+index dea77376a..b68083c49 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -1,8 +1,10 @@
@@ -2306,7 +2392,7 @@ index cca5783..ff18fde 100644
  	type TextContent,
  	type Usage,
  	uuidv7,
-@@ -34,10 +36,28 @@ import {
+@@ -33,10 +35,28 @@ import {
  	createCompactionSummaryMessage,
  	createCustomMessage,
  } from "./messages.ts";
@@ -2335,7 +2421,7 @@ index cca5783..ff18fde 100644
  
  export type { SessionEntryMetadata, SessionMessageMetadata } from "./session-entry-metadata.ts";
  export const CURRENT_SESSION_VERSION = 3;
-@@ -158,6 +178,11 @@ export type ReadonlySessionManager = Pick<
+@@ -157,6 +177,11 @@ export type ReadonlySessionManager = Pick<
  	| "openHistoryView"
  	| "readHistoryPage"
  	| "readEntryBodyPart"
@@ -2347,7 +2433,7 @@ index cca5783..ff18fde 100644
  >;
  
  interface SessionProjectionOptions {
-@@ -330,9 +355,10 @@ function buildSessionPath(
+@@ -329,9 +354,10 @@ function buildSessionPath(
  
  function getSessionContextSettings(
  	path: (SessionEntry | SessionEntryMetadata)[],
@@ -2360,7 +2446,7 @@ index cca5783..ff18fde 100644
  
  	for (const entry of path) {
  		if (entry.type === "thinking_level_change") {
-@@ -559,6 +585,9 @@ class SessionHeaderScanLimitError extends Error {
+@@ -558,6 +584,9 @@ class SessionHeaderScanLimitError extends Error {
  
  /** Exported for testing */
  export function loadEntriesFromFile(filePath: string): FileEntry[] {
@@ -2370,7 +2456,7 @@ index cca5783..ff18fde 100644
  	const entries: FileEntry[] = [];
  	scanSessionFile(filePath, (entry) => entries.push(entry));
  	return entries;
-@@ -578,6 +607,9 @@ function parseSessionHeaderCandidate(line: string): SessionHeader | null | undef
+@@ -577,6 +606,9 @@ function parseSessionHeaderCandidate(line: string): SessionHeader | null | undef
  }
  
  function readSessionHeader(filePath: string): SessionHeader | null {
@@ -2380,7 +2466,7 @@ index cca5783..ff18fde 100644
  	const fd = openSync(filePath, "r");
  	try {
  		const decoder = new StringDecoder("utf8");
-@@ -645,10 +677,9 @@ export function findMostRecentSession(sessionDir: string, cwd?: string): string
+@@ -644,10 +676,9 @@ export function findMostRecentSession(sessionDir: string, cwd?: string): string
  	const resolvedSessionDir = normalizePath(sessionDir);
  	const resolvedCwd = cwd ? resolvePath(cwd) : undefined;
  	try {
@@ -2393,7 +2479,7 @@ index cca5783..ff18fde 100644
  			.sort((a, b) => b.mtime - a.mtime);
  
  		for (const { path } of files) {
-@@ -704,6 +735,10 @@ async function buildSessionInfo(
+@@ -703,6 +734,10 @@ async function buildSessionInfo(
  ): Promise<SessionInfo | null> {
  	try {
  		const stats = fileStats ?? (await stat(filePath));
@@ -2404,7 +2490,7 @@ index cca5783..ff18fde 100644
  		let header: SessionHeader | null = null;
  		let messageCount = 0;
  		let firstMessage = "";
-@@ -860,8 +895,7 @@ async function listSessionsFromDir(
+@@ -859,8 +894,7 @@ async function listSessionsFromDir(
  
  	try {
  		const dirEntries = await readdir(dir);
@@ -2414,7 +2500,7 @@ index cca5783..ff18fde 100644
  			.sort((a, b) => b.localeCompare(a))
  			.map((file) => ({ path: join(dir, file) }));
  		const total = files.length;
-@@ -917,6 +951,16 @@ export class SessionManager {
+@@ -916,6 +950,16 @@ export class SessionManager {
  	private activeBranchStoreGen = -1;
  	private activeBranchViewEpoch = -1;
  	private activeBranchLeafId: string | null = null;
@@ -2431,6 +2517,15 @@ index cca5783..ff18fde 100644
  	private restoreContext?: SessionContext;
  	private restoreDisplay?: Map<string, SessionEntry>;
  
+@@ -966,7 +1010,7 @@ export class SessionManager {
+ 			// If file was empty, initialize it with a valid session header. If it was
+ 			// non-empty but did not parse as a pi session, fail without modifying it.
+ 			if (store.fileEntryCount === 0) {
+-				store.closeReadFd();
++				store.close();
+ 				const explicitPath = this.sessionFile;
+ 				if (statSync(explicitPath).size > 0) {
+ 					throw new Error(`Session file is not a valid ${APP_NAME} session: ${explicitPath}`);
 @@ -1002,7 +1046,7 @@ export class SessionManager {
  			cwd: this.cwd,
  			parentSession: options?.parentSession,
@@ -2458,7 +2553,27 @@ index cca5783..ff18fde 100644
  			this.store = store;
  			this.sessionId = header.id;
  			this.storeGeneration++;
-@@ -1046,6 +1090,25 @@ export class SessionManager {
+@@ -1030,7 +1074,7 @@ export class SessionManager {
+ 			this.invalidateBranchCache();
+ 			if ((header.version ?? 1) < CURRENT_SESSION_VERSION) {
+ 				const entries = store.getFileEntries();
+-				store.closeReadFd();
++				store.close();
+ 				migrateToCurrentVersion(entries);
+ 				this.store = new SessionEntryStore(entries);
+ 				this._rewriteFile();
+@@ -1038,8 +1082,8 @@ export class SessionManager {
+ 		} else {
+ 			this.newSession(options);
+ 			const entries = [...this.store.getFileEntries(), ...store.getFileEntries()];
+-			this.store.closeReadFd();
+-			store.closeReadFd();
++			this.store.close();
++			store.close();
+ 			this.store = new SessionEntryStore(entries);
+ 		}
+ 		this._buildIndex();
+@@ -1050,6 +1094,25 @@ export class SessionManager {
  		this.labelTimestampsById.clear();
  		this.leafId = null;
  		this.invalidateBranchCache();
@@ -2484,7 +2599,7 @@ index cca5783..ff18fde 100644
  		for (const entry of this.store.getIndexedMetadata()) {
  			this.leafId = entry.id;
  			if (entry.type === "label") {
-@@ -1074,6 +1137,10 @@ export class SessionManager {
+@@ -1078,6 +1141,10 @@ export class SessionManager {
  		this.activeBranchStoreGen = -1;
  		this.activeBranchViewEpoch = -1;
  		this.activeBranchLeafId = null;
@@ -2495,7 +2610,7 @@ index cca5783..ff18fde 100644
  	}
  
  	getStoreGeneration(): number {
-@@ -1135,6 +1202,18 @@ export class SessionManager {
+@@ -1139,6 +1206,18 @@ export class SessionManager {
  		return this.sessionFile;
  	}
  
@@ -2514,7 +2629,7 @@ index cca5783..ff18fde 100644
  	/**
  	 * A new session file is created only once the session contains a user or assistant message.
  	 * Setup entries alone (model, thinking level, system prompt) stay in memory so opening and
-@@ -1142,6 +1221,13 @@ export class SessionManager {
+@@ -1146,6 +1225,13 @@ export class SessionManager {
  	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
  	 */
  	private _hasConversation(): boolean {
@@ -2528,7 +2643,7 @@ index cca5783..ff18fde 100644
  		let found = false;
  		this.store.scanMetadataBackwards((e) => {
  			if (e.type === "message" && (e.message.role === "user" || e.message.role === "assistant")) {
-@@ -1183,23 +1269,41 @@ export class SessionManager {
+@@ -1187,23 +1273,41 @@ export class SessionManager {
  			this.branchViewEpoch++;
  		}
  		const currentStoreGen = this.getStoreGeneration();
@@ -2580,7 +2695,7 @@ index cca5783..ff18fde 100644
  		}
  		if (this.entryAppendedListeners.size > 0) {
  			const event: SessionEntryAppendedEvent = {
-@@ -1286,7 +1390,9 @@ export class SessionManager {
+@@ -1290,7 +1394,9 @@ export class SessionManager {
  		usage?: Usage,
  	): string {
  		const timestamp = new Date().toISOString();
@@ -2591,7 +2706,7 @@ index cca5783..ff18fde 100644
  		const id = generateId(this.store);
  		const entry: CompactionEntry<T> = {
  			type: "compaction",
-@@ -1382,7 +1488,10 @@ export class SessionManager {
+@@ -1386,7 +1492,10 @@ export class SessionManager {
  		}
  		const target = this.store.getMetadata(targetId);
  		if (!target) throw new Error(`Entry ${targetId} not found`);
@@ -2603,7 +2718,7 @@ index cca5783..ff18fde 100644
  			throw new Error(`Entry ${targetId} is not on the active branch`);
  		}
  		const editable =
-@@ -1493,9 +1602,255 @@ export class SessionManager {
+@@ -1497,9 +1606,242 @@ export class SessionManager {
  		return preview;
  	}
  
@@ -2629,7 +2744,7 @@ index cca5783..ff18fde 100644
 +		const indexedLeafId = store.getIndexedLeafId();
 +		const hotTailBoundaryId = store.getHotTailBoundaryId();
 +		const path: SessionEntryMetadata[] = [];
-+		let cur = store.getMetadataHotOnly(startId);
++		let cur = store.getMetadataHotOnly(startId) ?? store.getMetadata(startId);
 +		let compactionSeen: Extract<SessionEntryMetadata, { type: "compaction" }> | undefined;
 +		let sawFirstKept = false;
 +		let sawIndexedLeaf = false;
@@ -2648,22 +2763,9 @@ index cca5783..ff18fde 100644
 +			const nextHot = store.getMetadataHotOnly(cur.parentId);
 +			if (nextHot) {
 +				cur = nextHot;
-+			} else if (compactionSeen && sawFirstKept) {
++			} else if (compactionSeen && sawFirstKept && sawIndexedLeaf) {
 +				path.reverse();
-+				const seed = sawIndexedLeaf
-+					? store.getPreTailActiveSettings()
-+					: sawHotTailBoundary && store.hasSparseSpecial()
-+						? store.getPreTailOnlyActiveSettings()
-+						: store.getPreTailActiveSettings();
-+				if (!store.isHotTailOnly) {
-+					return {
-+						path: this.branchMetadata(store, startId),
-+						seed: undefined,
-+						stoppedAtHotTail: false,
-+						onIndexedBranch: false,
-+						sawIndexedLeaf: false,
-+					};
-+				}
++				const seed = store.getPreTailActiveSettings();
 +				return {
 +					path,
 +					seed,
@@ -2848,7 +2950,7 @@ index cca5783..ff18fde 100644
 +					return { provider: preChange.provider, modelId: preChange.modelId };
 +				}
 +			}
-+			if (win.seed?.model) return win.seed.model;
++			if (win.seed) return win.seed.model ?? undefined;
 +		}
 +		return getBranchSelection(this.getBranchMetadata(), getModel);
 +	}
@@ -2860,7 +2962,7 @@ index cca5783..ff18fde 100644
  	}
  
  	/** Visit entry metadata in reverse file order until the visitor returns true. */
-@@ -1573,7 +1928,7 @@ export class SessionManager {
+@@ -1577,7 +1919,7 @@ export class SessionManager {
  	 * Uses tree traversal from current leaf.
  	 */
  	buildContextEntries(): SessionEntry[] {
@@ -2869,7 +2971,7 @@ index cca5783..ff18fde 100644
  		return this.store.readProjectionEntries(selectContextEntries(path), path);
  	}
  
-@@ -1582,10 +1937,10 @@ export class SessionManager {
+@@ -1586,10 +1928,10 @@ export class SessionManager {
  	 * Uses tree traversal from current leaf.
  	 */
  	buildSessionProjection(options: SessionProjectionOptions = {}): SessionProjection {
@@ -2882,7 +2984,7 @@ index cca5783..ff18fde 100644
  		);
  	}
  
-@@ -1595,21 +1950,23 @@ export class SessionManager {
+@@ -1599,21 +1941,23 @@ export class SessionManager {
  			leaf = this.leafId,
  			epoch = store.projectionEpoch,
  			source = this.sessionFile;
@@ -2911,7 +3013,7 @@ index cca5783..ff18fde 100644
  			));
  		};
  		return {
-@@ -1618,11 +1975,11 @@ export class SessionManager {
+@@ -1622,11 +1966,11 @@ export class SessionManager {
  			},
  			get entries() {
  				if (entries) return entries;
@@ -2925,7 +3027,7 @@ index cca5783..ff18fde 100644
  					);
  					return (entries = scoped.entries);
  				}
-@@ -1646,7 +2003,7 @@ export class SessionManager {
+@@ -1650,7 +1994,7 @@ export class SessionManager {
  		signal?.throwIfAborted();
  		const store = this.store;
  		const leaf = this.leafId;
@@ -2934,7 +3036,7 @@ index cca5783..ff18fde 100644
  		try {
  			const entries = await store.readProjectionEntriesAsync(
  				selectProjectionEntries(path, options.entries),
-@@ -1655,7 +2012,7 @@ export class SessionManager {
+@@ -1659,7 +2003,7 @@ export class SessionManager {
  			);
  			signal?.throwIfAborted();
  			if (store !== this.store || leaf !== this.leafId) return this.buildSessionProjection(options);
@@ -2943,7 +3045,7 @@ index cca5783..ff18fde 100644
  		} catch (error) {
  			signal?.throwIfAborted();
  			// A concurrent rewrite/reload must not publish a torn set of locations.
-@@ -1700,10 +2057,10 @@ export class SessionManager {
+@@ -1704,10 +2048,10 @@ export class SessionManager {
  	/** @internal Prepare the context once for CLI model selection and SDK creation. */
  	prepareSessionRestore(includeDisplay: boolean): boolean {
  		this.discardPreparedRestore();
@@ -2956,7 +3058,7 @@ index cca5783..ff18fde 100644
  		this.restoreDisplay = display;
  		return messages.length > 0;
  	}
-@@ -1719,7 +2076,7 @@ export class SessionManager {
+@@ -1723,7 +2067,7 @@ export class SessionManager {
  	consumeInitialDisplayEntries(hasCustomRenderer?: (customType: string) => boolean): SessionEntry[] {
  		const display = this.restoreDisplay;
  		this.restoreDisplay = undefined;
@@ -2965,7 +3067,7 @@ index cca5783..ff18fde 100644
  		const context = selectContextEntries(path);
  		const selected = hasCustomRenderer
  			? context.filter((entry) => entry.type !== "custom" || hasCustomRenderer(entry.customType))
-@@ -1730,7 +2087,7 @@ export class SessionManager {
+@@ -1734,7 +2078,7 @@ export class SessionManager {
  			path,
  		);
  		let next = 0;
@@ -2974,7 +3076,7 @@ index cca5783..ff18fde 100644
  	}
  
  	/** @internal Release unconsumed startup data before changing the branch or leaving the UI path. */
-@@ -1740,8 +2097,8 @@ export class SessionManager {
+@@ -1744,8 +2088,8 @@ export class SessionManager {
  	}
  
  	buildSessionContext(): SessionContext {
@@ -2985,7 +3087,7 @@ index cca5783..ff18fde 100644
  	}
  
  	/**
-@@ -2062,7 +2419,7 @@ export class SessionManager {
+@@ -2066,7 +2410,7 @@ export class SessionManager {
  		const newSessionId = createSessionId();
  		const timestamp = new Date().toISOString();
  		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
@@ -2994,7 +3096,25 @@ index cca5783..ff18fde 100644
  
  		const header: SessionHeader = {
  			type: "session",
-@@ -2232,7 +2589,7 @@ export class SessionManager {
+@@ -2106,7 +2450,7 @@ export class SessionManager {
+ 			}
+ 
+ 			this.discardPreparedRestore();
+-			this.store.closeReadFd();
++			this.store.close();
+ 			this.store = new SessionEntryStore([header, ...pathWithoutLabels, ...labelEntries]);
+ 			this.storeGeneration++;
+ 			this.branchViewEpoch++;
+@@ -2142,7 +2486,7 @@ export class SessionManager {
+ 			parentId = labelEntry.id;
+ 		}
+ 		this.discardPreparedRestore();
+-		this.store.closeReadFd();
++		this.store.close();
+ 		this.store = new SessionEntryStore([header, ...pathWithoutLabels, ...labelEntries]);
+ 		this.storeGeneration++;
+ 		this.branchViewEpoch++;
+@@ -2244,7 +2588,7 @@ export class SessionManager {
  		const newSessionId = options?.id ?? createSessionId();
  		const timestamp = new Date().toISOString();
  		const fileTimestamp = timestamp.replace(/[:.]/g, "-");
@@ -3003,7 +3123,7 @@ index cca5783..ff18fde 100644
  
  		// Write new header pointing to source as parent, with updated cwd
  		const newHeader: SessionHeader = {
-@@ -2243,18 +2600,23 @@ export class SessionManager {
+@@ -2255,18 +2599,23 @@ export class SessionManager {
  			cwd: resolvedTargetCwd,
  			parentSession: resolvedSourcePath,
  		};
@@ -3037,7 +3157,7 @@ index cca5783..ff18fde 100644
  		}
  
  		return new SessionManager(resolvedTargetCwd, sessionDir, newSessionFile, true);
-@@ -2272,8 +2634,7 @@ export class SessionManager {
+@@ -2284,8 +2633,7 @@ export class SessionManager {
  		const resolvedCwd = resolvePath(cwd);
  
  		try {
@@ -3047,7 +3167,7 @@ index cca5783..ff18fde 100644
  				const path = join(dir, file);
  				const header = readSessionHeaderForDiscovery(path);
  				if (header?.id !== id) continue;
-@@ -2364,7 +2725,7 @@ export class SessionManager {
+@@ -2376,7 +2724,7 @@ export class SessionManager {
  				MAX_CONCURRENT_SESSION_DISCOVERY_LOADS,
  				async (dir) => {
  					try {
@@ -3058,7 +3178,7 @@ index cca5783..ff18fde 100644
  					}
 diff --git a/packages/coding-agent/src/core/session-sqlite-store.ts b/packages/coding-agent/src/core/session-sqlite-store.ts
 new file mode 100644
-index 0000000..35358b9
+index 000000000..35358b934
 --- /dev/null
 +++ b/packages/coding-agent/src/core/session-sqlite-store.ts
 @@ -0,0 +1,968 @@
@@ -4032,10 +4152,10 @@ index 0000000..35358b9
 +export { toSessionEntryMetadata };
 diff --git a/packages/coding-agent/test/session-binary-index.test.ts b/packages/coding-agent/test/session-binary-index.test.ts
 new file mode 100644
-index 0000000..452af19
+index 000000000..6eead0e76
 --- /dev/null
 +++ b/packages/coding-agent/test/session-binary-index.test.ts
-@@ -0,0 +1,970 @@
+@@ -0,0 +1,1048 @@
 +import {
 +	appendFileSync,
 +	existsSync,
@@ -4052,7 +4172,6 @@ index 0000000..452af19
 +import { crc32 } from "node:zlib";
 +import { afterEach, beforeEach, describe, expect, it } from "vitest";
 +import { AgentSession } from "../src/core/agent-session.ts";
-+import { setNativeHostExtensionMode } from "../src/core/extensions/loader.ts";
 +import {
 +	BinarySessionIndex,
 +	binaryIndexCachePath,
@@ -4538,13 +4657,11 @@ index 0000000..452af19
 +
 +	beforeEach(() => {
 +		tempDir = mkdtempSync(join(tmpdir(), "pi-mtsx-v11-"));
-+		setNativeHostExtensionMode(true);
 +		delete process.env.METIS_SESSION_IDX_PATH;
 +		delete process.env.METIS_DISABLE_BINARY_IDX;
 +	});
 +
 +	afterEach(() => {
-+		setNativeHostExtensionMode(false);
 +		if (origAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 +		else process.env.PI_CODING_AGENT_DIR = origAgentDir;
 +		if (origIdxPath === undefined) delete process.env.METIS_SESSION_IDX_PATH;
@@ -5004,5 +5121,86 @@ index 0000000..452af19
 +		expect(smDeleted.isHotTailOnly()).toBe(false);
 +		expect(smDeleted.getBranchSystemMetadata().map((m) => m.id)).toEqual(["sys1", "sys2"]);
 +		(smDeleted as any).store.close();
++	});
++
++	it("preserves assistant responseModel in BinarySessionIndex.materializeRecord (Pi 1.10.0 #13009)", () => {
++		const agentDir = join(tempDir, "agent-response-model");
++		mkdirSync(agentDir, { recursive: true });
++		process.env.PI_CODING_AGENT_DIR = agentDir;
++		const jsonl = join(tempDir, "response-model.jsonl");
++		const idxPath = binaryIndexCachePath(jsonl);
++		buildMtsxV11(jsonl, idxPath, [
++			{ type: "session", version: 3, id: "resp-model", timestamp: "2026-11-01T00:00:00.000Z", cwd: tempDir },
++			{
++				type: "message",
++				id: "u1",
++				parentId: null,
++				timestamp: "2026-11-01T00:00:01.000Z",
++				message: { role: "user", content: "hi", timestamp: 1000 },
++			},
++			{
++				type: "message",
++				id: "a1",
++				parentId: "u1",
++				timestamp: "2026-11-01T00:00:02.000Z",
++				message: {
++					role: "assistant",
++					api: "anthropic-messages",
++					provider: "anthropic",
++					model: "claude-opus-5.5",
++					responseModel: "claude-opus-5-5",
++					content: [{ type: "text", text: "ok" }],
++					usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
++					stopReason: "stop",
++					timestamp: 2000,
++				},
++			},
++		]);
++		const idx = BinarySessionIndex.open(jsonl);
++		expect(idx).toBeDefined();
++		const records = idx!.loadHotTailRecords();
++		const assistant = records.find((r) => r.metadata.id === "a1")?.metadata;
++		expect(assistant?.type).toBe("message");
++		if (assistant?.type === "message" && assistant.message.role === "assistant") {
++			expect(assistant.message.model).toBe("claude-opus-5.5");
++			expect(assistant.message.responseModel).toBe("claude-opus-5-5");
++			expect(assistant.message.api).toBe("anthropic-messages");
++		}
++		idx!.close();
++	});
++
++	it("returns full branch when branching to cold pre-tail entry and survives deleted idx on uncompacted sessions", () => {
++		const agentDir = join(tempDir, "agent-branch-and-uncompacted");
++		mkdirSync(agentDir, { recursive: true });
++		process.env.PI_CODING_AGENT_DIR = agentDir;
++
++		// Part 1: Compacted session — branching to a cold pre-tail entry must resolve its branch path, not [].
++		const compactedJsonl = join(tempDir, "compacted-branch.jsonl");
++		const compactedIdx = binaryIndexCachePath(compactedJsonl);
++		buildMtsxV11(compactedJsonl, compactedIdx, [
++			{ type: "session", version: 3, id: "cmp-branch", timestamp: "2026-11-01T00:00:00.000Z", cwd: tempDir },
++			{ type: "message", id: "u1", parentId: null, timestamp: "2026-11-01T00:00:01.000Z", message: { role: "user", content: "cold user", timestamp: 1000 } },
++			{ type: "message", id: "a1", parentId: "u1", timestamp: "2026-11-01T00:00:02.000Z", message: { role: "assistant", api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4", content: [{ type: "text", text: "cold reply" }], stopReason: "stop", timestamp: 2000 } },
++			{ type: "message", id: "u2", parentId: "a1", timestamp: "2026-11-01T00:00:03.000Z", message: { role: "user", content: "kept", timestamp: 3000 } },
++			{ type: "compaction", id: "cmp1", parentId: "u2", timestamp: "2026-11-01T00:00:04.000Z", summary: "sum", firstKeptEntryId: "u2", tokensBefore: 100 },
++		]);
++		const storeCompacted = SessionManager.open(compactedJsonl);
++		storeCompacted.branch("a1");
++		const ctx = storeCompacted.buildSessionContext();
++		expect(ctx.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
++		(storeCompacted as any).store.close();
++
++		// Part 2: Uncompacted session — deleting .v1.idx must not crash appendMessage().
++		const uncompactedJsonl = join(tempDir, "uncompacted.jsonl");
++		const uncompactedIdx = binaryIndexCachePath(uncompactedJsonl);
++		buildMtsxV11(uncompactedJsonl, uncompactedIdx, [
++			{ type: "session", version: 3, id: "uncmp", timestamp: "2026-11-01T00:00:00.000Z", cwd: tempDir },
++			{ type: "message", id: "u1", parentId: null, timestamp: "2026-11-01T00:00:01.000Z", message: { role: "user", content: "first", timestamp: 1000 } },
++		]);
++		const smUncmp = SessionManager.open(uncompactedJsonl);
++		rmSync(uncompactedIdx, { force: true });
++		const nextId = smUncmp.appendMessage({ role: "user", content: "second", timestamp: 2000 });
++		expect(smUncmp.getEntry(nextId)?.type).toBe("message");
++		(smUncmp as any).store.close();
 +	});
 +});

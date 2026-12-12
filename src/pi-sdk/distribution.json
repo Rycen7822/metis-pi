@@ -5,42 +5,42 @@
   "patches": [
     {
       "file": "0000-session-lazy-storage-and-projection.patch",
-      "sha256": "0bd42246ad2ecee19dd99d08ccb2ee4c39fb420916a66d4e9429dba2032fc5e5"
+      "sha256": "ae11d768ef8a81c745d71b585b681d9d3d10f9dbc168d5503ae619f889f908af"
     },
     {
       "file": "0001-session-binary-index-and-sqlite-store.patch",
-      "sha256": "e1f7794fc54558ad39e92c7a09c61bfc1c51bced375d34250e9d4ba9caccff1a"
+      "sha256": "5774ba3c767a0bc08c575d3b918919ecee8c56aa8276e675655dd73ba524d2b2"
     },
     {
       "file": "0002-ai-provider-auth-and-stream-hooks.patch",
-      "sha256": "8fd1ff1d1b954b3b633105d94f5f6cb9c9d6749145b1b1e29160ef01433f9bd1"
+      "sha256": "5058e255a2fed53cf795577344b87aa1ba1fb485e3f4acc76fb602d514c57031"
     },
     {
       "file": "0003-compaction-and-context-memory.patch",
-      "sha256": "4204490b15bd4f48734b6c4ff497de5faad1163776e449d86aa90ba8ed138e8d"
+      "sha256": "1332057984fe09b984f4358b9189d20e7d721c9bbd8b1b084af3aeadeb7dbe90"
     },
     {
       "file": "0004-native-host-headless-and-bundling.patch",
-      "sha256": "af43b10b6557a06b00ff1f658548124029ce0c64b3843f6ec45331a38d4b1dd0"
+      "sha256": "7eb7542ef1fc6ccb7488366fe7efc41372ff3f215d39e569acbb538aa007330b"
     },
     {
       "file": "0005-cold-catalog-and-runtime-fastpaths.patch",
-      "sha256": "96d9c0343d123186d83ee6a035606c96fd752306321fe46e776f011b60e24c9e"
+      "sha256": "46e23c46c08cc1a1536e633e57e345e7c7d6ce323d29ed92c06c713a95f29d89"
     },
     {
       "file": "0006-codemode-limits-stability-and-summary.patch",
-      "sha256": "72f826783350e765548d5fb3e39c2ae159f5cdbb48b0bda30a39b7d159d095cc"
+      "sha256": "782dbb1f0bcb5375d39648f4e2ee5465bad738c7aa61dd60a585010a9585727c"
     },
     {
       "file": "0007-classic-tui-appearance-and-memory.patch",
-      "sha256": "fadea415821a157afad01fd6b87dd30e19f52b7fe2327284526dc9ceccd4a9eb"
+      "sha256": "723eebd0714128ea684455780d529c68c35a5173b98424861be405a2c061943b"
     }
   ],
-  "patchSet": "cebcf689a5d668ad685dc9d9f6ad4f6843dbb7c68d6d7d438711276daff4ef17",
+  "patchSet": "7bfa73f82d6386c6e8177d9f11f85a76fe9037526a6cfbeea092e1046a475f73",
   "archive": {
     "file": "pi-1.10.0.tgz",
-    "sha256": "d61cd47d042451240f69d4333f9172aad083c7fa90e0a22ca9260ab4c833c7d3",
-    "bytes": 7900604,
-    "unpackedBytes": 34329226
+    "sha256": "b3c6e5962692f5b3e1621d933451474bb8d9c170e389e3f30c06fa212a561325",
+    "bytes": 7904257,
+    "unpackedBytes": 34366422
   }
 }

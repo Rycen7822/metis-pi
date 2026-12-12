@@ -269,7 +269,7 @@
     <rect x="950" y="325" width="86" height="18" fill="#b49aff" />
     <text x="993" y="337.2" text-anchor="middle" class="t-mono" font-size="10.2" font-weight="700" fill="#121212">8 Patches</text>
     <text x="844" y="364" text-anchor="middle" class="t-sans" font-size="15" font-weight="700" fill="#ffffff" letter-spacing="-0.02em">Patched Pi 1.10.0 SDK</text>
-    <text x="844" y="386" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="700" fill="#cfbaff">./headless · SQLite .db + .v1.idx · Patch 0001</text>
+    <text x="844" y="386" text-anchor="middle" class="t-mono" font-size="10.8" font-weight="700" fill="#cfbaff">./headless · SQLite .db + .v1.idx · Patch 0001/0004</text>
 
     <line x1="1053" y1="368" x2="1131" y2="368" stroke="#e5e5e5" stroke-width="1.35" marker-start="url(#arr-ink)" marker-end="url(#arr-ink)" />
 
@@ -576,6 +576,6 @@
 
   <!-- ==================== FIGURE CAPTION ==================== -->
   <text x="844" y="997" text-anchor="middle" class="t-sans" font-size="11.2" font-style="italic" fill="#8c8c8c">
-    Figure 1: Metis-Pi v1.1.1 — Polyglot OS process boundaries, dual-lane IPC, headless Pi 1.10.0 core (8 patches), Rust SQLite/MTSC storage, local SIMD ML, and detached subagents (Linux/Win x64 · 32 TLA+ models).
+    Figure 1: Metis-Pi v1.1.1 — Polyglot OS process boundaries, dual-lane IPC, headless Pi 1.10.0 core (8 patches), Rust SQLite/MTSX storage, local SIMD ML, and detached subagents (Linux/Win x64 · 32 TLA+ models).
   </text>
 </svg>

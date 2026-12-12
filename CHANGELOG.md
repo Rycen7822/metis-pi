@@ -2,11 +2,19 @@
 
 仅保留版本差异摘要。当前行为见 [功能手册](docs/README.md)。此前的详细发布/排查记录可用 `git show 4b1319a:CHANGELOG.md` 查看。
 
+## 1.1.1
+
+### Pi 1.10.0 升级与补丁精简整合
+
+- 唯一基线升级至 Pi 1.10.0（要求 Node.js 22.19.0 或更新版本）。退役零引用的 `read` 分页补丁，并将原 36 个有效 SDK 补丁按领域整合为 8 个连续编号的 [SDK 补丁](sdk-patches/pi-1.10.0/README.md)（`0000`–`0007`）。
+- MCP 扩展接入 Pi 1.10.0 原生 `registerPendingNamespace` 协议：延迟连接或刷新中的 MCP 服务自动向 Codemode 注册 pending 命名空间并精准传播连接/鉴权失败原因，避免并发刷新提前打断在途脚本调用。
+- 模型目录同步补齐 `gpt-6.3-astra`（含 `272k` 分档计费与 `128k` 输出上限），`/context` 提示词分段新增 `<model>` 归属统计；原生 Rust TUI（`metis`）与子代理工作进程同步对齐 Pi 1.10.0。
+
 ## 1.1.0
 
 ### Pi 1.9.0 升级与交互对齐
 
-- 仅支持 Pi 1.9.0，要求 Node.js 22.19.0 或更新版本。随包更新至 36 个 [SDK 补丁](sdk-patches/pi-1.9.0/README.md)（原 `0008`/`0017` 因上游原生提供 `getAllTools().outputSchema` 与脚本内 `api(...)` 而退役）。
+- 仅支持 Pi 1.9.0，要求 Node.js 22.19.0 或更新版本。随包更新至 36 个 SDK 补丁（`sdk-patches/pi-1.9.0/README.md`，原 `0008`/`0017` 因上游原生提供 `getAllTools().outputSchema` 与脚本内 `api(...)` 而退役）。
 - `tool_search`、Codemode 观察器与 MCP 适配对齐 Pi 1.9.0（脚本外 model-only `tool_search`、脚本内原生 `api()`、MCP `isMcpInputSchemaDeclarable` / `mcpServerSummary` / `getScriptReach`）。
 - 原生 Rust TUI（`metis`）与无头宿主同步支持 Pi 1.9.0 模型 `label`/`rank`、OAuth `loginLabel`/`signedInLabel`、`/login` 冷加载目录以及损坏 `keybindings.json` 的启动告警。
 
@@ -30,7 +38,7 @@
 
 ### Pi 1.8.0 与 SDK 补丁
 
-- 仅支持 Pi 1.8.0，要求 Node.js 22.19.0 或更新版本。随包提供 37 个 [SDK 补丁](sdk-patches/pi-1.8.0/README.md)，覆盖独立无头构建、二进制会话索引、热尾存储、模型目录按需加载与已归档工具正文释放。
+- 仅支持 Pi 1.8.0，要求 Node.js 22.19.0 或更新版本。随包提供 37 个 SDK 补丁（`sdk-patches/pi-1.8.0/README.md`），覆盖独立无头构建、二进制会话索引、热尾存储、模型目录按需加载与已归档工具正文释放。
 - 受管安装和 `pi update --extensions` 会在 `pi` 同目录自动注册 `metis` 命令（Linux x64 与 Windows x64），整体切换到新发行目录并保留上一版供回滚。更新后须完全退出并重启运行中的 Pi、`metis` 和原生服务进程，因为 `/reload` 不会替换运行中的 SDK 与可执行文件。
 
 ### 原生 Rust TUI（`metis`）与无头宿主

@@ -1,5 +1,5 @@
 diff --git a/packages/ai/src/utils/transcript.ts b/packages/ai/src/utils/transcript.ts
-index e9bec79..e43cbb5 100644
+index e9bec79f8..e43cbb54a 100644
 --- a/packages/ai/src/utils/transcript.ts
 +++ b/packages/ai/src/utils/transcript.ts
 @@ -150,18 +150,26 @@ export interface ToolStateChanges {
@@ -40,7 +40,7 @@ index e9bec79..e43cbb5 100644
  	};
  }
 diff --git a/packages/codemode/src/index.ts b/packages/codemode/src/index.ts
-index b4de3f6..62d66bb 100644
+index b4de3f611..62d66bb41 100644
 --- a/packages/codemode/src/index.ts
 +++ b/packages/codemode/src/index.ts
 @@ -44,6 +44,7 @@ export {
@@ -61,7 +61,7 @@ index b4de3f6..62d66bb 100644
  	CodemodeJsonSchema,
  	CodemodeOutcome,
 diff --git a/packages/codemode/src/portable.ts b/packages/codemode/src/portable.ts
-index 600cc09..5f340df 100644
+index 600cc09af..5f340df79 100644
 --- a/packages/codemode/src/portable.ts
 +++ b/packages/codemode/src/portable.ts
 @@ -31,6 +31,7 @@ export {
@@ -73,7 +73,7 @@ index 600cc09..5f340df 100644
  	CodemodeDeclaredGlobal,
  	CodemodeDeclaredTool,
 diff --git a/packages/codemode/src/runtime/execution.ts b/packages/codemode/src/runtime/execution.ts
-index 5dbb11e..e2f659c 100644
+index 5dbb11e3e..e2f659ce6 100644
 --- a/packages/codemode/src/runtime/execution.ts
 +++ b/packages/codemode/src/runtime/execution.ts
 @@ -24,12 +24,15 @@
@@ -411,7 +411,7 @@ index 5dbb11e..e2f659c 100644
  		});
  		this.running.add(execution);
 diff --git a/packages/codemode/src/runtime/prelude-source.ts b/packages/codemode/src/runtime/prelude-source.ts
-index 37f7a53..9b4739f 100644
+index 37f7a531b..9b4739f2c 100644
 --- a/packages/codemode/src/runtime/prelude-source.ts
 +++ b/packages/codemode/src/runtime/prelude-source.ts
 @@ -16,7 +16,7 @@
@@ -788,7 +788,7 @@ index 37f7a53..9b4739f 100644
  				const error = new ErrorCtor(payload);
  				if (propertiesJson !== undefined) {
 diff --git a/packages/codemode/src/runtime/protocol.ts b/packages/codemode/src/runtime/protocol.ts
-index a1bc984..896a85b 100644
+index a1bc9848d..896a85b02 100644
 --- a/packages/codemode/src/runtime/protocol.ts
 +++ b/packages/codemode/src/runtime/protocol.ts
 @@ -1,4 +1,4 @@
@@ -828,7 +828,7 @@ index a1bc984..896a85b 100644
  		type === "done" ||
  		type === "crash" ||
 diff --git a/packages/codemode/src/runtime/remote.ts b/packages/codemode/src/runtime/remote.ts
-index f5f02de..d8c8c30 100644
+index f5f02de26..d8c8c302d 100644
 --- a/packages/codemode/src/runtime/remote.ts
 +++ b/packages/codemode/src/runtime/remote.ts
 @@ -164,10 +164,13 @@ export function serveCodemodeRemote(
@@ -846,7 +846,7 @@ index f5f02de..d8c8c30 100644
  					exchange([...takeBuffer(), typed]).then(reply, () => end(undefined));
  					break;
 diff --git a/packages/codemode/src/runtime/vm.ts b/packages/codemode/src/runtime/vm.ts
-index b42db1e..fc973f3 100644
+index b42db1ef0..fc973f351 100644
 --- a/packages/codemode/src/runtime/vm.ts
 +++ b/packages/codemode/src/runtime/vm.ts
 @@ -197,6 +197,8 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
@@ -912,7 +912,7 @@ index b42db1e..fc973f3 100644
  			),
  		);
 diff --git a/packages/codemode/src/types.ts b/packages/codemode/src/types.ts
-index 11ceae0..9b97697 100644
+index 11ceae097..9b976970d 100644
 --- a/packages/codemode/src/types.ts
 +++ b/packages/codemode/src/types.ts
 @@ -6,6 +6,20 @@ export interface CodemodeToolContext {
@@ -990,7 +990,7 @@ index 11ceae0..9b97697 100644
 +	onGroupEnd?: (event: CodemodeGroupEndEvent) => void;
  }
 diff --git a/packages/codemode/test/sandbox.test.ts b/packages/codemode/test/sandbox.test.ts
-index bea6357..89de6ca 100644
+index bea635759..89de6ca7a 100644
 --- a/packages/codemode/test/sandbox.test.ts
 +++ b/packages/codemode/test/sandbox.test.ts
 @@ -3,7 +3,7 @@ import vm from "node:vm";
@@ -1275,7 +1275,7 @@ index bea6357..89de6ca 100644
  		it("returns the script's return value after a JSON round trip", async () => {
  			const sandbox = createSandbox();
 diff --git a/packages/coding-agent/docs/codemode.md b/packages/coding-agent/docs/codemode.md
-index 1dde429..b5ffeae 100644
+index 1dde42919..b5ffeae83 100644
 --- a/packages/coding-agent/docs/codemode.md
 +++ b/packages/coding-agent/docs/codemode.md
 @@ -15,7 +15,7 @@ A script may start with an options line. It must be the first line; an options l
@@ -1320,7 +1320,7 @@ index 1dde429..b5ffeae 100644
 +  and host-controlled deterministic start() retain their defaults. Runtime fingerprints change when
 +  the prelude changes; an incompatible durable checkpoint must fail closed, not silently replay.
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 0ae2e32..fd26f53 100644
+index 0ae2e321a..fd26f53ec 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -204,7 +204,7 @@ export function parseSkillBlock(text: string): ParsedSkillBlock | null {
@@ -1333,7 +1333,7 @@ index 0ae2e32..fd26f53 100644
  
  /** Session-specific events that extend the core AgentEvent */
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index a38485f..a2f77d2 100644
+index a38485fa2..a2f77d23c 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
 @@ -409,6 +409,8 @@ export interface ExecuteToolOptions {
@@ -1346,7 +1346,7 @@ index a38485f..a2f77d2 100644
  
  /**
 diff --git a/packages/coding-agent/src/core/nested-tool-calls.ts b/packages/coding-agent/src/core/nested-tool-calls.ts
-index ad5b79e..ebbf4d1 100644
+index ad5b79e63..ebbf4d1dd 100644
 --- a/packages/coding-agent/src/core/nested-tool-calls.ts
 +++ b/packages/coding-agent/src/core/nested-tool-calls.ts
 @@ -105,11 +105,20 @@ export interface NestedToolCallOptions {
@@ -1380,7 +1380,7 @@ index ad5b79e..ebbf4d1 100644
  
  		const exclusive =
 diff --git a/packages/coding-agent/src/core/tools/bash.ts b/packages/coding-agent/src/core/tools/bash.ts
-index 2d9e67a..44f4e31 100644
+index 2d9e67afc..44f4e31f2 100644
 --- a/packages/coding-agent/src/core/tools/bash.ts
 +++ b/packages/coding-agent/src/core/tools/bash.ts
 @@ -17,6 +17,7 @@ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
@@ -1434,7 +1434,7 @@ index 2d9e67a..44f4e31 100644
  			{ command, timeout }: { command: string; timeout?: number },
 diff --git a/packages/coding-agent/src/core/tools/tool-summary-config.ts b/packages/coding-agent/src/core/tools/tool-summary-config.ts
 new file mode 100644
-index 0000000..4c9a55a
+index 000000000..4c9a55aa9
 --- /dev/null
 +++ b/packages/coding-agent/src/core/tools/tool-summary-config.ts
 @@ -0,0 +1,100 @@
@@ -1540,7 +1540,7 @@ index 0000000..4c9a55a
 +}
 diff --git a/packages/coding-agent/src/extensions/codemode/call-tracker.ts b/packages/coding-agent/src/extensions/codemode/call-tracker.ts
 new file mode 100644
-index 0000000..4343345
+index 000000000..4343345a2
 --- /dev/null
 +++ b/packages/coding-agent/src/extensions/codemode/call-tracker.ts
 @@ -0,0 +1,115 @@
@@ -1660,7 +1660,7 @@ index 0000000..4343345
 +	}
 +}
 diff --git a/packages/coding-agent/src/extensions/codemode/execute.ts b/packages/coding-agent/src/extensions/codemode/execute.ts
-index d2d2c18..ca08a40 100644
+index d2d2c186c..ca08a4014 100644
 --- a/packages/coding-agent/src/extensions/codemode/execute.ts
 +++ b/packages/coding-agent/src/extensions/codemode/execute.ts
 @@ -35,11 +35,12 @@ import {
@@ -2112,7 +2112,7 @@ index d2d2c18..ca08a40 100644
  		},
  	};
 diff --git a/packages/coding-agent/src/extensions/codemode/renderer.ts b/packages/coding-agent/src/extensions/codemode/renderer.ts
-index 660803e..abefafc 100644
+index 660803e68..abefafc05 100644
 --- a/packages/coding-agent/src/extensions/codemode/renderer.ts
 +++ b/packages/coding-agent/src/extensions/codemode/renderer.ts
 @@ -51,6 +51,8 @@ function statusIcon(call: CodemodeNestedCall, theme: Theme): string {
@@ -2165,7 +2165,7 @@ index 660803e..abefafc 100644
  			}
  			component.addChild(new Spacer(1));
 diff --git a/packages/coding-agent/src/extensions/codemode/tool.ts b/packages/coding-agent/src/extensions/codemode/tool.ts
-index 11ceec6..d218f67 100644
+index 11ceec6d1..d218f67a9 100644
 --- a/packages/coding-agent/src/extensions/codemode/tool.ts
 +++ b/packages/coding-agent/src/extensions/codemode/tool.ts
 @@ -43,6 +43,7 @@ import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
@@ -2328,7 +2328,7 @@ index 11ceec6..d218f67 100644
  		execute: async (toolCallId, params, signal, onUpdate, ctx) =>
  			(await loadCodemodeExecutor()).executeCodemode(toolCallId, params, signal, onUpdate, ctx, options),
 diff --git a/packages/coding-agent/src/headless.ts b/packages/coding-agent/src/headless.ts
-index 2fe2899..d745a19 100644
+index 2fe28992b..d745a19cb 100644
 --- a/packages/coding-agent/src/headless.ts
 +++ b/packages/coding-agent/src/headless.ts
 @@ -448,7 +448,7 @@ export function createCodemodeExtension(options?: import("./extensions/codemode/
@@ -2341,7 +2341,7 @@ index 2fe2899..d745a19 100644
  	const mod = await import("./extensions/index.ts");
  	return mod.builtInExtensions;
 diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
-index 22a1bd5..60826b9 100644
+index 22a1bd535..60826b94f 100644
 --- a/packages/coding-agent/src/index.ts
 +++ b/packages/coding-agent/src/index.ts
 @@ -420,7 +420,7 @@ export {
@@ -2354,7 +2354,7 @@ index 22a1bd5..60826b9 100644
  export { createMcpExtension, type McpExtensionOptions, type McpTransportFactory } from "./extensions/mcp/index.ts";
  export { createToolSearchExtension } from "./extensions/tool-search/index.ts";
 diff --git a/packages/coding-agent/test/suite/agent-session-codemode.test.ts b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
-index 3166c13..c698815 100644
+index 3166c13a6..c698815b3 100644
 --- a/packages/coding-agent/test/suite/agent-session-codemode.test.ts
 +++ b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
 @@ -15,9 +15,9 @@ import {

@@ -1,5 +1,5 @@
 diff --git a/packages/ai/src/api/openai-responses-shared.ts b/packages/ai/src/api/openai-responses-shared.ts
-index c2933a3..21561c1 100644
+index c2933a313..21561c165 100644
 --- a/packages/ai/src/api/openai-responses-shared.ts
 +++ b/packages/ai/src/api/openai-responses-shared.ts
 @@ -566,13 +566,14 @@ export async function processResponsesStream<TApi extends Api>(
@@ -39,7 +39,7 @@ index c2933a3..21561c1 100644
  			const item = event.item;
  			applyMessagePhaseStopReason(item);
 diff --git a/packages/ai/src/types.ts b/packages/ai/src/types.ts
-index 279f0f8..78342bf 100644
+index 279f0f81e..78342bfe1 100644
 --- a/packages/ai/src/types.ts
 +++ b/packages/ai/src/types.ts
 @@ -866,7 +866,7 @@ export type AssistantMessageEvent =
@@ -52,7 +52,7 @@ index 279f0f8..78342bf 100644
  	| {
  			type: "done";
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index a2f77d2..5a7cf65 100644
+index a2f77d23c..5a7cf65b9 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
 @@ -522,6 +522,8 @@ export interface ToolRenderContext<TState = any, TArgs = any> extends Keybinding
@@ -65,7 +65,7 @@ index a2f77d2..5a7cf65 100644
  	isPartial: boolean;
  	/** Whether the result view is expanded. */
 diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
-index 60826b9..8030f92 100644
+index 60826b94f..8030f92d1 100644
 --- a/packages/coding-agent/src/index.ts
 +++ b/packages/coding-agent/src/index.ts
 @@ -403,6 +403,7 @@ export {
@@ -105,7 +105,7 @@ index 60826b9..8030f92 100644
  export { copyToClipboard } from "./utils/clipboard.ts";
  export { parseFrontmatter, stripFrontmatter } from "./utils/frontmatter.ts";
 diff --git a/packages/coding-agent/src/modes/interactive/components/assistant-message.ts b/packages/coding-agent/src/modes/interactive/components/assistant-message.ts
-index 5e3f660..c10e550 100644
+index 5e3f660f3..c10e550d4 100644
 --- a/packages/coding-agent/src/modes/interactive/components/assistant-message.ts
 +++ b/packages/coding-agent/src/modes/interactive/components/assistant-message.ts
 @@ -10,7 +10,7 @@ import {
@@ -257,7 +257,7 @@ index 5e3f660..c10e550 100644
  					new MouseRegion(thinkingComponent, (event) => {
  						if (event.type !== "click" || event.button !== "left") return undefined;
 diff --git a/packages/coding-agent/src/modes/interactive/components/compaction-summary-message.ts b/packages/coding-agent/src/modes/interactive/components/compaction-summary-message.ts
-index 8b6ebb2..d96851e 100644
+index 8b6ebb224..d96851ee5 100644
 --- a/packages/coding-agent/src/modes/interactive/components/compaction-summary-message.ts
 +++ b/packages/coding-agent/src/modes/interactive/components/compaction-summary-message.ts
 @@ -48,17 +48,22 @@ export class CompactionSummaryMessageComponent extends Box {
@@ -298,7 +298,7 @@ index 8b6ebb2..d96851e 100644
  					0,
  				),
 diff --git a/packages/coding-agent/src/modes/interactive/components/markdown-transform.ts b/packages/coding-agent/src/modes/interactive/components/markdown-transform.ts
-index 58bae90..7a4d0d6 100644
+index 58bae9094..7a4d0d605 100644
 --- a/packages/coding-agent/src/modes/interactive/components/markdown-transform.ts
 +++ b/packages/coding-agent/src/modes/interactive/components/markdown-transform.ts
 @@ -1,5 +1,8 @@
@@ -311,7 +311,7 @@ index 58bae90..7a4d0d6 100644
  export function createMarkdownTransform(
  	messageType: MarkdownTransformContext["messageType"],
 diff --git a/packages/coding-agent/src/modes/interactive/components/mermaid.ts b/packages/coding-agent/src/modes/interactive/components/mermaid.ts
-index 2db92e8..1754e3e 100644
+index 2db92e85a..1754e3eda 100644
 --- a/packages/coding-agent/src/modes/interactive/components/mermaid.ts
 +++ b/packages/coding-agent/src/modes/interactive/components/mermaid.ts
 @@ -3,6 +3,7 @@ import { type AnsiTheme, type MermaidArt, render, toAnsi } from "lovely-mermaid"
@@ -339,7 +339,7 @@ index 2db92e8..1754e3e 100644
 +	return transform;
  }
 diff --git a/packages/coding-agent/src/modes/interactive/components/skill-invocation-message.ts b/packages/coding-agent/src/modes/interactive/components/skill-invocation-message.ts
-index 9ad3095..bd3845d 100644
+index 9ad309563..bd3845d76 100644
 --- a/packages/coding-agent/src/modes/interactive/components/skill-invocation-message.ts
 +++ b/packages/coding-agent/src/modes/interactive/components/skill-invocation-message.ts
 @@ -49,15 +49,21 @@ export class SkillInvocationMessageComponent extends Box {
@@ -375,7 +375,7 @@ index 9ad3095..bd3845d 100644
  			content.addChild(new Text(line, 0, 0));
  		}
 diff --git a/packages/coding-agent/src/modes/interactive/components/tool-execution.ts b/packages/coding-agent/src/modes/interactive/components/tool-execution.ts
-index f043d08..14d1932 100644
+index f043d0866..14d1932ee 100644
 --- a/packages/coding-agent/src/modes/interactive/components/tool-execution.ts
 +++ b/packages/coding-agent/src/modes/interactive/components/tool-execution.ts
 @@ -21,6 +21,7 @@ import { theme } from "../theme/theme.ts";
@@ -444,10 +444,10 @@ index f043d08..14d1932 100644
  }
 diff --git a/packages/coding-agent/src/modes/interactive/components/virtual-transcript-card.ts b/packages/coding-agent/src/modes/interactive/components/virtual-transcript-card.ts
 new file mode 100644
-index 0000000..59f6a31
+index 000000000..a0e02bfc6
 --- /dev/null
 +++ b/packages/coding-agent/src/modes/interactive/components/virtual-transcript-card.ts
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,167 @@
 +import {
 +	type Component,
 +	Container,
@@ -602,18 +602,21 @@ index 0000000..59f6a31
 +			}
 +		}
 +
-+		const lines = super.render(width);
-+		// Record non-virtual child heights from rendered parts for accurate scroll offsets.
++		const lines: string[] = [];
 +		for (const child of this.children) {
++			const childLines = child.render(width);
 +			if (!(child instanceof VirtualTranscriptCard)) {
-+				this.lastChildHeights.set(child, child.render(width).length);
++				this.lastChildHeights.set(child, childLines.length);
++			}
++			for (let i = 0; i < childLines.length; i++) {
++				lines.push(childLines[i]!);
 +			}
 +		}
 +		return lines;
 +	}
 +}
 diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-index 133c025..d04f807 100644
+index 133c0252e..d04f807fa 100644
 --- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 +++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 @@ -194,6 +194,7 @@ import {
@@ -923,7 +926,7 @@ index 133c025..d04f807 100644
  						}
  					},
 diff --git a/packages/coding-agent/src/modes/interactive/tui-renderer.ts b/packages/coding-agent/src/modes/interactive/tui-renderer.ts
-index 6487c1c..64cf5de 100644
+index 6487c1c6f..64cf5de22 100644
 --- a/packages/coding-agent/src/modes/interactive/tui-renderer.ts
 +++ b/packages/coding-agent/src/modes/interactive/tui-renderer.ts
 @@ -10,6 +10,7 @@ export interface InteractiveTuiOptions {
@@ -943,7 +946,7 @@ index 6487c1c..64cf5de 100644
  			searchCurrentMatchStyle: (text) => theme.bold(theme.inverse(styleSearchMatch(text))),
  			searchNavigationButtonStyle: (text, hovered) => (hovered ? theme.underline(text) : text),
 diff --git a/packages/coding-agent/test/assistant-message.test.ts b/packages/coding-agent/test/assistant-message.test.ts
-index 93146d0..0523ca2 100644
+index 93146d04b..0523ca2de 100644
 --- a/packages/coding-agent/test/assistant-message.test.ts
 +++ b/packages/coding-agent/test/assistant-message.test.ts
 @@ -2,6 +2,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -1013,7 +1016,7 @@ index 93146d0..0523ca2 100644
  		initTheme("dark");
  
 diff --git a/packages/coding-agent/test/tool-execution-component.test.ts b/packages/coding-agent/test/tool-execution-component.test.ts
-index f880910..0401e5c 100644
+index f88091049..0401e5c68 100644
 --- a/packages/coding-agent/test/tool-execution-component.test.ts
 +++ b/packages/coding-agent/test/tool-execution-component.test.ts
 @@ -65,6 +65,36 @@ describe("ToolExecutionComponent parity", () => {
@@ -1054,7 +1057,7 @@ index f880910..0401e5c 100644
  		const toolDefinition: ToolDefinition = {
  			...createBaseToolDefinition(),
 diff --git a/packages/tui/src/layout.ts b/packages/tui/src/layout.ts
-index d9cbfe0..9047f6e 100644
+index d9cbfe043..9047f6e38 100644
 --- a/packages/tui/src/layout.ts
 +++ b/packages/tui/src/layout.ts
 @@ -55,6 +55,29 @@ export interface ScrollbarGeometry {
@@ -1194,7 +1197,7 @@ index d9cbfe0..9047f6e 100644
  		root: rootBox,
  		width: safeWidth,
 diff --git a/packages/tui/src/tui-alt-screen.ts b/packages/tui/src/tui-alt-screen.ts
-index 439540e..0706d01 100644
+index 439540e0e..0706d0142 100644
 --- a/packages/tui/src/tui-alt-screen.ts
 +++ b/packages/tui/src/tui-alt-screen.ts
 @@ -16,6 +16,7 @@ import {
@@ -1396,7 +1399,7 @@ index 439540e..0706d01 100644
  		}
  
 diff --git a/packages/tui/src/tui.ts b/packages/tui/src/tui.ts
-index 561cae0..9855b0a 100644
+index 561cae029..9855b0aa2 100644
 --- a/packages/tui/src/tui.ts
 +++ b/packages/tui/src/tui.ts
 @@ -129,6 +129,9 @@ export interface Component {
@@ -1410,7 +1413,7 @@ index 561cae0..9855b0a 100644
  	handleInput?(data: string): void;
  
 diff --git a/packages/tui/test/layout.test.ts b/packages/tui/test/layout.test.ts
-index 63a9e57..d5e99b3 100644
+index 63a9e5776..d5e99b3c4 100644
 --- a/packages/tui/test/layout.test.ts
 +++ b/packages/tui/test/layout.test.ts
 @@ -157,14 +157,12 @@ describe("viewport layout", () => {
