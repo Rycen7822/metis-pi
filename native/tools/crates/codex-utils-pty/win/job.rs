@@ -8,7 +8,6 @@ use winapi::um::jobapi2::AssignProcessToJobObject;
 use winapi::um::jobapi2::CreateJobObjectW;
 use winapi::um::jobapi2::SetInformationJobObject;
 use winapi::um::jobapi2::TerminateJobObject;
-use winapi::um::winnt::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 use winapi::um::winnt::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 use winapi::um::winnt::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
 use winapi::um::winnt::JobObjectExtendedLimitInformation;
@@ -31,10 +30,7 @@ impl JobObject {
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(handle.cast()) };
 
-        Self::set_limit_flags(
-            &handle,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-        )?;
+        Self::set_limit_flags(&handle, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
 
         Ok(Self {
             handle,
@@ -89,7 +85,7 @@ impl JobObject {
             return Ok(());
         }
 
-        Self::set_limit_flags(&self.handle, JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
+        Self::set_limit_flags(&self.handle, 0)?;
         *preserve_descendants = true;
         Ok(())
     }

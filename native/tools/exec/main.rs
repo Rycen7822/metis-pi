@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use codex_exec_shim::local_process::LocalProcess;
@@ -81,11 +81,21 @@ fn print_response<T: Serialize>(request_id: u64, result: Result<T, String>) {
             error: Some(error),
         },
     };
-    println!("{}", serde_json::to_string(&response).unwrap());
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{}", serde_json::to_string(&response).unwrap());
+    let _ = stdout.flush();
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_background();
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     let backend = LocalProcess::default();
     for line in std::io::stdin().lock().lines() {
         let line = line?;
