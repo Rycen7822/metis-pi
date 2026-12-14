@@ -3,7 +3,6 @@ import { describe, it } from "node:test";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Container, ScrollView } from "@earendil-works/pi-tui";
-import { HistoryWindow } from "../../src/appearance/chrome/history-window.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const layoutModUrl = pathToFileURL(
@@ -130,40 +129,6 @@ describe("Pi SDK memory patches (0007 & 0003)", () => {
     scrollView.scrollTo(1160, { disableFollow: true });
     renderLayoutFrame(scrollView, 80, 40, () => {}, frameTop.renderCache);
     assert.equal(cards[0].isDehydrated, false);
-  });
-
-  it("0007: Appearance HistoryWindow descends into VirtualTranscriptContainer and hydrates scrolled cards", async () => {
-    const { VirtualTranscriptCard, VirtualTranscriptContainer } = await import(virtualCardModUrl);
-    const makeCardComponent = (label: string, lineCount: number) => ({
-      render: () => Array.from({ length: lineCount }, (_, idx) => `${label}:line-${idx}`),
-      invalidate() {},
-    });
-
-    const viewport = { scrollTop: 900, viewportHeight: 40, searchActive: false };
-    const chatContainer = new VirtualTranscriptContainer(() => viewport, 12);
-    const cards: any[] = [];
-    for (let i = 0; i < 60; i++) {
-      const entryId = `hw-${i}`;
-      const card = new VirtualTranscriptCard(
-        entryId,
-        makeCardComponent(entryId, 20),
-        () => makeCardComponent(entryId, 20),
-        20,
-      );
-      cards.push(card);
-      chatContainer.addChild(card);
-    }
-    // Pre-dehydrate oldest cards before HistoryWindow takes over.
-    chatContainer.render(80);
-    assert.equal(cards[0].isDehydrated, true);
-
-    const documentContainer = new Container();
-    documentContainer.addChild(chatContainer);
-    const scroll = new ScrollView(documentContainer, { follow: "end", primary: true });
-    const history = new HistoryWindow(documentContainer, scroll as any, Container);
-    const rows = history.render(80);
-    assert.equal(cards[0].isDehydrated, false);
-    assert.equal(rows[0], "hw-0:line-0");
   });
 
   it("0003: AgentSession.releaseArchivedToolResults and restoreArchivedToolResults preserve entry IDs", async () => {

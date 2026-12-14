@@ -21,7 +21,7 @@ export class NativeUiUnsupportedError extends Error {
 	constructor(method: string, detail?: string) {
 		super(
 			`Extension UI method "${method}" is not supported in mode "native-ui"` +
-				(detail ? `: ${detail}` : "; use standard dialogs/widgets or run classic pi"),
+				(detail ? `: ${detail}` : "; use standard dialogs or widgets"),
 		);
 		this.name = "NativeUiUnsupportedError";
 		this.method = method;

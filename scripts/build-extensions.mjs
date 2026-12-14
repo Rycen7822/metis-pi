@@ -330,10 +330,6 @@ const INLINE_DYNAMIC_TARGETS = new Set([
 ]);
 
 const IMPORT_CALL_RE = /\bimport\(\s*(["'])([^"']+)\1\s*\)/g;
-const CLASSIC_TUI_FILES = new Set([
-  "src/appearance/transcript/embedded-host.ts",
-  "@earendil-works/pi-tui",
-]);
 
 function bucketForPath(rel) {
   if (rel === "src/pi-web-access/dist/index.js" || INLINE_DYNAMIC_TARGETS.has(rel)) return undefined;
@@ -341,12 +337,6 @@ function bucketForPath(rel) {
     return "condense";
   }
   if (rel.startsWith("src/mcp/")) return "mcp";
-  if (
-    CLASSIC_TUI_FILES.has(rel) ||
-    (rel.startsWith("src/appearance/") && rel !== "src/appearance/config.ts")
-  ) {
-    return "classic-tui";
-  }
   if (rel.startsWith("extensions/") || rel.startsWith("src/")) return "runtime";
   return undefined;
 }
@@ -357,7 +347,7 @@ function resolveImportTarget(full, spec) {
 
 const callerBucketForPath = (rel) => (rel.startsWith("extensions/") && !LAZY_FACADES.has(rel) ? undefined : bucketForPath(rel));
 
-const bucketSets = new Map([["runtime", new Set()], ["condense", new Set()], ["mcp", new Set()], ["classic-tui", new Set()]]);
+const bucketSets = new Map([["runtime", new Set()], ["condense", new Set()], ["mcp", new Set()]]);
 for (const rel of lazyTargets) {
   const b = bucketForPath(rel);
   if (b) bucketSets.get(b).add(rel);
@@ -512,7 +502,6 @@ mkdirSync(outDir, { recursive: true });
 const externalDeps = [
   ...Object.keys(pkg.dependencies ?? {}),
   ...Object.keys(pkg.optionalDependencies ?? {}),
-  "@earendil-works/pi-tui",
   "@earendil-works/pi-mcp",
   "@earendil-works/pi-codemode",
   "@earendil-works/pi-codemode/*",
@@ -603,11 +592,17 @@ for (const pattern of forbiddenEager) {
   if ([...eagerStaticImports].some((p) => p === pattern || p.startsWith(`${pattern}/`))) violations.push(`eager-import:${pattern}`);
 }
 for (const [outPath, meta] of Object.entries(result.metafile.outputs)) {
-  if (path.basename(outPath).startsWith("classic-tui-")) continue;
-  const hasTuiInput = Object.keys(meta.inputs).some((p) => p.includes("@earendil-works/pi-tui"));
-  const hasTuiStatic = meta.imports.some((imp) => imp.kind === "import-statement" && imp.path === "@earendil-works/pi-tui");
-  if (hasTuiInput || hasTuiStatic) {
-    violations.push(`non-classic-tui-chunk-leaks-pi-tui:${path.basename(outPath)}`);
+  const hasForbiddenInput = Object.keys(meta.inputs).some(
+    (p) => p.includes("@earendil-works/pi-tui") || p.includes("/pi-tui/") || p.includes("modes/interactive"),
+  );
+  const hasForbiddenImport = meta.imports.some(
+    (imp) =>
+      imp.path === "@earendil-works/pi-tui" ||
+      imp.path.startsWith("@earendil-works/pi-tui/") ||
+      imp.path.includes("modes/interactive"),
+  );
+  if (hasForbiddenInput || hasForbiddenImport) {
+    violations.push(`chunk-leaks-pi-tui-or-interactive:${path.basename(outPath)}`);
   }
 }
 if (violations.length > 0) {

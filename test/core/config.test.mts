@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { loadConfig, DEFAULT_CONFIG } from "../../src/appearance/config.ts";
 import {
   readMetisConfig, updateMetisConfig, parseMetisConfig, defaultMetisConfig, renderMetisConfig,
   initializeMetisConfig, isMetisConfigTable, syncMetisConfig, metisConfigBackupDir, findMissingMetisConfigKeys,
@@ -11,7 +10,6 @@ import { join } from "node:path";
 import { stringify } from "smol-toml";
 import { createWorkDirectory } from "../helpers/temp-dir.mjs";
 
-const tomlReader = (text: string) => (path: string) => path.endsWith("metis-pi.toml") ? text : undefined;
 function table(value: unknown): Record<string, unknown> {
   assert.ok(isMetisConfigTable(value), "expected a configuration table");
   return value;
@@ -45,78 +43,6 @@ test("web credentials remain outside TOML and preference updates never rewrite t
   assert.equal(readWebAccessConfig(dir)["workflow"], "none");
   writeFileSync(tomlPath, '[webAccess]\nopenaiApiKey="synthetic-key"\n');
   assert.throws(() => readWebAccessConfig(dir), /credentials belong in web-search.json/);
-});
-
-test("missing file yields defaults", () => {
-  const { config, problems } = loadConfig(undefined, () => undefined);
-  assert.deepEqual(config, DEFAULT_CONFIG);
-  assert.equal(problems.length, 0);
-});
-
-test("footer disclosure TOML booleans default to folded and reject non-booleans", () => {
-  const defaults = loadConfig(undefined).config.footer;
-  assert.equal(defaults.locationExpanded, false);
-  assert.equal(defaults.pruneExpanded, false);
-  const loaded = loadConfig("/agent", path => path.endsWith("metis-pi.toml")
-    ? '[appearance.footer]\nlocationExpanded=true\npruneExpanded="yes"\n' : undefined);
-  assert.equal(loaded.config.footer.locationExpanded, true);
-  assert.equal(loaded.config.footer.pruneExpanded, false);
-  assert.deepEqual(loaded.problems, ["footer.pruneExpanded: expected boolean, got string — using false"]);
-});
-
-test("partial appearance settings merge over defaults", () => {
-  const source = stringify({ appearance: { thinking: { rail: false } } });
-  const { config, problems } = loadConfig("/agent", tomlReader(source));
-  assert.equal(config.thinking.rail, false);
-  assert.equal(config.thinking.completed, DEFAULT_CONFIG.thinking.completed);
-  assert.deepEqual(problems, []);
-});
-
-test("malformed TOML is reported and defaults are used", () => {
-  const { config, problems } = loadConfig("/agent", tomlReader("[broken"));
-  assert.deepEqual(config, DEFAULT_CONFIG);
-  assert.equal(problems.length, 1);
-  assert.match(problems[0]!, /invalid TOML/);
-});
-
-test("numeric options preserve clamp versus reject boundaries", () => {
-  for (const [section, key, min, max, clamps] of [
-    ["thinking", "peekLines", 1, 40, true],
-    ["working", "animationIntervalMs", 32, 1000, true],
-    ["writePreview", "rows", 0, 64, false],
-    ["fullscreen", "marginX", 0, 8, false],
-    ["fullscreen", "minWidth", 40, 400, false],
-  ] as const) {
-    const fallback = (DEFAULT_CONFIG[section] as Record<string, unknown>)[key];
-    for (const [value, expected, errors] of [
-      [undefined, fallback, 0], ["3", fallback, 1],
-      [min, min, 0], [max, max, 0], [min + 0.9, min, 0],
-      [min - 1, clamps ? min : fallback, clamps ? 0 : 1],
-      [max + 1, clamps ? max : fallback, clamps ? 0 : 1],
-    ]) {
-      const { config, problems } = loadConfig("/agent", tomlReader(stringify({ appearance: { [section]: { [key]: value } } })));
-      assert.equal((config[section] as Record<string, unknown>)[key], expected, `${section}.${key}=${value}`);
-      assert.equal(problems.length, errors);
-    }
-  }
-});
-
-test("invalid sections and fields report actual defaults without sharing mutable defaults", () => {
-  const loaded = loadConfig("/agent", tomlReader(stringify({ appearance: {
-    thinking: { completed: "invalid", rail: "false" },
-    composer: false,
-    footer: { enabled: false, unknown: true },
-    glyphs: { include: ["★", "★", "😀", "ascii", 4] },
-  } })));
-  assert.equal(loaded.config.thinking.completed, "collapsed");
-  assert.deepEqual(loaded.config.composer, DEFAULT_CONFIG.composer);
-  assert.deepEqual(loaded.config.footer, { ...DEFAULT_CONFIG.footer, enabled: false });
-  assert.deepEqual(loaded.config.glyphs.include, ["★", "😀"]);
-  assert.equal(loaded.problems.length, 5);
-  assert.match(loaded.problems[0]!, /using "collapsed"/);
-  assert.match(loaded.problems[1]!, /thinking.rail: expected boolean/);
-  loaded.config.glyphs.include.push("✓");
-  assert.deepEqual(loadConfig(undefined).config.glyphs.include, []);
 });
 
 test("readable rendering retains default annotations without changing serialized values", () => {

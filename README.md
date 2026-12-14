@@ -13,7 +13,7 @@ pi install git:git@github.com:Rycen7822/metis-pi.git
 # Local development: npm install, then pi install .
 ```
 
-Install or update Pi 1.10.0 before installing Metis; older SDKs are not supported. On a managed Pi 1.10.0 installation, normal Git/npm installation and `pi update --extensions` apply the bundled [SDK patches](sdk-patches/pi-1.10.0/README.md) and register the `metis` binary next to `pi` (Linux x64 and Windows x64). Run `metis` to launch the native Rust TUI, or continue using `pi` with the `metis-pi` theme for the classic frontend.
+Install or update Pi 1.10.0 before installing Metis; older SDKs are not supported. On a managed Pi 1.10.0 installation, normal Git/npm installation and `pi update --extensions` apply the bundled [SDK patches](sdk-patches/pi-1.10.0/README.md) and register the `metis` binary next to `pi` (Linux x64 and Windows x64). Run `metis` to launch the native Rust TUI (using `themes/metis-pi.json` and `[appearance]` settings); non-interactive flags and subcommands pass through to `pi`.
 
 Metis switches releases atomically and keeps the immediately previous release for rollback. Exit and restart running `pi`, `metis`, and native helper processes after an update — `/reload` reloads extensions only and cannot replace the SDK or executables. Unmanaged layouts and other Pi versions are left untouched.
 
@@ -32,7 +32,7 @@ metis -p "explain this repo" # Non-interactive flags pass through to Pi CLI
 - **Drop-in `pi` CLI routing**: Interactive TTY launches open the prebuilt Rust fullscreen TUI (`Linux x64` / `Windows x64`) over a headless Node host. Non-interactive invocations (`-p`/`--print`, `--mode rpc|json`, `--export`, `--list-models`, `-h`/`--help`, subcommands such as `install`/`update`/`auth`/`mcp`/`config`, or piped stdio) pass directly through to the paired `pi` CLI with zero TUI escape sequences.
 - **Zero-Node boot & `/hibernate`**: `metis -r` opens the local session picker in milliseconds without waiting for Node and prewarms the host in the background. Run `/hibernate` anytime to shut down the Node host (`0 MiB` idle Node RAM) while keeping the terminal UI and history open; your next message wakes and reconnects automatically.
 - **Native panels & rich terminal UX**: Built-in Rust panels power `/providers`, `/usage`, `/context`, `/goal`, `/btw`, `/mcp`, `/metis-subagents`, `/pruner settings`, and `ask_user_question` modals (third-party Pi extensions stay supported via `ExtRenderHost`). Type `@` for local fuzzy file search via `metis_search_daemon`; LaTeX, Mermaid, Kitty graphics, and exact logical-text selection copy (restoring GFM tables as Markdown) work out of the box.
-- **Shortcuts & classic fallback**: Run `/hotkeys` to view active bindings, `/tree` to switch branches, and `/debug` for native TUI/session diagnostics (`Ctrl+C` copies when a selection is active; `Ctrl+O` / `Ctrl+T` / `Ctrl+End` toggle tool output, thinking, and jump to latest). Use `metis --tui-mode regular` or run `pi` directly (with the `metis-pi` theme) if you need native terminal scrollback or the classic frontend.
+- **Shortcuts & scrollback**: Run `/hotkeys` to view active bindings, `/tree` to switch branches, and `/debug` for native TUI/session diagnostics (`Ctrl+C` copies when a selection is active; `Ctrl+O` / `Ctrl+T` / `Ctrl+End` toggle tool output, thinking, and jump to latest). Use `metis --tui-mode regular` if you need native terminal scrollback.
 
 ## Features
 
@@ -55,7 +55,7 @@ metis -p "explain this repo" # Non-interactive flags pass through to Pi CLI
 | [Condense (`/pruner`)](docs/features/condense.md) | Archives original tool output in `metis_condense`, projects summaries into requests, and recalls originals via `context_tree_query`; automatic pruning and idle compaction are opt-in. |
 | [Compaction](docs/features/codex-compaction.md) | Encrypted remote checkpoints for OpenAI/Codex with cross-model recovery, opt-in local structured handoff (`[ContextCompaction]`), and [active-tool preservation](docs/features/tool-discovery.md#压缩边界工具保留) across compaction boundaries. |
 | [BTW & questionnaires](docs/features/managed-plugins.md#btw-旁路对话) | `/btw` side conversations reusing current Pi model/auth with optional summary handoff, plus interactive [`ask_user_question`](docs/features/ask-user-question.md) questionnaires. |
-| [Usage & context panels](docs/commands.md) | `/usage` incremental usage/cost breakdown and `/context` read-only 13-category token breakdown with extension injection attribution (native panels in `metis`, text summaries in `pi`). |
+| [Usage & context panels](docs/commands.md) | `/usage` incremental usage/cost breakdown and `/context` read-only 13-category token breakdown with extension injection attribution (native panels in `metis`, text summaries in headless mode). |
 
 ### Local Search & Session Memory
 
@@ -132,7 +132,6 @@ Full uncached evaluation of the current `mode="enhanced"` pipeline (`BM25 / Bekk
 - Only verified builtin tool origins are restyled. Unknown host shapes, foreign patches, and immutable prototypes retain native behavior; `/codex-ui` reports why.
 - Exact copy requires fullscreen application selections. Unverifiable content, images, and terminal-native selections retain their documented fallbacks.
 - The 5,000-line bound is a display-window limit, not a hard process-memory cap. Oversized components can still be laid out once; native search covers loaded history only.
-- In the classic `pi` frontend, editor/footer/Working replacements may conflict with other UI extensions; do not enable `pi-copy-soft-wrap` alongside Metis copy.
 - Bundled native binaries (`metis` Rust TUI, `metis_native.node`, `metis_exec_bridge`, `metis_condense`, `metis_serve_ipc`, `metis_search_daemon`, `metis_web_worker`, `metis_subagent_bridge`) support Linux x64 (`metis_search_daemon`: glibc ≥ 2.38) and Windows 10/11 x64 (Git Bash; Windows 10 1809+ for ConPTY). Semantic search and `metis_session_recall` require Linux x64 (glibc ≥ 2.39, zero Python/OpenVINO). Exit running `pi`/`metis` processes before updating loaded native assets.
 
 See [compatibility](docs/compatibility.md) for contracts and limits; arbitrary plugin combinations are not guaranteed.
@@ -144,7 +143,7 @@ npm ci --ignore-scripts --bin-links=false --no-audit --no-fund
 npm run verify
 ```
 
-Use `npm run test:pty` for terminal journeys, `npm run test:formal` for TLA+ concurrency checks, and `npm run preview` for static previews. [Development](docs/development.md) covers checks/build/release; [architecture](docs/architecture.md) maps owners; [CHANGELOG](CHANGELOG.md) records releases.
+Use `npm run test:pty:metis` for Native TUI terminal journeys and `npm run test:formal` for TLA+ concurrency checks. [Development](docs/development.md) covers checks/build/release; [architecture](docs/architecture.md) maps owners; [CHANGELOG](CHANGELOG.md) records releases.
 
 ## Attribution and licenses
 

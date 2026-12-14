@@ -61,12 +61,6 @@ const suites = {
   protocol: (file) => file.startsWith("protocol/"),
   io: (file) => file.startsWith("io/"),
   resource: (file) => file.startsWith("resource/"),
-  chrome: (file) => [
-    "core/chrome", "core/working", "core/hardware-cursor",
-    "contract/appearance", "contract/editor", "contract/copy-mirror", "contract/copy-text",
-    "contract/fullscreen", "contract/history-window", "contract/sticky-prompt", "contract/clipboard-facade",
-    "resource/copy-cache", "resource/copy-heap", "resource/windows-clipboard",
-  ].some((owner) => file.startsWith(`${owner}.test.`)),
 };
 
 const invalidShard = shard !== undefined && (!/^--test-shard=[1-9]\d*\/[1-9]\d*$/.test(shard) || (!webAccess && suite !== "all"));

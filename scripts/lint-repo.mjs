@@ -17,7 +17,6 @@ const LINE_LEN_SKIP = [
   /^src\/(?:pi-web-access|neural-search|ask-user-question)\//,
   /^src\/(?:tui-host|extensions-bundle)\/dist\//,
   /^scripts\/lib\/native-assets\.mjs$/,
-  /^vendor\//,
 ];
 
 const errors = [];

@@ -55,6 +55,19 @@ test("package.json pi.extensionBundle is a physical file covering all 28 extensi
   assert.equal(stat.isSymbolicLink(), false, "extensionBundle must be a physical file");
   assert.equal(stat.isFile(), true);
 
+  const bundleDir = join(rootDir, "src/extensions-bundle/dist");
+  const bundleChunks = readdirSync(bundleDir).filter((file) => file.endsWith(".mjs")).sort();
+  assert.ok(bundleChunks.length > 0, "extension bundle dist must contain emitted chunks");
+  for (const chunk of bundleChunks) {
+    assert.equal(chunk.startsWith("classic-tui-"), false, `unexpected classic-tui chunk: ${chunk}`);
+    const content = readFileSync(join(bundleDir, chunk), "utf8");
+    assert.equal(
+      /["']@earendil-works\/pi-tui(?:\/[^"']*)?["']/.test(content) || content.includes("modes/interactive"),
+      false,
+      `${chunk} must not import @earendil-works/pi-tui or modes/interactive`,
+    );
+  }
+
   const expected = readdirSync(join(rootDir, "extensions"))
     .filter((file) => file.endsWith(".ts"))
     .sort()
@@ -367,7 +380,6 @@ test("bundled web-access resolves typebox and Pi host modules via pi.host-module
     const codingAgent = await import("@earendil-works/pi-coding-agent");
     const piAi = await import("@earendil-works/pi-ai");
     const piAgentCore = await import("@earendil-works/pi-agent-core");
-    const piTui = await import("@earendil-works/pi-tui");
     const typebox = await import("typebox");
     const { sdkVersion } = await import(new URL("src/pi-sdk/artifact.mjs", rootUrl).href);
     const compatCodingAgent = { ...codingAgent, VERSION: sdkVersion };
@@ -380,7 +392,6 @@ test("bundled web-access resolves typebox and Pi host modules via pi.host-module
       "@earendil-works/pi-agent-core": piAgentCore,
       "@earendil-works/pi-ai": { ...piAi, Type: typebox.Type },
       "@earendil-works/pi-ai/compat": { ...piAi, Type: typebox.Type },
-      "@earendil-works/pi-tui": piTui,
       typebox,
     };
 

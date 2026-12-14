@@ -50,26 +50,6 @@ Blink 加载一个已验证的 Safetensors 张量，表以外仅有文件头；�
 不为所有候选解压正文。正文块只在读取排名结果或核对标识符边界时解压。
 [向量扫描](../src/neural-search/semantic/src/index/scan.rs) 按计算额度评分，保留候选 ID 和计数；同一请求的候选直到源快照校验通过才可发布。
 
-## Working 行与转录显示的所有权
-
-Working 状态是 `ctx.ui.setWidget` 的 above-editor widget。Widget 安装成功后，Metis 隐藏 Pi 的原生 loader；安装失败或宿主缺少接口时，原生 loader 继续显示。常规 token 和缓存统计归元数据和 footer，Working 行的 token 展示可选。转录叶组件消费宿主注入的布局和颜色能力；Pi 组件安装、事件适配和可卸载的包装归 `appearance`，宿主类绑定限定在适配层。
-
-Working 行的布局与动效参考 Codex 的 `status_indicator_widget.rs`。动画定时器与秒级计时分开，tick 只推进帧并请求渲染；会话用量和磁盘读取由其他所有者负责。每波扫过完整文字和拖尾后停顿；帧间隔与每帧移动距离分别控制刷新频率和扫动速度。颜色或动效受限时使用静态展示；settle 和 dispose 停止动画定时器。快照由 getter 提供，渲染组件复用该状态。
-
-**实现与测试：** [`working.ts`](../src/appearance/chrome/working.ts)、[`install.ts`](../src/appearance/chrome/install.ts)、[`transcript-components.ts`](../src/presentation/components/transcript-components.ts)、[`working.test.mts`](../test/core/working.test.mts)。
-
-## 工具行保留 Pi 的原生组件树
-
-Pi 在工具行构造时根据 shell 选择子组件。Appearance 保留这一步的原生选择，等首次渲染时再切换到自绘；禁用或卸载就能回到原生渲染，不用重排子组件、鼠标区域或改写图片处理。
-
-**实现与测试：** [`tool-host-adapter.ts`](../src/appearance/tool-host-adapter.ts)、[`adapter.test.mjs`](../test/contract/adapter.test.mjs)。
-
-## 终端渲染共享颜色能力
-
-Appearance 首次安装时解析并缓存终端颜色能力；编辑器边框、转录分隔线和思考提示共用同一结果。这样各渲染路径不会对同一终端做出不同选择，重绘也不会反复探测宿主。
-
-**实现：** [`extensions/appearance.ts`](../extensions/appearance.ts)。
-
 ## 本地编码器共享基础设施、SIMD 扫描与 Recall 并发冷启
 
 `metis_session_recall` 与 `metis_semantic` 均复用 `src/local-embedding/` 下的 `metis-bekko` 与 `metis-blink` 两个静态向量编码器，二者底层共用 [`metis-embedding-common`](../src/local-embedding/common/src/lib.rs)（零拷贝受限 `mmap`、严格白名单 [WordPiece 快路径](../src/local-embedding/common/src/wordpiece.rs) 与运行时分发 `AVX2 + F16C + FMA` [FP16 内核](../src/local-embedding/common/src/fp16.rs)）：

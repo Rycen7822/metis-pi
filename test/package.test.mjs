@@ -50,7 +50,7 @@ test("package exposes extensions, themes and portable skills with their referenc
     assert.ok(files.has(`extensions/${name}.ts`), name);
   }
   for (const path of [
-    "CHANGELOG.md", "metis-pi.toml", "metis-pi-config.md", "vendor/tree-sitter-bash/tree-sitter-bash.wasm",
+    "CHANGELOG.md", "metis-pi.toml", "metis-pi-config.md",
     "skills/ast-grep/SKILL.md", "skills/ast-grep/references/rule_reference.md",
     "skills/commit/SKILL.md", "skills/github/SKILL.md", "skills/uv/SKILL.md",
     "skills/subagent-delegation/SKILL.md", "src/subagents/skills/README.md", "src/btw/runtime.ts",
@@ -58,13 +58,12 @@ test("package exposes extensions, themes and portable skills with their referenc
     "src/tui-host/dist/metis-tui-host.mjs", "src/pi-sdk/metis-launcher.mjs",
     "docs/provenance/execution/LICENSE", "docs/provenance/execution/README.md", "docs/provenance/condense/LICENSE",
     "src/pi-web-access/index.ts", "src/pi-web-access/dist/index.js", "src/pi-web-access/dist/mcp-cli.js",
-    "src/appearance/runtime.ts", "src/presentation/renderers.ts",
-    "src/presentation/components/tool-components.ts", "src/presentation/components/transcript-components.ts",
-    "src/configuration/store.ts", "src/configuration/core.mjs", "src/configuration/core.d.mts", "src/configuration/sync.mjs", "src/configuration/web-access.ts",
+    "src/configuration/store.ts", "src/configuration/core.mjs", "src/configuration/core.d.mts",
+    "src/configuration/sync.mjs", "src/configuration/web-access.ts",
     "src/remote-compaction/runtime.ts", "src/remote-compaction/checkpoint.ts",
     "src/pi-sdk/install.mjs", "src/pi-sdk/retention.mjs", "src/pi-sdk/artifact.mjs",
     "src/pi-sdk/distribution.json", sdkArchive,
-    "src/presentation/host-patch.ts", "src/extension-paths.ts",
+    "src/extension-paths.ts",
     "src/pi-web-access/LICENSE", "src/pi-session-recall/session-recall.ts", "src/pi-session-recall/LICENSE",
     "src/pi-session-recall/assets/models/fleet-reranker-19m/manifest.json",
     "src/pi-session-recall/assets/models/fleet-reranker-19m/scorer.fleetbin",
@@ -109,9 +108,6 @@ test("package exposes extensions, themes and portable skills with their referenc
   assert.match(readFileSync(new URL("../NOTICE", import.meta.url), "utf8"), /agent-stuff/);
   assert.match(readFileSync(new URL("../NOTICE", import.meta.url), "utf8"), /howaboua/);
   assert.deepEqual(pkg.pi.themes, ["./themes/metis-pi.json"]);
-  // The copy-provenance lexer must see the same token stream as the host.
-  assert.equal(pkg.dependencies.marked, load("node_modules/@earendil-works/pi-tui/package.json").dependencies.marked);
-  assert.equal(pkg.dependencies["marked-cjk-friendly"], load("node_modules/@earendil-works/pi-tui/package.json").dependencies["marked-cjk-friendly"]);
   assert.deepEqual(pkg.pi.skills, ["./skills", "!skills/subagent-delegation/SKILL.md"]);
   assert.equal(pkg.pi.prompts, undefined);
 });

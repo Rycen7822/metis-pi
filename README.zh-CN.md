@@ -13,7 +13,7 @@ pi install git:git@github.com:Rycen7822/metis-pi.git
 # 本地开发：npm install 后执行 pi install .
 ```
 
-安装或更新 Metis 前先安装 Pi 1.10.0；不支持更早 SDK。在官方受管 Pi 1.10.0 布局上，普通 Git/npm 安装或 `pi update --extensions` 会自动应用随包预编译的 [SDK 补丁](sdk-patches/pi-1.10.0/README.md)，并在 `pi` 同目录注册 `metis` 可执行文件（Linux x64 与 Windows x64）。更新后可直接运行 `metis` 启动原生 Rust TUI，也可继续使用传统 `pi` 前端（在传统 `pi` 中选择 `metis-pi` 主题）。
+安装或更新 Metis 前先安装 Pi 1.10.0；不支持更早 SDK。在官方受管 Pi 1.10.0 布局上，普通 Git/npm 安装或 `pi update --extensions` 会自动应用随包预编译的 [SDK 补丁](sdk-patches/pi-1.10.0/README.md)，并在 `pi` 同目录注册 `metis` 可执行文件（Linux x64 与 Windows x64）。更新后直接运行 `metis` 启动原生 Rust TUI（读取 `themes/metis-pi.json` 与 `[appearance]` 配置）；非交互参数与子命令自动直通 `pi` CLI。
 
 Metis 按完整发行目录原子切换，并保留上一版供回退。更新后须完全退出并重启运行中的 `pi`、`metis` 和原生服务进程——`/reload` 仅重载扩展，无法替换运行中的 SDK 与可执行文件。其他 Pi 版本或非受管布局保持原样并提示。
 
@@ -32,7 +32,7 @@ metis -p "解释这个仓库"      # 非交互参数自动直通底层 Pi CLI
 - **与 `pi` CLI 无缝兼容**：在交互式终端中运行 `metis` 会启动预编译的原生 Rust 全屏界面（Linux x64 / Windows x64）并托管无头 Node 宿主；遇到非交互调用（`-p`/`--print`、`--mode rpc|json`、`--export`、`--list-models`、`-h`/`--help`、`install`/`update`/`auth`/`mcp`/`config` 等子命令或非 TTY 管道）会自动直通底层 `pi` CLI，不输出任何 TUI 控制码。
 - **零 Node 启动与 `/hibernate`**：`metis -r` 基于本地 `.v1.idx` 毫秒级渲染历史列表并在后台预热 Node 宿主；对话空闲时执行 `/hibernate` 可关闭后台 Node 宿主（释放至 `0 MiB` Node 内存）同时保持终端界面与历史可浏览，发送下一条消息时自动唤醒重连。
 - **原生面板与终端交互**：`/providers`、`/usage`、`/context`、`/goal`、`/btw`、`/mcp`、`/metis-subagents`、`/pruner settings` 与 `ask_user_question` 均提供原生 Rust 面板/弹窗（第三方 Pi 扩展继续通过 `ExtRenderHost` 兜底显示）；输入 `@` 直连 `metis_search_daemon` 模糊搜文件，并原生支持 LaTeX、Mermaid、Kitty 图片与全屏选区精确复制（含 GFM 表格还原）。
-- **常用操作与传统前端回退**：`/hotkeys` 查看当前快捷键、`/tree` 切换分支、`/debug` 查看原生 TUI 与会话诊断（有选区时 `Ctrl+C` 直接复制，`Ctrl+O` / `Ctrl+T` / `Ctrl+End` 分别展开工具输出、切换思考块、跳到最新消息）。如需终端原生滚动缓冲区或使用传统前端，可运行 `metis --tui-mode regular` 或直接使用 `pi`（选择 `metis-pi` 主题）。
+- **常用操作与滚动模式**：`/hotkeys` 查看当前快捷键、`/tree` 切换分支、`/debug` 查看原生 TUI 与会话诊断（有选区时 `Ctrl+C` 直接复制，`Ctrl+O` / `Ctrl+T` / `Ctrl+End` 分别展开工具输出、切换思考块、跳到最新消息）。如需终端原生滚动缓冲区，可运行 `metis --tui-mode regular`。
 
 ## 功能
 
@@ -55,7 +55,7 @@ metis -p "解释这个仓库"      # 非交互参数自动直通底层 Pi CLI
 | [Condense（`/pruner`）](docs/features/condense.md) | 由 `metis_condense` 归档工具原文并在请求中投影摘要，按需通过 `context_tree_query` 回读原文；自动整理与空闲整段压缩默认关闭。 |
 | [上下文压缩](docs/features/codex-compaction.md) | 支持 OpenAI/Codex 远端加密检查点与跨模型恢复、可选本地结构化压缩（`[ContextCompaction]`），并在压缩边界[保留近期活跃工具定义](docs/features/tool-discovery.md#压缩边界工具保留)。 |
 | [BTW 与结构化提问](docs/features/managed-plugins.md#btw-旁路对话) | `/btw` 复用当前 Pi 模型/认证发起旁路对话并可选把摘要送回主会话；[`ask_user_question`](docs/features/ask-user-question.md) 提供交互式结构化问卷。 |
-| [用量与上下文透视](docs/commands.md) | `/usage` 增量扫描会话用量与费用分布，`/context` 只读查看最近请求的 13 类 token 占比与扩展注入来源（`metis` 显示原生面板，`pi` 输出文本摘要）。 |
+| [用量与上下文透视](docs/commands.md) | `/usage` 增量扫描会话用量与费用分布，`/context` 只读查看最近请求的 13 类 token 占比与扩展注入来源（`metis` 显示原生面板，无头模式输出文本摘要）。 |
 
 ### 本地搜索与会话记忆
 
@@ -132,7 +132,6 @@ metis -p "解释这个仓库"      # 非交互参数自动直通底层 Pi CLI
 - 只接管来源明确的内建工具；陌生宿主、外来补丁或冻结原型走原生，`/codex-ui` 说明原因。
 - 精确复制依赖 fullscreen 应用选区；无法验证的内容、图片和终端原生选区保留各自回退。
 - 5,000 行限制显示窗口；超大组件可能完整排版一次，原生搜索只查已加载历史。
-- 在传统 `pi` 前端中，editor/footer/Working 替换可能与其他 UI 扩展冲突；与 `pi-copy-soft-wrap` 只能启用其一。
 - 随包原生二进制（`metis` Rust TUI、`metis_native.node`、`metis_exec_bridge`、`metis_condense`、`metis_serve_ipc`、`metis_search_daemon`、`metis_web_worker`、`metis_subagent_bridge`）支持 Linux x64（`metis_search_daemon` 要求 glibc ≥ 2.38）与 Windows 10/11 x64（需 Git Bash；ConPTY 要求 Windows 10 1809+）。语义搜索与 `metis_session_recall` 要求 Linux x64（glibc ≥ 2.39，零 Python/OpenVINO）。更新已加载原生资产前先退出运行中的 `pi`/`metis` 进程。
 
 [兼容性](docs/compatibility.md)列出契约与限制，插件组合请以实测为准。
@@ -144,7 +143,7 @@ npm ci --ignore-scripts --bin-links=false --no-audit --no-fund
 npm run verify
 ```
 
-`npm run test:pty` 检查终端交互，`npm run test:formal` 运行 TLA+ 并发验证，`npm run preview` 生成静态预览。[开发说明](docs/development.md)涵盖检查/构建/发布，[架构](docs/architecture.md)列出所有权，[CHANGELOG](CHANGELOG.md)记录版本变更。
+`npm run test:pty:metis` 检查 Native TUI 终端交互，`npm run test:formal` 运行 TLA+ 并发验证。[开发说明](docs/development.md)涵盖检查/构建/发布，[架构](docs/architecture.md)列出所有权，[CHANGELOG](CHANGELOG.md)记录版本变更。
 
 ## 来源与许可
 

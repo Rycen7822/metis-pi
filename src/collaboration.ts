@@ -1,12 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export const METIS_EVENTS = {
-  embeddedTranscript: "metis-pi:embedded-transcript",
   executionStatus: "metis:execution-status",
   subagentsStatus: "metis:subagents-status",
   goalSnapshot: "metis:goal-snapshot",
-  goalOpen: "metis:goal-open",
-  goalJudgeOpen: "metis:goal-judge-open",
   goalProject: "metis:goal-project",
   compactionToolRetention: "metis:compaction-tool-retention",
   occStatus: "metis:occ-status",
@@ -29,7 +26,6 @@ export interface ExecutionSessionInfo { readonly id: number; readonly command: s
 export interface ExecutionStatusRequest { busy: boolean; sessions?: ExecutionSessionInfo[] }
 export interface SubagentsStatusRequest { activeCount: number; activeIds: string[] }
 export interface GoalSnapshotRequest { snapshot: unknown }
-export interface GoalJudgeOpenRequest { readonly turnId?: string }
 export interface GoalProjectRequest { messages: unknown[] }
 export interface CompactionToolRetentionRequest {
   readonly sessionId: string | undefined;
@@ -104,9 +100,6 @@ export function isSubagentsStatusRequest(value: unknown): value is SubagentsStat
 }
 export function isGoalSnapshotRequest(value: unknown): value is GoalSnapshotRequest {
   return record(value) && Object.hasOwn(value, "snapshot");
-}
-export function isGoalJudgeOpenRequest(value: unknown): value is GoalJudgeOpenRequest {
-  return record(value) && (value["turnId"] === undefined || typeof value["turnId"] === "string");
 }
 export function isGoalProjectRequest(value: unknown): value is GoalProjectRequest {
   return record(value) && Array.isArray(value["messages"]);

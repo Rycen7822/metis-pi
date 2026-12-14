@@ -303,15 +303,14 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       pendingError = undefined;
       clearDeferredContinuation();
     });
-    const stopGoalOpen = pi.events.on(METIS_EVENTS.goalOpen, () => { openGoalPopup(); });
 
-    function openGoalPopup(ctx = goalCtx): void {
-      if (!ctx || !ctx.hasUI || !state.current || !isNativeUiMode(ctx)) return;
+    function openGoalPopup(ctx: ExtensionContext): void {
+      if (!ctx.hasUI || !state.current || !isNativeUiMode(ctx)) return;
       ensureNativeGoalBridge(ctx)?.openGoalView();
     }
 
-    function openJudgeViewer(ctx = goalCtx, selectedTurnId?: string): void {
-      if (!ctx || !ctx.hasUI || !isNativeUiMode(ctx)) return;
+    function openJudgeViewer(ctx: ExtensionContext, selectedTurnId?: string): void {
+      if (!ctx.hasUI || !isNativeUiMode(ctx)) return;
       ensureNativeGoalBridge(ctx)?.openJudgeView(selectedTurnId);
     }
 
@@ -672,7 +671,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       nativeGoalBridge = undefined;
       resetRuntimeState();
       goalCtx = undefined;
-      stopGoalOpen();
       stopGoalSnapshot();
       stopGoalProjection();
       stopOccFinished();

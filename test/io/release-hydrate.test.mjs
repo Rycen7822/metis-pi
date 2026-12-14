@@ -649,7 +649,6 @@ test("buildInstallBundles compiles a production git install without devDependenc
 		"typebox",
 		"@earendil-works/pi-coding-agent",
 		"@earendil-works/pi-ai",
-		"@earendil-works/pi-tui",
 		"@earendil-works/pi-agent-core",
 		"@earendil-works/pi-schema",
 	]) {
@@ -687,7 +686,6 @@ test("buildInstallBundles compiles a production git install without devDependenc
 			const codingAgent = await import(resolveHostSpecifierUrl("@earendil-works/pi-coding-agent", hostOpts));
 			const piAi = await import(resolveHostSpecifierUrl("@earendil-works/pi-ai", hostOpts));
 			const piAgentCore = await import(resolveHostSpecifierUrl("@earendil-works/pi-agent-core", hostOpts));
-			const piTui = await import(resolveHostSpecifierUrl("@earendil-works/pi-tui", hostOpts));
 			const typebox = await import(resolveHostSpecifierUrl("typebox", hostOpts));
 			const { sdkVersion } = await import(${JSON.stringify(pathToFileURL(path.join(installRoot, "src/pi-sdk/artifact.mjs")).href)});
 			if (typeof codingAgent.SessionManager?.prototype?.getBranchMetadata !== "function") {
@@ -700,7 +698,6 @@ test("buildInstallBundles compiles a production git install without devDependenc
 				"@earendil-works/pi-agent-core": piAgentCore,
 				"@earendil-works/pi-ai": { ...piAi, Type: typebox.Type },
 				"@earendil-works/pi-ai/compat": { ...piAi, Type: typebox.Type },
-				"@earendil-works/pi-tui": piTui,
 				typebox,
 			};
 			const mod = await import(${JSON.stringify(pathToFileURL(path.join(installRoot, "src/extensions-bundle/dist/metis-extensions.mjs")).href)});

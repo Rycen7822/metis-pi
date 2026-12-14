@@ -5,7 +5,6 @@ import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { Tiktoken } from "tiktoken/lite";
 import {
@@ -15,17 +14,13 @@ import {
 	toWellFormedUtf8,
 	type SyncJsonResult,
 } from "../../src/native-helper/client.ts";
-import {
-	parseBashPlainCommands,
-	tryParseWordOnlyCommandsSequence,
-} from "../../src/execution/shell/bash.ts";
 import { queryInputBudget } from "../../src/pi-session-recall/input-budget.ts";
 import {
 	computeWriteDiff,
 	computeWriteDiffFileAsync,
 	snapshotFile,
 } from "../../src/file-changes/diff.ts";
-import { committedRepository, git, refreshAndExpectSample, trackedRepo } from "../helpers/git.mts";
+import { committedRepository, git } from "../helpers/git.mts";
 import { temporaryDirectory } from "../helpers/temp-dir.mjs";
 
 const require = createRequire(import.meta.url);
@@ -146,67 +141,46 @@ for (const encoderName of ["o200k_base", "cl100k_base"] as const) {
 	});
 }
 
-test("metis_serve_ipc bash parser matches web-tree-sitter WASM across accepted and rejected constructs", async (t) => {
+test("metis_serve_ipc parse_bash accepts plain command sequences and rejects unsafe constructs", async (t) => {
 	const bin = helperBinaryOrSkip(t);
 	if (!bin) return;
 
-	const { Language, Parser } = await import("web-tree-sitter");
-	await Parser.init();
-	const wasmPath = fileURLToPath(
-		new URL("../../vendor/tree-sitter-bash/tree-sitter-bash.wasm", import.meta.url),
-	);
-	const language = await Language.load(wasmPath);
-	const refParser = new Parser();
-	refParser.setLanguage(language);
-
 	const client = new NativeHelperClient({ binaryPath: bin });
 	t.after(async () => {
-		refParser.delete();
 		await client.dispose();
 	});
 
-	const scripts = [
-		// Accepted plain commands, connectors, quotes, numbers, concatenations
-		"",
-		"   \n  ",
-		"ls -la",
-		"git status -sb",
-		"cd src && ls -la || echo 'fallback'; cat \"a b\" | head -n 20",
-		"rg --glob='*.ts' \"foo\"bar/baz",
-		"echo '' \"\" 'a'\"b\"c123",
-		"printf '%s\\n' \"hello world\" 42",
-		"rg \"a\\\"b\" 'c\\d' foo\\ bar",
-		"sed -n '1,20p' src/main.ts | nl -ba",
-		// Rejected constructs
-		"echo hi > out.txt",
-		"cat < in.txt",
-		"cmd 2>&1",
-		"cat <<'EOF'\nhello\nEOF",
-		"echo $HOME",
-		"echo ${PATH}",
-		"echo \"hello $USER\"",
-		"echo $(pwd)",
-		"echo `pwd`",
-		"(cd src && ls)",
-		"{ echo a; echo b; }",
-		"FOO=bar ls",
-		"if true; then echo ok; fi",
-		"for x in a b; do echo $x; done",
-		"sleep 1 &",
-		"\"ls\" -la",
-		"'ls' -la",
-		"echo 'unterminated",
-		"ls &&",
+	const cases: Array<[string, string[][] | undefined]> = [
+		["", []],
+		["   \n  ", []],
+		["ls -la", [["ls", "-la"]]],
+		["git status -sb", [["git", "status", "-sb"]]],
+		[
+			"cd src && ls -la || echo 'fallback'; cat \"a b\" | head -n 20",
+			[["cd", "src"], ["ls", "-la"], ["echo", "fallback"], ["cat", "a b"], ["head", "-n", "20"]],
+		],
+		["rg --glob='*.ts' \"foo\"bar/baz", [["rg", "--glob=*.ts", "foobar/baz"]]],
+		["echo '' \"\" 'a'\"b\"c123", [["echo", "", "", "abc123"]]],
+		["printf '%s\\n' \"hello world\" 42", [["printf", "%s\\n", "hello world", "42"]]],
+		["sed -n '1,20p' src/main.ts | nl -ba", [["sed", "-n", "1,20p", "src/main.ts"], ["nl", "-ba"]]],
+		["echo hi > out.txt", undefined],
+		["cat < in.txt", undefined],
+		["cmd 2>&1", undefined],
+		["cat <<'EOF'\nhello\nEOF", undefined],
+		["echo $HOME", undefined],
+		["echo $(pwd)", undefined],
+		["(cd src && ls)", undefined],
+		["FOO=bar ls", undefined],
+		["if true; then echo ok; fi", undefined],
+		["sleep 1 &", undefined],
+		["\"ls\" -la", undefined],
+		["echo 'unterminated", undefined],
+		["ls &&", undefined],
 	];
 
-	for (const script of scripts) {
-		const tree = refParser.parse(script);
-		const expected = tree ? tryParseWordOnlyCommandsSequence(tree) : undefined;
-		tree?.delete();
-
+	for (const [script, expected] of cases) {
 		const rpc = await client.request<{ commands: string[][] | null }>("parse_bash", { script });
-		const fromRpc = rpc.commands ?? undefined;
-		assert.deepEqual(fromRpc, expected, `NDJSON parse_bash mismatch for: ${JSON.stringify(script)}`);
+		assert.deepEqual(rpc.commands ?? undefined, expected, `NDJSON parse_bash mismatch for: ${JSON.stringify(script)}`);
 
 		const cli: SyncJsonResult<string[][] | null> = execHelperSyncJson<string[][] | null>(
 			["--parse-bash"],
@@ -217,12 +191,6 @@ test("metis_serve_ipc bash parser matches web-tree-sitter WASM across accepted a
 		if (cli.ok) {
 			assert.deepEqual(cli.value ?? undefined, expected, `CLI --parse-bash mismatch for: ${JSON.stringify(script)}`);
 		}
-
-		const cachedFirst = parseBashPlainCommands(script);
-		assert.deepEqual(cachedFirst, expected, `parseBashPlainCommands mismatch for: ${JSON.stringify(script)}`);
-		// Mutating returned array must not corrupt the LRU cache
-		if (cachedFirst?.[0]) cachedFirst[0].push("MUTATED");
-		assert.deepEqual(parseBashPlainCommands(script), expected, `LRU cache isolation failed for: ${JSON.stringify(script)}`);
 	}
 });
 
@@ -315,7 +283,7 @@ test("metis_serve_ipc git_exec matches git, enforces timeout/max_buffer, and nev
 	assert.deepEqual(order, ["token", "git"], "token_count must finish before slow git_exec");
 });
 
-test("git tracker and recall input-budget use metis_serve_ipc without spawning worker_threads", async (t) => {
+test("recall input-budget uses metis_serve_ipc without spawning worker_threads", async (t) => {
 	const bin = helperBinaryOrSkip(t);
 	if (!bin) return;
 
@@ -325,13 +293,6 @@ test("git tracker and recall input-budget use metis_serve_ipc without spawning w
 		workerMessages += 1;
 		return Reflect.apply(origPost, this, args);
 	});
-
-	const dir = committedRepository(t, { "a.txt": "one\n" });
-	writeFileSync(join(dir, "a.txt"), "one\ntwo\n");
-	const tracker = trackedRepo(t, dir);
-	await refreshAndExpectSample(tracker, 1, 0, 1);
-	await tracker.dispose();
-	assert.equal(workerMessages, 0, "git tracker must use metis_serve_ipc instead of Worker");
 
 	const budget = await queryInputBudget(
 		{

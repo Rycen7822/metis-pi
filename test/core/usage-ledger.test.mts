@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { UsageLedger, cacheHitRate, sanitizeUsage } from "../../src/appearance/activity/usage-ledger.ts";
-import { SUMMARY_CUSTOM_TYPE } from "../../src/appearance/activity/turn-summary.ts";
+
+const SUMMARY_CUSTOM_TYPE = "metis-pi:interaction-summary:v1";
 
 const U = (input: number, output: number, cacheRead = 0, cacheWrite = 0) => ({
   input, output, cacheRead, cacheWrite,

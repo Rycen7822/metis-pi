@@ -1,9 +1,9 @@
 # 架构
 
-Metis 以 Pi 扩展包运行，支持两种前端入口：
+Metis 以 Pi 扩展包运行，交互终端由原生 Rust TUI 承担，非交互与子命令直通无头 Pi：
 
-- **Classic Pi**：`pi` 加载 `extensions/*.ts`（打包产物由 `scripts/build-extensions.mjs` 生成到 `src/extensions-bundle/` 下的 `dist/`），由 `src/appearance/` 与 `src/presentation/` 适配 Pi 原生 TUI。
-- **Native Rust TUI**：`metis`（`src/pi-sdk/metis-launcher.mjs` 启动 `native/tui/crates/metis-tui-app` 预编译二进制）通过本地协议托管无头 Node 宿主（`scripts/build-tui-host.mjs` 构建自 `src/tui-host/`）；宿主严禁导入 `@earendil-works/pi-tui` 或 `modes/interactive`（构建与协议测试强制拦截）。
+- **Native Rust TUI**：`metis`（`src/pi-sdk/metis-launcher.mjs` 启动 `native/tui/crates/metis-tui-app` 预编译二进制）通过本地协议托管无头 Node 宿主（`scripts/build-tui-host.mjs` 构建自 `src/tui-host/`）；宿主与扩展分包（`scripts/build-extensions.mjs` 构建自 `extensions/*.ts` 到 `src/extensions-bundle/` 下的 `dist/`）均严禁导入 `@earendil-works/pi-tui` 或 `modes/interactive`（构建与协议测试强制拦截）。
+- **Headless / RPC / 子代理**：`-p`/`--print`、`--mode rpc|json`、常规子命令与子代理进程直通无头 Pi CLI 并复用同一套扩展逻辑。
 
 Pi 负责模型、认证、会话、工具权限与 Codemode；缺少扩展接口的宿主集成由随包 [Pi SDK 补丁](../sdk-patches/pi-1.10.0/README.md) 与 `src/pi-sdk/` 提供。
 
@@ -17,7 +17,7 @@ Pi 负责模型、认证、会话、工具权限与 Codemode；缺少扩展接�
 | 无头宿主（TS） | `src/tui-host/`：`cli.ts` / `host-server.ts` 承载会话与 RPC；`native-ui-context.ts` 与 `ext-render.ts` 桥接扩展 UI/自定义渲染；`keybindings-config.ts` 同步 Pi 快捷键；`history-view.ts` 分页读取历史；`metis-bridges/` 对接原生面板。 |
 | 扩展打包与装配 | `extensions/` 入口经 `scripts/build-extensions.mjs` 编为 `src/extensions-bundle/` 惰性分包；`src/lazy-extension.ts` 延迟加载重模块；`src/collaboration.ts` 定义跨扩展事件；`src/pi-sdk/` 管理随包 SDK 安装、补丁校验与 `metis` 启动器。 |
 | 配置与模型策略 | `extensions/config.ts` 与 `src/configuration/` 读写全局 `metis-pi.toml`（各扩展自校验字段）；`extensions/custom-providers.ts` 与 `src/custom-providers/` 提供零外部依赖的自定义 Provider 探测、目录同步与 `/providers` 原生工作台；`src/model-catalog/` 接管账号模型目录；`src/cache-prefix.ts`、`src/retry-policy.ts`、`src/openai-safety.ts` 处理缓存前缀、重试与安全策略。 |
-| Classic 显示与复制 | `src/appearance/` 适配 Pi 组件树与状态栏；Git 页脚由 `native/services/crates/metis-helper`（`src/native-helper/`）汇总；`src/presentation/` 提供共用渲染；`src/selection-copy/` 按当前帧来源映射提取选区。 |
+| 指标与共用辅助 | `src/appearance/activity/` 维护交互计时、结果、输出速度与会话用量账本供 Native TUI 桥消费；`src/presentation/` 提供工具来源归属、文本清洗与紧凑格式化；`src/native-helper/` 桥接 `native/services/crates/metis-helper`。 |
 | 交互、目标与工具发现 | `src/goal/`（长任务契约/门槛/Judge）、`src/dynamic-agents/`（按模型切换全局指令）、`src/skills/`（技能入口与多技能展开）、`src/btw/`、[`src/ask-user-question/`](../src/ask-user-question/METIS.md)、`src/tool-discovery/`（`tool_search` 与压缩边界工具保留）。 |
 | 执行与原生工具 | `src/execution/` 原地增强 Pi 内置 `bash`/`powershell`（`shell-tool.ts`、`exec/` PTY 与后台会话）及编辑后命令（Action Fusion）；原生进程桥位于 `native/tools/`（`exec` + `crates/codex-utils-pty`），归档与压缩辅助位于 `native/services/crates/metis-helper`（`metis_serve_ipc`、`metis_condense`）。 |
 | 上下文与压缩 | `src/condense/` 管理工具原文归档与请求投影；`src/remote-compaction/` 管理远端检查点压缩；`src/context-compaction/` 与 `extensions/compaction-policy.ts` 配置压缩策略与上限；`extensions/usage.ts` 与 `src/usage/` 提供增量会话用量扫描、洞察与 `/usage` 原生仪表盘；`extensions/context-view.ts` 与 `src/context-view/` 提供只读上下文测量、注入归因与 `/context` 原生双标签透视面板。 |

@@ -6,7 +6,6 @@ import { pathToFileURL } from "node:url";
 export const HOST_SPECIFIERS = new Set([
   "@earendil-works/pi-coding-agent",
   "@earendil-works/pi-coding-agent/headless",
-  "@earendil-works/pi-tui",
   "@earendil-works/pi-agent-core",
   "@earendil-works/pi-ai",
   "@earendil-works/pi-ai/compat",

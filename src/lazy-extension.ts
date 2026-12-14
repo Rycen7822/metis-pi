@@ -128,45 +128,6 @@ export function loadHostPackageSync<T>(
   }
 }
 
-export function loadSharedModuleSync<T>(
-  symbolKey: string,
-  metaUrl: string,
-  specifier: string,
-  hostRequire?: (id: string) => unknown,
-): T {
-  const shared = (globalThis as Record<symbol, T | undefined>)[Symbol.for(symbolKey)];
-  if (shared !== undefined) return shared;
-  return (hostRequire ?? createRequire(metaUrl))(specifier) as T;
-}
-
-export function lazyRequireSync<T>(
-  metaUrl: string,
-  specifier: string,
-  hostRequire?: (id: string) => unknown,
-): () => T {
-  let cached: T | undefined;
-  return () => {
-    if (cached !== undefined) return cached;
-    const fromHost = getHostModule<T>(specifier);
-    if (fromHost !== undefined) {
-      cached = fromHost;
-      return cached;
-    }
-    if (hostRequire) {
-      try {
-        cached = hostRequire(specifier) as T;
-        return cached;
-      } catch (error) {
-        if (!error || typeof error !== "object" || (error as { code?: unknown }).code !== "MODULE_NOT_FOUND") {
-          throw error;
-        }
-      }
-    }
-    cached = createRequire(metaUrl)(specifier) as T;
-    return cached;
-  };
-}
-
 /** Cache a dynamic import promise and clear it on rejection so subsequent calls can retry. */
 export function lazyModule<T>(load: () => Promise<T>): () => Promise<T> {
   let pending: Promise<T> | undefined;

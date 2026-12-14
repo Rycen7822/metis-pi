@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { createWriteToolDefinition } from "@earendil-works/pi-coding-agent";
 import { MAX_SNAPSHOT_BYTES, buildDiffRows, computeWriteDiff, computeWriteDiffFileAsync, snapshotFile } from "../../src/file-changes/diff.ts";
+import { resolveNativeMutationPath } from "../../src/file-changes/path.ts";
 import { createNativeFusionTool } from "../../extensions/action-fusion.ts";
 
 test("oversize pre-image cannot fabricate a diff", () => {
@@ -88,4 +91,31 @@ test("action-fusion write tool produces metisWriteDiff via computeWriteDiffFileA
   assert.match(oversized.details.metisWriteDiff.reason, /too large/);
   const direct = await computeWriteDiffFileAsync(pre, largePath, undefined, true);
   assert.deepEqual(oversized.details.metisWriteDiff, direct);
+});
+
+test("resolveNativeMutationPath agrees with native write target across normalized paths", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "metis-write-path-"));
+  const previousHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  Object.assign(process.env, { HOME: dir, USERPROFILE: dir });
+  t.after(() => {
+    for (const [key, value] of Object.entries(previousHome)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const cases = [
+    ["nested/../relative.txt", join(dir, "relative.txt")],
+    ["@prefixed.txt", join(dir, "prefixed.txt")],
+    ["unicode\u00a0space.txt", join(dir, "unicode space.txt")],
+    [pathToFileURL(join(dir, "url.txt")).href, join(dir, "url.txt")],
+    ["~/home.txt", join(dir, "home.txt")],
+  ];
+  const write = createWriteToolDefinition(dir);
+  for (const [input, target] of cases) {
+    assert.equal(resolveNativeMutationPath(dir, input), target, input);
+    writeFileSync(target, "before\n");
+    await write.execute(input, { path: input, content: "after\n" }, undefined, undefined, { cwd: dir });
+    assert.equal(readFileSync(target, "utf8"), "after\n", input);
+  }
 });
