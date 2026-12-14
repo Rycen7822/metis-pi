@@ -15,9 +15,8 @@
 | `0004` | 原生宿主、无头入口与实体打包：正式 CLI bundler 解析实体 workspace（零软链接）并构建零 `pi-tui` 独立 `dist/bundle/headless.js`（含 `enableCompileCache`、共享 `jiti` `moduleCache`、`pi.extensionBundle` 与 `pi.host-modules.v1`）；抽出无 `pi-tui` 的 `cli/runtime-bootstrap.ts`、`./headless` 与 `./native-host` 出口，支持 `ExtensionMode = "native-ui"` 与延迟加载互动渲染器。 |
 | `0005` | 冷模型目录与运行时热路径：实现冷模型目录（`ensureBuiltinProvider`/`ensureAllBuiltinsLoaded`，按需预热提供商，消除 3x 顶层目录加载）及 `undici`/`yaml`/`diff`/`semver`/内置扩展/`pi-mcp` 惰性加载；为 `ExtensionRunner` 引入 30-bit SMI 事件位图与零订阅短路、`fastCloneMessages`、`message_update` 同步快路径、`SessionManager` 2-slot 投影缓存与 `sanitizeSurrogates` `isWellFormed()` 快路径。 |
 | `0006` | Codemode 限流、稳定性与工具摘要：CLI codemode 分离在途准入（128）、FIFO 执行（8）与消费背压并有界预览；按分支元数据冷读 `codemode-store`；去除工具说明中的安装路径并规范化工具差异比较；支持 `[toolSummary]` 控制的 `bash`/`codemode` 必填 `toolSummary` 参数、QuickJS 沙箱 `toolSummary(label, fn)` 分组与嵌套调用 `groupId` 追踪。 |
-| `0007` | Classic TUI 外观、渲染复用与离屏内存回收：复帧复用上一帧可见行合成；分离摘要标题/技能显示名；公开嵌入式聊天与离屏渲染接口；重绘保留被分隔的状态通知原文；缺失工具定义时生成有界折叠预览；流式更新复用稳定 Markdown/Mermaid 行缓存；透传 Responses 工具参数结束事件；离屏历史卡片脱水为 `{ entryId, cachedHeight }` 并按视口/搜索懒水合。 |
 
-按 `0000`–`0007` 顺序连续应用全部 8 个补丁。
+按 `0000`–`0006` 顺序连续应用全部 7 个补丁。
 保留上游的会话目录及 cwd 恢复规则、model/thinking 分离记录、树切换后的 thinking 恢复及 clamp 判断；
 warming 继续委托 pi-ai 的决策与请求选项，保留 idle/streaming/off 设置、费用格式和连续预热合并展示；
 树选择器保留 SearchLine、IME 光标与 label 输入焦点传播，不恢复旧算法来迁就补丁。
@@ -55,13 +54,13 @@ warming 继续委托 pi-ai 的决策与请求选项，保留 idle/streaming/off 
   CLI 恢复只在分支不变时共享未编辑正文；持久写入、切换会话或首屏消费后不再保留准备数据。压缩回收只影响已解码磁盘缓存，旧记录仍可读取。
 - OAuth 登录标识仅表达本机凭据存储中的 provider 级连续性。
   账户、路由、headers 与持久检查点范围仍由调用方验证；普通 API key 不获得 OAuth 豁免。
-- ai/tui/codemode/coding-agent 的完整 dist、CLI bundle 和 codemode 文档必须作为一组交付；不局部替换已安装包。
+- ai/codemode/coding-agent 的完整 dist、CLI bundle 和 codemode 文档必须作为一组交付；不局部替换已安装包。
   构建和测试工作区使用实体副本，不用软链接或硬链接拼装。
 
 ## 开发与CI依赖
 
 `npm ci --ignore-scripts --bin-links=false` 只安装 npm 原版 SDK。运行依赖补丁接口的测试前，执行 `npm run prepare:pi-sdk`：
-它先核对补丁集、归档和八个实体 1.10.0 包，再用随包预编译产物替换本项目 `node_modules` 中的四包 dist 和配套文档。
+它先核对补丁集、归档和八个实体 1.10.0 包，再用随包预编译产物替换本项目 `node_modules` 中的三包 dist 和配套文档。
 仅供开发/CI，不构建 SDK、不访问网络、不触碰受管安装或个人配置。要恢复原版依赖，重新运行 npm ci。
 
 ## 隔离重建
@@ -91,12 +90,12 @@ npm --prefix "$METIS" run verify:pi-sdk
 准备脚本根据目标源码 manifest、上游 lock 与 Metis lock 生成独立 npm manifest/lock，
 使用 `npm ci --ignore-scripts --bin-links=false` 安装 SDK 构建与相关测试依赖，不安装上游 workspace 链接。
 保留 `SDK_DEPS/package-lock.json` 可复查构建安装的确切依赖。脚本复制真实的 1.10.0 依赖、未重建的 workspace dist
-及 AI 模型数据，并生成普通文件形式的工具入口；四个随包 dist 由正式构建生成。
+及 AI 模型数据，并生成普通文件形式的工具入口；三个随包 dist 由正式构建生成。
 准备不应用补丁，不改写跟踪的源码；上游的 `npm run check` 会先由 Biome 改写源码，不要在最终归档工作树中运行它。
 
 发布前运行受影响的历史、树/IME、warming、OAuth、Codemode、导出与 TUI 原生回归，以及
 [Metis 开发与验证](../../docs/development.md)所列验收。此准备环境不是上游其他应用、Chord 或 Durable 的全仓库开发环境。
-`build:pi-sdk` 核对官方 SHA，严格重放全部补丁并逐路径比对源码，再构建四个 SDK 包；
+`build:pi-sdk` 核对官方 SHA，严格重放全部补丁并逐路径比对源码，再构建三个 SDK 包；
 归档包含 `coding-agent/docs/codemode.md` 与 `coding-agent/package.json`（暴露 `./headless` 与 `./native-host` 出口）。
 输出 `assets/pi-sdk/pi-1.10.0.tgz` 与 `src/pi-sdk/distribution.json`，prepack 校验两者和补丁身份。
 

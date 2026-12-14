@@ -6,11 +6,6 @@ export function isNativeUiMode(ctx: unknown): boolean {
 	return Boolean(ctx && typeof ctx === "object" && (ctx as { mode?: unknown }).mode === NATIVE_UI_MODE);
 }
 
-/**
- * Acquires a process-level native-ui host lease (shared across ESM/jiti module realms via global symbol).
- * Extensions that run at factory load time without an `ExtensionContext` (e.g. `extensions/skill-entry.ts`)
- * check `isNativeUiHostActive()` to stay inert under `mode: "native-ui"` without relying on env vars.
- */
 export function acquireNativeUiHostLease(): () => void {
 	const store = globalThis as Record<symbol, unknown>;
 	const current = typeof store[NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL] === "number"

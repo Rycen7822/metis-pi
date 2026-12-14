@@ -54,7 +54,7 @@ NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-semi-space-size=8" pi
 
 Metis 接管的 `openai` 提供商使用 HTTP Responses API。同一工具调用的参数或完成事件停滞 120 秒后，Metis 会取消响应并报告 `OpenAI Responses stream stalled`。该调用的新参数或完成事件会重置计时。
 
-参数收齐即停止计时。Codemode 随后从 `Receiving script from model` 切换到 `Script received; waiting for model response to finish`；脚本执行始于模型响应完成之后，Esc 可在此阶段中断。正文、隐藏推理和响应尾部沿用 Pi 的 HTTP 超时；`openai-codex` 保持原有传输策略。
+参数收齐即停止计时。脚本执行始于模型响应完成之后，Esc 可在此阶段中断。正文、隐藏推理和响应尾部沿用 Pi 的 HTTP 超时；`openai-codex` 保持原有传输策略。
 
 需要定位停滞阶段时，在复现前执行 `/responses-stream on`。中断或请求结束后执行 `/responses-stream`，查看最近四条 OpenAI HTTP Responses 请求的解析事件数、参数增量字节数、最后进展和结束事件。结束事件停留在 `args.done` 时，说明响应尾部尚未完成。字节数仅统计参数增量；解析事件计数排除 HTTP 心跳注释。
 

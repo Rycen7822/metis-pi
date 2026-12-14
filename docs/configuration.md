@@ -116,6 +116,6 @@ HTTP JSON 回复及单个 SSE 事件最多 16 MiB。传输超限会终止结果�
 }
 ```
 
-规则使用 `-extensions/<name>.ts`。同时停用 skill 输入和折叠时，排除 `skill-mux` 与 `skill-entry`。停用 `dynamic-agents` 前，先恢复需要的全局指令；停用 `codex-compaction` 前，按 [恢复指南](features/codex-compaction.md#失败处理与恢复)处理仍需读取的检查点。`extensions: []` 会停用此包的全部扩展；主题与 skills 由各自配置控制。
+规则使用 `-extensions/<name>.ts`。停用多 skill 展开时，排除 `skill-mux`。停用 `dynamic-agents` 前，先恢复需要的全局指令；停用 `codex-compaction` 前，按 [恢复指南](features/codex-compaction.md#失败处理与恢复)处理仍需读取的检查点。`extensions: []` 会停用此包的全部扩展；主题与 skills 由各自配置控制。
 
 移除排除项即可恢复。一般改动用 `/reload`；变更包的加载方式或 SDK 时重启。完整入口见仓库的 [extensions/](../extensions/)。

@@ -224,7 +224,7 @@ test("bundled metis-tui-host.mjs boots real Pi native-host runtime over IPC with
 	assert.equal(stderr.includes("FORBIDDEN_PI_TUI_LOAD"), false, stderr);
 });
 
-test("all 8 Pi 1.10.0 patches replay cleanly on pinned upstream source with zero headless pi-tui imports", (t) => {
+test(`all ${sdkPatchCount} Pi ${sdkVersion} patches replay cleanly on pinned upstream source with zero headless pi-tui imports`, (t) => {
 	const piRepo = resolvePiReferenceRepo();
 	if (!piRepo) {
 		t.skip("local references/pi mirror not present");

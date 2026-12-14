@@ -93,7 +93,7 @@ for (const [name, version] of Object.entries(runtime)) {
 }
 await cp(installed, target, { recursive: true, errorOnExist: true, force: false });
 
-// Build the four shipped payloads from source; supply the remaining four real dist inputs to the workspace bundler.
+// Build the three shipped payloads from source; supply the remaining five real dist inputs to the workspace bundler.
 for (const [index, name] of sdkRuntimePackages.entries()) {
   if (sdkPackages.includes(name)) continue;
   await cp(resolve(sdkPackageDir(source, name), "dist"), resolve(source, "packages", workspaceDirs[index], "dist"),

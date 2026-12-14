@@ -80,9 +80,6 @@
   "src/tui-host/metis-bridges/bridge-helpers.ts": [
     "10421fbc386f87734189a4f5b4a9191e1430dea5d5c0330fdf5d1a2d698cc0e9"
   ],
-  "src/tui-host/metis-bridges/native-hook.ts": [
-    "3c3d6386977216c0ebaddd13a387884c72842fac595e54a5657afbdf37457e82"
-  ],
   "src/tui-host/metis-bridges/subagents.ts": [
     "1f4698fc528e1816f6678cf97a47137b1b3ab57d8020f3bff5be68934aeff838",
     "b2338497571f8c57176e4d935fc5301c9171105b6169bfd88c34a5661e895d40",

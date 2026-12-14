@@ -30,17 +30,13 @@
     {
       "file": "0006-codemode-limits-stability-and-summary.patch",
       "sha256": "782dbb1f0bcb5375d39648f4e2ee5465bad738c7aa61dd60a585010a9585727c"
-    },
-    {
-      "file": "0007-classic-tui-appearance-and-memory.patch",
-      "sha256": "723eebd0714128ea684455780d529c68c35a5173b98424861be405a2c061943b"
     }
   ],
-  "patchSet": "7bfa73f82d6386c6e8177d9f11f85a76fe9037526a6cfbeea092e1046a475f73",
+  "patchSet": "b89b7a3963538dcad79e2276c5f7006bcbb8063d6d635adc16a50a8304d52a24",
   "archive": {
     "file": "pi-1.10.0.tgz",
-    "sha256": "b3c6e5962692f5b3e1621d933451474bb8d9c170e389e3f30c06fa212a561325",
-    "bytes": 7904257,
-    "unpackedBytes": 34366422
+    "sha256": "ad727a4466f86b688ed092efcc9a905b4d1d49d451dea76ae71fa1ebeb82b978",
+    "bytes": 7400977,
+    "unpackedBytes": 32007576
   }
 }

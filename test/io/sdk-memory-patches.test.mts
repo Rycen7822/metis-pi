@@ -2,135 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { Container, ScrollView } from "@earendil-works/pi-tui";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const layoutModUrl = pathToFileURL(
-  path.join(root, "node_modules/@earendil-works/pi-tui/dist/layout.js"),
-).href;
-const virtualCardModUrl = pathToFileURL(
-  path.join(
-    root,
-    "node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/virtual-transcript-card.js",
-  ),
-).href;
 const agentSessionModUrl = pathToFileURL(
   path.join(root, "node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js"),
 ).href;
 
-describe("Pi SDK memory patches (0007 & 0003)", () => {
-  it("0007: VirtualTranscriptContainer dehydrates far-offscreen cards and rehydrates on scroll or search", async () => {
-    const { VirtualTranscriptCard, VirtualTranscriptContainer } = await import(virtualCardModUrl);
-    const makeCardComponent = (label: string, lineCount: number) => ({
-      render: () => Array.from({ length: lineCount }, (_, idx) => `${label}:line-${idx}`),
-      invalidate() {},
-    });
-
-    let viewport = { scrollTop: 900, viewportHeight: 40, searchActive: false };
-    const container = new VirtualTranscriptContainer(() => viewport, 12);
-    const rehydrateCalls = new Map<string, number>();
-    const cards: any[] = [];
-
-    for (let i = 0; i < 60; i++) {
-      const entryId = `entry-${i}`;
-      const lineCount = 20;
-      const card = new VirtualTranscriptCard(
-        entryId,
-        makeCardComponent(entryId, lineCount),
-        () => {
-          rehydrateCalls.set(entryId, (rehydrateCalls.get(entryId) ?? 0) + 1);
-          return makeCardComponent(entryId, lineCount);
-        },
-        lineCount,
-      );
-      cards.push(card);
-      container.addChild(card);
-    }
-
-    assert.equal(container.viewportDependent, true);
-    const linesAtBottom = container.render(80);
-    assert.equal(linesAtBottom.length, 60 * 20, "dehydration must preserve exact line count");
-
-    // Oldest cards far above viewport must be dehydrated; newest active tail must stay hydrated.
-    assert.equal(cards[0].isDehydrated, true);
-    assert.equal(cards[0].hydratedComponent, undefined);
-    assert.equal(cards[10].isDehydrated, true);
-    assert.equal(cards[59].isDehydrated, false);
-    assert.equal(cards[48].isDehydrated, false);
-
-    // Scroll back to top: card 0 must rehydrate lazily and render real text again.
-    viewport = { scrollTop: 0, viewportHeight: 40, searchActive: false };
-    const linesAtTop = container.render(80);
-    assert.equal(linesAtTop.length, 60 * 20);
-    assert.equal(cards[0].isDehydrated, false);
-    assert.equal(rehydrateCalls.get("entry-0"), 1);
-    assert.equal(linesAtTop[0], "entry-0:line-0");
-
-    // Search mode must hydrate every card regardless of scroll position.
-    viewport = { scrollTop: 900, viewportHeight: 40, searchActive: false };
-    container.render(80);
-    assert.equal(cards[0].isDehydrated, true);
-
-    viewport = { scrollTop: 900, viewportHeight: 40, searchActive: true };
-    const linesDuringSearch = container.render(80);
-    assert.equal(linesDuringSearch.length, 60 * 20);
-    assert.equal(cards.every((c) => !c.isDehydrated), true);
-  });
-
-  it("0007: view-only scroll redraw rehydrates offscreen cards and selectionRange pins selected cards", async () => {
-    const { VirtualTranscriptCard, VirtualTranscriptContainer } = await import(virtualCardModUrl);
-    const { renderLayoutFrame } = await import(layoutModUrl);
-    const makeCardComponent = (label: string, lineCount: number) => ({
-      render: () => Array.from({ length: lineCount }, (_, idx) => `${label}:line-${idx}`),
-      invalidate() {},
-    });
-
-    let selectionRange: { startRow: number; endRow: number } | undefined;
-    const documentContainer = new Container();
-    Object.assign(documentContainer, { viewportDependent: true });
-    let scrollView!: ScrollView;
-    const chatContainer = new VirtualTranscriptContainer(
-      () => ({
-        scrollTop: scrollView.scrollTop,
-        viewportHeight: scrollView.viewportHeight,
-        searchActive: false,
-        selectionRange,
-      }),
-      12,
-    );
-    const cards: any[] = [];
-    for (let i = 0; i < 60; i++) {
-      const entryId = `scroll-${i}`;
-      const card = new VirtualTranscriptCard(
-        entryId,
-        makeCardComponent(entryId, 20),
-        () => makeCardComponent(entryId, 20),
-        20,
-      );
-      cards.push(card);
-      chatContainer.addChild(card);
-    }
-    documentContainer.addChild(chatContainer);
-    scrollView = new ScrollView(documentContainer, { follow: "end", primary: true });
-
-    // Frame 1 establishes ScrollView layout dimensions; frame 2 at bottom dehydrates oldest card.
-    const frameInit = renderLayoutFrame(scrollView, 80, 40, () => {});
-    const frameBottom = renderLayoutFrame(scrollView, 80, 40, () => {}, frameInit.renderCache);
-    assert.equal(cards[0].isDehydrated, true);
-
-    // View-only scroll redraw (reusing previous renderCache, zero new messages) must rehydrate card 0.
-    scrollView.scrollTo(0, { disableFollow: true });
-    const frameTop = renderLayoutFrame(scrollView, 80, 40, () => {}, frameBottom.renderCache);
-    assert.equal(cards[0].isDehydrated, false);
-    assert.ok(frameTop.lines[0]?.includes("scroll-0:line-0"));
-
-    // Scroll back to bottom while selection covers row 0..1000: card 0 must stay pinned hydrated.
-    selectionRange = { startRow: 0, endRow: 1000 };
-    scrollView.scrollTo(1160, { disableFollow: true });
-    renderLayoutFrame(scrollView, 80, 40, () => {}, frameTop.renderCache);
-    assert.equal(cards[0].isDehydrated, false);
-  });
-
+describe("Pi SDK memory patch (0003)", () => {
   it("0003: AgentSession.releaseArchivedToolResults and restoreArchivedToolResults preserve entry IDs", async () => {
     const { AgentSession } = await import(agentSessionModUrl);
     const largeBodyA = "A".repeat(16_384);

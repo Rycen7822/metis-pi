@@ -533,7 +533,6 @@ export class ExtensionRenderHost {
 			cwd: this.opts.getCwd(),
 			executionStarted: true,
 			argsComplete: !input.isPartial,
-			argsReceived: true,
 			isPartial: input.isPartial,
 			expanded,
 			showImages: false,
