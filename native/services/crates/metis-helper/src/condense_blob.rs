@@ -278,9 +278,9 @@ fn is_same_file(source_meta: &fs::Metadata, source_path: &Path, target_path: &Pa
     }
 }
 
-fn read_retry<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+fn retry_eintr(mut op: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
     loop {
-        match reader.read(buf) {
+        match op() {
             Ok(n) => return Ok(n),
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -288,14 +288,12 @@ fn read_retry<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+fn read_retry<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    retry_eintr(|| reader.read(buf))
+}
+
 fn read_at_portable(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-    loop {
-        match metis_session_idx::io_ext::read_at(file, buf, offset) {
-            Ok(n) => return Ok(n),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
+    retry_eintr(|| metis_session_idx::io_ext::read_at(file, buf, offset))
 }
 
 fn copy_archive_from_reader<R: Read>(
@@ -310,7 +308,9 @@ fn copy_archive_from_reader<R: Read>(
 
     let mut target_file = open_private_write(target_path)?;
     let copy_result = (|| -> Result<CopyArchiveResult, BlobError> {
-        let preview_capture_limit = if expected_bytes <= preview_max_bytes as u64 {
+        let preview_capture_limit = if preview_max_bytes == 0 {
+            0
+        } else if expected_bytes <= preview_max_bytes as u64 {
             expected_bytes as usize
         } else {
             preview_max_bytes.saturating_add(1)
@@ -342,7 +342,11 @@ fn copy_archive_from_reader<R: Read>(
             return Err(BlobError::new("Output archive changed during capture"));
         }
 
-        let head_preview = head_preview_from_prefix(&preview_buf, expected_bytes, preview_max_bytes);
+        let head_preview = if preview_max_bytes == 0 {
+            String::new()
+        } else {
+            head_preview_from_prefix(&preview_buf, expected_bytes, preview_max_bytes)
+        };
         Ok(CopyArchiveResult {
             bytes_written: expected_bytes,
             head_preview,
@@ -383,13 +387,27 @@ pub fn condense_copy_archive(req: &CopyArchiveRequest) -> Result<CopyArchiveResu
 /// Write a UTF-8 blob file with `0o600` permissions (parent dir `0o700`),
 /// computing byte length, SHA-256 hex, optional tool-result content hash, and UTF-8 safe `head_preview`.
 pub fn condense_write_blob(req: &WriteBlobRequest) -> Result<WriteBlobResult, BlobError> {
-    if let Some(parent) = req.target_path.parent() {
+    condense_write_blob_parts(
+        &req.target_path,
+        &req.text,
+        req.preview_max_bytes,
+        req.tool_name.as_deref(),
+    )
+}
+
+pub fn condense_write_blob_parts(
+    target_path: &Path,
+    text: &str,
+    preview_max_bytes: usize,
+    tool_name: Option<&str>,
+) -> Result<WriteBlobResult, BlobError> {
+    if let Some(parent) = target_path.parent() {
         create_dir_all_private(parent)?;
     }
 
-    let bytes = req.text.as_bytes();
+    let bytes = text.as_bytes();
     let expected_len = bytes.len() as u64;
-    let mut target_file = open_private_write(&req.target_path)?;
+    let mut target_file = open_private_write(target_path)?;
 
     let write_result = (|| -> Result<WriteBlobResult, BlobError> {
         if !bytes.is_empty() {
@@ -399,11 +417,8 @@ pub fn condense_write_blob(req: &WriteBlobRequest) -> Result<WriteBlobResult, Bl
         if target_file.metadata()?.len() != expected_len {
             return Err(BlobError::new("Blob file size changed during write"));
         }
-        let head_preview = head_preview(&req.text, req.preview_max_bytes);
-        let content_hash = req
-            .tool_name
-            .as_deref()
-            .map(|name| hash_tool_result(name, &req.text));
+        let head_preview = head_preview(text, preview_max_bytes);
+        let content_hash = tool_name.map(|name| hash_tool_result(name, text));
         Ok(WriteBlobResult {
             bytes_written: expected_len,
             head_preview,
@@ -413,7 +428,7 @@ pub fn condense_write_blob(req: &WriteBlobRequest) -> Result<WriteBlobResult, Bl
 
     drop(target_file);
     if write_result.is_err() {
-        let _ = fs::remove_file(&req.target_path);
+        let _ = fs::remove_file(target_path);
     }
     write_result
 }
@@ -630,6 +645,18 @@ mod tests {
         assert_eq!(res.bytes_written, kept.len() as u64);
         assert_eq!(res.head_preview, head_preview(&kept, 40));
         assert_eq!(fs::read_to_string(&target).unwrap(), kept);
+
+        let no_preview_target = target_dir.join("output-no-preview.txt");
+        let no_preview = condense_copy_archive(&CopyArchiveRequest {
+            source_path: src.clone(),
+            target_path: no_preview_target.clone(),
+            expected_bytes: kept.len() as u64,
+            preview_max_bytes: 0,
+        })
+        .unwrap();
+        assert_eq!(no_preview.bytes_written, kept.len() as u64);
+        assert_eq!(no_preview.head_preview, "");
+        assert_eq!(fs::read_to_string(&no_preview_target).unwrap(), kept);
 
         #[cfg(unix)]
         {

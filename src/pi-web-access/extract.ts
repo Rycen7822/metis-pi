@@ -36,12 +36,13 @@ import { appendDeclaredWebLinks, discoverDeclaredWebLinks, type DeclaredWebLink 
 import { fetchRemoteUrl, loadFetchContentDomainPolicy, loadSsrfConfig, validateRemoteUrl, type DomainPolicy, type Lookup, type SsrfConfig } from "./ssrf-protection.ts";
 import { isImageEnabled } from "./feature-config.ts";
 import { assertAuthFetchUrl, authFetchRedirectGuard, type AuthFetchProfile } from "./auth-fetch.ts";
-import { getBrowserCookiesForHosts } from "./chrome-cookies.ts";
+import { getBrowserCookiesForHosts, type BrowserCookieEntry } from "./chrome-cookies.ts";
 import { sanitizeInlineDataUris } from "./data-uri-sanitize.ts";
 import {
 	extractHtmlWithNativeWorker,
 	fetchAndExtractWithNativeWorker,
 	isNativeWebWorkerAvailable,
+	type NativeProxyRoutingConfig,
 } from "./native-worker.ts";
 
 const DEFAULT_TIMEOUT_MS = 30000;
@@ -157,14 +158,23 @@ function imageGateError(): string | null {
 	}
 }
 
-async function resolveAuthCookieHeader(url: string | URL, profile: AuthFetchProfile): Promise<string> {
+async function resolveAuthCookies(
+	url: string | URL,
+	profile: AuthFetchProfile,
+): Promise<{ cookieHeader: string; cookieEntries: BrowserCookieEntry[] }> {
 	const parsed = assertAuthFetchUrl(profile, url.toString());
 	const result = await getBrowserCookiesForHosts({ hosts: [parsed.hostname], profile: profile.chromeProfile, requestUrl: parsed });
 	if (result.ok === false) {
 		throw new Error(`Authenticated fetch profile ${profile.name} could not read browser cookies: ${result.diagnostic.message}`);
 	}
-	if (result.cookieHeader) return result.cookieHeader;
+	if (result.cookieHeader) {
+		return { cookieHeader: result.cookieHeader, cookieEntries: result.cookieEntries ?? [] };
+	}
 	throw new Error(`Authenticated fetch profile ${profile.name} could not build a cookie header`);
+}
+
+async function resolveAuthCookieHeader(url: string | URL, profile: AuthFetchProfile): Promise<string> {
+	return (await resolveAuthCookies(url, profile)).cookieHeader;
 }
 
 async function fetchAuthenticatedRemoteUrl(
@@ -276,39 +286,44 @@ function isUnpatchedGlobalFetch(): boolean {
 	return src.includes("internal/deps/undici") || src.includes("[native code]");
 }
 
-function hasAnyEnvProxy(): boolean {
-	for (const candidate of [
-		process.env.HTTPS_PROXY, process.env.https_proxy,
-		process.env.HTTP_PROXY, process.env.http_proxy,
-		process.env.ALL_PROXY, process.env.all_proxy,
-	]) {
+function pickNormalizedEnvProxy(...candidates: Array<string | undefined>): string | undefined {
+	for (const candidate of candidates) {
 		if (!candidate?.trim()) continue;
 		try {
-			if (normalizeProxyUrl(candidate, "proxy environment")) return true;
+			const normalized = normalizeProxyUrl(candidate, "proxy environment");
+			if (normalized) return normalized;
 		} catch {
 			continue;
 		}
 	}
-	return false;
+	return undefined;
 }
 
-/** Native HTTP follows redirects inside one direct Rust agent; only use it when
- * every redirect hop is guaranteed to be direct without per-hop proxy selection. */
-function canUseDirectNativeHttp(targetUrl: string, explicitProxy: string | undefined): boolean {
-	try {
-		const parsed = new URL(targetUrl);
-		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-	} catch {
-		return false;
-	}
-	try {
-		if (explicitProxy !== undefined) return normalizeProxyUrl(explicitProxy, "proxy") === null;
-		if (hasScopedProxyDecision()) return getActiveProxy() === null;
-		if (loadConfiguredProxy() !== null) return false;
-	} catch {
-		return false;
-	}
-	return !hasAnyEnvProxy();
+function buildNativeProxyRouting(
+	explicitProxy: string | undefined,
+	trustEnvProxy: boolean,
+): NativeProxyRoutingConfig {
+	const normalizedExplicit = explicitProxy !== undefined
+		? (normalizeProxyUrl(explicitProxy, "proxy") ?? "")
+		: undefined;
+	const configuredProxy = loadConfiguredProxy();
+	const scopedProxySet = hasScopedProxyDecision();
+	const scopedProxy = scopedProxySet ? getActiveProxy() : null;
+	const envHttpProxy = pickNormalizedEnvProxy(process.env.HTTP_PROXY, process.env.http_proxy);
+	const envHttpsProxy = pickNormalizedEnvProxy(process.env.HTTPS_PROXY, process.env.https_proxy);
+	const envAllProxy = pickNormalizedEnvProxy(process.env.ALL_PROXY, process.env.all_proxy);
+	const noProxy = process.env.NO_PROXY || process.env.no_proxy;
+	return {
+		...(normalizedExplicit !== undefined ? { explicitProxy: normalizedExplicit } : {}),
+		...(configuredProxy ? { configuredProxy } : {}),
+		scopedProxySet,
+		...(scopedProxy ? { scopedProxy } : {}),
+		...(envHttpProxy ? { envHttpProxy } : {}),
+		...(envHttpsProxy ? { envHttpsProxy } : {}),
+		...(envAllProxy ? { envAllProxy } : {}),
+		...(noProxy ? { noProxy } : {}),
+		trustEnvProxy,
+	};
 }
 
 function safeNativePdfMaxBytes(): number {
@@ -392,17 +407,22 @@ async function extractWithJinaReader(
 			return null;
 		}
 
-		const title = extractHeadingTitle(markdownPart) ?? (new URL(url).pathname.split("/").pop() || url);
+		const title = extractTextTitle(markdownPart, url);
 		return { url, title, content: markdownPart, error: null };
 	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		if (message.toLowerCase().includes("abort")) {
-			activityMonitor.logComplete(activityId, 0);
-		} else {
-			activityMonitor.logError(activityId, message);
-		}
+		logActivityErrorOrAbort(activityId, err);
 		return null;
 	}
+}
+
+function logActivityErrorOrAbort(activityId: string, err: unknown): string {
+	const message = err instanceof Error ? err.message : String(err);
+	if (message.toLowerCase().includes("abort")) {
+		activityMonitor.logComplete(activityId, 0);
+	} else {
+		activityMonitor.logError(activityId, message);
+	}
+	return message;
 }
 
 type LocalVideoInfoResult =
@@ -469,9 +489,6 @@ export async function extractContent(
 	if (options?.frames || options?.timestamp) {
 		const disabled = imageGateError();
 		if (disabled) return { url, title: "", content: "", error: disabled };
-	}
-
-	if (options?.frames || options?.timestamp) {
 		return extractMediaFrames(url, options, signal);
 	}
 
@@ -501,27 +518,18 @@ export async function extractContent(
 		return { url, title: "", content: "", error: errorMessage(err) };
 	}
 
-	try {
-		const ghIssuePrResult = await extractGitHubIssuePr(url, signal, options);
-		if (ghIssuePrResult) return ghIssuePrResult;
-		if (signal?.aborted) return abortedResult(url);
-	} catch (err) {
-		const message = errorMessage(err);
-		if (isAbortError(err)) return abortedResult(url);
-		if (isConfigParseError(err)) {
-			return { url, title: "", content: "", error: message };
-		}
-	}
-
-	try {
-		const ghResult = await extractGitHub(url, signal, options?.forceClone);
-		if (ghResult) return ghResult;
-		if (signal?.aborted) return abortedResult(url);
-	} catch (err) {
-		const message = errorMessage(err);
-		if (isAbortError(err)) return abortedResult(url);
-		if (isConfigParseError(err)) {
-			return { url, title: "", content: "", error: message };
+	for (const run of [
+		() => extractGitHubIssuePr(url, signal, options),
+		() => extractGitHub(url, signal, options?.forceClone),
+	]) {
+		try {
+			const result = await run();
+			if (result) return result;
+			if (signal?.aborted) return abortedResult(url);
+		} catch (err) {
+			const message = errorMessage(err);
+			if (isAbortError(err)) return abortedResult(url);
+			if (isConfigParseError(err)) return { url, title: "", content: "", error: message };
 		}
 	}
 
@@ -834,6 +842,148 @@ async function extractHtmlWithoutNativeWorker(
 	}
 }
 
+async function finalizeExtractedPdf(
+	url: string,
+	status: number,
+	activityId: string,
+	readBuffer: () => Promise<ArrayBuffer>,
+	signal: AbortSignal | undefined,
+	options: ExtractOptions | undefined,
+): Promise<HttpExtractedContent> {
+	try {
+		const buffer = await readBuffer();
+		if (signal?.aborted) return abortedResult(url);
+		const result = await extractPDFToMarkdown(buffer, url, { signal });
+		activityMonitor.logComplete(activityId, status);
+		return {
+			url,
+			title: result.title,
+			content: options?.mode === "answer"
+				? result.content
+				: `PDF extracted and saved to: ${result.outputPath}\n\nPages: ${result.pages}\nCharacters: ${result.chars}`,
+			error: null,
+		};
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		activityMonitor.logError(activityId, message);
+		if (err instanceof PDFSizeLimitError) {
+			return { url, title: "", content: "", error: message, failure: "pdf-size-limit" };
+		}
+		if (err instanceof CredentialResolutionError || isConfigParseError(err)) {
+			return { url, title: "", content: "", error: message };
+		}
+		return { url, title: "", content: "", error: `PDF extraction failed: ${message}` };
+	}
+}
+
+async function finalizeExtractedImage(
+	url: string,
+	finalUrl: string,
+	mimeType: string,
+	status: number,
+	activityId: string,
+	readBytes: () => Promise<Uint8Array>,
+): Promise<HttpExtractedContent> {
+	try {
+		const bytes = await readBytes();
+		const { resizeImage } = await import("@earendil-works/pi-coding-agent");
+		const resized = await resizeImage(bytes, mimeType, { maxWidth: 2000, maxHeight: 2000 });
+		activityMonitor.logComplete(activityId, status);
+		if (!resized) return { url, title: "", content: "", error: `Could not decode image: ${mimeType}`, mimeType, status };
+		const title = new URL(finalUrl || url).pathname.split("/").pop() || url;
+		return {
+			url,
+			title,
+			content: `Image fetched (${resized.width}×${resized.height}, ${resized.mimeType})`,
+			error: null,
+			thumbnail: { data: resized.data, mimeType: resized.mimeType },
+			mimeType: resized.mimeType,
+			status,
+		};
+	} catch (err) {
+		const message = errorMessage(err);
+		activityMonitor.logError(activityId, message);
+		return { url, title: "", content: "", error: message, mimeType, status };
+	}
+}
+
+function finalizeHtmlExtraction(
+	url: string,
+	status: number,
+	activityId: string,
+	extracted: {
+		title: string;
+		content: string;
+		useful: boolean;
+		declaredLinks: DeclaredWebLink[];
+		rscHtml?: string;
+		isJsRendered: boolean;
+	},
+): HttpExtractedContent {
+	const { title, content, useful, declaredLinks, rscHtml, isJsRendered } = extracted;
+	if (useful && content.length >= MIN_USEFUL_CONTENT) {
+		activityMonitor.logComplete(activityId, status);
+		return { url, title, content: appendDeclaredWebLinks(content, declaredLinks), error: null, declaredLinks };
+	}
+	if (rscHtml) {
+		const rscResult = extractRSCContent(rscHtml);
+		if (rscResult && rscResult.content.length >= MIN_USEFUL_CONTENT) {
+			activityMonitor.logComplete(activityId, status);
+			return {
+				url,
+				title: rscResult.title || title,
+				content: appendDeclaredWebLinks(rscResult.content, declaredLinks),
+				error: null,
+				declaredLinks,
+			};
+		}
+	}
+	activityMonitor.logComplete(activityId, status);
+	return {
+		url,
+		title,
+		content: appendDeclaredWebLinks("", declaredLinks),
+		error: isJsRendered
+			? "Page appears to be JavaScript-rendered (content loads dynamically)"
+			: content
+				? "Extracted content appears incomplete"
+				: "Could not extract readable content from HTML structure",
+		declaredLinks,
+	};
+}
+
+async function finalizeTextOrMarkdown(
+	url: string,
+	finalUrl: string,
+	mimeType: string,
+	linkHeader: string | null,
+	text: string,
+	status: number,
+	activityId: string,
+	ctx: { preferMarkdown: boolean; timeoutMs: number; startedAt: number; signal?: AbortSignal; options?: ExtractOptions },
+): Promise<HttpExtractedContent> {
+	activityMonitor.logComplete(activityId, status);
+	const title = extractTextTitle(text, url);
+	if (mimeType !== "text/markdown" && mimeType !== "text/x-markdown") return { url, title, content: text, error: null };
+	const declaredLinks = discoverDeclaredWebLinks(null, linkHeader, finalUrl || url);
+	const markdown = { url, title, content: appendDeclaredWebLinks(text, declaredLinks), error: null, declaredLinks };
+	if (!ctx.preferMarkdown || text.trim().length >= MIN_USEFUL_CONTENT) return markdown;
+	// Short negotiated markdown is re-requested with the browser Accept header.
+	// That response stays authoritative for policy/config rejection, not-found
+	// status, cancellation, and any content it has. This markdown only fills a
+	// recoverable empty response, marked incomplete with its status and error.
+	const normal = await extractViaHttp(url, Math.max(1, ctx.timeoutMs - (Date.now() - ctx.startedAt)), ctx.signal, ctx.options, false);
+	if (ctx.signal?.aborted || isNonRecoverableHttpError(normal.error) ||
+		normal.status === 404 || normal.status === 410 || isAbortError(normal.error)) return normal;
+	const normalHasBody = normal.content.trim() !== appendDeclaredWebLinks("", normal.declaredLinks ?? []).trim();
+	if (normalHasBody || !markdown.content.trim()) return normal;
+	return {
+		...normal,
+		...markdown,
+		error: "Extracted content appears incomplete" + (normal.error ? `\nBrowser retry failed: ${normal.error}` : ""),
+	};
+}
+
 async function extractViaHttp(
 	url: string,
 	timeoutMs: number,
@@ -865,17 +1015,15 @@ async function extractViaHttp(
 			"Sec-Fetch-User": "?1",
 			"Upgrade-Insecure-Requests": "1",
 		};
-		const hasDomainPolicy = domainPolicy.allow.length > 0 || domainPolicy.deny.length > 0;
-		const useNativeHttp = !authProfile
-			&& !options?.fetch
+		const isRawMode = options?.mode === "raw";
+		const useNativeHttp = !options?.fetch
 			&& !options?.lookup
-			&& !hasDomainPolicy
-			&& options?.mode !== "raw"
-			&& !isPDF(url)
 			&& isUnpatchedGlobalFetch()
-			&& isNativeWebWorkerAvailable()
-			&& canUseDirectNativeHttp(url, options?.proxy);
+			&& isNativeWebWorkerAvailable();
 		if (useNativeHttp) {
+			if (isPDF(url)) loadPDFConfig();
+			const proxyRouting = buildNativeProxyRouting(options?.proxy, ssrf.trustEnvProxy);
+			const authCookies = authProfile ? (await resolveAuthCookies(url, authProfile)).cookieEntries : undefined;
 			const hostImageRejection = options?.textOnly?.image;
 			const imageRejection = hostImageRejection ?? imageGateError();
 			const nativeFetch = await fetchAndExtractWithNativeWorker(
@@ -885,18 +1033,22 @@ async function extractViaHttp(
 					timeoutMs: Math.max(100, timeoutMs - (Date.now() - startedAt)),
 					maxBytes: 5 * 1024 * 1024,
 					allowRanges: ssrf.allowRanges,
-					proxyUrl: null,
-					extractHtml: true,
+					domainPolicy,
+					proxyRouting,
+					rawMode: isRawMode,
+					sameOriginRedirectsOnly: Boolean(authProfile),
+					...(authCookies ? { authCookies } : {}),
+					extractHtml: !isRawMode,
 					extractPdf: false,
 					pdfMaxBytes: safeNativePdfMaxBytes(),
-					imageMaxBytes: imageRejection ? 0 : 5 * 1024 * 1024,
+					imageMaxBytes: isRawMode || imageRejection ? 0 : 5 * 1024 * 1024,
 				},
 				{ signal: controller.signal },
 			);
 			try {
 				controller.signal.throwIfAborted();
 				if (nativeFetch) {
-					if (nativeFetch.status < 200 || nativeFetch.status >= 300) {
+					if (!isRawMode && (nativeFetch.status < 200 || nativeFetch.status >= 300)) {
 						activityMonitor.logComplete(activityId, nativeFetch.status);
 						return {
 							url,
@@ -929,32 +1081,30 @@ async function extractViaHttp(
 								failure: "pdf-size-limit",
 							};
 						}
+						if (isRawMode) {
+							activityMonitor.logComplete(activityId, nativeFetch.status);
+							return {
+								url,
+								title: "",
+								content: "",
+								error: `Unsupported content type in raw mode: ${nativeFetch.mimeType || "missing"}`,
+								mimeType: nativeFetch.mimeType,
+								status: nativeFetch.status,
+							};
+						}
 						if (nativeFetch.bodyPath) {
-							try {
-								const fileBytes = await readFile(nativeFetch.bodyPath);
-								if (signal?.aborted) return abortedResult(url);
-								const buffer = fileBytes.buffer.slice(
-									fileBytes.byteOffset,
-									fileBytes.byteOffset + fileBytes.byteLength,
-								);
-								const result = await extractPDFToMarkdown(buffer, url, { signal });
-								activityMonitor.logComplete(activityId, nativeFetch.status);
-								return {
-									url,
-									title: result.title,
-									content: options?.mode === "answer"
-										? result.content
-										: `PDF extracted and saved to: ${result.outputPath}\n\nPages: ${result.pages}\nCharacters: ${result.chars}`,
-									error: null,
-								};
-							} catch (err) {
-								const message = err instanceof Error ? err.message : String(err);
-								activityMonitor.logError(activityId, message);
-								if (err instanceof CredentialResolutionError || isConfigParseError(err)) {
-									return { url, title: "", content: "", error: message };
-								}
-								return { url, title: "", content: "", error: `PDF extraction failed: ${message}` };
-							}
+							const spillPath = nativeFetch.bodyPath;
+							return await finalizeExtractedPdf(
+								url,
+								nativeFetch.status,
+								activityId,
+								async () => {
+									const fileBytes = await readFile(spillPath);
+									return fileBytes.buffer.slice(fileBytes.byteOffset, fileBytes.byteOffset + fileBytes.byteLength);
+								},
+								signal,
+								options,
+							);
 						}
 					}
 					if (nativeFetch.kind === "image") {
@@ -971,40 +1121,18 @@ async function extractViaHttp(
 							};
 						}
 						if (nativeFetch.bodyPath) {
-							try {
-								const fileBytes = await readFile(nativeFetch.bodyPath);
-								const { resizeImage } = await import("@earendil-works/pi-coding-agent");
-								const resized = await resizeImage(
-									new Uint8Array(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength),
-									nativeFetch.mimeType,
-									{ maxWidth: 2000, maxHeight: 2000 },
-								);
-								activityMonitor.logComplete(activityId, nativeFetch.status);
-								if (!resized) {
-									return {
-										url,
-										title: "",
-										content: "",
-										error: `Could not decode image: ${nativeFetch.mimeType}`,
-										mimeType: nativeFetch.mimeType,
-										status: nativeFetch.status,
-									};
-								}
-								const title = new URL(nativeFetch.finalUrl || url).pathname.split("/").pop() || url;
-								return {
-									url,
-									title,
-									content: `Image fetched (${resized.width}×${resized.height}, ${resized.mimeType})`,
-									error: null,
-									thumbnail: { data: resized.data, mimeType: resized.mimeType },
-									mimeType: resized.mimeType,
-									status: nativeFetch.status,
-								};
-							} catch (err) {
-								const message = errorMessage(err);
-								activityMonitor.logError(activityId, message);
-								return { url, title: "", content: "", error: message, mimeType: nativeFetch.mimeType, status: nativeFetch.status };
-							}
+							const spillPath = nativeFetch.bodyPath;
+							return await finalizeExtractedImage(
+								url,
+								nativeFetch.finalUrl || url,
+								nativeFetch.mimeType,
+								nativeFetch.status,
+								activityId,
+								async () => {
+									const fileBytes = await readFile(spillPath);
+									return new Uint8Array(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
+								},
+							);
 						}
 					}
 					if (nativeFetch.kind === "error") {
@@ -1022,7 +1150,8 @@ async function extractViaHttp(
 							url,
 							title: "",
 							content: "",
-							error: `Unsupported content type: ${nativeFetch.mimeType || nativeFetch.contentType}`,
+							error: nativeFetch.error ?? `Unsupported content type: ${nativeFetch.mimeType || nativeFetch.contentType}`,
+							...(isRawMode ? { mimeType: nativeFetch.mimeType, status: nativeFetch.status } : {}),
 						};
 					}
 					if (nativeFetch.isCloudflare) {
@@ -1036,85 +1165,37 @@ async function extractViaHttp(
 						};
 					}
 					if (nativeFetch.kind === "html") {
-						const declaredLinks = nativeFetch.declaredLinks ?? [];
-						const extractedContent = nativeFetch.content ?? "";
-						const extractedTitle = nativeFetch.title ?? "";
-						if (nativeFetch.useful && extractedContent.length >= MIN_USEFUL_CONTENT) {
+						return finalizeHtmlExtraction(url, nativeFetch.status, activityId, {
+							title: nativeFetch.title ?? "",
+							content: nativeFetch.content ?? "",
+							useful: Boolean(nativeFetch.useful),
+							declaredLinks: nativeFetch.declaredLinks ?? [],
+							rscHtml: nativeFetch.rscHtml,
+							isJsRendered: Boolean(nativeFetch.isJsRendered),
+						});
+					}
+					if (nativeFetch.kind === "text" && nativeFetch.bodyText !== undefined) {
+						if (isRawMode) {
 							activityMonitor.logComplete(activityId, nativeFetch.status);
 							return {
 								url,
-								title: extractedTitle,
-								content: appendDeclaredWebLinks(extractedContent, declaredLinks),
+								title: extractTextTitle(nativeFetch.bodyText, url),
+								content: nativeFetch.bodyText,
 								error: null,
-								declaredLinks,
+								mimeType: nativeFetch.mimeType,
+								status: nativeFetch.status,
 							};
 						}
-						if (nativeFetch.rscHtml) {
-							const rscResult = extractRSCContent(nativeFetch.rscHtml);
-							if (rscResult && rscResult.content.length >= MIN_USEFUL_CONTENT) {
-								activityMonitor.logComplete(activityId, nativeFetch.status);
-								return {
-									url,
-									title: rscResult.title || extractedTitle,
-									content: appendDeclaredWebLinks(rscResult.content, declaredLinks),
-									error: null,
-									declaredLinks,
-								};
-							}
-						}
-						activityMonitor.logComplete(activityId, nativeFetch.status);
-						return {
+						return await finalizeTextOrMarkdown(
 							url,
-							title: extractedTitle,
-							content: appendDeclaredWebLinks("", declaredLinks),
-							error: nativeFetch.isJsRendered
-								? "Page appears to be JavaScript-rendered (content loads dynamically)"
-								: extractedContent
-									? "Extracted content appears incomplete"
-									: "Could not extract readable content from HTML structure",
-							declaredLinks,
-						};
-					}
-					if (nativeFetch.kind === "text" && nativeFetch.bodyText !== undefined) {
-						activityMonitor.logComplete(activityId, nativeFetch.status);
-						const text = nativeFetch.bodyText;
-						const title = extractTextTitle(text, url);
-						if (nativeFetch.mimeType !== "text/markdown" && nativeFetch.mimeType !== "text/x-markdown") {
-							return { url, title, content: text, error: null };
-						}
-						const declaredLinks = discoverDeclaredWebLinks(
-							null,
-							nativeFetch.linkHeader ?? null,
 							nativeFetch.finalUrl || url,
+							nativeFetch.mimeType,
+							nativeFetch.linkHeader ?? null,
+							nativeFetch.bodyText,
+							nativeFetch.status,
+							activityId,
+							{ preferMarkdown, timeoutMs, startedAt, signal, options },
 						);
-						const markdown = {
-							url,
-							title,
-							content: appendDeclaredWebLinks(text, declaredLinks),
-							error: null,
-							declaredLinks,
-						};
-						if (!preferMarkdown || text.trim().length >= MIN_USEFUL_CONTENT) return markdown;
-						const normal = await extractViaHttp(
-							url,
-							Math.max(1, timeoutMs - (Date.now() - startedAt)),
-							signal,
-							options,
-							false,
-						);
-						if (signal?.aborted || isNonRecoverableHttpError(normal.error)
-							|| normal.status === 404 || normal.status === 410 || isAbortError(normal.error)) {
-							return normal;
-						}
-						const normalHasBody = normal.content.trim()
-							!== appendDeclaredWebLinks("", normal.declaredLinks ?? []).trim();
-						if (normalHasBody || !markdown.content.trim()) return normal;
-						return {
-							...normal,
-							...markdown,
-							error: "Extracted content appears incomplete"
-								+ (normal.error ? `\nBrowser retry failed: ${normal.error}` : ""),
-						};
 					}
 				}
 			} finally {
@@ -1201,54 +1282,25 @@ async function extractViaHttp(
 					failure: hostRejection ? "host-rejected" : undefined,
 				};
 			}
-			try {
-				const buffer = await readResponseBufferWithLimit(response, maxResponseSize, () => responseSizeLimitError(maxResponseSize));
-				const { resizeImage } = await import("@earendil-works/pi-coding-agent");
-				const resized = await resizeImage(new Uint8Array(buffer), mimeType, { maxWidth: 2000, maxHeight: 2000 });
-				activityMonitor.logComplete(activityId, response.status);
-				if (!resized) return { url, title: "", content: "", error: `Could not decode image: ${mimeType}`, mimeType, status: response.status };
-				const title = new URL(response.url || url).pathname.split("/").pop() || url;
-				return {
-					url,
-					title,
-					content: `Image fetched (${resized.width}×${resized.height}, ${resized.mimeType})`,
-					error: null,
-					thumbnail: { data: resized.data, mimeType: resized.mimeType },
-					mimeType: resized.mimeType,
-					status: response.status,
-				};
-			} catch (err) {
-				const message = errorMessage(err);
-				activityMonitor.logError(activityId, message);
-				return { url, title: "", content: "", error: message, mimeType, status: response.status };
-			}
+			return await finalizeExtractedImage(
+				url,
+				response.url || url,
+				mimeType,
+				response.status,
+				activityId,
+				async () => new Uint8Array(await readResponseBufferWithLimit(response, maxResponseSize, () => responseSizeLimitError(maxResponseSize))),
+			);
 		}
 
 		if (isPDFContent && pdfConfig) {
-			try {
-				const buffer = await readPDFResponseBuffer(response, pdfConfig.maxSizeMB);
-				if (signal?.aborted) return abortedResult(url);
-				const result = await extractPDFToMarkdown(buffer, url, { signal });
-				activityMonitor.logComplete(activityId, response.status);
-				return {
-					url,
-					title: result.title,
-					content: options?.mode === "answer"
-						? result.content
-						: `PDF extracted and saved to: ${result.outputPath}\n\nPages: ${result.pages}\nCharacters: ${result.chars}`,
-					error: null,
-				};
-			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err);
-				activityMonitor.logError(activityId, message);
-				if (err instanceof PDFSizeLimitError) {
-					return { url, title: "", content: "", error: message, failure: "pdf-size-limit" };
-				}
-				if (err instanceof CredentialResolutionError || isConfigParseError(err)) {
-					return { url, title: "", content: "", error: message };
-				}
-				return { url, title: "", content: "", error: `PDF extraction failed: ${message}` };
-			}
+			return await finalizeExtractedPdf(
+				url,
+				response.status,
+				activityId,
+				() => readPDFResponseBuffer(response, pdfConfig.maxSizeMB),
+				signal,
+				options,
+			);
 		}
 
 		if (contentType.includes("application/octet-stream") ||
@@ -1274,26 +1326,16 @@ async function extractViaHttp(
 		}
 
 		if (!isHTML) {
-			activityMonitor.logComplete(activityId, response.status);
-			const title = extractTextTitle(text, url);
-			if (mimeType !== "text/markdown" && mimeType !== "text/x-markdown") return { url, title, content: text, error: null };
-			const declaredLinks = discoverDeclaredWebLinks(null, response.headers.get("link"), response.url || url);
-			const markdown = { url, title, content: appendDeclaredWebLinks(text, declaredLinks), error: null, declaredLinks };
-			if (!preferMarkdown || text.trim().length >= MIN_USEFUL_CONTENT) return markdown;
-			// Short negotiated markdown is re-requested with the browser Accept header.
-			// That response stays authoritative for policy/config rejection, not-found
-			// status, cancellation, and any content it has. This markdown only fills a
-			// recoverable empty response, marked incomplete with its status and error.
-			const normal = await extractViaHttp(url, Math.max(1, timeoutMs - (Date.now() - startedAt)), signal, options, false);
-			if (signal?.aborted || isNonRecoverableHttpError(normal.error) ||
-				normal.status === 404 || normal.status === 410 || isAbortError(normal.error)) return normal;
-			const normalHasBody = normal.content.trim() !== appendDeclaredWebLinks("", normal.declaredLinks ?? []).trim();
-			if (normalHasBody || !markdown.content.trim()) return normal;
-			return {
-				...normal,
-				...markdown,
-				error: "Extracted content appears incomplete" + (normal.error ? `\nBrowser retry failed: ${normal.error}` : ""),
-			};
+			return await finalizeTextOrMarkdown(
+				url,
+				response.url || url,
+				mimeType,
+				response.headers.get("link"),
+				text,
+				response.status,
+				activityId,
+				{ preferMarkdown, timeoutMs, startedAt, signal, options },
+			);
 		}
 
 		const responseUrl = response.url || url;
@@ -1313,48 +1355,17 @@ async function extractViaHttp(
 				error: "Native web worker (metis_web_worker) is unavailable for HTML extraction",
 			};
 		}
-		const declaredLinks = nativeResult.declaredLinks;
-		if (nativeResult.useful && nativeResult.content.length >= MIN_USEFUL_CONTENT) {
-			activityMonitor.logComplete(activityId, response.status);
-			return {
-				url,
-				title: nativeResult.title,
-				content: appendDeclaredWebLinks(nativeResult.content, declaredLinks),
-				error: null,
-				declaredLinks,
-			};
-		}
-		const rscResult = extractRSCContent(text);
-		if (rscResult && rscResult.content.length >= MIN_USEFUL_CONTENT) {
-			activityMonitor.logComplete(activityId, response.status);
-			return {
-				url,
-				title: rscResult.title || nativeResult.title,
-				content: appendDeclaredWebLinks(rscResult.content, declaredLinks),
-				error: null,
-				declaredLinks,
-			};
-		}
-		activityMonitor.logComplete(activityId, response.status);
-		return {
-			url,
+		return finalizeHtmlExtraction(url, response.status, activityId, {
 			title: nativeResult.title,
-			content: appendDeclaredWebLinks("", declaredLinks),
-			error: isLikelyJSRendered(text)
-				? "Page appears to be JavaScript-rendered (content loads dynamically)"
-				: nativeResult.content
-					? "Extracted content appears incomplete"
-					: "Could not extract readable content from HTML structure",
-			declaredLinks,
-		};
+			content: nativeResult.content,
+			useful: nativeResult.useful,
+			declaredLinks: nativeResult.declaredLinks,
+			rscHtml: text,
+			isJsRendered: isLikelyJSRendered(text),
+		});
 
 	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		if (message.toLowerCase().includes("abort")) {
-			activityMonitor.logComplete(activityId, 0);
-		} else {
-			activityMonitor.logError(activityId, message);
-		}
+		const message = logActivityErrorOrAbort(activityId, err);
 		return { url, title: "", content: "", error: message };
 	} finally {
 		clearTimeout(timeoutId);

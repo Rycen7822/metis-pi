@@ -35,6 +35,7 @@ runNativeAssetTarget({
       "countTokensJson",
       "compareTokensJson",
       "writeDiffFileJson",
+      "condenseWriteBlob",
       "sessionStoreOpen",
     ],
   }),

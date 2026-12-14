@@ -337,7 +337,7 @@ test("AbortSignal cancels stalled native worker requests cleanly", {
 	}
 });
 
-test("extractContent uses native HTTP fetch when domainPolicy is empty and falls back to JS when rules are set", {
+test("extractContent uses native HTTP offload for both empty and restricted domainPolicy rules", {
 	skip: !nativeBin && "metis_web_worker binary not configured via METIS_WEB_WORKER_BIN",
 }, async (t) => {
 	const body = `<!doctype html><html><head><title>Default Native Route</title></head><body><article><h1>Default Native Route</h1><p>${
@@ -405,10 +405,11 @@ test("extractContent uses native HTTP fetch when domainPolicy is empty and falls
 	assert.equal(restrictedChild.status, 0, restrictedChild.stderr || restrictedChild.stdout);
 	const restrictedOut = JSON.parse(restrictedChild.stdout.trim().split("\n").pop());
 	assert.match(restrictedOut.error ?? "", /allowlist|domain|not allowed/i);
-	assert.equal(serverHits, 1, "restricted domainPolicy must stay on JS path and block before contacting server");
+	assert.equal(restrictedOut.undiciRequests, 0, "restricted domainPolicy must be enforced natively by metis_web_worker");
+	assert.equal(serverHits, 1, "restricted domainPolicy must block before contacting server");
 });
 
-test("extractContent avoids double GET for PDFs and images and keeps JS per-hop routing when env proxy is set", {
+test("extractContent avoids double GET for PDFs/images and offloads raw mode and per-hop proxy routing natively", {
 	skip: !nativeBin && "metis_web_worker binary not configured via METIS_WEB_WORKER_BIN",
 }, async (t) => {
 	const pdfBytes = Buffer.from(makePdf("Single-GET PDF from header"));
@@ -504,7 +505,13 @@ test("extractContent avoids double GET for PDFs and images and keeps JS per-hop 
 	const urlPdf = await runInChild(`${base}/paper.pdf`, {}, { mode: "answer" });
 	assert.equal(urlPdf.error, null);
 	assert.match(urlPdf.content, /Single-GET PDF from header/);
+	assert.equal(urlPdf.undiciRequests, 0, "URL-identifiable PDF must offload natively without JS re-fetch");
 	assert.equal(hits.urlPdf, 1, "URL-identifiable PDF must issue exactly one GET");
+
+	const rawHtml = await runInChild(`${base}/page`, {}, { mode: "raw" });
+	assert.equal(rawHtml.error, null);
+	assert.match(rawHtml.content, /<!doctype html>/i);
+	assert.equal(rawHtml.undiciRequests, 0, "raw mode must offload natively to metis_web_worker");
 
 	const headerImg = await runInChild(`${base}/photo`, {}, { textOnly: { image: "Images disabled" } });
 	assert.match(headerImg.error ?? "", /Images disabled/);
@@ -517,8 +524,8 @@ test("extractContent avoids double GET for PDFs and images and keeps JS per-hop 
 	});
 	assert.equal(proxied.error, null);
 	assert.equal(proxied.title, "Proxy Hop");
-	assert.ok(proxied.undiciRequests >= 1, "env proxy + NO_PROXY must stay on JS per-hop proxy selection path");
-	assert.equal(hits.noProxy, 1);
+	assert.equal(proxied.undiciRequests, 0, "env proxy + NO_PROXY per-hop routing must execute natively in metis_web_worker");
+	assert.equal(hits.noProxy, 2);
 });
 
 test("cancelled mid-stream native spill downloads leave no orphaned temp files (solo kill and concurrent discard)", {

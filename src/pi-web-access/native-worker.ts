@@ -39,6 +39,24 @@ export interface NativePdfExtractResult {
 	supported: boolean;
 }
 
+export interface NativeProxyRoutingConfig {
+	explicitProxy?: string;
+	configuredProxy?: string;
+	scopedProxySet?: boolean;
+	scopedProxy?: string;
+	envHttpProxy?: string;
+	envHttpsProxy?: string;
+	envAllProxy?: string;
+	noProxy?: string;
+	trustEnvProxy?: boolean;
+}
+
+export interface NativeAuthCookieEntry {
+	name: string;
+	value: string;
+	path: string;
+}
+
 export interface NativeFetchExtractParams {
 	url: string;
 	headers?: Record<string, string>;
@@ -46,7 +64,12 @@ export interface NativeFetchExtractParams {
 	maxBytes?: number;
 	maxRedirects?: number;
 	allowRanges?: string[];
+	domainPolicy?: { allow: string[]; deny: string[] };
 	proxyUrl?: string | null;
+	proxyRouting?: NativeProxyRoutingConfig;
+	rawMode?: boolean;
+	sameOriginRedirectsOnly?: boolean;
+	authCookies?: NativeAuthCookieEntry[];
 	extractHtml?: boolean;
 	extractPdf?: boolean;
 	maxPdfPages?: number;
@@ -702,12 +725,33 @@ export async function extractPdfWithNativeWorker(
 	}
 }
 
+const NATIVE_FETCH_POLICY_ERROR_PREFIXES = [
+	"Blocked internal ",
+	"Blocked hostname by fetch_content domain policy",
+	"Hostname not allowed by fetch_content domain policy",
+	"Authenticated fetch refused cross-origin redirect",
+	"Authenticated fetch profile ",
+	"Too many redirects fetching ",
+	"Only HTTP and HTTPS URLs can be fetched remotely",
+	"URL must include a hostname",
+	"Failed to resolve ",
+	"Invalid CIDR notation in ssrf.allowRanges",
+];
+
+function isNativeFetchPolicyError(message: string): boolean {
+	return NATIVE_FETCH_POLICY_ERROR_PREFIXES.some((prefix) => message.startsWith(prefix))
+		|| message.includes("Strict DNS pinning requires CONNECT support")
+		|| message.includes("must be a valid proxy URL")
+		|| message.includes("must use the http://, https://, or socks scheme")
+		|| message.includes("must include a proxy host");
+}
+
 export async function fetchAndExtractWithNativeWorker(
 	params: NativeFetchExtractParams,
 	options?: NativeWorkerCallOptions,
 ): Promise<NativeFetchExtractResult | null> {
 	if (options?.signal?.aborted) throw createAbortError();
-	const wantsSpill = (params.pdfMaxBytes ?? 0) > 0 || (params.imageMaxBytes ?? 0) > 0;
+	const wantsSpill = !params.rawMode && ((params.pdfMaxBytes ?? 0) > 0 || (params.imageMaxBytes ?? 0) > 0);
 	const spillPath = wantsSpill
 		? join(tmpdir(), `metis-web-spill-${process.pid}-${randomBytes(12).toString("hex")}.bin`)
 		: undefined;
@@ -719,7 +763,12 @@ export async function fetchAndExtractWithNativeWorker(
 			...(params.maxBytes !== undefined ? { max_bytes: Math.floor(params.maxBytes) } : {}),
 			...(params.maxRedirects !== undefined ? { max_redirects: params.maxRedirects } : {}),
 			...(params.allowRanges ? { allow_ranges: params.allowRanges } : {}),
+			...(params.domainPolicy ? { domain_policy: params.domainPolicy } : {}),
 			...(params.proxyUrl ? { proxy_url: params.proxyUrl } : {}),
+			...(params.proxyRouting ? { proxy_routing: params.proxyRouting } : {}),
+			...(params.rawMode !== undefined ? { raw_mode: params.rawMode } : {}),
+			...(params.sameOriginRedirectsOnly !== undefined ? { same_origin_redirects_only: params.sameOriginRedirectsOnly } : {}),
+			...(params.authCookies ? { auth_cookies: params.authCookies } : {}),
 			...(params.extractHtml !== undefined ? { extract_html: params.extractHtml } : {}),
 			...(params.extractPdf !== undefined ? { extract_pdf: params.extractPdf } : {}),
 			...(params.maxPdfPages !== undefined ? { max_pdf_pages: params.maxPdfPages } : {}),
@@ -771,7 +820,7 @@ export async function fetchAndExtractWithNativeWorker(
 		};
 	} catch (err) {
 		if (options?.signal?.aborted || isAbortErr(err)) throw err;
-		if (err instanceof Error && err.message.startsWith("Blocked internal ")) throw err;
+		if (err instanceof Error && isNativeFetchPolicyError(err.message)) throw err;
 		return null;
 	}
 }

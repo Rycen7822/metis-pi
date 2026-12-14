@@ -1,6 +1,62 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DomainPolicy {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+pub fn domain_matches(hostname: &str, entry: &str) -> bool {
+    hostname == entry
+        || (hostname.len() > entry.len()
+            && hostname.ends_with(entry)
+            && hostname.as_bytes()[hostname.len() - entry.len() - 1] == b'.')
+}
+
+pub fn assert_domain_policy(hostname: &str, policy: Option<&DomainPolicy>) -> Result<(), String> {
+    let Some(policy) = policy else {
+        return Ok(());
+    };
+    if policy
+        .deny
+        .iter()
+        .any(|entry| domain_matches(hostname, &normalize_ip_input(entry)))
+    {
+        return Err(format!(
+            "Blocked hostname by fetch_content domain policy: {hostname}"
+        ));
+    }
+    if !policy.allow.is_empty()
+        && !policy
+            .allow
+            .iter()
+            .any(|entry| domain_matches(hostname, &normalize_ip_input(entry)))
+    {
+        return Err(format!(
+            "Hostname not allowed by fetch_content domain policy: {hostname}"
+        ));
+    }
+    Ok(())
+}
+
+pub fn is_loopback_hostname(hostname: &str) -> bool {
+    let normalized = normalize_ip_input(hostname);
+    if normalized == "localhost" || normalized.ends_with(".localhost") {
+        return true;
+    }
+    match IpAddr::from_str(&normalized) {
+        Ok(IpAddr::V4(v4)) => v4.octets()[0] == 127,
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6.to_ipv4_mapped().is_some_and(|v4| v4.octets()[0] == 127)
+        }
+        Err(_) => false,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CidrRule {
@@ -200,7 +256,16 @@ impl SsrfCheckResult {
     }
 }
 
+#[cfg(test)]
 pub fn check_ssrf_ip(raw_ip: &str, allow_ranges: &[String]) -> Result<SsrfCheckResult, String> {
+    check_ssrf_ip_for_host(raw_ip, None, allow_ranges)
+}
+
+pub fn check_ssrf_ip_for_host(
+    raw_ip: &str,
+    hostname: Option<&str>,
+    allow_ranges: &[String],
+) -> Result<SsrfCheckResult, String> {
     let rules = parse_allow_ranges(allow_ranges)?;
     let normalized = normalize_ip_input(raw_ip);
     let ip = IpAddr::from_str(&normalized)
@@ -218,12 +283,21 @@ pub fn check_ssrf_ip(raw_ip: &str, allow_ranges: &[String]) -> Result<SsrfCheckR
     if !blocked {
         return Ok(SsrfCheckResult::allow(normalized, family));
     }
+    let subject = match hostname {
+        Some(host) => format!(" for {host}: {normalized}"),
+        None => format!(": {normalized}"),
+    };
     let reason = if fake_ip_hint {
         format!(
-            "Blocked internal address: {normalized}. This address is in 198.18.0.0/15, commonly used by TUN/fake-IP proxies."
+            concat!(
+                "Blocked internal address{}. This address is in 198.18.0.0/15, ",
+                "commonly used by TUN/fake-IP proxies. If that matches your setup, ",
+                "configure webAccess.ssrf.allowRanges with [\"198.18.0.0/15\"] in metis-pi.toml."
+            ),
+            subject
         )
     } else {
-        format!("Blocked internal address: {normalized}")
+        format!("Blocked internal address{subject}")
     };
     Ok(SsrfCheckResult::block(normalized, family, reason, fake_ip_hint))
 }

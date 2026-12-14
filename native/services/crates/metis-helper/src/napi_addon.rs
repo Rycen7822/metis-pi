@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -7,6 +8,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::bpe::{BpeService, TokenCompareRequest, TokenCountRequest};
+use crate::condense_blob::{WriteBlobResult, condense_write_blob_parts};
 use crate::json_size::json_escaped_length_utf16;
 use crate::session_store_napi as ss;
 use crate::write_diff::{WriteDiffFileRequest, handle_write_diff_file_req};
@@ -379,6 +381,27 @@ napi_fn!(fn_write_diff_file_json, "writeDiffFileJson", (raw: String) => {
     })
 });
 
+#[derive(Serialize)]
+struct NapiWriteBlobEnvelope {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<WriteBlobResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+}
+
+napi_fn!(fn_condense_write_blob, "condenseWriteBlob", (target: String, text: String, preview_max: i64, tool_name: String) => {
+    let max_bytes = usize::try_from(preview_max.max(0)).unwrap_or(usize::MAX);
+    let tool = if tool_name.is_empty() { None } else { Some(tool_name.as_str()) };
+    let envelope = match condense_write_blob_parts(Path::new(&target), &text, max_bytes, tool) {
+        Ok(result) => NapiWriteBlobEnvelope { ok: true, result: Some(result), error: None, code: None },
+        Err(err) => NapiWriteBlobEnvelope { ok: false, result: None, error: Some(err.message), code: err.code },
+    };
+    serde_json::to_string(&envelope).map_err(|e| e.to_string())
+});
+
 napi_fn!(fn_ss_open, "sessionStoreOpen", (req: String) => ss::handle_open(&req));
 napi_fn!(fn_ss_close, "sessionStoreClose", (h: i64, tr: bool) => ss::handle_close(h, tr));
 napi_fn!(fn_ss_set_header, "sessionStoreSetHeader", (h: i64, hdr: String) => ss::handle_set_header(h, &hdr));
@@ -441,6 +464,7 @@ pub unsafe extern "C" fn napi_register_module_v1(
         (c"countTokensJson", fn_count_tokens_json),
         (c"compareTokensJson", fn_compare_tokens_json),
         (c"writeDiffFileJson", fn_write_diff_file_json),
+        (c"condenseWriteBlob", fn_condense_write_blob),
         (c"sessionStoreOpen", fn_ss_open),
         (c"sessionStoreClose", fn_ss_close),
         (c"sessionStoreSetHeader", fn_ss_set_header),

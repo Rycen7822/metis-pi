@@ -50,10 +50,10 @@ export interface BrowserCookieDiagnosticDetails {
 }
 
 export type BrowserCookieOutcome =
-	| { ok: true; cookies: CookieMap; warnings: string[]; cookieHeader?: string }
+	| { ok: true; cookies: CookieMap; warnings: string[]; cookieHeader?: string; cookieEntries?: BrowserCookieEntry[] }
 	| { ok: false; diagnostic: BrowserCookieDiagnosticDetails };
 
-interface BrowserCookieEntry {
+export interface BrowserCookieEntry {
 	name: string;
 	value: string;
 	path: string;
@@ -213,6 +213,7 @@ export async function getBrowserCookiesForHosts(
 				}
 
 				const entries: BrowserCookieEntry[] = [];
+				const hostEntries: BrowserCookieEntry[] = [];
 				const cookies: CookieMap = {};
 				const requiredDecryptFailures = new Set<string>();
 				let kwalletAttempted = browserPasswords.some((password) => password.source === "kwallet");
@@ -249,6 +250,7 @@ export async function getBrowserCookiesForHosts(
 					}
 					if (!value) continue;
 					const path = typeof row.path === "string" && row.path.startsWith("/") ? row.path : "/";
+					hostEntries.push({ name, value, path });
 					if (options.requestUrl && !pathMatches(options.requestUrl.pathname || "/", path)) continue;
 					entries.push({ name, value, path });
 					if (!cookies[name]) cookies[name] = value;
@@ -273,7 +275,7 @@ export async function getBrowserCookiesForHosts(
 					ok: true,
 					cookies,
 					warnings: [...warningSet],
-					...(options.requestUrl ? { cookieHeader: buildCookieHeader(entries) } : {}),
+					...(options.requestUrl ? { cookieHeader: buildCookieHeader(entries), cookieEntries: hostEntries } : {}),
 				};
 			} finally {
 				rmSync(tempDir, { recursive: true, force: true });

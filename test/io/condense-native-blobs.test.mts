@@ -130,6 +130,24 @@ test("native blob RPC ops match Node SHA-256, UTF-8 preview, permissions, stat m
   assert.equal(loneWritten.content_hash, hashToolResult("read", loneSurrogate));
   assert.equal(readFileSync(loneTarget, "utf8"), Buffer.from(loneSurrogate, "utf8").toString("utf8"));
 
+  // >4 MiB blob writes stay on the native path without falling back to JS fs.
+  const largePayload = `head-line-α\n${"x".repeat(4 * 1024 * 1024 + 4096)}`;
+  const largeTarget = join(dir, "written-blobs", "large.txt");
+  const largeWritten = await writeBlobNative({
+    target_path: largeTarget,
+    text: largePayload,
+    preview_max_bytes: 32,
+    tool_name: "bash",
+  });
+  assert.ok(largeWritten);
+  assert.equal(largeWritten.bytes_written, Buffer.byteLength(largePayload, "utf8"));
+  assert.equal(largeWritten.head_preview, "head-line-α");
+  assert.equal(largeWritten.content_hash, hashToolResult("bash", largePayload));
+  assert.equal(statSync(largeTarget).size, Buffer.byteLength(largePayload, "utf8"));
+  if (process.platform !== "win32") {
+    assert.equal(statSync(largeTarget).mode & 0o777, 0o600);
+  }
+
   // 3. condense_read_page matches Node fs.stat metadata (including exact IEEE-754 mtimeMs) & UTF-8 boundary trimming.
   const nodeStat = statSync(copyTarget);
   const page = await readArchivePageNative({

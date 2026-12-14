@@ -10,6 +10,7 @@ import { hashToolResult } from "./content-hash.ts";
 import { occKey } from "./occurrence-key.ts";
 import { packToolResult } from "./packing.ts";
 import { detachString } from "../detach-string.ts";
+import { loadNativeAddon } from "../native-helper/addon.ts";
 import {
   getSharedHelperClient,
   NativeHelperClient,
@@ -61,7 +62,7 @@ export interface NativeReadPageResult {
   mtime_ms: number;
 }
 
-const MAX_NATIVE_WRITE_BLOB_CHARS = 4 * 1024 * 1024;
+const MAX_IPC_WRITE_BLOB_CHARS = 16 * 1024 * 1024;
 const BLOB_HELPER_IDLE_MS = 15_000;
 
 let activeBlobClient: { binary: string; client: NativeHelperClient } | undefined;
@@ -146,17 +147,38 @@ export function copyArchiveNative(
   );
 }
 
-export function writeBlobNative(
+export async function writeBlobNative(
   params: NativeWriteBlobParams,
   signal?: AbortSignal,
 ): Promise<NativeWriteBlobResult | undefined> {
+  signal?.throwIfAborted();
+  const safeText = toWellFormedUtf8(params.text);
+  const safeTool = params.tool_name !== undefined ? toWellFormedUtf8(params.tool_name) : "";
+  if (process.env.METIS_CONDENSE_BLOB_BIN === undefined) {
+    const addon = loadNativeAddon();
+    if (addon?.condenseWriteBlob) {
+      let envelope: { ok: boolean; result?: NativeWriteBlobResult; error?: string; code?: string };
+      try {
+        envelope = JSON.parse(addon.condenseWriteBlob(params.target_path, safeText, params.preview_max_bytes, safeTool));
+      } catch {
+        envelope = { ok: false };
+      }
+      if (envelope.ok && envelope.result) return envelope.result;
+      if (envelope.error) {
+        const wrapped = new Error(envelope.error) as NodeJS.ErrnoException;
+        if (envelope.code) wrapped.code = envelope.code;
+        throw wrapped;
+      }
+    }
+  }
+  if (safeText.length > MAX_IPC_WRITE_BLOB_CHARS) return undefined;
   return requestBlobHelper<NativeWriteBlobResult>(
     "condense_write_blob",
     {
       target_path: params.target_path,
-      text: toWellFormedUtf8(params.text),
+      text: safeText,
       preview_max_bytes: params.preview_max_bytes,
-      ...(params.tool_name !== undefined ? { tool_name: toWellFormedUtf8(params.tool_name) } : {}),
+      ...(params.tool_name !== undefined ? { tool_name: safeTool } : {}),
     },
     signal,
   );
@@ -203,7 +225,7 @@ export async function importOutputArchive(call: CapturedToolCall, sessionDir: st
       source_path: source.path,
       target_path: target,
       expected_bytes: bytes,
-      preview_max_bytes: 2048,
+      preview_max_bytes: 0,
     });
     if (!copied) {
       await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -324,14 +346,12 @@ export async function spillToolResult(record: SpillableRecord, options: {
   let target: string;
   try {
     assertValid?.();
-    if (resultText.length <= MAX_NATIVE_WRITE_BLOB_CHARS) {
-      native = await writeBlobNative({
-        target_path: temporary,
-        text: resultText,
-        ...(contentHash ? {} : { tool_name: toolName }),
-        preview_max_bytes: spillPreviewBytes,
-      });
-    }
+    native = await writeBlobNative({
+      target_path: temporary,
+      text: resultText,
+      ...(contentHash ? {} : { tool_name: toolName }),
+      preview_max_bytes: spillPreviewBytes,
+    });
     if (!native) {
       await mkdir(directory, { recursive: true, mode: 0o700 });
       assertValid?.();

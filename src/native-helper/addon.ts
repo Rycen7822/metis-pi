@@ -7,6 +7,7 @@ export interface NativeAddon {
 	countTokensJson(reqJson: string): string;
 	compareTokensJson(reqJson: string): string;
 	writeDiffFileJson(reqJson: string): string;
+	condenseWriteBlob?: (targetPath: string, text: string, previewMaxBytes: number, toolName: string) => string;
 	sessionStoreOpen?: (reqJson: string) => number;
 	sessionStoreClose?: (handle: number, truncateCheckpoint: number) => number;
 	sessionStoreSetHeader?: (handle: number, headerLine: string) => number;

@@ -1,8 +1,7 @@
-mod condense_blob;
 mod git_changes;
 mod ipc;
 
-use metis_helper::{bpe, result_hash, write_diff};
+use metis_helper::{bpe, condense_blob, write_diff};
 
 use std::env;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
