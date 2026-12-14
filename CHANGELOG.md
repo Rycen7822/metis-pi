@@ -2,6 +2,22 @@
 
 仅保留版本差异摘要。当前行为见 [功能手册](docs/README.md)。此前的详细发布/排查记录可用 `git show 4b1319a:CHANGELOG.md` 查看。
 
+## 1.1.2
+
+### 执行会话统一与 `bash`/`powershell` 增强
+
+- 将交互式 PTY 与后台会话能力原地统一进内置 `bash` / `powershell`（支持 `tty: true`、`timeout`、`session_id`、`stdin`、`kill`，由 `metis_exec_bridge` 支撑），退役独立的 `exec_command` / `write_stdin` 与 BgShell UI；防止劫持第三方同名工具，并修复 Windows 下 `metis_exec_bridge` 关闭挂起与 Job 逃逸泄漏问题。
+
+### 传统 Classic Pi TS TUI 全面退役与原生化收敛
+
+- 全面移除传统 Classic Pi TS TUI 核心、扩展自定义 `pi-tui` 渲染器/弹窗与直接 `@earendil-works/pi-tui` 依赖，并退役 SDK 补丁 `0007`（精简为 `0000`–`0006` 共 7 个 [SDK 补丁](sdk-patches/pi-1.10.0/README.md)）；同步从 `metis-helper` 与 `metis-web-worker` 清理遗留 Classic TUI 操作及 `tree-sitter` 依赖。
+- 将 Rust 原生 `write_diff` 接入 Action Fusion 写文件差异计算。
+
+### 原生 Web 抓取统一、SSRF 简化与 N-API 归档写入
+
+- 补齐 Rust `metis_web_worker` 的逐跳代理/SOCKS/`NO_PROXY`/DNS 固定 CONNECT、`domainPolicy`、`raw` 模式、`.pdf` URL 与同源重定向 `authCookies` 路径重算能力，统一 `web_access` HTTP 抓取走原生通道；用 Node 原生 `net.BlockList` 替换手写 IPv4/IPv6 CIDR 掩码逻辑。
+- 通过 `metis_native.node` 新增 N-API `condenseWriteBlob` 导出以移除 4 MiB TS 绕过路径，并在归档导入时跳过未用预览计算；完成跨模块重复代码清理。
+
 ## 1.1.1
 
 ### Pi 1.10.0 升级与补丁精简整合

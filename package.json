@@ -1,6 +1,6 @@
 {
   "name": "@rycen7822/metis-pi",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "A full-featured, high-performance coding agent built for long-horizon engineering — based on Pi.",
   "type": "module",
   "license": "MIT",
@@ -63,8 +63,8 @@
     "check:plugins": "node node_modules/tsc-native/bin/tsc -p src/pi-web-access && node node_modules/tsc-native/bin/tsc -p src/pi-session-recall"
   },
   "metisNativePackages": {
-    "@rycen7822/metis-native-linux-x64": "1.1.1",
-    "@rycen7822/metis-native-win32-x64": "1.1.1"
+    "@rycen7822/metis-native-linux-x64": "1.1.2",
+    "@rycen7822/metis-native-win32-x64": "1.1.2"
   },
   "dependencies": {
     "@earendil-works/pi-codemode": "1.10.0",

@@ -23,7 +23,7 @@ import { buildNativeManifest } from "../../scripts/native-release-manifest.mjs";
 import { nativeExeName, nativePlatformKey } from "../../src/native-bin/resolve.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const VERSION = "1.1.1";
+const VERSION = "1.1.2";
 const PLATFORM_KEY = nativePlatformKey(process.platform, process.arch) ?? "linux-x64";
 const PLATFORM = PLATFORM_KEY.startsWith("win32") ? "win32" : "linux";
 const ARCH = "x64";
