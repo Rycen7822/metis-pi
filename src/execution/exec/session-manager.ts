@@ -292,6 +292,20 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     if (session.process.started && !session.finalized) await session.process.poll(0);
   }
 
+  function appendCompletedTail(
+    session: ExecSession,
+    result: UnifiedExecResult,
+    waitMs: number,
+    maxOutputTokens?: number,
+  ): number {
+    const tailChars = session.buffer.endOffset - session.emittedOffset;
+    if (tailChars > 0) {
+      const tail = makeExecResult(session, waitMs, Math.max(maxOutputTokens ?? 0, MAX_COMPLETED_SESSION_OUTPUT_TOKENS));
+      result.output += tail.output;
+    }
+    return Math.max(0, tailChars);
+  }
+
   async function finishResultSerialized(
     session: ExecSession,
     waitMs: number,
@@ -319,15 +333,11 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         await session.process.terminate().catch(() => {});
         if (shuttingDown) throw new Error("exec manager is shut down");
         if (!sessions.has(session.id)) throw new Error(`Unknown session_id ${session.id}`);
-        const tailChars = session.buffer.endOffset - session.emittedOffset;
-        if (tailChars > 0) {
-          const tail = makeExecResult(session, waitMs, Math.max(maxOutputTokens ?? 0, MAX_COMPLETED_SESSION_OUTPUT_TOKENS));
-          result.output += tail.output;
-        }
+        const tailChars = appendCompletedTail(session, result, waitMs, maxOutputTokens);
         result.exit_code = session.exitCode ?? 137;
         delete result.session_id;
         notify(session, "terminate");
-        return finalizeCompletedResult(session, result, originalChars + Math.max(0, tailChars), maxOutputTokens, false, {
+        return finalizeCompletedResult(session, result, originalChars + tailChars, maxOutputTokens, false, {
           terminated: true,
           forceFinalize: true,
         });
@@ -346,12 +356,8 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
       // Process exited while preserveNativeArchive awaited: finalize and clean up instead of leaking an unexposed session.
       result.exit_code = session.exitCode;
       delete result.session_id;
-      const tailChars = session.buffer.endOffset - session.emittedOffset;
-      if (tailChars > 0) {
-        const tail = makeExecResult(session, waitMs, Math.max(maxOutputTokens ?? 0, MAX_COMPLETED_SESSION_OUTPUT_TOKENS));
-        result.output += tail.output;
-      }
-      return finalizeCompletedResult(session, result, originalChars + Math.max(0, tailChars), maxOutputTokens, false);
+      const tailChars = appendCompletedTail(session, result, waitMs, maxOutputTokens);
+      return finalizeCompletedResult(session, result, originalChars + tailChars, maxOutputTokens, false);
     }
     return finalizeCompletedResult(session, result, originalChars, maxOutputTokens, true,
       forceTerminate ? { terminated: true, forceFinalize: true } : undefined);

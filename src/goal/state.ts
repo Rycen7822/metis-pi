@@ -414,15 +414,7 @@ export class GoalState {
       else delete this.#goal.contract;
     }
     if (options?.evidenceCursor) this.#goal.evidenceCursor = options.evidenceCursor;
-    delete this.#goal.pendingProposal;
-    delete this.#goal.waitBarrier;
-    delete this.#goal.lastBlockedReason;
-    this.#goal.noProgressTurns = 0;
-    this.#goal.stallStreak = 0;
-    this.#goal.gateFailureStreak = 0;
-    this.#goal.everyTurnGateFailureStreak = 0;
-    this.#goal.onDoneGateFailureStreak = 0;
-    this.#goal.breakoutUsed = false;
+    this.#clearProgressCounters(this.#goal);
     this.#goal.updatedAt = nowSeconds();
   }
 
@@ -563,21 +555,25 @@ export class GoalState {
       : this.#goal.onDoneGateFailureStreak;
   }
 
+  #clearProgressCounters(goal: Goal): void {
+    delete goal.pendingProposal;
+    delete goal.waitBarrier;
+    delete goal.lastBlockedReason;
+    goal.noProgressTurns = 0;
+    goal.stallStreak = 0;
+    goal.gateFailureStreak = 0;
+    goal.everyTurnGateFailureStreak = 0;
+    goal.onDoneGateFailureStreak = 0;
+    goal.breakoutUsed = false;
+  }
+
   resetCycleCounters(evidenceCursor?: string): void {
     if (!this.#goal) return;
     this.#goal.cycle += 1;
     this.#goal.rounds = 0;
-    this.#goal.noProgressTurns = 0;
-    this.#goal.stallStreak = 0;
-    this.#goal.gateFailureStreak = 0;
-    this.#goal.everyTurnGateFailureStreak = 0;
-    this.#goal.onDoneGateFailureStreak = 0;
-    this.#goal.breakoutUsed = false;
+    this.#clearProgressCounters(this.#goal);
     this.#goal.judgeParseFailures = 0;
     this.#goal.judgeTransportFailures = 0;
-    delete this.#goal.pendingProposal;
-    delete this.#goal.waitBarrier;
-    delete this.#goal.lastBlockedReason;
     if (evidenceCursor) this.#goal.evidenceCursor = evidenceCursor;
     this.#goal.updatedAt = nowSeconds();
   }

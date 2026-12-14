@@ -1,17 +1,11 @@
-import type { NativeExtensionUIContext, NativeUiDialogOptions } from "../native-ui-context.ts";
+import type { NativeUiDialogOptions } from "../native-ui-context.ts";
 import type {
 	ActionPayload,
-	BlockDeltaPayload,
 	CompletionQueryPayload,
 	CompletionResultPayload,
 	DecisionOpenPayload,
 	NativeViewKind,
 	NotifyLevel,
-	RunSettledPayload,
-	RunStartedPayload,
-	ToolFinishedPayload,
-	ToolPreviewPayload,
-	ToolStartedPayload,
 } from "../protocol-types.ts";
 import { emptyCompletionResult, registerInMap } from "./bridge-helpers.ts";
 import {
@@ -24,18 +18,19 @@ import {
 	type NativeBridgeRegistryLookup,
 } from "./types.ts";
 
-export interface MetisBridgeRegistryOptions {
-	readonly ui: NativeExtensionUIContext;
-	getViewGeneration(viewId: string): number | undefined;
-	getSessionEpoch(): number;
-	setWorking(visible: boolean, message?: string, hiddenThinkingLabel?: string): void;
-	emitStreamStarted(payload: RunStartedPayload): void;
-	emitBlockDelta(payload: BlockDeltaPayload): void;
-	emitToolStarted(payload: ToolStartedPayload): void;
-	emitToolPreview(payload: ToolPreviewPayload): void;
-	emitToolFinished(payload: ToolFinishedPayload): void;
-	emitRunSettled(payload: RunSettledPayload): void;
-}
+export type MetisBridgeRegistryOptions = Pick<
+	MetisBridgeHost,
+	| "ui"
+	| "getViewGeneration"
+	| "getSessionEpoch"
+	| "setWorking"
+	| "emitStreamStarted"
+	| "emitBlockDelta"
+	| "emitToolStarted"
+	| "emitToolPreview"
+	| "emitToolFinished"
+	| "emitRunSettled"
+>;
 
 export class StaleViewActionError extends Error {
 	readonly code = "STALE_GENERATION" as const;

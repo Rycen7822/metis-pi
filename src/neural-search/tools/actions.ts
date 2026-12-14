@@ -5,8 +5,8 @@ import type { ActionTool } from "../../deferred-action-tool.ts";
 import { formatFindOutput, formatGrepOutput } from "./format.ts";
 import { buildQuery, hasGlobSyntax } from "../native/query.ts";
 import { contentPage, searchContent, multilineOrError, MATCHES_PER_FILE } from "../native/content.ts";
-import { FIND_SNAPSHOT_LIMIT } from "../cursors.ts";
-import type { SearchLease, SearchRuntime } from "../session.ts";
+import { FIND_SNAPSHOT_LIMIT, type SearchCursor } from "../cursors.ts";
+import type { SearchLease, SearchRuntime, SearchScope } from "../session.ts";
 import { createSemanticAction } from "./semantic.ts";
 
 const DEFAULT_GREP_LIMIT = 20;
@@ -78,14 +78,7 @@ export function createSearchActions(runtime: SearchRuntime, toolName: string): R
       const scope = runtime.bind(ctx);
       const resumed = params.cursor ? runtime.cursors.get(params.cursor, "find", scope.id, params) : undefined;
       const request = resumed?.request ?? params;
-      const lease = resumed ? runtime.resume(scope, resumed, signal)
-        : await runtime.acquire(scope, params.path, signal);
-      try {
-        signal?.throwIfAborted();
-        runtime.assertCurrent(scope);
-        const notices = await searchNotices(lease);
-        signal?.throwIfAborted();
-        runtime.assertCurrent(scope);
+      return withSearchLease(runtime, scope, resumed, params.path, signal, async (lease, notices) => {
         const pageSize = Math.min(positiveLimit(request.limit, DEFAULT_FIND_LIMIT), FIND_PAGE_SIZE_MAX);
         const pattern = request.pattern!;
         const pageIndex = resumed?.nextPageIndex ?? 0;
@@ -131,7 +124,7 @@ export function createSearchActions(runtime: SearchRuntime, toolName: string): R
         return textResult(withNotices(formatted.output, notices), {
           totalMatched: snapshot.totalMatched, totalFiles: snapshot.totalFiles, root: lease.root, pageIndex, hasMore, cursor,
         });
-      } finally { lease.release(); }
+      });
     },
   };
 
@@ -150,14 +143,7 @@ export function createSearchActions(runtime: SearchRuntime, toolName: string): R
         `Pattern '${pattern}' matches everything — grep needs a concrete substring or identifier. Example: \`pattern: 'MyClass'\` or \`pattern: 'export function'\`.`,
         { totalMatched: 0, totalFiles: 0 },
       );
-      const lease = resumed ? runtime.resume(scope, resumed, signal)
-        : await runtime.acquire(scope, params.path, signal);
-      try {
-        signal?.throwIfAborted();
-        runtime.assertCurrent(scope);
-        const notices = await searchNotices(lease);
-        signal?.throwIfAborted();
-        runtime.assertCurrent(scope);
+      return withSearchLease(runtime, scope, resumed, params.path, signal, async (lease, notices) => {
         const pageSize = Math.min(positiveLimit(request.limit, DEFAULT_GREP_LIMIT), GREP_PAGE_SIZE_MAX);
         const context = mode === "fuzzy" ? 0 : clampContext(request.context);
         const query = resumed?.query ?? buildQuery(lease.constraint, "", request.exclude, lease.root);
@@ -190,7 +176,7 @@ export function createSearchActions(runtime: SearchRuntime, toolName: string): R
         let output = withNotices(formatted.output, notices);
         if (mode === "fuzzy") output = `[0 exact matches. Maybe you meant this?]\n${output}`;
         return textResult(output, { ...formatted.details, root: lease.root, cursor });
-      } finally { lease.release(); }
+      });
     },
   };
 
@@ -206,14 +192,7 @@ export function createSearchActions(runtime: SearchRuntime, toolName: string): R
       const scope = runtime.bind(ctx);
       const resumed = params.cursor ? runtime.cursors.get(params.cursor, "multi_grep", scope.id, params) : undefined;
       const request = resumed?.request ?? params;
-      const lease = resumed ? runtime.resume(scope, resumed, signal)
-        : await runtime.acquire(scope, params.path, signal);
-      try {
-        signal?.throwIfAborted();
-        runtime.assertCurrent(scope);
-        const notices = await searchNotices(lease);
-        signal?.throwIfAborted();
-        runtime.assertCurrent(scope);
+      return withSearchLease(runtime, scope, resumed, params.path, signal, async (lease, notices) => {
         const pageSize = Math.min(positiveLimit(request.limit, DEFAULT_GREP_LIMIT), GREP_PAGE_SIZE_MAX);
         const context = clampContext(request.context);
         const query = resumed?.query ?? [buildQuery(lease.constraint, "", request.exclude, lease.root), request.constraints].filter(Boolean).join(" ");
@@ -234,10 +213,29 @@ export function createSearchActions(runtime: SearchRuntime, toolName: string): R
         return textResult(withNotices(formatted.output, notices), {
           ...formatted.details, root: lease.root, cursor, patterns: request.patterns,
         });
-      } finally { lease.release(); }
+      });
     },
   };
   return new Map<string, ActionTool>([["find", find], ["grep", grep], ["multi_grep", multi], ["semantic", createSemanticAction(runtime, toolName)]]);
+}
+
+async function withSearchLease<R>(
+  runtime: SearchRuntime,
+  scope: SearchScope,
+  resumed: Pick<SearchCursor, "root" | "auxiliary" | "finder"> | undefined,
+  path: string | undefined,
+  signal: AbortSignal | undefined,
+  run: (lease: SearchLease, notices: string[]) => Promise<R>,
+): Promise<R> {
+  const lease = resumed ? runtime.resume(scope, resumed, signal) : await runtime.acquire(scope, path, signal);
+  try {
+    signal?.throwIfAborted();
+    runtime.assertCurrent(scope);
+    const notices = await searchNotices(lease);
+    signal?.throwIfAborted();
+    runtime.assertCurrent(scope);
+    return await run(lease, notices);
+  } finally { lease.release(); }
 }
 
 async function searchNotices(lease: SearchLease): Promise<string[]> {

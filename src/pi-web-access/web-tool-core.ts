@@ -1152,6 +1152,31 @@ export function createWebToolCore(host: WebToolCoreHost): WebToolCoreInstance {
 				+ `valid range is 0-${contentLength}. Use an offset within that range.`;
 			return { content: [{ type: "text", text }], details: { error: "Offset out of range", offset, contentLength } };
 		}
+		function findStoredText(
+			content: string,
+			targetLabel: string,
+			formatHit: (text: string) => string,
+			hitDetails: Record<string, unknown>,
+			errorDetails: Record<string, unknown>,
+		): WebToolResult {
+			const findMode = params.findMode ?? "case-insensitive";
+			try {
+				const { text, ...findDetails } = findContent(content, normalizeFindQueries(params.findText!), findMode);
+				return {
+					content: [{ type: "text", text: formatHit(text) }],
+					details: { ...hitDetails, contentLength: content.length, findMode, ...findDetails },
+				};
+			} catch (err) {
+				const error = err instanceof Error ? err.message : String(err);
+				return {
+					content: [{
+						type: "text",
+						text: `Unable to find ${formatInputValue(params.findText)} in ${targetLabel} for responseId ${formatInputValue(params.responseId)}: ${error}. Check findText and use a supported findMode.`,
+					}],
+					details: { error, ...errorDetails },
+				};
+			}
+		}
 
 		if (params.findText === undefined && validOffset && validLimit && Number.isSafeInteger(offset)) {
 			const pending = getLargeCachedFetchPage(params.responseId, { url: params.url, urlIndex: params.urlIndex, offset, limit }, signal);
@@ -1179,20 +1204,13 @@ export function createWebToolCore(host: WebToolCoreHost): WebToolCoreInstance {
 			}
 			const serialized = JSON.stringify(artifact, null, 2);
 			if (params.findText !== undefined) {
-				try {
-					const found = findContent(serialized, normalizeFindQueries(params.findText), params.findMode ?? "case-insensitive");
-					const { text, ...findDetails } = found;
-					return {
-						content: [{ type: "text", text }],
-						details: { responseId: artifact.id, type: "research", contentLength: serialized.length, findMode: params.findMode ?? "case-insensitive", ...findDetails },
-					};
-				} catch (err) {
-					const error = err instanceof Error ? err.message : String(err);
-					return {
-						content: [{ type: "text", text: `Unable to find ${formatInputValue(params.findText)} in research artifact for responseId ${formatInputValue(params.responseId)}: ${error}. Check findText and use a supported findMode.` }],
-						details: { error, responseId: params.responseId, type: "research" },
-					};
-				}
+				return findStoredText(
+					serialized,
+					"research artifact",
+					(text) => text,
+					{ responseId: artifact.id, type: "research" },
+					{ responseId: params.responseId, type: "research" },
+				);
 			}
 			const rangeError = invalidPageRange(serialized.length);
 			if (rangeError) return rangeError;
@@ -1243,20 +1261,13 @@ export function createWebToolCore(host: WebToolCoreHost): WebToolCoreInstance {
 
 			const fullResults = formatFullResults(queryData);
 			if (params.findText !== undefined) {
-				try {
-					const found = findContent(fullResults, normalizeFindQueries(params.findText), params.findMode ?? "case-insensitive");
-					const { text, ...findDetails } = found;
-					return {
-						content: [{ type: "text", text }],
-						details: { responseId: params.responseId, query: queryData.query, resultCount: queryData.results.length, contentLength: fullResults.length, findMode: params.findMode ?? "case-insensitive", ...findDetails },
-					};
-				} catch (err) {
-					const error = err instanceof Error ? err.message : String(err);
-					return {
-						content: [{ type: "text", text: `Unable to find ${formatInputValue(params.findText)} in query ${formatInputValue(queryData.query)} for responseId ${formatInputValue(params.responseId)}: ${error}. Check findText and use a supported findMode.` }],
-						details: { error, query: queryData.query },
-					};
-				}
+				return findStoredText(
+					fullResults,
+					`query ${formatInputValue(queryData.query)}`,
+					(text) => text,
+					{ responseId: params.responseId, query: queryData.query, resultCount: queryData.results.length },
+					{ query: queryData.query },
+				);
 			}
 
 			const rangeError = invalidPageRange(fullResults.length, `query ${formatInputValue(queryData.query)}`);
@@ -1327,20 +1338,13 @@ export function createWebToolCore(host: WebToolCoreHost): WebToolCoreInstance {
 			}
 
 			if (params.findText !== undefined) {
-				try {
-					const found = findContent(urlData.content, normalizeFindQueries(params.findText), params.findMode ?? "case-insensitive");
-					const { text, ...findDetails } = found;
-					return {
-						content: [{ type: "text", text: `# ${urlData.title || urlData.url}\n\n${text}` }],
-						details: { url: urlData.url, title: urlData.title, contentLength: urlData.content.length, findMode: params.findMode ?? "case-insensitive", ...findDetails },
-					};
-				} catch (err) {
-					const error = err instanceof Error ? err.message : String(err);
-					return {
-						content: [{ type: "text", text: `Unable to find ${formatInputValue(params.findText)} in URL ${formatInputValue(urlData.url)} for responseId ${formatInputValue(params.responseId)}: ${error}. Check findText and use a supported findMode.` }],
-						details: { error, url: urlData.url },
-					};
-				}
+				return findStoredText(
+					urlData.content,
+					`URL ${formatInputValue(urlData.url)}`,
+					(text) => `# ${urlData.title || urlData.url}\n\n${text}`,
+					{ url: urlData.url, title: urlData.title },
+					{ url: urlData.url },
+				);
 			}
 
 			const rangeError = invalidPageRange(urlData.content.length, `URL ${formatInputValue(urlData.url)}`);

@@ -154,19 +154,7 @@ export class TokenEstimator {
         }));
         const parsed = JSON.parse(raw) as BackendCompareResult;
         if (!parsed.error && typeof parsed.delta === "number" && Number.isFinite(parsed.delta)) {
-          const measured: TokenComparison = {
-            piBefore, piAfter,
-            proxyDelta: parsed.delta, proxyBefore: parsed.before, proxyAfter: parsed.after,
-          };
-          this.cache.delete(cacheKey);
-          this.cache.set(cacheKey, {
-            proxyDelta: measured.proxyDelta, proxyBefore: measured.proxyBefore, proxyAfter: measured.proxyAfter,
-          });
-          if (this.cache.size > MAX_CACHED_COMPARISONS) {
-            const oldest = this.cache.keys().next().value;
-            if (oldest !== undefined) this.cache.delete(oldest);
-          }
-          return Promise.resolve(measured);
+          return Promise.resolve(this.recordComparison(cacheKey, piBefore, piAfter, parsed.delta, parsed.before, parsed.after));
         }
       } catch {}
     }
@@ -250,22 +238,31 @@ export class TokenEstimator {
     } catch { this.clear(); }
   }
 
-  private onBackendResult(backend: EncoderBackend, jobId: number, result: BackendCompareResult) {
-    const current = this.active;
-    if (this.backend !== backend || !current || current.id !== jobId) return;
-    if (result.error || typeof result.delta !== "number" || !Number.isFinite(result.delta)) { this.clear(); return; }
-    const measured: TokenComparison = {
-      piBefore: current.piBefore, piAfter: current.piAfter,
-      proxyDelta: result.delta, proxyBefore: result.before, proxyAfter: result.after,
-    };
-    this.cache.delete(current.cacheKey);
-    this.cache.set(current.cacheKey, {
-      proxyDelta: measured.proxyDelta, proxyBefore: measured.proxyBefore, proxyAfter: measured.proxyAfter,
-    });
+  private recordComparison(
+    cacheKey: string,
+    piBefore: number,
+    piAfter: number,
+    proxyDelta: number,
+    proxyBefore?: number,
+    proxyAfter?: number,
+  ): TokenComparison {
+    const measured: TokenComparison = { piBefore, piAfter, proxyDelta, proxyBefore, proxyAfter };
+    this.cache.delete(cacheKey);
+    this.cache.set(cacheKey, { proxyDelta, proxyBefore, proxyAfter });
     if (this.cache.size > MAX_CACHED_COMPARISONS) {
       const oldest = this.cache.keys().next().value;
       if (oldest !== undefined) this.cache.delete(oldest);
     }
+    return measured;
+  }
+
+  private onBackendResult(backend: EncoderBackend, jobId: number, result: BackendCompareResult) {
+    const current = this.active;
+    if (this.backend !== backend || !current || current.id !== jobId) return;
+    if (result.error || typeof result.delta !== "number" || !Number.isFinite(result.delta)) { this.clear(); return; }
+    const measured = this.recordComparison(
+      current.cacheKey, current.piBefore, current.piAfter, result.delta, result.before, result.after,
+    );
     this.active = undefined;
     this.activeAbort = undefined;
     this.finish(current, measured);
