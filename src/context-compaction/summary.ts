@@ -6,6 +6,18 @@ import {
 import { MARKER } from "../remote-compaction/checkpoint.ts";
 import { reverseBranchEntryReferences } from "../session-history.ts";
 import { boundedKeyFiles, decodeHandoff, handoffPrompt, renderHandoff } from "./handoff.ts";
+import { COMPACTION_TOOL_RESULT_MAX_CHARS, projectCompactionReceipts } from "./receipts.ts";
+
+export class CompactionSummaryError extends Error {
+  readonly usage?: AssistantMessageUsage;
+  constructor(message: string, usage?: AssistantMessageUsage) {
+    super(message);
+    this.name = "CompactionSummaryError";
+    if (usage !== undefined) this.usage = usage;
+  }
+}
+
+type AssistantMessageUsage = unknown;
 
 type SummaryEntry = Extract<SessionEntry, { type: "compaction" | "branch_summary" }>;
 type SummaryMessage = Extract<AgentMessage, { role: "compactionSummary" | "branchSummary" }>;
@@ -188,20 +200,11 @@ export async function summarize(ctx: ExtensionContext, model: Model<Api>, opts: 
   const maxTokens = Math.min(summaryOutputTokens, opts.limit ?? Infinity, model.maxTokens || Infinity);
   const messages = convertToLlm(opts.messages);
   const draft = (slim: boolean) => {
-    const relevant = !slim ? messages : messages.map((message, index) => {
-      if (message.role !== "toolResult" || message.isError || index >= messages.length - 8) return message;
-      const length = message.content.reduce((n, part) => n + (part.type === "text" ? part.text.length : 0), 0);
-      if (length <= 640) return message;
-      let remaining = 640;
-      const text = message.content.flatMap(part => {
-        if (part.type !== "text" || remaining <= 0) return [];
-        const chunk = part.text.slice(0, remaining);
-        remaining -= chunk.length;
-        return [chunk];
-      }).join("\n");
-      return { ...message, content: [{ type: "text" as const, text: text + "\n[older tool output shortened for handoff]" }] };
-    });
-    const source = serializeConversation(relevant);
+    const projected = projectCompactionReceipts(
+      messages,
+      slim ? 640 : COMPACTION_TOOL_RESULT_MAX_CHARS,
+    );
+    const source = serializeConversation(projected);
     const transcript = normalizeContext({
       systemPrompt: handoffPrompt,
       messages: [{ role: "user", content: (opts.branch ? "Summarize the branch being left.\n\n" : "")
@@ -229,11 +232,19 @@ export async function summarize(ctx: ExtensionContext, model: Model<Api>, opts: 
         },
       }).result();
       opts.signal.throwIfAborted();
-      if (response.stopReason === "stop" && !response.content.some(part => part.type === "toolCall")) {
+      if (response.stopReason === "stop") {
+        if (response.content.some(part => part.type === "toolCall")) {
+          throw new CompactionSummaryError("Context summarization returned toolCall blocks", response.usage);
+        }
         const text = response.content.filter(part => part.type === "text").map(part => part.text).join("\n");
+        if (!text.trim()) {
+          throw new CompactionSummaryError("Context summarization returned no non-whitespace text", response.usage);
+        }
         return { ...decodeHandoff(text, source, maxTokens), usage: response.usage };
       }
-      if (!tooLarge && !isContextOverflow(response)) throw new Error(`Metis compaction summary did not complete (${response.stopReason})`);
+      if (!tooLarge && !isContextOverflow(response)) {
+        throw new CompactionSummaryError(`Metis compaction summary did not complete (${response.stopReason})`, response.usage);
+      }
     }
     if (retry) break;
     const smaller = draft(true);

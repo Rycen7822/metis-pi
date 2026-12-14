@@ -38,6 +38,11 @@ import {
   type GoalPlanJournalEntry,
 } from "./plan.ts";
 import {
+  GOAL_NOTE_ENTRY, GOAL_NOTE_TOOL_NAME, GoalNotebookStore, createGoalNoteTool, goalNoteMirrorPath,
+  renderGoalNotebookTail, renderPendingProposalsForJudge, writeGoalNoteMirror,
+  type GoalNotebookJournalEntry,
+} from "./notebook.ts";
+import {
   GoalState, formatElapsedSeconds, formatGoalContract, parseInlineGoalContract, validateObjective,
   type Goal, type GoalContract, type GoalControlAction, type GoalGateMode, type GoalWaitBarrier,
 } from "./state.ts";
@@ -88,7 +93,9 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
     const state = new GoalState();
     const planStore = new GoalPlanStore();
+    const notebookStore = new GoalNotebookStore();
     const loopGuard = new ToolCallLoopGuard();
+    const turnToolArgs = new Map<string, Record<string, unknown>>();
     let judgeStream: JudgeStreamState = { turns: [], allTurns: [] };
     let revision = 0;
     let inputGeneration = 0;
@@ -193,6 +200,73 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       else showGoalMessage(message);
     }
 
+    function currentMirrorPath(goalId: string | undefined): string | undefined {
+      if (!goalId || !goalCtx?.sessionManager) return undefined;
+      return goalNoteMirrorPath(options.agentDir ?? getAgentDir(), goalCtx.sessionManager.getSessionId(), goalId);
+    }
+
+    function syncNotebookMirror(nb: ReturnType<GoalNotebookStore["current"]>, archived: boolean): void {
+      if (!nb || !goalCtx?.sessionManager) return;
+      writeGoalNoteMirror(options.agentDir ?? getAgentDir(), goalCtx.sessionManager.getSessionId(), nb, {
+        archived,
+        cwd: goalCtx.cwd,
+      });
+    }
+
+    function syncActiveToolMembership(toolName: string, active: boolean, removeWhenInactive: boolean): void {
+      if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+      try {
+        const current = pi.getActiveTools();
+        const has = current.includes(toolName);
+        if (active && !has) pi.setActiveTools([...current, toolName]);
+        else if (!active && has && removeWhenInactive) {
+          pi.setActiveTools(current.filter(name => name !== toolName));
+        }
+      } catch { /* Extension runtime may not be initialized yet. */ }
+    }
+
+    function persistNotebook(action: "set" | "archive" | "clear", goalId: string | undefined): void {
+      const nb = goalId ? notebookStore.current(goalId) : null;
+      pi.appendEntry(GOAL_NOTE_ENTRY, {
+        version: 1,
+        action,
+        ...(goalId ? { goalId } : {}),
+        ...(action === "set" && nb ? { notebook: nb } : {}),
+      } satisfies GoalNotebookJournalEntry);
+      syncNotebookMirror(nb, action !== "set");
+    }
+
+    function registerGoalNote(exposure: "hidden" | "direct"): void {
+      pi.registerTool(createGoalNoteTool({
+        getActiveGoalId: () => state.current?.status === "active" ? state.current.id : null,
+        isJudgeEnabled: () => config.judge.enabled || Boolean(options.judgeRunner),
+        getNotebook: (goalId) => notebookStore.current(goalId),
+        getMirrorPath: (goalId) => currentMirrorPath(goalId),
+        getCwd: () => goalCtx?.cwd,
+        getProposals: () => notebookStore.pendingProposals(),
+        submitProposal: (input, cwd) => notebookStore.queueProposal(input, cwd),
+        exposure,
+      }));
+    }
+
+    function syncGoalNoteVisibility(removeWhenInactive: boolean): void {
+      const active = state.current?.status === "active";
+      registerGoalNote(active ? "direct" : "hidden");
+      syncActiveToolMembership(GOAL_NOTE_TOOL_NAME, active, removeWhenInactive);
+    }
+
+    function archiveGoalNotebook(goalId: string | undefined): void {
+      syncNotebookMirror(goalId ? notebookStore.current(goalId) : null, true);
+      const had = notebookStore.clear();
+      if (had || goalId) {
+        pi.appendEntry(GOAL_NOTE_ENTRY, {
+          version: 1,
+          action: "archive",
+          ...(goalId ? { goalId } : {}),
+        } satisfies GoalNotebookJournalEntry);
+      }
+    }
+
     function registerUpdatePlan(exposure: "hidden" | "direct"): void {
       pi.registerTool(createUpdatePlanTool({
         getActiveGoalId: () => state.current?.status === "active" ? state.current.id : null,
@@ -208,14 +282,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     function syncUpdatePlanVisibility(): void {
       const active = state.current?.status === "active";
       registerUpdatePlan(active ? "direct" : "hidden");
-      if (typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function") {
-        try {
-          const current = pi.getActiveTools();
-          const has = current.includes(UPDATE_PLAN_TOOL_NAME);
-          if (active && !has) pi.setActiveTools([...current, UPDATE_PLAN_TOOL_NAME]);
-          else if (!active && has) pi.setActiveTools(current.filter(name => name !== UPDATE_PLAN_TOOL_NAME));
-        } catch { /* Extension runtime may not be initialized yet. */ }
-      }
+      syncActiveToolMembership(UPDATE_PLAN_TOOL_NAME, active, true);
+      syncGoalNoteVisibility(false);
     }
 
     function archiveGoalPlan(goalId: string | undefined): void {
@@ -227,17 +295,28 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           ...(goalId ? { goalId } : {}),
         } satisfies GoalPlanJournalEntry);
       }
+      archiveGoalNotebook(goalId);
       syncUpdatePlanVisibility();
     }
 
     // Register hidden at load time; never call action methods (getActiveTools/setActiveTools) before session_start.
     registerUpdatePlan("hidden");
+    registerGoalNote("hidden");
 
     function currentPlanSummary(): string | undefined {
       const goal = state.current;
       if (!goal) return undefined;
       const plan = planStore.current(goal.id);
       return plan ? renderGoalPlan(plan) : undefined;
+    }
+
+    function currentNoteSummary(): string | undefined {
+      const goal = state.current;
+      if (!goal) return undefined;
+      return renderGoalNotebookTail(notebookStore.current(goal.id), {
+        mirrorPath: currentMirrorPath(goal.id),
+        cwd: goalCtx?.cwd,
+      });
     }
 
     function agentEditToken(ctx: ExtensionContext): string | null {
@@ -616,12 +695,15 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       requestInvalidated = false;
       nestedEvidence.clear();
       goalNotesById.clear();
+      notebookStore.clear();
+      turnToolArgs.clear();
       evidenceReader.reset();
       loopGuard.reset();
     }
 
     function reconstructState(ctx: ExtensionContext): void {
       resetRuntimeState();
+      goalCtx = ctx;
       const bypass = { cacheAdmission: "bypass" as const };
       const sm = ctx.sessionManager;
       state.restore(readBranchCustomEntries(sm, "goal", bypass));
@@ -636,6 +718,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         }
       }
       planStore.restore(readBranchCustomEntries(sm, GOAL_PLAN_ENTRY, bypass), state.current?.id);
+      notebookStore.restore(readBranchCustomEntries(sm, GOAL_NOTE_ENTRY, bypass), state.current?.id);
       judgeStream = state.current
         ? restoreJudgeStream(
             [
@@ -647,6 +730,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           )
         : { turns: [], allTurns: [] };
       syncUpdatePlanVisibility();
+      syncGoalNoteVisibility(true);
       if (isNativeUiMode(ctx)) ensureNativeGoalBridge(ctx);
       updateStatus(ctx);
       if (state.current?.status === "active" && state.current.waitBarrier) {
@@ -661,6 +745,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     });
     pi.on("session_tree", async (_event, ctx) => reconstructState(ctx));
     pi.on("session_compact", (event, ctx) => {
+      syncGoalNoteVisibility(true);
       if (event.reason === "manual") flushFreshContinuation(ctx);
     });
     pi.on("session_compact_failed", (event, ctx) => {
@@ -718,6 +803,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       requestInvalidated = false;
       parkedSubagentCount = 0;
       nestedEvidence.clear();
+      turnToolArgs.clear();
+      notebookStore.clearProposals();
       loopGuard.reset();
       let persistAccount = state.advanceOpenAISafetyRecoveryRequest(OPENAI_SAFETY_REQUEST_WINDOW);
       clearDeferredContinuation();
@@ -747,7 +834,11 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
     pi.on("tool_call", (event, ctx) => {
       if (!inAgentTurn || state.current?.status !== "active") return;
-      nestedEvidence.noteToolStart(event.toolName, typeof event.toolCallId === "string" ? event.toolCallId : "");
+      const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
+      if (callId && event.input && typeof event.input === "object" && !Array.isArray(event.input)) {
+        turnToolArgs.set(callId, event.input as Record<string, unknown>);
+      }
+      nestedEvidence.noteToolStart(event.toolName, callId);
       const known = typeof pi.getAllTools === "function" ? new Set(pi.getAllTools().map(t => t.name)) : undefined;
       const decision = loopGuard.observe(event.toolName, event.input, known);
       if (decision.action === "steer") {
@@ -770,11 +861,34 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       }
     });
 
-    pi.on("tool_result", event => {
+    pi.on("tool_result", (event, ctx) => {
       if (!inAgentTurn || state.current?.status !== "active") return;
+      goalCtx = ctx;
       const text = extractContentText(event.content);
       loopGuard.observeResult(event.toolName, event.isError === true, text, event.details, event.content);
       const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
+      const args = callId ? turnToolArgs.get(callId) : undefined;
+      if (callId) turnToolArgs.delete(callId);
+      if (event.isError !== true && state.current) {
+        const goalId = state.current.id;
+        let mutated = false;
+        const recordIfDocTool = (toolName: unknown, toolArgs: Record<string, unknown> | undefined) => {
+          if ((toolName === "write" || toolName === "edit") && typeof toolArgs?.["path"] === "string") {
+            if (notebookStore.recordHostDocument(goalId, toolArgs["path"], ctx.cwd)) mutated = true;
+          }
+        };
+        recordIfDocTool(event.toolName, args);
+        const details = event.details && typeof event.details === "object" ? event.details as Record<string, unknown> : undefined;
+        const nested = details?.["nestedCalls"] as { calls?: Array<Record<string, unknown>> } | undefined;
+        if (Array.isArray(nested?.calls)) {
+          for (const nc of nested.calls) {
+            if (nc["isError"] !== true) {
+              recordIfDocTool(nc["name"] ?? nc["toolName"], (nc["arguments"] ?? nc["args"]) as Record<string, unknown> | undefined);
+            }
+          }
+        }
+        if (mutated) persistNotebook("set", goalId);
+      }
       return nestedEvidence.observeToolResult(event.toolName, callId, event.isError === true, text, event.details, event.content);
     });
 
@@ -1114,12 +1228,16 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           ? "breakout"
           : "normal";
       const planSummary = currentPlanSummary();
+      const noteSummary = currentNoteSummary();
+      const proposalsBlock = renderPendingProposalsForJudge(notebookStore.pendingProposals());
       const shellLines = (execStatus.sessions ?? []).map(s => `- shell #${s.id}: ${s.command}`);
       const packet = [
         `Turn round: ${round} | Mode: ${mode}`,
         ...(proposal ? [`Worker terminal proposal: status=${proposal.status}${proposal.reason ? `, reason=${proposal.reason}` : ""}`] : []),
         ...(guardDecision.triggers.length ? [`Guard signals: ${guardDecision.triggers.join(", ")} — ${guardDecision.summary}`] : []),
         ...(planSummary ? ["Current update_plan:", planSummary] : []),
+        ...(noteSummary ? ["Current goal_note index:", noteSummary] : []),
+        ...(proposalsBlock ? [proposalsBlock] : []),
         ...(shellLines.length ? ["Running background shells:", ...shellLines] : []),
         "",
         evidencePacket || "No post-cursor transcript evidence recorded yet.",
@@ -1232,7 +1350,13 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       pi.appendEntry(GOAL_JUDGE_TURN_ENTRY, result.record);
       emitJudgeSummaryMessage(result.record);
 
-      const { verdict, reason, next_step: nextStep, wait_seconds: waitSeconds } = result.record.verdict;
+      notebookStore.clearProposals();
+      const { verdict, reason, next_step: nextStep, wait_seconds: waitSeconds, note_ops: noteOps } = result.record.verdict;
+      if (noteOps && noteOps.length > 0) {
+        goalCtx = ctx;
+        const applied = notebookStore.applyJudgeOps(expectedGoalId, noteOps, cwd);
+        if (applied.changed) persistNotebook("set", expectedGoalId);
+      }
       state.recordJudgeOutcome(verdict, reason, nextStep);
 
       if (verdict === "done") {
@@ -1387,7 +1511,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         return true;
       });
       if (!appendLiveTail || goal?.status !== "active") return filtered;
-      const liveText = buildLiveTailContext(goal, currentPlanSummary());
+      const liveText = buildLiveTailContext(goal, currentPlanSummary(), currentNoteSummary());
       if (!liveText) return filtered;
       return [
         ...filtered,

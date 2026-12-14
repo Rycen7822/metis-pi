@@ -802,7 +802,39 @@ pub fn list_resume_items(
         .collect()
 }
 
+fn is_safe_goal_notes_segment(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw != "."
+        && raw != ".."
+        && !raw.contains("..")
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn fallback_session_id_from_filename(session_path: &Path) -> Option<String> {
+    let stem = session_path.file_stem()?.to_str()?;
+    let candidate = stem.rsplit_once('_').map(|(_, tail)| tail).unwrap_or(stem);
+    (!candidate.is_empty()).then(|| candidate.to_string())
+}
+
+fn cleanup_session_goal_notes_dir(agent_dir: &Path, session_id: &str) {
+    if !is_safe_goal_notes_segment(session_id) {
+        return;
+    }
+    let root = agent_dir.join("metis").join("goal-notes");
+    let target = root.join(session_id);
+    if target.parent() != Some(root.as_path()) {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && meta.file_type().is_dir()
+    {
+        let _ = fs::remove_dir_all(&target);
+    }
+}
+
 pub fn delete_session_file_local(session_path: &Path, agent_dir: Option<&Path>) -> io::Result<()> {
+    let session_id = read_session_id_from_path(session_path).or_else(|| fallback_session_id_from_filename(session_path));
     let path_str = session_path.to_string_lossy();
     let mut cmd = std::process::Command::new("trash");
     if path_str.starts_with('-') {
@@ -825,6 +857,9 @@ pub fn delete_session_file_local(session_path: &Path, agent_dir: Option<&Path>) 
         }
     }
     if let Some(ad) = agent_dir {
+        if let Some(sid) = session_id.as_deref() {
+            cleanup_session_goal_notes_dir(ad, sid);
+        }
         let cache_path = catalog_cache_path(ad);
         let mut catalog = SessionCatalog::load(&cache_path);
         if catalog.remove_path(session_path) {
@@ -2984,6 +3019,57 @@ mod tests {
         let idx_boot = LocalSessionReader::open(jsonl_path, &[], &env).unwrap();
         let idx_ids: Vec<&str> = idx_boot.initial_page.items.iter().map(|i| i.entry_id.as_str()).collect();
         assert_eq!(idx_ids, vec!["u2", "a2", "c1"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_session_file_local_removes_only_matching_goal_notes_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "metis-del-goal-notes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let agent_dir = dir.join("agent");
+        let sessions_dir = agent_dir.join("sessions").join("--repo--");
+        fs::create_dir_all(&sessions_dir).unwrap();
+
+        let jsonl_path = sessions_dir.join("2026-12-15_sess-j1.jsonl");
+        fs::write(
+            &jsonl_path,
+            r#"{"type":"session","version":3,"id":"sess-j1","timestamp":"2026-12-15T00:00:00Z","cwd":"/tmp"}"#,
+        )
+        .unwrap();
+        let db_path = sessions_dir.join("2026-12-15_sess-d1.db");
+        let mut store = SessionStore::create_new(&db_path, metis_session_store::SyncMode::Normal).unwrap();
+        store
+            .append_raw_line(
+                br#"{"type":"session","version":3,"id":"sess-d1","timestamp":"2026-12-15T00:00:00Z","cwd":"/tmp"}"#,
+            )
+            .unwrap();
+        drop(store);
+
+        let notes_j1 = agent_dir.join("metis").join("goal-notes").join("sess-j1");
+        let notes_d1 = agent_dir.join("metis").join("goal-notes").join("sess-d1");
+        let notes_keep = agent_dir.join("metis").join("goal-notes").join("sess-keep");
+        for d in [&notes_j1, &notes_d1, &notes_keep] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("g1.md"), "# Goal").unwrap();
+        }
+
+        delete_session_file_local(&jsonl_path, Some(&agent_dir)).unwrap();
+        assert!(!jsonl_path.exists());
+        assert!(!notes_j1.exists());
+        assert!(notes_d1.exists());
+        assert!(notes_keep.exists());
+
+        delete_session_file_local(&db_path, Some(&agent_dir)).unwrap();
+        assert!(!db_path.exists());
+        assert!(!notes_d1.exists());
+        assert!(notes_keep.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

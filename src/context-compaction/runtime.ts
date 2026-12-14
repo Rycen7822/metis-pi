@@ -6,6 +6,8 @@ import {
   METIS_EVENTS, codexCompactionOwner, requestCondenseProjection, textCompactionMode,
   type BeforeRemoteCompactRequest, type GoalProjectRequest,
 } from "../collaboration.ts";
+import { CompactionFailureBackoff, compactionFingerprint } from "./backoff.ts";
+import { findSafeCompactionCut } from "./cut-boundary.ts";
 import { fitHandoff } from "./handoff.ts";
 import {
   inputEstimate, inputWindow, localDetails, projectSourceMessages, projectSummaries, projectSummary,
@@ -62,19 +64,32 @@ function notice(ctx: ExtensionContext, error: unknown) {
 }
 
 export function registerTextCompaction(pi: ExtensionAPI) {
-  let attempted: string | undefined;
+  const backoff = new CompactionFailureBackoff();
+  let lastFingerprint: string | undefined;
   let pendingCheck: { session: string; id: string } | undefined;
   const track = (entry: SessionEntry | undefined, ctx: ExtensionContext) => {
     const details = entry && "details" in entry ? entry.details : undefined;
     pendingCheck = details && typeof details === "object" && "metisTextCompaction" in details && details.metisTextCompaction === 1
       && entry ? { session: ctx.sessionManager.getSessionId(), id: entry.id } : undefined;
   };
-  pi.on("session_compact", (event, ctx) => track(event.compactionEntry, ctx));
+  pi.on("session_compact", (event, ctx) => {
+    if (lastFingerprint) backoff.recordSuccess(lastFingerprint);
+    lastFingerprint = undefined;
+    track(event.compactionEntry, ctx);
+  });
+  pi.on("session_compact_failed", () => {
+    if (backoff.consumeSkippedFlag()) return;
+    lastFingerprint = undefined;
+  });
   pi.on("session_tree", (event, ctx) => track(event.summaryEntry, ctx));
   const unsubscribe = pi.events.on(METIS_EVENTS.textCompaction, (request: unknown) => {
     if (request && typeof request === "object" && "enabled" in request) request.enabled = true;
   });
-  pi.on("session_shutdown", unsubscribe);
+  pi.on("session_shutdown", () => {
+    unsubscribe();
+    backoff.clear();
+    lastFingerprint = undefined;
+  });
 
   pi.on("context_with_system", (event, ctx) => {
     try {
@@ -102,11 +117,21 @@ export function registerTextCompaction(pi: ExtensionAPI) {
     if (remote.route === "remote" || !remote.owns && textCompactionMode(pi).occ) return;
     const { signal, preparation } = event;
     const manual = event.reason === "manual";
+    let fingerprint: string | undefined;
     try {
       const model = ctx.model;
       if (!model) throw new Error("Select a model before compacting");
       const before = source(pi, ctx);
-      if (!manual && before === attempted) return { cancel: true };
+      fingerprint = compactionFingerprint({
+        sessionId: ctx.sessionManager.getSessionId(),
+        model,
+        firstKeptEntryId: preparation.firstKeptEntryId,
+        previousSummary: preparation.previousSummary,
+        messagesToSummarize: preparation.messagesToSummarize,
+        turnPrefixMessages: preparation.turnPrefixMessages,
+        isSplitTurn: preparation.isSplitTurn,
+      });
+      if (backoff.shouldSkip(fingerprint, event.reason)) return { cancel: true };
       if (ctx.hasPendingMessages()) throw new Error("Wait for queued messages before compacting");
       const handoff: BeforeRemoteCompactRequest = { waits: [], signal };
       pi.events.emit(METIS_EVENTS.beforeRemoteCompact, handoff);
@@ -125,13 +150,14 @@ export function registerTextCompaction(pi: ExtensionAPI) {
         if (cut >= 0 && pending >= 0) cut = Math.min(cut, pending);
       }
       if (cut < 1) throw new Error("No safe compaction boundary");
+      const safeCut = findSafeCompactionCut(entries, cut);
+      if (safeCut < 1) throw new Error("Compaction would split a tool call from its result");
+      cut = safeCut;
       const firstKeptEntryId = entries[cut]!.sourceEntry.id;
       const clean = (range: typeof entries) =>
         range.flatMap(entry => projectSourceMessages(entry.sourceEntry, entry.messages, manager));
       const prefix = clean(entries.slice(0, cut));
       const kept = clean(entries.slice(cut));
-      if (kept.find(message => message.role !== "system")?.role === "toolResult")
-        throw new Error("Compaction would split a tool call from its result");
 
       const goals: GoalProjectRequest = { messages: prefix };
       pi.events.emit(METIS_EVENTS.goalProject, goals);
@@ -154,17 +180,20 @@ export function registerTextCompaction(pi: ExtensionAPI) {
           tokensBefore: preparation.tokensBefore }]);
         return projected <= ceiling && projected <= baseline - minimumSaving;
       };
-      if (!manual) attempted = before;
       const result = fitHandoff(output, fits);
       signal.throwIfAborted();
       if (source(pi, ctx) !== before) throw new Error("History, model or tools changed while summarizing");
+      lastFingerprint = fingerprint;
       if (result.keepTools.length > 0) {
         pi.events.emit(METIS_EVENTS.compactionToolRetention, { sessionId: id, keepTools: result.keepTools });
       }
       return { compaction: { summary: result.summary, firstKeptEntryId,
         tokensBefore: preparation.tokensBefore, usage: result.usage, details: localDetails(prefix, result.keyFiles) } };
     } catch (error) {
-      if (!signal.aborted) notice(ctx, error);
+      if (!signal.aborted) {
+        if (fingerprint) backoff.recordFailure(fingerprint);
+        notice(ctx, error);
+      }
       return { cancel: true };
     }
   });

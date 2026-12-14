@@ -263,8 +263,9 @@ test("a pending human editor cannot overwrite an authorized agent edit", async t
 
 test("goal validates action-specific fields without mutating state on invalid requests", async (t) => {
   const h = makeHost(t);
-  assert.deepEqual([...h.tools.keys()], ["update_plan", "goal"]);
+  assert.deepEqual([...h.tools.keys()], ["update_plan", "goal_note", "goal"]);
   assert.equal(h.tools.get("update_plan").exposure, "hidden", "update_plan stays hidden outside active Goal");
+  assert.equal(h.tools.get("goal_note").exposure, "hidden", "goal_note stays hidden outside active Goal");
   assert.equal((await h.tool("get")).details.goal, null);
   for (const [action, params, error] of [
     ["create", {}, /requires objective/],

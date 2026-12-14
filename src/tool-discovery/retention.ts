@@ -290,6 +290,7 @@ export function selectRetainedTools(params: {
   for (const name of activeTools) {
     if (seenActive.has(name)) continue;
     seenActive.add(name);
+    if (exposureByName.get(name) === "hidden") continue;
     if (isDeferred(name)) activeDeferred.push(name);
     else keptExempt.push(name);
   }

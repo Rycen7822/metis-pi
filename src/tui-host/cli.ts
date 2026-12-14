@@ -1229,7 +1229,7 @@ export function adaptRuntimeToAdapter(
 					}
 					if (isCurrent) throw new Error("Cannot delete the currently active session");
 					if (!targetPath || !existsSync(targetPath)) throw new Error(`Session not found: ${targetId}`);
-					await deleteSessionFileOnDisk(targetPath);
+					await deleteSessionFileOnDisk(targetPath, options.agentDir);
 					invalidateSessionListCache();
 					return { ok: true, deleted: targetPath };
 				}

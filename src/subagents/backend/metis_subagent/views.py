@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 
 from .common import TERMINAL, TERMINAL_SQL, DEFAULT_WAIT_SECONDS, AgentError, crop, dumps, identifier, integer, label
+from .recovery_summary import read_recovery_summary
 from .worker import resolve_native_binary
 
 
@@ -250,7 +251,8 @@ def result_row(r, limit, offset=0):
         except UnicodeDecodeError:
             raise AgentError("invalid_offset", "Offset must be a UTF-8 boundary returned by this tool")
     usage = json.loads(r["usage"])
-    return {
+    recovery = read_recovery_summary(path) if offset == 0 else None
+    out = {
         "run": brief_run(r),
         "text": content,
         "result_sha256": r["result_sha"],
@@ -259,6 +261,9 @@ def result_row(r, limit, offset=0):
         "total_bytes": size,
         "result_truncated": usage.get("result_truncated", False),
     }
+    if recovery:
+        out["recovery_summary"] = recovery
+    return out
 
 
 def wait_run_ids(store, p):
@@ -299,9 +304,12 @@ def run_page(store, worker_for, rows, question_ids=None):
     issues = input_issues(store, [r["id"] for r in done])
     for row in done:
         page = result_row(row, budget)
-        pages[row["id"]] = {
+        preview = {
             k: page[k] for k in ("text", "result_sha256", "next_offset", "has_more", "total_bytes", "result_truncated")
         }
+        if "recovery_summary" in page:
+            preview["recovery_summary"] = page["recovery_summary"]
+        pages[row["id"]] = preview
         budget -= len(page["text"].encode())
     for row in rows:
         item = brief_run(row)

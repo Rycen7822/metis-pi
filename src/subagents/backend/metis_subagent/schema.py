@@ -85,6 +85,7 @@ PREVIEW = output(
         "has_more": BOOL,
         "total_bytes": INT,
         "result_truncated": BOOL,
+        "recovery_summary": S,
     },
     ["result_sha256", "next_offset", "has_more"],
 )
@@ -239,6 +240,7 @@ OUTPUTS = {
             "has_more": BOOL,
             "total_bytes": INT,
             "result_truncated": BOOL,
+            "recovery_summary": S,
         },
         [
             "run",

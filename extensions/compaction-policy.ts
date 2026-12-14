@@ -1,6 +1,7 @@
 import { hasMetisHostSDK } from "../src/pi-sdk/host.ts";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isMetisConfigTable, readMetisConfig, type MetisConfig } from "../src/configuration/store.ts";
+import { registerNativeCompactionGuards } from "../src/context-compaction/native-guards.ts";
 
 function positiveTokens(config: MetisConfig, key: string): number {
   const value = config[key];
@@ -18,4 +19,5 @@ export default function compactionPolicy(pi: ExtensionAPI): void {
   const autoCompactTokenLimit = positiveTokens(section, "autoCompactTokenLimit");
   if (!pi.registerCompactionLimit) throw new Error("Metis SDK is missing the compaction limit API");
   pi.registerCompactionLimit({ contextWindowAbove, autoCompactTokenLimit });
+  registerNativeCompactionGuards(pi);
 }

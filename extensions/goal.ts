@@ -14,6 +14,7 @@ import {
   GOAL_CUSTOM_ENTRY_TYPES,
   GOAL_PROJECTED_MESSAGE_TYPES,
   GOAL_TOOL_DESCRIPTOR,
+  GoalNoteParameters,
   NO_GOAL_SYSTEM_PROMPT,
   UpdatePlanParameters,
 } from "../src/goal/descriptors.ts";
@@ -153,6 +154,24 @@ export default function goal(pi: ExtensionAPI): void {
     async execute() {
       return {
         content: [{ type: "text", text: "update_plan is only available while a Goal is active." }],
+        details: { error: "no_active_goal" },
+        isError: true,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "goal_note",
+    label: "Goal Note",
+    description:
+      "Read the active Goal's compact document/fact index (action=get) or submit a proposal (action=submit) "
+      + "for the read-only supervisor Judge to verify and apply at turn end. Cannot write directly. "
+      + "Available only while a Goal is active.",
+    parameters: GoalNoteParameters,
+    exposure: "hidden",
+    async execute() {
+      return {
+        content: [{ type: "text", text: "goal_note is only available while a Goal is active." }],
         details: { error: "no_active_goal" },
         isError: true,
       };

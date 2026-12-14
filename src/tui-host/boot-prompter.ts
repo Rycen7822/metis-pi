@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { appendFile, readFile, unlink } from "node:fs/promises";
+import { appendFile, open, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
+import { removeSessionGoalNotesDir } from "../goal/note-paths.ts";
 import { getSessionStoreBridge, isSqliteSessionPath } from "../session-store/index.ts";
 import type { HostBootstrapContext } from "./host-server.ts";
 import type { PiSessionInfoLike, PiSessionLister } from "./pi-runtime-types.ts";
@@ -27,7 +28,61 @@ export function toEpochMs(value: Date | string | number | undefined): number {
 	return 0;
 }
 
-export async function deleteSessionFileOnDisk(sessionPath: string): Promise<void> {
+function inferAgentDirFromSessionPath(sessionPath: string): string | undefined {
+	const parent = path.dirname(sessionPath);
+	const grand = path.dirname(parent);
+	if (path.basename(grand) === "sessions") return path.dirname(grand);
+	if (path.basename(parent) === "sessions") return grand;
+	return undefined;
+}
+
+function fallbackSessionIdFromFilename(sessionPath: string): string | undefined {
+	const stem = path.basename(sessionPath).replace(/\.(?:jsonl|db)$/i, "");
+	const sep = stem.lastIndexOf("_");
+	return sep >= 0 && sep + 1 < stem.length ? stem.slice(sep + 1) : stem || undefined;
+}
+
+function parseSessionHeaderId(raw: string | undefined): string | undefined {
+	const trimmed = raw?.trim();
+	if (!trimmed) return undefined;
+	const parsed = JSON.parse(trimmed) as { id?: unknown };
+	return typeof parsed.id === "string" && parsed.id.trim() ? parsed.id.trim() : undefined;
+}
+
+async function readSessionIdBeforeDelete(sessionPath: string): Promise<string | undefined> {
+	try {
+		if (isSqliteSessionPath(sessionPath)) {
+			const bridge = getSessionStoreBridge();
+			if (bridge) {
+				const handle = bridge.open({ path: sessionPath, create: false, readOnly: true, skipQuickCheck: true });
+				try {
+					const id = parseSessionHeaderId(bridge.getHeader(handle) ?? undefined);
+					if (id) return id;
+				} finally {
+					bridge.close(handle);
+				}
+			}
+		} else {
+			const fh = await open(sessionPath, "r");
+			try {
+				const buf = Buffer.alloc(4096);
+				const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+				if (bytesRead > 0) {
+					const id = parseSessionHeaderId(buf.subarray(0, bytesRead).toString("utf8").split(/\r?\n/, 1)[0]);
+					if (id) return id;
+				}
+			} finally {
+				await fh.close();
+			}
+		}
+	} catch {
+	}
+	return fallbackSessionIdFromFilename(sessionPath);
+}
+
+export async function deleteSessionFileOnDisk(sessionPath: string, agentDir?: string): Promise<void> {
+	const sessionId = await readSessionIdBeforeDelete(sessionPath);
+	const resolvedAgentDir = agentDir ?? inferAgentDirFromSessionPath(sessionPath);
 	const trashArgs = sessionPath.startsWith("-") ? ["--", sessionPath] : [sessionPath];
 	const trashRes = spawnSync("trash", trashArgs, { encoding: "utf-8" });
 	if (trashRes.status !== 0 && existsSync(sessionPath)) {
@@ -40,6 +95,9 @@ export async function deleteSessionFileOnDisk(sessionPath: string): Promise<void
 				await unlink(sidecar).catch(() => {});
 			}
 		}
+	}
+	if (resolvedAgentDir && sessionId) {
+		removeSessionGoalNotesDir(resolvedAgentDir, sessionId);
 	}
 }
 

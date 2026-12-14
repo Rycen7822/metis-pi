@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { GOAL_NOTE_TOOL_NAME } from "./notebook.ts";
 import { UPDATE_PLAN_TOOL_NAME } from "./plan.ts";
 
 export type ProofKind = "real_user" | "external_fact" | "execution_output" | "delivered_output" | "goal_runtime";
@@ -129,10 +130,12 @@ export function stableNormalizeArgs(value: unknown): string {
 }
 
 export function classifyToolProofKind(name: string, args: Record<string, unknown>): ProofKind {
-  if (name === "goal" || name === UPDATE_PLAN_TOOL_NAME) return "goal_runtime";
+  if (name === "goal" || name === UPDATE_PLAN_TOOL_NAME || name === GOAL_NOTE_TOOL_NAME) return "goal_runtime";
   if (name === "tool_search") {
     const target = typeof args["name"] === "string" ? args["name"] : typeof args["query"] === "string" ? args["query"] : "";
-    if (!target || target === "goal" || target === UPDATE_PLAN_TOOL_NAME) return "goal_runtime";
+    if (!target || target === "goal" || target === UPDATE_PLAN_TOOL_NAME || target === GOAL_NOTE_TOOL_NAME) {
+      return "goal_runtime";
+    }
     return "external_fact";
   }
   if (EXTERNAL_FACT_TOOLS.has(name)) return "external_fact";

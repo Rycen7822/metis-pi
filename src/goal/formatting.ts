@@ -70,7 +70,7 @@ export function goalResponse(goal: Goal | null, sessionId: string, includeComple
   return { goal: wireGoal, remainingTokens, completionBudgetReport };
 }
 
-export function goalSummary(goal: Goal, planSummary?: string): string {
+export function goalSummary(goal: Goal, planSummary?: string, noteSummary?: string): string {
   const lines = [
     "Goal",
     `Status: ${statusLabel(goal.status)}`,
@@ -87,6 +87,7 @@ export function goalSummary(goal: Goal, planSummary?: string): string {
     goal.gates.forEach((gate, i) => lines.push(`${i + 1}. [${gate.mode}] ${gate.command}`));
   }
   if (planSummary) lines.push("", planSummary);
+  if (noteSummary) lines.push("", noteSummary);
   if (goal.lastJudgeVerdict) {
     const next = goal.lastJudgeNextStep ? ` → ${goal.lastJudgeNextStep}` : "";
     lines.push("", `Last Judge: [${goal.lastJudgeVerdict}] ${goal.lastJudgeReason ?? ""}${next}`);
@@ -128,17 +129,20 @@ export function activeGoalSystemPrompt(goal: Goal): string {
     escapeXmlText(goal.objective),
     "</untrusted_objective>",
     "",
-    "Use update_plan (available only while Goal is active) for multi-step plans; keep detailed local notes concise if needed.",
+    "Use update_plan (available only while Goal is active) for multi-step plans. "
+      + "Use goal_note (action=get to read, action=submit to propose verified doc/fact links for the Judge; you cannot write it directly). "
+      + "Keep detailed notes in real workspace documents (e.g. .work/*.md) and index them rather than pasting long text.",
     'When every requirement is verified or you hit a genuine impasse, call goal with action="update" and status="complete" or "blocked" '
       + "(with reason). Terminal status proposals are verified at turn end by Quality Gates and the read-only supervisor Judge.",
   ].join("\n");
 }
 
-export function buildLiveTailContext(goal: Goal, planSummary?: string): string | undefined {
+export function buildLiveTailContext(goal: Goal, planSummary?: string, noteSummary?: string): string | undefined {
   const parts: string[] = [];
   const contract = formatGoalContract(goal.contract);
   if (contract) parts.push(`Goal contract:\n${contract}`);
   if (planSummary) parts.push(planSummary);
+  if (noteSummary) parts.push(noteSummary);
   if (goal.tokenBudget !== undefined) {
     const remaining = Math.max(0, goal.tokenBudget - goal.tokensUsed);
     parts.push(`Goal token budget: ${goal.tokensUsed} / ${goal.tokenBudget} used (${remaining} remaining).`);

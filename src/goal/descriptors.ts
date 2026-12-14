@@ -4,6 +4,7 @@ import { Type } from "typebox";
 export const GOAL_CUSTOM_ENTRY_TYPES = new Set([
   "goal",
   "goal-plan",
+  "goal-notebook",
   "goal-judge-turn",
   "goal-judge-fold",
 ]);
@@ -74,6 +75,25 @@ export const UpdatePlanParameters = Type.Object({
   explanation: Type.Optional(Type.String({ description: "Optional short explanation for why the plan changed" })),
   steps: Type.Optional(Type.Array(StepSchema, { description: "Flat ordered step list (mutually exclusive with phases)" })),
   phases: Type.Optional(Type.Array(PhaseSchema, { description: "1-level phase groups (mutually exclusive with steps)" })),
+});
+
+export const GoalNoteParameters = Type.Object({
+  action: StringEnum(["get", "submit"] as const, {
+    description: "get reads the active Goal's index; submit queues a proposal for Judge verification at turn end.",
+  }),
+  section: Type.Optional(StringEnum(["all", "docs", "facts"] as const, { description: "For action=get: optional section filter." })),
+  kind: Type.Optional(StringEnum(["doc", "fact", "remove_doc", "remove_fact"] as const, {
+    description: "Required for action=submit: proposal type.",
+  })),
+  id: Type.Optional(Type.String({ description: "Stable short entry ID (required for remove_*, optional for upsert)." })),
+  path: Type.Optional(Type.String({ description: "For kind=doc: path to the actual workspace document." })),
+  role: Type.Optional(StringEnum(["plan", "spec", "evidence", "metrics", "artifact", "note"] as const, {
+    description: "For kind=doc: document role.",
+  })),
+  summary: Type.Optional(Type.String({ description: "For kind=doc: one-line summary (<=120 chars)." })),
+  text: Type.Optional(Type.String({ description: "For kind=fact: concise verified finding (<=160 chars)." })),
+  source_path: Type.Optional(Type.String({ description: "For kind=fact: optional supporting file path." })),
+  reason: Type.Optional(Type.String({ description: "Optional short rationale for the Judge (<=200 chars)." })),
 });
 
 export const GOAL_COMMAND_COMPLETIONS = [

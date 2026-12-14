@@ -16,6 +16,7 @@ from .common import (AgentError, RESIDENT_AGENT_STATES, TERMINAL_SQL, bounded, c
     dumps, identifier, integer, new_id, now, process_identity, text, label)
 from .config import load_config, launch_spec, session_storage_format
 from . import pi_parent as parent
+from .recovery_summary import persist_recovery_summary
 from .store import Store
 from .worker import (RESULT_CAP, RunProjection, Worker, message_text, ownership,
     reap_orphan, terminate)
@@ -306,9 +307,11 @@ class Runtime:
                 "SELECT * FROM runs WHERE agent_id=? AND state IN ('running','starting','needs_input','stopping','queued')",
                 (a["id"],),
             ):
+                terminal_state = "crashed" if r["state"] != "queued" else "cancelled"
+                persist_recovery_summary(self.store, a["id"], r["id"], terminal_state)
                 self.store.finish(
                     r["id"],
-                    "crashed" if r["state"] != "queued" else "cancelled",
+                    terminal_state,
                     "",
                     "Daemon restarted; execution outcome may be partial. Inspect the session before explicit recovery.",
                 )
@@ -659,6 +662,7 @@ class Runtime:
 
     def finish_idle_run(self, w, state, error=None):
         """Settle an owned task whose SDK call has ended or was rejected."""
+        persist_recovery_summary(self.store, w.agent["id"], w.run.id, state, w.run.active_tools)
         self.store.finish(w.run.id, state, w.run.last_text, error, w.run.usage)
         self.event(w, 'run_terminal', {'state': state})
         w.run.finish()
@@ -747,6 +751,7 @@ class Runtime:
             w.stopping = True
             self.cancel_queued(w.agent["id"], "Worker protocol failed; queued task was not retried")
             if w.run.id:
+                persist_recovery_summary(self.store, w.agent["id"], w.run.id, "failed", w.run.active_tools)
                 self.store.finish(w.run.id, "failed", w.run.last_text, error, w.run.usage)
             w.run.finish()
             cleanup = await self.terminate_worker(w)
@@ -759,9 +764,11 @@ class Runtime:
             if not a or a["generation"] != w.generation:
                 return
             if w.run.id:
+                terminal_state = "interrupted" if w.stopping else "crashed"
+                persist_recovery_summary(self.store, w.agent["id"], w.run.id, terminal_state, w.run.active_tools)
                 self.store.finish(
                     w.run.id,
-                    "interrupted" if w.stopping else "crashed",
+                    terminal_state,
                     w.run.last_text,
                     w.transport_error or w.run.error or f"Pi guard exited with code {code}; inspect partial changes",
                     w.run.usage,
@@ -795,6 +802,7 @@ class Runtime:
         # authentication preflights and extension timers that Pi cannot abort.
         cleanup = await self.terminate_worker(w)
         if w.run.id:
+            persist_recovery_summary(self.store, w.agent["id"], w.run.id, terminal, w.run.active_tools)
             self.store.finish(w.run.id, terminal, w.run.last_text, reason, w.run.usage)
             self.event(w, "run_terminal", {"state": terminal})
         w.run.finish()
