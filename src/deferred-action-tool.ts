@@ -1,18 +1,7 @@
 import { validateToolArguments, type JsonObject } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { isPlaceholderAction, loadSharedModuleSync } from "./lazy-extension.ts";
-import { safeText } from "./presentation/terminal-text.ts";
+import { isPlaceholderAction } from "./lazy-extension.ts";
 import { Type } from "typebox";
-
-type ToolLayout = Pick<typeof import("./presentation/components/tool-layout.ts"), "toolCall" | "toolResultBody">;
-let cachedToolLayout: ToolLayout | undefined;
-const loadToolLayoutSync = () =>
-  (cachedToolLayout ??= loadSharedModuleSync<ToolLayout>(
-    "metis-pi.tool-layout.v1",
-    import.meta.url,
-    "./presentation/components/tool-layout.ts",
-    typeof require === "function" ? require : undefined,
-  ));
 
 export type ActionTool = ToolDefinition<any, any>;
 
@@ -152,7 +141,6 @@ export function createDeferredActionTool(
     parameters,
     outputSchema: Type.Unknown(),
     exposure: "deferred",
-    renderShell: "self",
     async execute(id, input, signal, onUpdate, ctx) {
       const action = input.action === "describe" ? input.target : input.action;
       const definition = action ? actions.get(action) : undefined;
@@ -184,24 +172,6 @@ export function createDeferredActionTool(
           ? result.structuredContent
           : result.content.filter(item => item.type === "text").map(item => item.text).join("\n"),
       };
-    },
-    renderCall(input, theme, ctx) {
-      const definition = actions.get(input.action);
-      if (definition?.renderCall) return definition.renderCall(input.params ?? {}, theme, ctx);
-      const { toolCall } = loadToolLayoutSync();
-      return toolCall(theme.fg("toolTitle", safeText(`${name} ${input.action ?? ""}`)),
-        input.target ? [theme.fg("accent", safeText(input.target))] : [], theme, ctx);
-    },
-    renderResult(result, options, theme, ctx) {
-      const action = result.details?.metisAction;
-      const definition = typeof action === "string" ? actions.get(action) : undefined;
-      if (definition?.renderResult) return definition.renderResult(result, options, theme, ctx);
-      const target = result.details?.target ?? "";
-      const text = action === "describe" && !options.expanded
-        ? `${name}: ${target} parameters`
-        : result.content.filter(item => item.type === "text").map(item => item.text).join("\n");
-      const { toolResultBody } = loadToolLayoutSync();
-      return toolResultBody(theme.fg(ctx?.isError ? "error" : "toolOutput", safeText(text)), theme);
     },
   };
   return tool;

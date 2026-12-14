@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { SettingsList } from "@earendil-works/pi-tui";
-import { initTheme } from "@earendil-works/pi-coding-agent";
 import { openPrunerSettings } from "../../src/condense/settings.ts";
 import { registerCommands, setPruneStatusWidget } from "../../src/condense/commands.ts";
 import { DEFAULT_CONFIG, loadConfig, saveConfig } from "../../src/condense/config.ts";
@@ -131,99 +129,77 @@ test("scalar writes preserve field types and entry-specific parsing", () => {
   assert.deepEqual(custom.purgeErrors, config.purgeErrors);
 });
 
-async function openSettings(overrides = {}) {
-  initTheme("dark", false);
+async function applyNativeSettings(overrides = {}, replyValues = {}) {
   const current = { value: { ...structuredClone(DEFAULT_CONFIG), ...overrides } };
   const saved = [];
   const refreshed = [];
-  let list;
+  const notifications = [];
+  let payload;
   const ctx = {
+    mode: "native-ui",
     modelRegistry: { getAvailable: () => [] },
     ui: {
-      notify: () => {},
-      custom: async (factory) => { list = factory(null, null, null, () => {}).children.find(child => child instanceof SettingsList); },
+      notify: (message, type) => { notifications.push({ message, type }); },
+      openDecision: async (openPayload) => {
+        payload = openPayload;
+        return { values: replyValues };
+      },
     },
   };
-  await openPrunerSettings(ctx, current, (value) => { current.value = value; }, async (value) => { saved.push(value); }, (value) => { refreshed.push(value); });
-  return { current, saved, refreshed, list, row: (id) => list.items.find((item) => item.id === id) };
+  await openPrunerSettings(
+    ctx,
+    current,
+    (value) => { current.value = value; },
+    async (value) => { saved.push(value); },
+    (value) => { refreshed.push(value); },
+  );
+  return { current, saved, refreshed, notifications, payload, field: (id) => payload.fields.find((item) => item.id === id) };
 }
 
 /** persistConfig saves asynchronously; let the pending microtask run. */
 const flushSaves = () => new Promise((resolve) => setImmediate(resolve));
 
-test("settings Off applies and saves a disabled auto-budget threshold through the actual list", async () => {
-  const { current, saved, refreshed, list, row } = await openSettings();
-  list.selectItem("autoBudgetThreshold");
-  const threshold = row("autoBudgetThreshold");
-  for (let i = 0; threshold.currentValue !== "0" && i < threshold.values.length; i++) list.handleInput(" ");
-  assert.equal(threshold.currentValue, "0", "the UI selected the Off preset");
-  assert.equal(current.value.autoBudgetThreshold, null);
-  await flushSaves();
-  assert.equal(saved.at(-1).autoBudgetThreshold, null);
-  assert.equal(refreshed.at(-1).autoBudgetThreshold, null);
-  assert.match(threshold.description, /Automatic paid summaries disabled/);
+test("settings Off applies and saves a disabled auto-budget threshold through the native form", async () => {
+  const first = await applyNativeSettings({}, { autoBudgetThreshold: "0" });
+  assert.equal(first.current.value.autoBudgetThreshold, null);
+  assert.equal(first.saved.at(-1).autoBudgetThreshold, null);
+  assert.equal(first.refreshed.at(-1).autoBudgetThreshold, null);
 
-  const reopened = await openSettings(current.value);
-  assert.equal(reopened.row("autoBudgetThreshold").currentValue, "0");
-  reopened.list.selectItem("autoBudgetThreshold");
-  reopened.list.handleInput(" ");
-  assert.equal(reopened.current.value.autoBudgetThreshold, 0.6, "the next percentage restores the selected threshold");
+  const reopened = await applyNativeSettings(first.current.value, { autoBudgetThreshold: "0.6" });
+  assert.equal(reopened.field("autoBudgetThreshold").defaultValue, "0");
+  assert.equal(reopened.current.value.autoBudgetThreshold, 0.6);
 });
 
-test("pruner settings saves changes and ignores display-only rows", async () => {
-  const { current, saved, refreshed, list, row } = await openSettings();
+test("pruner settings saves changes through native form and notifies outside native UI", async () => {
+  const updated = await applyNativeSettings({}, {
+    showOccStatusLine: String(!DEFAULT_CONFIG.showOccStatusLine),
+    batchingMode: "agent-message",
+    minBatchChars: "2000",
+    compactionSummaryMaxTokens: "4096",
+  });
+  assert.equal(updated.current.value.showOccStatusLine, !DEFAULT_CONFIG.showOccStatusLine);
+  assert.equal(updated.current.value.batchingMode, "agent-message");
+  assert.equal(updated.current.value.minBatchChars, 2000);
+  assert.equal(updated.current.value.compactionSummaryMaxTokens, 4096);
+  assert.equal(updated.refreshed.length, 1);
+  assert.equal(updated.saved.length, 1);
+  assert.equal(updated.saved[0].showOccStatusLine, updated.current.value.showOccStatusLine);
 
-  list.selectItem("showOccStatusLine");
-  list.handleInput(" ");
-  assert.equal(current.value.showOccStatusLine, !DEFAULT_CONFIG.showOccStatusLine);
-  assert.equal(refreshed.length, 1);
-  await flushSaves();
-  assert.equal(saved.length, 1);
-  assert.equal(saved[0].showOccStatusLine, current.value.showOccStatusLine);
+  const invalid = await applyNativeSettings({}, { minBatchChars: "not-a-number" });
+  assert.equal(invalid.current.value.minBatchChars, DEFAULT_CONFIG.minBatchChars);
+  assert.equal(invalid.saved.length, 0);
+  assert.match(invalid.notifications[0].message, /Ignored invalid pruner fields: minBatchChars/);
 
-  list.selectItem("protectedTools");
-  list.handleInput(" ");
-  assert.equal(saved.length, 1);
-  assert.equal(refreshed.length, 1);
-
-  for (const id of ["enabled", "showOccStatusLine", "dedupByContentHash"]) {
-    assert.deepEqual(row(id).values, ["true", "false"], `${id} cycles booleans`);
-  }
-});
-
-test("pruner settings cycles enum and number rows, refreshes their text, and defaults an illegal number", async () => {
-  const { current, list, row } = await openSettings();
-
-  list.selectItem("batchingMode");
-  list.handleInput(" ");
-  assert.equal(current.value.batchingMode, "agent-message");
-
-  list.selectItem("minBatchChars");
-  const before = current.value.minBatchChars;
-  list.handleInput(" ");
-  const cycled = current.value.minBatchChars;
-  assert.notEqual(cycled, before);
-  assert.equal(row("minBatchChars").currentValue, String(cycled));
-  assert.match(row("minBatchChars").description, new RegExp(`Currently ${cycled}\\b`));
-
-  list.selectItem("compactionSummaryMaxTokens");
-  list.handleInput(" ");
-  assert.equal(current.value.compactionSummaryMaxTokens, 4096);
-  assert.match(row("compactionSummaryMaxTokens").description, /Current limit: 4096/);
-
-  // A value the row's cycle can still produce but the field rejects (hand-edited
-  // metis-pi.toml can put one in the cycle) falls back to the configured default.
-  row("minBatchChars").values = [String(cycled), "not-a-number"];
-  row("minBatchChars").currentValue = String(cycled);
-  list.selectItem("minBatchChars");
-  list.handleInput(" ");
-  assert.equal(current.value.minBatchChars, DEFAULT_CONFIG.minBatchChars);
-  assert.match(row("minBatchChars").description, new RegExp(`Currently ${DEFAULT_CONFIG.minBatchChars}\\b`));
-
-  const custom = await openSettings({ compactionSummaryMaxTokens: 12345 });
-  assert.equal(custom.row("compactionSummaryMaxTokens").currentValue, "12345");
-  custom.list.selectItem("compactionSummaryMaxTokens"); custom.list.handleInput(" ");
-  assert.equal(custom.current.value.compactionSummaryMaxTokens, 0);
+  const notices = [];
+  const current = { value: structuredClone(DEFAULT_CONFIG) };
+  await openPrunerSettings(
+    { mode: "rpc", ui: { notify: (message, type) => notices.push({ message, type }) } },
+    current,
+    () => { assert.fail("non-native UI must not mutate config"); },
+    async () => { assert.fail("non-native UI must not save config"); },
+    () => { assert.fail("non-native UI must not refresh status"); },
+  );
+  assert.match(notices[0].message, /require the native UI/i);
 });
 
 /** Captures the /pruner handler with no-op collaborators for untouched subcommands. */

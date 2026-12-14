@@ -106,7 +106,7 @@ function chainGain(counts: TokenComparison): number {
   return Math.min(counts.piBefore - counts.piAfter, counts.proxyDelta);
 }
 
-const isInteractiveUi = (ctx: { mode?: unknown }): boolean => ctx.mode === "tui" || ctx.mode === "native-ui";
+const isInteractiveUi = (ctx: { mode?: unknown }): boolean => ctx.mode === "native-ui";
 
 const asyncProjectionCache = new WeakMap<
   object,
@@ -438,11 +438,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       actions.spilledCalls ? `pruned ${actions.spilledCalls} tool output${actions.spilledCalls === 1 ? "" : "s"} to recovery stubs` : "",
     ].filter(Boolean);
     if (!parts.length) return;
-    if (ctx.mode === "native-ui") {
-      updatePruneStatus(ctx, parts.join("; "));
-      return;
-    }
-    safeNotify(ctx, `pruner: ${parts.join("; ")}`, "info");
+    updatePruneStatus(ctx, parts.join("; "));
   };
 
   const trimBatchToPendingRange = (batch: CapturedBatch, summarized: ReadonlySet<string>): CapturedBatch | null => {

@@ -2,13 +2,11 @@ import type {
 	ExtensionAPI,
 	ExtensionToolContext,
 	ExtensionUIContext,
-	Theme,
 	ToolDefinition,
 	ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import { vi } from "vitest";
 import { fileURLToPath } from "node:url";
-import type { MockTheme } from "./theme.ts";
 
 export interface CapturedPi {
 	tools: Map<string, ToolDefinition>;
@@ -80,19 +78,15 @@ export interface MockUI {
 	notify: ReturnType<typeof vi.fn>;
 	input: ReturnType<typeof vi.fn>;
 	select: ReturnType<typeof vi.fn>;
-	onTerminalInput: ReturnType<typeof vi.fn>;
-	/** Only present when a test passes one in; overlay renders fall back to the factory theme otherwise. */
-	theme?: Theme | MockTheme;
 }
 
 export function createMockUI(
-	overrides: Partial<Omit<ExtensionUIContext, "theme">> & { theme?: Theme | MockTheme } = {},
+	overrides: Partial<ExtensionUIContext> = {},
 ): MockUI {
 	return {
 		notify: vi.fn(),
 		input: vi.fn(async () => ""),
 		select: vi.fn(async () => undefined),
-		onTerminalInput: vi.fn(() => () => {}),
 		...overrides,
 	} as unknown as MockUI;
 }

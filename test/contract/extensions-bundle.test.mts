@@ -45,7 +45,7 @@ process.stdout.write("\\n__BUNDLE_PROBE__" + JSON.stringify({ loadedUrls: [...lo
   return JSON.parse(child.stdout.slice(idx + marker.length).trim()) as ProbeOutput<T>;
 }
 
-test("package.json pi.extensionBundle is a physical file covering all 29 extensions with zero heavy eager loads", (t) => {
+test("package.json pi.extensionBundle is a physical file covering all 28 extensions with zero heavy eager loads", (t) => {
   const pkg = JSON.parse(readFileSync(join(rootDir, "package.json"), "utf8")) as {
     pi?: { extensions?: string[]; extensionBundle?: string };
   };
@@ -421,18 +421,13 @@ test("bundled web-access resolves typebox and Pi host modules via pi.host-module
     };
     const webTool = tools.get("web_access");
     const described = await webTool.execute("w-desc", { action: "describe", target: "fetch" }, undefined, undefined, ctx);
-    const theme = { fg: (_c, s) => s, bold: (s) => s };
-    const rendered = webTool.renderCall({ action: "describe", target: "fetch" }, theme, {});
-    const renderedLines = rendered.render(80);
     for (const fn of handlers.get("session_shutdown") ?? []) await fn({ type: "session_shutdown" }, ctx);
     return {
       fetchModes: described.structuredContent.parameters.properties.mode.enum,
-      renderedLines,
     };
   `,
     { PI_CODING_AGENT_DIR: agentDir },
   );
 
   assert.deepEqual(res.data.fetchModes, ["readable", "raw", "answer"]);
-  assert.ok(res.data.renderedLines.length > 0);
 });

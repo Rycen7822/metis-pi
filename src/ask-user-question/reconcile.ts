@@ -42,7 +42,7 @@ export function registerAskUserQuestionReconciler(pi: ExtensionAPI): void {
 		}
 		const next = ctx.hasUI && config.enabled === true ? "deferred" : "hidden";
 		if (exposure !== next || start) {
-			registerAskUserQuestionTool(pi, next, config, ctx.mode === "tui");
+			registerAskUserQuestionTool(pi, next, config);
 			exposure = next;
 			allTools = pi.getAllTools();
 		}

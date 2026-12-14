@@ -1,12 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { writeFileSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import * as Core from "@earendil-works/pi-coding-agent";
 import { Container, Text, visibleWidth } from "@earendil-works/pi-tui";
 import appearance from "../../extensions/appearance.ts";
-import { productFor } from "../../src/selection-copy/model.ts";
 import { temporaryDirectory } from "../helpers/temp-dir.mjs";
 
 const originalColor = [process.env.NO_COLOR, process.env.FORCE_COLOR, process.env.COLORTERM];
@@ -305,50 +304,6 @@ test("shipped entry owns grouped read rows and images without changing the nativ
     assert.equal(row.getRenderShell(), "default");
     assert.deepEqual(row.children, children[index], "fallback keeps the native child tree");
   });
-});
-
-test("enhanced bash headers and background states align with Pi transcript", async (t) => {
-  const h = entry(t);
-  const { createEnhancedShellTool } = await import("../../src/execution/shell-tool.ts");
-  const { highlightBashScript } = await import("../../src/presentation/bash-lexer.ts");
-  const { detectColorLevel } = await import("../../src/presentation/palette.ts");
-  const tool = createEnhancedShellTool("bash", process.cwd(), {});
-  const bashDef = h.definitions.find((d) => d.name === "bash");
-  if (bashDef) bashDef.sourceInfo = { source: "local", path: resolve(import.meta.dirname, "../../extensions/execution.ts") };
-  else h.definitions.push({ name: "bash", sourceInfo: { source: "local", path: resolve(import.meta.dirname, "../../extensions/execution.ts") } });
-  const args = { command: "node --version && printf '%s' 中文" };
-  const row = h.row("bash", "exec-entry", args, tool);
-  row.setArgsComplete();
-  row.markExecutionStarted();
-  const header = (r) => r.render(80).find((line) => line.includes("•"));
-  const marker = (r) => header(r).split("•")[0];
-  assert.match(plain(row.render(80)), /^• Running /m);
-  const runningMarker = marker(row);
-  const output = "output-".repeat(12);
-  const content = [{ type: "text", text: output }];
-  row.updateResult({ content, details: { running: true, session_id: 123 }, isError: false });
-  assert.match(plain(row.render(80)), /^• Ran /m);
-  assert.equal(marker(row), runningMarker, "handing off a live background process keeps dim bullet");
-  row.updateResult({ content, details: { exit_code: 0 }, isError: false });
-  const okMarker = marker(row);
-  assert.notEqual(okMarker, runningMarker, "successful exit transitions bullet color");
-  row.updateResult({ content, details: { exit_code: 1 }, isError: true });
-  assert.notEqual(marker(row), okMarker, "non-zero exit transitions to error bullet color");
-  const rendered = row.render(80);
-  assert.ok(rendered.join("\n").includes(highlightBashScript([args.command], detectColorLevel())[0]));
-  assert.ok(rendered.every((line) => visibleWidth(line) <= 80));
-  const callRows = row.getCallRenderer()(args, { fg: (_role, text) => text, bold: (text) => text },
-    { expanded: false, toolCallId: "exec-entry" }).render(80);
-  assert.equal(productFor(callRows)?.rows.length, callRows.length, "execution-wrapped bash preserves copy rows");
-  const pollRow = h.row("bash", "poll-entry", { session_id: 123 }, tool);
-  assert.match(plain(pollRow.render(80)), /^• Waiting for background shell #123/m);
-  pollRow.updateResult({ content, details: { running: true, session_id: 123 }, isError: false });
-  assert.match(plain(pollRow.render(80)), /^• Waited for background shell #123/m);
-  const killRow = h.row("bash", "kill-entry", { session_id: 123, kill: true }, tool);
-  killRow.updateResult({ content, details: { terminated: true, exit_code: 143 }, isError: false });
-  assert.match(plain(killRow.render(80)), /^• Stopped background shell #123/m);
-  assert.equal(row.toolDefinition.execute, tool.execute);
-  assert.equal(row.getRenderShell(), "self");
 });
 
 test("streamed write executes through the entry and real padded edits reach the diff surface", async (t) => {

@@ -75,7 +75,9 @@ function findCycles(graph: Map<string, string[]>): string[][] {
 describe("static import graph", () => {
 	it("has no cycles among the package's production modules", () => {
 		const { graph, unresolved } = staticImportGraph(productionModules(PACKAGE_ROOT));
-		expect(graph.has(join(PACKAGE_ROOT, "view/dialog-builder.ts"))).toBe(true);
+		expect(graph.has(join(PACKAGE_ROOT, "ask-user-question.ts"))).toBe(true);
+		expect(graph.has(join(PACKAGE_ROOT, "rpc-fallback.ts"))).toBe(true);
+		expect(graph.has(join(PACKAGE_ROOT, "state/i18n-bridge.ts"))).toBe(true);
 		expect(unresolved).toEqual([]);
 		expect(findCycles(graph).map((cycle) => cycle.join(" -> "))).toEqual([]);
 	});

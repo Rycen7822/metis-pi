@@ -1,11 +1,6 @@
-import { createMockCtx, createMockPi, makeTheme, makeTui } from "./support/index.ts";
+import { createMockCtx, createMockPi } from "./support/index.ts";
 import { describe, expect, it, vi } from "vitest";
 import { registerAskUserQuestionTool } from "../../src/ask-user-question/ask-user-question.ts";
-
-type CustomFn = (...args: unknown[]) => Promise<unknown>;
-
-/** Minimal keybindings stub — the render assertion never dispatches input. */
-const keybindings = { matches: () => false };
 
 function register() {
 	const { pi, captured } = createMockPi();
@@ -28,33 +23,27 @@ const CR_PARAMS = {
 };
 
 describe("ask_user_question — bare CR in model-supplied text (#192)", () => {
-	it("renders the TUI overlay with normalized question, header, labels, and descriptions", async () => {
+	it("passes normalized question, header, labels, descriptions, and preview to native-ui", async () => {
 		const { tool } = register();
-		let rendered = "";
-		// Mirror `ctx.ui.custom`: run the factory the tool hands us and render the component it returns.
-		const custom = vi.fn(async (factory: (...args: never[]) => { render(width: number): string[] }) => {
-			const tui = { ...makeTui(), terminal: { columns: 80, rows: 40 } };
-			const component = factory(tui as never, makeTheme() as never, keybindings as never, (() => {}) as never);
-			rendered = component.render(80).join("\n");
-			return { answers: [], cancelled: false };
-		}) as unknown as CustomFn;
-		const ctx = createMockCtx({ hasUI: true, ui: { custom } as never });
+		const openDecision = vi.fn(async () => ({ values: { "q:0": "OptionA (Recommended)" } }));
+		const ctx = createMockCtx({ hasUI: true, mode: "native-ui", ui: { openDecision } as never });
 
-		await tool.execute("tc", CR_PARAMS as never, undefined, undefined, ctx as never);
+		const r = await tool.execute("tc", CR_PARAMS as never, undefined, undefined, ctx as never);
 
-		expect(custom).toHaveBeenCalledTimes(1);
-		expect(rendered).toContain("Which option is best?");
-		expect(rendered).toContain(" Pick ");
-		expect(rendered).toContain("1. OptionA (Recommended)");
-		expect(rendered).toContain("choice with stray CR");
-		expect(rendered).toContain("2. GEMBA_LOG_FILE");
-		expect(rendered).not.toContain("\r");
+		expect(openDecision).toHaveBeenCalledTimes(1);
+		const [payload] = openDecision.mock.calls[0] as unknown as [{ title: string; fields: Array<{ label: string; options?: unknown[] }> }];
+		expect(payload.title).toBe("Pick");
+		expect(payload.fields[0]?.label).toBe("Which option is best?");
+		expect(JSON.stringify(payload)).not.toContain("\\r");
+		expect(r?.content[0]).toMatchObject({
+			text: expect.stringContaining('"Which option is best?"="OptionA (Recommended)"'),
+		});
 	});
 
 	it("emits the prompt event with normalized text", async () => {
 		const { tool, captured } = register();
-		const custom = vi.fn(async () => ({ answers: [], cancelled: false })) as unknown as CustomFn;
-		const ctx = createMockCtx({ hasUI: true, ui: { custom } as never });
+		const select = vi.fn(async (_title: string, options: string[]) => options[0]);
+		const ctx = createMockCtx({ hasUI: true, ui: { select } as never });
 
 		await tool.execute("tc", CR_PARAMS as never, undefined, undefined, ctx as never);
 
@@ -101,8 +90,8 @@ describe("ask_user_question — bare CR in model-supplied text (#192)", () => {
 
 	it("rejects a reserved label that only differed by a trailing CR", async () => {
 		const { tool } = register();
-		const custom = vi.fn(async () => ({ answers: [], cancelled: false })) as unknown as CustomFn;
-		const ctx = createMockCtx({ hasUI: true, ui: { custom } as never });
+		const select = vi.fn(async () => undefined);
+		const ctx = createMockCtx({ hasUI: true, ui: { select } as never });
 		const params = {
 			questions: [
 				{
@@ -119,13 +108,13 @@ describe("ask_user_question — bare CR in model-supplied text (#192)", () => {
 		const r = await tool.execute("tc", params as never, undefined, undefined, ctx as never);
 
 		expect(r?.details).toMatchObject({ cancelled: true, error: "reserved_label" });
-		expect(custom).not.toHaveBeenCalled();
+		expect(select).not.toHaveBeenCalled();
 	});
 
 	it("rejects duplicate labels that only differed by a CR", async () => {
 		const { tool } = register();
-		const custom = vi.fn(async () => ({ answers: [], cancelled: false })) as unknown as CustomFn;
-		const ctx = createMockCtx({ hasUI: true, ui: { custom } as never });
+		const select = vi.fn(async () => undefined);
+		const ctx = createMockCtx({ hasUI: true, ui: { select } as never });
 		const params = {
 			questions: [
 				{
@@ -142,6 +131,6 @@ describe("ask_user_question — bare CR in model-supplied text (#192)", () => {
 		const r = await tool.execute("tc", params as never, undefined, undefined, ctx as never);
 
 		expect(r?.details).toMatchObject({ cancelled: true, error: "duplicate_option_label" });
-		expect(custom).not.toHaveBeenCalled();
+		expect(select).not.toHaveBeenCalled();
 	});
 });

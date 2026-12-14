@@ -135,12 +135,21 @@ const chunks = [
 ];
 let available = mode === "arriving" ? chunks.slice(0, 1) : chunks;
 let closed = mode === "evicted";
+let archivePath = null;
 let queue = Promise.resolve();
 createInterface({ input: process.stdin }).on("line", line => {
   const request = JSON.parse(line);
   queue = queue.then(async () => {
     let result = {};
-    if (request.op === "read") {
+    if (request.op === "exec" && request.archive_path) {
+      archivePath = request.archive_path;
+      if (mode === "evicted") fs.writeFileSync(archivePath, "retained-prefix-".repeat(64) + "🙂");
+    } else if (request.op === "archive") {
+      const bytes = archivePath && fs.existsSync(archivePath) ? fs.statSync(archivePath).size : 0;
+      result = archivePath
+        ? { path: archivePath, bytes, complete: false, error: request.incomplete_reason ?? null }
+        : { bytes: 0, complete: false, error: request.incomplete_reason ?? null };
+    } else if (request.op === "read") {
       if (mode === "held") {
         fs.writeFileSync(readStarted, "waiting");
         const deadline = Date.now() + (request.wait_ms ?? 0);
@@ -151,6 +160,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       const selected = emitted.filter(chunk => chunk.seq > request.after_seq);
       await new Promise(resolve => setTimeout(resolve, selected.length ? 20 : request.wait_ms ?? 0));
       result = { chunks: selected, nextSeq: (emitted.at(-1)?.seq ?? 0) + 1, exited: closed, exitCode: closed ? 0 : undefined, closed,
+        ...(mode === "evicted" && archivePath ? { nativeArchive: true } : {}),
         failure: mode === "evicted" ? "Earlier output was omitted because the output retention limit was exceeded." : null };
       fs.writeFileSync(responsePath, JSON.stringify({ sequences: selected.map(chunk => chunk.seq) }));
       if (mode === "arriving") { available = chunks; closed = true; }

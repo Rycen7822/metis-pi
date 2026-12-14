@@ -3,94 +3,18 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stripVTControlCharacters } from "node:util";
 import {
   createAgentSession,
   createCodemodeExtension,
   DefaultResourceLoader,
-  initTheme,
   ModelRuntime,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
-import { getKeybindings, visibleWidth } from "@earendil-works/pi-tui";
 import { RuntimeError, SubagentClient } from "../../src/subagents/host/client.ts";
 import { runtimePackage } from "../../src/subagents/host/runtime-package.ts";
-import { subagentWidget } from "../../src/subagents/ui/widget.ts";
-import { makeSubagentTheme, subagentTheme } from "../helpers/subagent-theme.mjs";
 import { subagentAdmin, waitForDaemonExit } from "../helpers/subagent-admin.mjs";
-
-function enableAnimation(t) {
-  const previous = process.env.NO_COLOR;
-  delete process.env.NO_COLOR;
-  t.after(() => { if (previous === undefined) delete process.env.NO_COLOR; else process.env.NO_COLOR = previous; });
-}
-
-test("Bubbles Dot holds a steady startup and uses upstream frames in both color modes", t => {
-  enableAnimation(t);
-  let now = 0, wall = 0;
-  t.mock.method(performance, "now", () => now);
-  t.mock.method(Date, "now", () => wall);
-  // Bubbles spinner.Dot: eight constant-density frames at time.Second / 10.
-  const expected = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
-  for (const theme of [subagentTheme, makeSubagentTheme("256color")]) {
-    now = 0;
-    const widget = subagentWidget(theme, () => [{ id: "spinner", name: "worker", state: "running" }], () => {});
-    const first = widget.render(80);
-    for (now of [99, 300, 599, 600, 699]) assert.deepEqual(widget.render(80), first, "short tasks never start flashing");
-    for (let frame = 0; frame <= expected.length; frame++) {
-      now = 600 + frame * 100;
-      wall = frame % 2 ? -1e9 : 1e9;
-      const rows = widget.render(80), icon = stripVTControlCharacters(rows[1])[3];
-      assert.equal(icon, expected[frame % expected.length], "phase uses a monotonic clock, not wall time");
-      assert.equal((icon.codePointAt(0) & 0xff).toString(2).replace(/0/g, "").length, 7, "constant lit-dot count");
-      assert.ok(rows.every(row => visibleWidth(row) <= 80));
-      assert.deepEqual([rows[0], rows[2]], [first[0], first[2]], "animation leaves header/activity rows untouched");
-      assert.equal(rows[1].replace(icon, expected[0]), first[1], "only the one-cell glyph changes, never its color or layout");
-    }
-  }
-});
-
-test("Bubbles Dot starts per agent and resets after leaving the running state", t => {
-  enableAnimation(t);
-  let now = 0;
-  t.mock.method(performance, "now", () => now);
-  let agents = [{ id: "old", name: "old", state: "running" }];
-  const widget = subagentWidget(subagentTheme, () => agents, () => {});
-  const icons = () => widget.render(80).filter((_row, i) => i % 2 === 1).map(row => stripVTControlCharacters(row)[3]);
-  assert.deepEqual(icons(), ["⣾"]);
-  now = 700;
-  agents = [...agents.map(agent => ({ ...agent })), { id: "new", name: "new", state: "running" }];
-  assert.deepEqual(icons(), ["⣽", "⣾"], "watch snapshots must not restart old animation; new agents get their own delay");
-  agents = [{ id: "old", name: "old", state: "needs_input" }];
-  assert.deepEqual(icons(), ["?"]);
-  now = 1000;
-  agents = [{ id: "old", name: "old", state: "running" }];
-  assert.deepEqual(icons(), ["⣾"]);
-  now = 1700;
-  assert.deepEqual(icons(), ["⣽"]);
-  agents = [];
-  assert.deepEqual(widget.render(80), []);
-  agents = [{ id: "old", name: "old", state: "running" }];
-  assert.deepEqual(icons(), ["⣾"], "removed agents cannot retain an old clock");
-});
-
-test("Bubbles Dot respects static motion policy and NO_COLOR", t => {
-  let now = 0;
-  t.mock.method(performance, "now", () => now);
-  const previous = process.env.NO_COLOR;
-  t.after(() => { if (previous === undefined) delete process.env.NO_COLOR; else process.env.NO_COLOR = previous; });
-  const agents = () => [{ id: "spinner", name: "worker", state: "running" }];
-  for (const noColor of [false, true]) {
-    if (noColor) process.env.NO_COLOR = "1"; else delete process.env.NO_COLOR;
-    const widget = subagentWidget(subagentTheme, agents, () => {}, noColor);
-    now = 0;
-    const first = widget.render(80);
-    now = 7700;
-    assert.deepEqual(widget.render(80), first, "explicit disabled motion or NO_COLOR keeps a nonblank static glyph");
-  }
-});
 
 test("native subagent registration honors the global switch without starting backend work", async (t) => {
   const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -131,7 +55,6 @@ test(
   "metis discovers deferred native subagents through codemode and preserves explicit direct calls and receipts",
   { timeout: 45000 },
   async (t) => {
-    initTheme("dark", false);
     const root = fileURLToPath(new URL("../../", import.meta.url));
     mkdirSync(join(root, ".work"), { recursive: true });
     const dir = mkdtempSync(join(root, ".work/metis-subagent-contract-")),
@@ -345,19 +268,6 @@ test(
               request_id: "missing-agent-preflight",
             },
           };
-        if (turn === 31) {
-          const previous = context.messages.find(
-            (message) => message.role === "toolResult" && message.toolName === "subagents_spawn_agent",
-          );
-          call = {
-            name: "subagents_followup_task",
-            arguments: {
-              agent_id: JSON.parse(previous.content[0].text).agent_id,
-              message: "shutdown viewer proof",
-              request_id: "shutdown-followup",
-            },
-          };
-        }
         const message = {
           role: "assistant",
           api: m.api,
@@ -408,71 +318,16 @@ test(
       sessionManager: SessionManager.create(dir, dir),
       model,
     });
-    const widgets = [];
-    let popup,
-      popupRows = [],
-      popupsClosed = 0,
-      openOnNextWidget = true;
     const uiContext = {
       notify() {},
       setStatus() {},
-      setWidget(key, content, options) {
-        assert.equal(key, "metis-subagents");
-        if (content === undefined) {
-          widgets.push([]);
-          return;
-        }
-        assert.equal(options.placement, "aboveEditor");
-        let widget;
-        const render = () => {
-          const rows = widget.render(40);
-          assert.ok(rows.every((row) => visibleWidth(row) <= 40));
-          assert.ok(widget.render(1).every((row) => visibleWidth(row) <= 1));
-          widgets.push(rows);
-          if (openOnNextWidget && rows.length) {
-            openOnNextWidget = false;
-            assert.equal(widget.handleMouse({ type: "click", button: "right", y: 1 }), undefined);
-            assert.equal(widget.handleMouse({ type: "wheel", button: "none", y: 1 }), undefined);
-            assert.equal(widget.handleMouse({ type: "click", button: "left", y: 0 }), undefined);
-            assert.equal(widget.handleMouse({ type: "click", button: "left", y: 2 }).handled, true);
-          }
-        };
-        widget = content({ requestRender: render }, subagentTheme);
-        render();
-      },
-      custom(factory, options) {
-        assert.equal(options.overlay, true);
-        return new Promise((resolve) => {
-          popup = factory(
-            {
-              terminal: { rows: 30 },
-              requestRender() {
-                if (!popup) return;
-                const current = popup, rows = current.render(60);
-                // Capture live frames; completion removes the view, not its test evidence.
-                if (rows.length) popupRows.push(...rows);
-                for (const width of [1, 4, 60]) assert.ok(current.render(width).every((row) => visibleWidth(row) <= width));
-              },
-            },
-            { fg: (_color, text) => text },
-            getKeybindings(),
-            () => {
-              popup?.dispose();
-              popup = undefined;
-              popupsClosed++;
-              resolve(undefined);
-            },
-          );
-        });
-      },
+      setWidget() {},
     };
     t.after(async () => {
       try {
         await loaded.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
         loaded.session.dispose();
         stopDaemon(join(root, "src/subagents/backend"), state);
-        assert.deepEqual(widgets.at(-1), [], "session shutdown clears the subagent widget");
-        assert.equal(popupsClosed, 2, "session shutdown also closes the open viewer");
       } finally {
         if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
         else process.env.PI_CODING_AGENT_DIR = previous;
@@ -484,7 +339,7 @@ test(
     loaded.session.subscribe((event) => {
       if (event.type === "tool_execution_end" && event.parentToolCallId) nested.push(event);
     });
-    await loaded.session.bindExtensions({ onError: (error) => errors.push(error), uiContext, mode: "tui" });
+    await loaded.session.bindExtensions({ onError: (error) => errors.push(error), uiContext, mode: "rpc" });
     const delegation = loader.getSkills().skills.find(skill => skill.name === "subagent-delegation");
     assert.equal(delegation?.filePath, join(root, "skills/subagent-delegation/SKILL.md"));
     assert.deepEqual(loader.getSkills().diagnostics, []);
@@ -527,14 +382,6 @@ test(
       branch.filter((entry) => entry.type === "custom" && entry.customType === "metis-subagent-receipt").length,
       2,
     );
-    assert.ok(
-      widgets.some((rows) => rows.some((row) => row.includes(" · running"))),
-      "real child activity reaches the above-editor widget",
-    );
-    const deadlineForWidget = Date.now() + 5000;
-    while (widgets.at(-1)?.length && Date.now() < deadlineForWidget)
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.deepEqual(widgets.at(-1), [], "settled children do not remain in the running list");
     const direct = branch.find(
       (entry) =>
         entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "subagents_wait_agent",
@@ -642,29 +489,6 @@ test(
       automaticNotices.length + 1,
       "preflight errors do not create background failure notifications",
     );
-    const viewDeadline = Date.now() + 5000;
-    while (!popupRows.some((row) => row.includes("nested proof")) && Date.now() < viewDeadline)
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.ok(
-      popupRows.some((row) => row.includes("nested proof")),
-      `clicked agent's real conversation reaches the overlay: ${popupRows.join("\n")}`,
-    );
-    assert.ok(
-      popupRows.some((row) => row.includes("pi-mock-offline/mock")),
-      "native model identity is readable",
-    );
-    assert.equal(popup, undefined, "the viewer does not remain open for settled history");
-    assert.equal(popupsClosed, 1, "the viewer closes automatically when no active agents remain");
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    openOnNextWidget = true;
-    await loaded.session.prompt("Run shutdown viewer proof");
-    await loaded.session.waitForIdle();
-    const reopenDeadline = Date.now() + 5000;
-    while (!popup && Date.now() < reopenDeadline) await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.ok(popup, "a completed child's new run reappears and opens its viewer before parent shutdown");
-    const header = popup.render(60)[0];
-    assert.match(header, /\[direct-proof\]/);
-    assert.doesNotMatch(header, /\[<\]|\[>\]|nested-proof/, "reopening shows the active child, not earlier completed agents or their extra pages");
     writeFileSync(join(dir, "metis-pi.toml"), "[subagents]\nenabled=false\n");
     await loaded.session.reload();
     assert.ok(!loader.getSkills().skills.some(skill => skill.name === "subagent-delegation"), "reload withdraws the module skill");

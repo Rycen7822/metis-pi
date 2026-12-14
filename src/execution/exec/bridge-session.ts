@@ -21,11 +21,6 @@ export interface BridgeExecInput {
 	delivery?: { directory: string; max_chars: number } | undefined;
 }
 
-export interface BridgeOutputMeta {
-	sanitized: boolean;
-	nativeArchive: boolean;
-}
-
 /** A process handle; delivery, waits, retention and public IDs belong to its manager. */
 export interface BridgeExecProcess {
 	readonly started: boolean;
@@ -44,7 +39,7 @@ export interface BridgeExecProcess {
 
 export interface BridgeSessionHooks {
 	isOwned(): boolean;
-	onOutput(text: string, meta?: BridgeOutputMeta): void;
+	onOutput(text: string): void;
 	onDelivery?(view: NativeOutputView): void;
 	onExit(): void;
 }
@@ -113,11 +108,9 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 			if (response.archive && (response.archive.path || response.archive.error || !cachedArchive?.path)) {
 				cachedArchive = response.archive;
 			}
-			const meta: BridgeOutputMeta = { sanitized, nativeArchive };
 			// Older bridges reported a segmented display failure here too. It cannot lose raw bytes.
 			if (response.failure && !response.delivery) {
 				outputFailure ??= response.failure;
-				hooks.onOutput("", meta);
 			}
 			let receivedOutput = false;
 			if (response.delivery) {
@@ -130,7 +123,7 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 				const bytes = chunkToBytes(chunk.chunk);
 				const text = usesNativeUtf8 ? bytes.toString("utf8") : outputDecoders[chunk.stream].write(bytes);
 				lastSeq = chunk.seq;
-				hooks.onOutput(text, meta);
+				hooks.onOutput(text);
 				receivedOutput = true;
 			}
 			lastSeq = Math.max(lastSeq, response.nextSeq - 1);
@@ -143,7 +136,7 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 			if (response.closed && !outputDecodersFlushed) {
 				outputDecodersFlushed = true;
 				if (!usesNativeUtf8) {
-					for (const decoder of Object.values(outputDecoders)) hooks.onOutput(decoder.end(), meta);
+					for (const decoder of Object.values(outputDecoders)) hooks.onOutput(decoder.end());
 				}
 			}
 			if (response.closed || postExitIdle) {

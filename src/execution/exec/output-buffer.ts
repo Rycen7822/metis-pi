@@ -1,4 +1,3 @@
-import type { ExecOutputArchive } from "./output-archive.ts";
 import { NativeOutputDirectory, type NativeOutputView } from "./native-output.ts";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,9 +24,7 @@ export class ExecOutputBuffer {
 	private nativeView: Pick<NativeOutputView, "availableEndOffset" | "tail"> | undefined;
 	readonly nativeDirectory: NativeOutputDirectory | undefined;
 
-	readonly archive: ExecOutputArchive | undefined;
-	constructor(maxChars: number, archive?: ExecOutputArchive, nativeDelivery = false) {
-		this.archive = archive;
+	constructor(maxChars: number, nativeDelivery = false) {
 		this.maxChars = Math.max(1, Math.floor(maxChars));
 		if (nativeDelivery) this.nativeDirectory = NativeOutputDirectory.create(this.maxChars);
 	}
@@ -150,7 +147,6 @@ export class ExecOutputBuffer {
 
 	dispose(): void {
 		this.disposed = true;
-		this.archive?.close();
 		this.nativeView = undefined;
 		this.setMemory("");
 		try { this.closeSpool(); }

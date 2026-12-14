@@ -94,10 +94,3 @@ export const GOAL_COMMAND_COMPLETIONS = [
   { value: "pause", label: "pause", description: "pause the current goal" },
   { value: "resume", label: "resume", description: "resume the current goal" },
 ] as const;
-
-export const GOAL_SIMPLE_MESSAGE_RENDERERS = [
-  ["goal-continuation", "muted", "Goal continue"],
-  ["goal-agent-edit", "muted", "Goal agent edit authorized (once)"],
-  ["goal-agent-resume", "muted", "Goal agent resume authorized (this turn only)"],
-  ["goal-openai-safety-recovery", "warning", "Goal OpenAI safety recovery"],
-] as const;

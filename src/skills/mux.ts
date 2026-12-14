@@ -2,8 +2,8 @@ import { readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { stripFrontmatter, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createSkillInput, type SkillInput, type SkillSummary } from "./input.ts";
-export { createSkillAutocompleteWrapper, matchSkillContext } from "./input.ts";
-export type { SkillContext, SkillListFn, SkillSummary } from "./input.ts";
+export { matchSkillContext } from "./input.ts";
+export type { SkillContext, SkillSummary } from "./input.ts";
 
 export interface SkillMux extends SkillInput {
   listSkills(): SkillSummary[];

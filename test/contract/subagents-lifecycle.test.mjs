@@ -1,13 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { subagentTheme } from "../helpers/subagent-theme.mjs";
 import { SubagentSession } from "../../src/subagents/host/session.ts";
-import { DEFAULT_CONFIG, loadConfig } from "../../src/appearance/config.ts";
 import { RuntimeError, SubagentClient } from "../../src/subagents/host/client.ts";
 import { runtimePackage } from "../../src/subagents/host/runtime-package.ts";
 import managedSurface from "../../src/subagents/worker/managed-surface.ts";
@@ -65,10 +60,7 @@ function fixture(t, call, agentDir = "/unused-test-agent-dir") {
     },
     ui: { notify: (text, level) => warnings.push({ text, level }), setWidget() {}, setStatus() {} },
   };
-  const owner = new SubagentSession({ appendEntry() {}, sendMessage() {} }, runtime, ctx, agentDir,
-    () => loadConfig(agentDir, path => {
-      try { return readFileSync(path, "utf8"); } catch { return undefined; }
-    }).config);
+  const owner = new SubagentSession({ appendEntry() {}, sendMessage() {} }, runtime, ctx, agentDir);
   t.after(() => owner.close());
   const boundary = (type) => owner.boundary({ type, outcome: "completed", entries: [] }, ctx);
   return { owner, ctx, warnings, operations, boundary, branch };
@@ -77,84 +69,6 @@ function heldWatch(signal) {
   return new Promise((_, reject) =>
     signal.addEventListener("abort", () => reject(new Error("closed test watch")), { once: true }),
   );
-}
-
-test("the widget uses Bubbles cadence without backend polling or remounting and stops when closed", async t => {
-  const previous = process.env.NO_COLOR;
-  delete process.env.NO_COLOR;
-  t.after(() => { if (previous === undefined) delete process.env.NO_COLOR; else process.env.NO_COLOR = previous; });
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  let watches = 0, publishUpdate;
-  const f = fixture(t, async (op, _params, signal) => {
-    if (op !== "pi_watch") return {};
-    if (watches++) {
-      if (watches === 2) return new Promise(resolve => { publishUpdate = resolve; });
-      return heldWatch(signal);
-    }
-    return { cursor: 1, agents: [{ id: "spinner", name: "worker", state: "running" }], notifications: [] };
-  });
-  let renders = 0, mounts = 0, widget;
-  f.ctx.mode = "tui";
-  f.ctx.ui.setWidget = (_key, factory) => {
-    if (factory) mounts++;
-    widget = factory?.({ requestRender: () => { renders++; } }, subagentTheme);
-  };
-  await until(() => widget && watches === 2);
-  const mounted = widget;
-  publishUpdate({ cursor: 2, agents: [{ id: "spinner", name: "worker", state: "running", tool_uses: 1 }], notifications: [] });
-  await until(() => watches === 3);
-  assert.equal(widget, mounted, "watch snapshots preserve the mounted widget and its startup clock");
-  assert.equal(mounts, 1);
-  renders = 0;
-  const calls = f.operations.length;
-  t.mock.timers.tick(99);
-  assert.equal(renders, 0);
-  t.mock.timers.tick(1);
-  assert.equal(renders, 1);
-  t.mock.timers.tick(900);
-  assert.equal(renders, 10);
-  assert.equal(mounts, 1, "animation ticks keep the widget and its startup clock mounted");
-  assert.equal(f.operations.length, calls, "animation ticks do not query the backend");
-  await f.owner.close();
-  assert.equal(widget, undefined);
-  t.mock.timers.tick(1000);
-  assert.equal(renders, 10, "closed sessions no longer request animation frames");
-});
-
-for (const policy of ["configuration", "NO_COLOR"]) {
-  test(`${policy} disables motion and refreshes widget metadata only once per second`, async t => {
-    const previous = process.env.NO_COLOR;
-    if (policy === "NO_COLOR") process.env.NO_COLOR = "1"; else delete process.env.NO_COLOR;
-    t.after(() => { if (previous === undefined) delete process.env.NO_COLOR; else process.env.NO_COLOR = previous; });
-    t.mock.timers.enable({ apis: ["setInterval"] });
-    const agentDir = mkdtempSync(join(tmpdir(), "metis-static-motion-"));
-    t.after(() => rmSync(agentDir, { recursive: true, force: true }));
-    if (policy === "configuration") {
-      writeFileSync(join(agentDir, "metis-pi.toml"), "[appearance.working]\nanimation = false\n");
-    }
-    let watches = 0;
-    const f = fixture(t, async (op, _params, signal) => {
-      if (op !== "pi_watch") return {};
-      if (watches++) return heldWatch(signal);
-      return { cursor: 1, agents: [{ id: "spinner", name: "worker", state: "running" }], notifications: [] };
-    }, agentDir);
-    let renders = 0, widget;
-    f.ctx.mode = "tui";
-    f.ctx.ui.setWidget = (_key, factory) => {
-      widget = factory?.({ requestRender: () => { renders++; } }, subagentTheme);
-    };
-    await until(() => widget && watches === 2);
-    const first = widget.render(80), calls = f.operations.length;
-    t.mock.timers.tick(999);
-    assert.equal(renders, 0);
-    t.mock.timers.tick(1);
-    assert.equal(renders, 1);
-    assert.deepEqual(widget.render(80), first, "disabled animation keeps a visible static indicator");
-    assert.equal(f.operations.length, calls, "metadata refresh does not query the backend");
-    await f.owner.close();
-    t.mock.timers.tick(1000);
-    assert.equal(renders, 1, "static refresh also stops on close");
-  });
 }
 
 for (const error of [
@@ -304,7 +218,7 @@ test("attention receipts and question answers require the same saved body proof"
       const owner = new SubagentSession(
         { appendEntry: (type, data) => manager.appendCustomEntry(type, data), sendMessage() {} },
         { ...runtime, tools: runtimePackage().tools.filter(tool => tool.name === "subagents_answer_agent") },
-        ctx, "/unused-test-agent-dir", () => DEFAULT_CONFIG,
+        ctx, "/unused-test-agent-dir",
       );
       t.after(() => owner.close());
       const entries = variant === "boundary_edit" ? [{ type: "custom", customType: "another-boundary-entry", data: { note: "unrelated" } }] : [];

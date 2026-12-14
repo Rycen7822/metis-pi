@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { Type } from "typebox";
 import { readHistoryEntries } from "../session-history.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { auxiliaryToolRenderers, displayRecord } from "../execution/ui/auxiliary-tool.ts";
 import type { ToolCallIndexer } from "./indexer.ts";
 import { QUERY_TOOL_NAME, type ToolCallRecord } from "./types.ts";
 import { occKey } from "./occurrence-key.ts";
@@ -164,23 +163,6 @@ export function registerQueryTool(pi: ExtensionAPI, indexer: ToolCallIndexer,
         "Follow nextCursor until the needed range or eof; incomplete pages and archive " +
         "errors are not complete original outputs.",
     ],
-    renderShell: "self",
-    ...auxiliaryToolRenderers("History query failed", (args, result) => {
-      const data = displayRecord(result?.details);
-      const refs = args.toolCallIds ?? args.sourceEntryIds;
-      return {
-        active: "Querying tool history",
-        complete: "Queried tool history",
-        target: Array.isArray(refs)
-          ? refs.join(", ")
-          : typeof args.parentToolCallId === "string"
-            ? args.parentToolCallId
-            : "Evidence directory",
-        summary: Array.isArray(data.results)
-          ? `${data.results.length} archived result(s)${data.nextCursor ? " · more available" : ""}`
-          : undefined,
-      };
-    }),
     parameters: Type.Object({
       toolCallIds: Type.Optional(
         Type.Array(Type.String({ minLength: 1, maxLength: 256 }), { minItems: 1, maxItems: 64 }),

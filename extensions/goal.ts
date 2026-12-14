@@ -1,11 +1,9 @@
-import { createRequire } from "node:module";
 import {
   getAgentDir,
   type ExtensionAPI,
   type ExtensionContext,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
   METIS_EVENTS,
   isGoalProjectRequest,
@@ -15,7 +13,6 @@ import {
   GOAL_COMMAND_COMPLETIONS,
   GOAL_CUSTOM_ENTRY_TYPES,
   GOAL_PROJECTED_MESSAGE_TYPES,
-  GOAL_SIMPLE_MESSAGE_RENDERERS,
   GOAL_TOOL_DESCRIPTOR,
   NO_GOAL_SYSTEM_PROMPT,
   UpdatePlanParameters,
@@ -30,46 +27,6 @@ import {
 import { hasMetisHostSDK } from "../src/pi-sdk/host.ts";
 
 const loadGoalModule = lazyModule(() => import("../src/goal/runtime.ts"));
-
-let cachedPiTui: Pick<typeof import("@earendil-works/pi-tui"), "Text" | "truncateToWidth"> | undefined;
-function loadPiTuiSync() {
-  if (!cachedPiTui) {
-    const req = typeof require === "function" ? require : createRequire(import.meta.url);
-    cachedPiTui = req("@earendil-works/pi-tui");
-  }
-  return cachedPiTui!;
-}
-
-class LazyClickableJudgeSummary implements Component {
-  private readonly text: string;
-  private readonly pad: number;
-  private readonly onOpen: () => void;
-
-  constructor(text: string, pad: number, onOpen: () => void) {
-    this.text = text;
-    this.pad = pad;
-    this.onOpen = onOpen;
-  }
-
-  render(width: number): string[] {
-    if (width <= 0) return [];
-    const { truncateToWidth } = loadPiTuiSync();
-    const prefix = " ".repeat(Math.max(0, this.pad));
-    return [prefix + truncateToWidth(this.text, Math.max(0, width - this.pad), "…")];
-  }
-
-  handleMouse(event: TuiMouseEvent) {
-    if (event.button === "left" && event.type === "click") {
-      this.onOpen();
-      return { handled: true };
-    }
-    if (event.button === "left" && (event.type === "press" || event.type === "release")) {
-      return { handled: true };
-    }
-  }
-
-  invalidate(): void {}
-}
 
 const GOAL_INDEX_CUSTOM_TYPES = [
   ...GOAL_CUSTOM_ENTRY_TYPES,
@@ -151,7 +108,6 @@ export default function goal(pi: ExtensionAPI): void {
       if (name === "goal") innerGoalCommand = command;
       else pi.registerCommand(name, command as Parameters<ExtensionAPI["registerCommand"]>[1]);
     },
-    registerMessageRenderer: () => {},
   });
 
   const stopPreSnapshot = pi.events.on(METIS_EVENTS.goalSnapshot, (request) => {
@@ -185,29 +141,6 @@ export default function goal(pi: ExtensionAPI): void {
       inTurn = false;
       unsubscribePreEvents();
     },
-  });
-
-  for (const [customType, color, label] of GOAL_SIMPLE_MESSAGE_RENDERERS) {
-    pi.registerMessageRenderer(customType, (_message, { outputPad }, theme) => {
-      const { Text } = loadPiTuiSync();
-      return new Text(theme.fg(color, label), outputPad, 0);
-    });
-  }
-  pi.registerMessageRenderer("goal-judge-summary", (message, { outputPad }, theme) => {
-    const details = (message.details ?? {}) as { turnId?: string; verdict?: string; summaryLine?: string };
-    const line = details.summaryLine ?? (typeof message.content === "string" ? message.content : "Goal Judge");
-    const color = details.verdict === "done" ? "success"
-      : details.verdict === "blocked" || details.verdict === "paused" ? "warning"
-        : "muted";
-    return new LazyClickableJudgeSummary(theme.fg(color, line), outputPad, () => {
-      if (lazy.isInitialized()) {
-        pi.events.emit(METIS_EVENTS.goalJudgeOpen, { turnId: details.turnId });
-      } else {
-        void lazy.ensureInitialized().then(() => {
-          pi.events.emit(METIS_EVENTS.goalJudgeOpen, { turnId: details.turnId });
-        });
-      }
-    });
   });
 
   pi.registerTool({

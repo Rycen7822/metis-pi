@@ -331,18 +331,5 @@ export function createEnhancedShellTool(
 			);
 			return formatEnhancedShellResult(kind, result, false);
 		},
-		...(baseSample.renderCall
-			? {
-					renderCall: ((args, theme, ctx) => {
-						const rec = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : undefined;
-						if (rec && !rec["command"] && typeof rec["session_id"] === "number") {
-							const op = rec["kill"] === true ? "kill" : typeof rec["stdin"] === "string" && rec["stdin"].length > 0 ? "input" : "poll";
-							return baseSample.renderCall!({ ...rec, command: `#${rec["session_id"]} (${op})` } as never, theme, ctx);
-						}
-						return baseSample.renderCall!(args as never, theme, ctx);
-					}) as NonNullable<ToolDefinition["renderCall"]>,
-				}
-			: {}),
-		...(baseSample.renderResult ? { renderResult: baseSample.renderResult } : {}),
 	};
 }

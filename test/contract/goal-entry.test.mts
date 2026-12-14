@@ -1,16 +1,13 @@
 import { normalizeContext, validateToolArguments } from "@earendil-works/pi-ai";
-import { convertToLlm, createEventBus, initTheme, InteractiveMode } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, Input, KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { convertToLlm, createEventBus } from "@earendil-works/pi-coding-agent";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { altScreen, container, screenLines } from "../helpers/ui-fixtures.mjs";
-import { sgr } from "../helpers/terminal.mjs";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import goalExtension from "../../extensions/goal.ts";
 import { createGoalExtension, type GoalRuntimeOptions } from "../../src/goal/runtime.ts";
 import { extractEvidenceWindow } from "../../src/goal/evidence.ts";
-import { MAX_JUDGE_VIEWER_LINES, formatJudgeViewerLines } from "../../src/goal/view.ts";
 import { comparePrefixes, observePrefix } from "../../src/cache-prefix.ts";
+import { METIS_BRIDGE_REGISTRY_SYMBOL } from "../../src/tui-host/metis-bridges/native-hook.ts";
 import { modelNamed } from "../helpers/native-provider.mjs";
 import { temporaryDirectory } from "../helpers/temp-dir.mjs";
 import { writeFileSync } from "node:fs";
@@ -29,8 +26,6 @@ function makeHost(
   const handlers = new Map<string, (...args: any[]) => any>();
   const commands = new Map<string, any>();
   const tools = new Map<string, any>();
-  const renderers = new Map<string, any>();
-  const terminalInputHandlers = new Set<(data: string) => any>();
   let activeTools: string[] = ["read", "goal"];
   const sent: unknown[] = [];
   const sentOptions: unknown[] = [];
@@ -44,7 +39,6 @@ function makeHost(
     on: (event: string, handler: (...args: any[]) => any) => handlers.set(event, handler),
     registerCommand: (name: string, definition: unknown) => commands.set(name, definition),
     registerTool: (definition: { name: string }) => tools.set(definition.name, definition),
-    registerMessageRenderer: (type: string, renderer: unknown) => renderers.set(type, renderer),
     getAllTools: () => [...tools.values()],
     getActiveTools: () => [...activeTools],
     setActiveTools: (names: string[]) => { activeTools = [...names]; },
@@ -53,7 +47,7 @@ function makeHost(
   };
 
   const ctx = {
-    mode: "rpc" as "rpc" | "tui",
+    mode: "rpc" as "rpc" | "native-ui",
     cwd: process.cwd(),
     hasUI: true,
     sessionManager: {
@@ -69,14 +63,9 @@ function makeHost(
       theme: { fg: (_key: string, text: string) => text },
       setStatus: (key: string, text: string | undefined) => statusCalls.push({ key, text }),
       notify: (message: string) => { notifications.push(message); },
-      onTerminalInput: (handler: (data: string) => any) => {
-        terminalInputHandlers.add(handler);
-        return () => { terminalInputHandlers.delete(handler); };
-      },
       confirm: async () => false,
       editor: async (): Promise<string | undefined> => undefined,
-      custom: async (..._args: any[]): Promise<any> => undefined,
-    },
+    } as Record<PropertyKey, any>,
   };
 
   const agentDir = temporaryDirectory(t, "metis-goal-config-");
@@ -106,11 +95,7 @@ function makeHost(
     userMessages,
     notifications,
     compactions,
-    renderers,
     activeTools: () => [...activeTools],
-    sendTerminalInput: (data: string) => {
-      for (const handler of [...terminalInputHandlers]) handler(data);
-    },
     command: async (args: string) => await commands.get("goal")!.handler(args, ctx),
     tools,
     tool: async (action: string, params: Record<string, unknown> = {}) =>
@@ -118,44 +103,6 @@ function makeHost(
     fire: async (event: string, ...args: unknown[]) => await handlers.get(event)!(...args),
     lastStatus: () => statusCalls.at(-1)?.text,
   };
-}
-
-function popupHost(h: ReturnType<typeof makeHost>) {
-  initTheme("dark", false);
-  const { tui: native, terminal } = altScreen(100, 40);
-  const tui = native as any; // Same native input/render driver used by the JS UI contract tests.
-  Object.assign(terminal, {
-    hideCursor: () => terminal.write("\u001b[?25l"), showCursor: () => terminal.write("\u001b[?25h"),
-  });
-  const composer = new Input();
-  composer.setValue("keep the main input");
-  tui.setLayoutRoot(container(composer));
-  tui.setFocus(composer);
-  h.ctx.mode = "tui";
-  const host = { ui: tui, editor: { getText: () => composer.getValue() },
-    keybindings: new KeybindingsManager(TUI_KEYBINDINGS), extensionOverlays: new Map() };
-  // Use the SDK's real overlay completion/disposal path, not a second UI lifecycle.
-  const show = (InteractiveMode.prototype as any).showExtensionCustom.bind(host);
-  let popup: Component | undefined;
-  h.ctx.ui.custom = (factory, options) => show((...args: any[]) => popup = factory(...args), options);
-  const frame = () => { tui.doRender(); return screenLines(tui); };
-  const key = (data: string) => { tui.handleTerminalInput(data); return frame().join("\n"); };
-  const click = (label: string, before?: () => void) => {
-    const lines = frame(), y = lines.findIndex((line: string) => line.includes(label));
-    assert.ok(y >= 0, `popup contains ${label}`);
-    const x = visibleWidth(lines[y].slice(0, lines[y].indexOf(label))) + 1;
-    before?.();
-    tui.handleTerminalInput(sgr(0, x, y + 1));
-    tui.handleTerminalInput(sgr(0, x, y + 1, true));
-    return frame().join("\n");
-  };
-  const ready = async () => {
-    const deadline = performance.now() + 2000;
-    while (!tui.hasOverlay() && performance.now() < deadline) await nextTurn();
-    assert.ok(tui.hasOverlay(), `goal opens a real native overlay; ${h.notifications.join("; ")}`);
-    return frame().join("\n");
-  };
-  return { tui, terminal, composer, frame, key, click, ready, get popup() { assert.ok(popup); return popup; } };
 }
 
 /** Mock timers tick in whole steps, so each second is one scheduler advance. */
@@ -177,168 +124,6 @@ async function successfulRequest(h: ReturnType<typeof makeHost>): Promise<void> 
   await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
   await h.fire("agent_settled", { aborted: false }, h.ctx);
 }
-
-test("goal popup controls use live state, persist pause and resume, and only clear paused or completed goals", async t => {
-  const h = makeHost(t), ui = popupHost(h);
-  await h.tool("create", { objective: "keep this objective and budget", token_budget: 100 });
-  tick(t, 3);
-  const opened = h.command("");
-  const initial = await ui.ready();
-  assert.match(initial, /\[Pause\]/);
-  assert.doesNotMatch(initial, /\[Resume\]|\[Clear\]/);
-  assert.match(ui.click("[Pause]"), /Paused[\s\S]*\[Resume\].*\[Clear\]/);
-  let goal = (await h.tool("get")).details.goal;
-  assert.equal(goal.status, "paused");
-  assert.equal(goal.timeUsedSeconds, 3);
-  assert.equal(h.entries.at(-1)?.data.action, "status");
-  const sent = h.sent.length;
-  tick(t, 5);
-  assert.equal(h.sent.length, sent, "pausing never queues another goal continuation");
-  assert.doesNotMatch(ui.click("[Edit]"), /\[Pause\]|\[Resume\]|\[Clear\]/, "draft editing hides lifecycle controls");
-  ui.click("[Cancel]");
-  assert.match(ui.click("[Resume]"), /Pursuing[\s\S]*\[Pause\]/);
-  goal = (await h.tool("get")).details.goal;
-  assert.equal(goal.status, "active");
-  assert.equal(goal.objective, "keep this objective and budget");
-  assert.equal(goal.tokenBudget, 100);
-  assert.equal(goal.timeUsedSeconds, 3, "resume excludes time spent paused");
-  assert.equal(h.lastStatus(), "Pursuing goal (0 / 100)");
-  ui.click("[Pause]");
-  ui.click("[Clear]", () => { void h.command("resume"); });
-  assert.equal((await h.tool("get")).details.goal.status, "active", "a stale Clear target cannot clear a resumed goal");
-  assert.doesNotMatch(ui.frame().join("\n"), /\[Clear\]/);
-  await h.tool("update", { status: "blocked" });
-  assert.match(ui.frame().join("\n"), /\[Pause\].*\[Resume\]/);
-  assert.doesNotMatch(ui.frame().join("\n"), /\[Clear\]/, "blocked is not an implicit pause");
-  ui.click("[Pause]");
-  ui.click("[Clear]");
-  await opened;
-  assert.equal((await h.tool("get")).details.goal, null);
-  assert.equal(h.entries.at(-1)?.data.action, "clear");
-  assert.equal(ui.tui.hasOverlay(), false);
-  assert.equal(ui.composer.focused, true, "clear restores focus instead of refocusing the disposed popup");
-  await h.command("complete then clear");
-  const reopened = h.command("");
-  await ui.ready();
-  await h.tool("update", { status: "complete" });
-  const completed = ui.frame().join("\n");
-  assert.match(completed, /\[Clear\]/);
-  assert.doesNotMatch(completed, /\[Pause\]|\[Resume\]/);
-  ui.click("[Clear]");
-  await reopened;
-  assert.equal((await h.tool("get")).details.goal, null);
-  assert.equal(ui.composer.focused, true);
-  assert.equal(ui.composer.getValue(), "keep the main input");
-});
-
-test("goal popup keeps live usage, edits through native input and leaves Cancel and close read-only", async t => {
-  const h = makeHost(t), ui = popupHost(h);
-  await h.tool("create", { objective: "\u001b]52;c;Y2xpcGJvYXJk\u0007original objective", token_budget: 100 });
-  tick(t, 3);
-  const original = (await h.tool("get")).details.goal;
-  const entries = h.entries.length, sent = h.sent.length;
-  const custom = t.mock.method(h.ctx.ui, "custom");
-  h.events.emit("metis:goal-open", {});
-  h.events.emit("metis:goal-open", {});
-  assert.match(await ui.ready(), /Pursuing · Elapsed: 3s/);
-  assert.equal(ui.popup.render(90).length, 28, "even short goals fill the same 70% viewport as subagents");
-  assert.equal(custom.mock.calls.length, 1, "repeated clicks keep one popup");
-  ui.key("readonly text must not edit");
-  ui.click("[Edit]");
-  assert.match(ui.click("[Editing]"), /\[Cancel\].*\[Save\]/);
-  assert.equal(ui.popup.render(90).length, 28, "editing retains the full viewport");
-  assert.doesNotMatch(ui.popup.render(90).join("\n"), /\u001b\]52;/, "goal data cannot inject terminal controls through Editor prefill");
-  ui.key("draft to discard");
-  assert.match(ui.click("[Save]", () => ui.tui.handleTerminalInput("\u001b")), /original objective/);
-  ui.click("[Edit]");
-  ui.key("another cancelled draft");
-  ui.click("[Cancel]");
-  assert.equal(h.entries.length, entries);
-  assert.equal(h.sent.length, sent, "viewing and cancelling never queue a model turn");
-  ui.click("[Edit]");
-  assert.ok(ui.popup.render(90).some(line => line.includes(CURSOR_MARKER)), "editing forwards focus for the IME cursor");
-  ui.click("original objective");
-  assert.ok(ui.tui.isOverlayFocused(), "clicking Editor does not steal the popup's Escape/Save keys");
-  ui.key("\u001b[F");
-  ui.key("\u0015");
-  ui.key("新的目标👩‍🔬");
-  ui.key("\r");
-  const pasted = Array.from({ length: 12 }, (_, i) => `step ${i}`).join("\n");
-  ui.key(`\u001b[200~${pasted}\u001b[201~`);
-  ui.click("[Save]");
-  const saved = (await h.tool("get")).details.goal;
-  assert.equal(saved.objective, `新的目标👩‍🔬\n${pasted}`, "Save expands native paste markers and preserves newlines");
-  for (const field of ["threadId", "createdAt", "tokensUsed", "tokenBudget", "status"]) assert.equal(saved[field], original[field], field);
-  assert.equal(saved.timeUsedSeconds, 3, "editing accounts elapsed time without resetting it");
-  assert.equal(h.entries.at(-1)?.data.action, "edit");
-  ui.terminal.rows = 12;
-  assert.match(ui.click("[Edit]"), /\[Editing\].*\[Cancel\].*\[Save\]/);
-  assert.ok(ui.popup.render(90).some(line => line.includes(CURSOR_MARKER)), "resize keeps the editor cursor, not just the toolbar");
-  for (const width of [1, 4, 5, 7, 12, 90]) {
-    const rows = ui.popup.render(width);
-    assert.ok(rows.length <= 8 && rows.every(row => visibleWidth(row) <= width), "narrow overlays stay inside their viewport");
-  }
-  ui.click("step 10");
-  ui.key("X");
-  ui.click("[Save]");
-  assert.equal((await h.tool("get")).details.goal.objective, `新的目标👩‍🔬\n${pasted.replace("step 10", "Xstep 10")}`,
-    "clicking cropped editor content edits the displayed logical line");
-  assert.match(ui.key("\u001b[F"), /step 11/, "readonly End scrolls to the last goal line");
-  assert.doesNotMatch(ui.key("\u001b[H"), /step 11/, "readonly Home returns to the start");
-  ui.terminal.rows = 40;
-  tick(t, 2);
-  assert.match(ui.frame().join("\n"), /Elapsed: 5s/);
-  await h.tool("update", { status: "blocked" });
-  assert.match(ui.frame().join("\n"), /Blocked/);
-  tick(t, 2);
-  assert.match(ui.frame().join("\n"), /Elapsed: 5s/, "blocked time is not counted");
-  await h.tool("update", { status: "complete" });
-  assert.match(ui.frame().join("\n"), /Completed/);
-  ui.click("[X]");
-  assert.equal(ui.tui.hasOverlay(), false);
-  await nextTurn();
-  h.events.emit("metis:goal-open", {});
-  assert.match(await ui.ready(), /Completed · Elapsed: 5s/, "stopping the clock must retain the goal UI context");
-  ui.click("[X]");
-  assert.equal(ui.composer.focused, true);
-  assert.equal(ui.composer.getValue(), "keep the main input");
-});
-
-test("goal popup retains invalid and conflicting drafts and closes across branch changes and shutdown", async t => {
-  const h = makeHost(t), ui = popupHost(h);
-  await h.command("original");
-  const opened = h.command("");
-  await ui.ready();
-  ui.click("[Edit]");
-  ui.key("\u0015");
-  assert.match(ui.click("[Save]"), /must not be empty/);
-  assert.equal((await h.tool("get")).details.goal.objective, "original");
-  ui.key("x".repeat(4001));
-  assert.match(ui.click("[Save]"), /too long/);
-  assert.equal((await h.tool("get")).details.goal.objective, "original");
-  ui.key("\u0015");
-  ui.key("local draft");
-  h.ctx.ui.editor = async () => "external edit";
-  await h.command("edit");
-  assert.match(ui.click("[Save]"), /changed while editing/);
-  assert.equal((await h.tool("get")).details.goal.objective, "external edit");
-  ui.click("[Cancel]");
-  ui.click("[Edit]");
-  ui.key("will not save on navigation");
-  const branch = structuredClone(h.entries.at(-1)!.data);
-  h.ctx.sessionManager.getBranchMetadata = () => [{ type: "custom", customType: "goal", data: branch }];
-  await h.fire("session_tree", {}, h.ctx);
-  await opened;
-  assert.equal(ui.tui.hasOverlay(), false);
-  assert.equal((await h.tool("get")).details.goal.objective, "external edit");
-  h.events.emit("metis:goal-open", {});
-  await ui.ready();
-  ui.click("[Edit]");
-  ui.key("another unsaved draft");
-  await h.fire("session_shutdown", {}, h.ctx);
-  assert.equal(ui.tui.hasOverlay(), false);
-  assert.deepEqual(ui.popup.render(90), [], "disposed views cannot retain input targets");
-});
 
 test("agent editing requires a one-shot grant and preserves accounting and historical continuation snapshots", async t => {
   const h = makeHost(t);
@@ -422,7 +207,7 @@ test("agent edit grants cannot survive goal changes, restoration or shutdown, an
     await assert.rejects(() => h.tool("edit", { objective: "stale edit", edit_token: token }), /authoriz/i, scenario);
   }
   const h = makeHost(t);
-  h.ctx.mode = "tui";
+  h.ctx.mode = "native-ui";
   await h.command("agent-edit Keep the audit");
   assert.equal((await h.tool("get")).details.goal, null, "the command cannot create a goal");
   assert.match(h.notifications.at(-1) ?? "", /requires an active goal/);
@@ -1028,16 +813,19 @@ test("Goal Judge rules proposals, runs on_done gates, supports wait/unwait, Esc 
   await h.command("unwait");
   assert.match((h.sent.at(-1) as any).content, /unwait/);
 
-  // 4. Esc while Judge is running immediately aborts Judge and pauses Goal
+  // 4. Host abort signal while Judge is running immediately aborts Judge and pauses Goal
   verdicts.push(() => new Promise(resolve => {
     setTimeout(() => resolve({ text: "", toolTrace: [], tokensUsed: 0, durationMs: 5, modelId: "m", aborted: true }), 10);
   }));
+  const escAc = new AbortController();
+  (h.ctx as any).signal = escAc.signal;
   await h.fire("agent_start", {}, h.ctx);
   const escTurn = h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
   await nextTurn();
   assert.equal(h.lastStatus(), "Judging goal…");
-  h.sendTerminalInput("\x1b");
+  escAc.abort();
   await escTurn;
+  (h.ctx as any).signal = undefined;
   assert.equal((await h.tool("get")).details.goal.status, "paused");
 
   // 5. Replace failing gate with passing gate, resume, and approve done -> completes!
@@ -1057,55 +845,6 @@ test("Goal Judge rules proposals, runs on_done gates, supports wait/unwait, Esc 
     await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
   }
   assert.equal((await h.tool("get")).details.goal.status, "paused");
-});
-
-test("GoalJudgeViewer caps output at 500 lines and opens from clickable 1-line Judge summary", async t => {
-  const bigTurns = Array.from({ length: 40 }, (_, i) => ({
-    id: `t-${i}`,
-    goalId: "g1",
-    revision: 1,
-    round: i + 1,
-    mode: "normal" as const,
-    timestamp: 1000 + i,
-    packet: Array.from({ length: 25 }, (_, l) => `packet line ${i}-${l}`).join("\n"),
-    rawResponse: '{"verdict":"continue","reason":"keep going","next_step":"next"}',
-    verdict: { verdict: "continue" as const, reason: `reason ${i}`, next_step: `step ${i}` },
-    toolTrace: [{ toolName: "read", argsPreview: '{"path":"a.ts"}' }],
-    durationMs: 120,
-    tokensUsed: 40,
-    modelId: "openai/judge",
-  }));
-  const lines = formatJudgeViewerLines(bigTurns, "t-39", "/tmp/archive.jsonl", MAX_JUDGE_VIEWER_LINES);
-  assert.equal(lines.length, 500);
-  assert.match(lines.at(-1)!, /truncated at 500 lines.*\/tmp\/archive\.jsonl/);
-
-  const h = makeHost(t, {
-    runtime: {
-      judgeRunner: async () => ({
-        text: '{"verdict":"continue","reason":"Checked file","next_step":"Edit parser"}',
-        toolTrace: [{ toolName: "read", argsPreview: '{"path":"src/parser.ts"}' }],
-        tokensUsed: 55,
-        durationMs: 80,
-        modelId: "openai/judge",
-        aborted: false,
-      }),
-    },
-  });
-  const ui = popupHost(h);
-  await h.command("verify clickable judge viewer");
-  await h.fire("agent_start", {}, h.ctx);
-  await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
-  const summaryMsg = h.sent.find((m: any) => m.customType === "goal-judge-summary") as any;
-  assert.ok(summaryMsg);
-  const renderer = h.renderers.get("goal-judge-summary");
-  const comp = renderer(summaryMsg, { outputPad: 0 }, h.ctx.ui.theme);
-  comp.handleMouse({ type: "click", button: "left", x: 1, y: 0 });
-  const frame = await ui.ready();
-  assert.match(frame, /Goal Judge/);
-  assert.match(frame, /Checked file/);
-  assert.match(frame, /Edit parser/);
-  ui.click("[X]");
-  assert.equal(ui.tui.hasOverlay(), false);
 });
 
 test("Goal v2 regressions: gates, races, streaks, headless draft, waitBarrier reload, cursor scan, verdict streak, timeout", async t => {
@@ -1644,25 +1383,7 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
     "descendants of wrappers starting after 256 completions must not be buffered");
   assert.ok(typeof threeLevelRes?.details?.goalNestedResultDigests?.["cm-3l/1/1"] === "string");
 
-  // 9. Escape (onTerminalInput) AND native session.abort() (ctx.signal) cancel running gates and prevent terminal completion
-  let termListener: ((data: string) => unknown) | undefined;
-  const hGateEsc = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
-  hGateEsc.ctx.ui.onTerminalInput = (fn: (data: string) => unknown) => {
-    termListener = fn;
-    return () => { if (termListener === fn) termListener = undefined; };
-  };
-  await hGateEsc.command("cancel gate with esc");
-  await hGateEsc.command('gate add node -e "setTimeout(()=>process.exit(0),400)"');
-  await hGateEsc.fire("agent_start", {}, hGateEsc.ctx);
-  await hGateEsc.tool("update", { status: "complete" });
-  const endGateEsc = hGateEsc.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, hGateEsc.ctx);
-  await new Promise(r => setTimeout(r, 30));
-  assert.ok(termListener, "gate execution must register terminal Esc listener");
-  termListener!("\x1b");
-  await endGateEsc;
-  assert.equal((await hGateEsc.tool("get")).details.goal.status, "paused",
-    "pressing Esc while a passing completion gate runs must cancel it and pause instead of completing");
-
+  // 9. Native session.abort() (ctx.signal) cancels running gates and prevents terminal completion
   const hostAc = new AbortController();
   const hGateAbort = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
   (hGateAbort.ctx as any).signal = hostAc.signal;
@@ -1715,7 +1436,7 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   assert.deepEqual(judgeModes, ["breakout"], "first loop-guard self-abort must reach Judge in breakout mode");
 
   const guardEscAc = new AbortController();
-  let guardEscTerm: ((data: string) => unknown) | undefined;
+  let cancelNativeJudge: ((reason: string) => void) | undefined;
   const hGuardEsc = makeHost(t, {
     runtime: {
       judgeRunner: async ({ signal }) => new Promise((resolve) => {
@@ -1734,11 +1455,27 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
       }),
     },
   });
+  hGuardEsc.ctx.mode = "native-ui";
   (hGuardEsc.ctx as any).signal = guardEscAc.signal;
   (hGuardEsc.ctx as any).abort = () => guardEscAc.abort();
-  hGuardEsc.ctx.ui.onTerminalInput = (fn: (data: string) => unknown) => {
-    guardEscTerm = fn;
-    return () => { if (guardEscTerm === fn) guardEscTerm = undefined; };
+  const nativeBridges = new Map<string, any>();
+  hGuardEsc.ctx.ui[METIS_BRIDGE_REGISTRY_SYMBOL] = {
+    get: (id: string) => nativeBridges.get(id),
+    register: (bridge: any) => {
+      nativeBridges.set(bridge.id, bridge);
+      bridge.attach({
+        registerActionHandler: () => () => {},
+        registerCancellableOp: (_opId: string, onCancel: (reason: string) => void) => {
+          cancelNativeJudge = onCancel;
+          return () => { if (cancelNativeJudge === onCancel) cancelNativeJudge = undefined; };
+        },
+        setWorking: () => {},
+        openView: () => ({ viewId: "goal", generation: 1 }),
+        patchView: () => 1,
+        closeView: () => {},
+      });
+      return () => nativeBridges.delete(bridge.id);
+    },
   };
   await hGuardEsc.command("esc cancels judge after loop-guard self-abort");
   await hGuardEsc.fire("agent_start", {}, hGuardEsc.ctx);
@@ -1751,11 +1488,11 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   assert.equal(guardEscAc.signal.aborted, true);
   const endGuardEsc = hGuardEsc.fire("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] }, hGuardEsc.ctx);
   await new Promise(r => setTimeout(r, 30));
-  assert.ok(guardEscTerm, "Judge must still register terminal Esc listener after loop-guard self-abort");
-  guardEscTerm!("\x1b");
+  assert.ok(cancelNativeJudge, "Judge must register native cancellable op after loop-guard self-abort");
+  cancelNativeJudge!("escape");
   await endGuardEsc;
   assert.equal((await hGuardEsc.tool("get")).details.goal.status, "paused",
-    "pressing Esc during Judge after loop-guard self-abort must cancel Judge and pause Goal");
+    "native Esc cancel during Judge after loop-guard self-abort must cancel Judge and pause Goal");
 
   // Direct and nested image reads persist bounded digests without journaling raw image data.
   const directImgRes = await h8.fire("tool_result", {

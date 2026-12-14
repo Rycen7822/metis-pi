@@ -354,21 +354,33 @@ describe("ask_user_question.execute — native mode dispatch", () => {
 		expect(result?.content[0]).toMatchObject({ text: expect.stringContaining('"Which?"="B"') });
 	});
 
-	it("uses custom rendering in TUI mode even when select is available", async () => {
+	it("routes non-native TUI mode to select/input dialogs instead of custom rendering", async () => {
 		const tool = register();
-		const custom = vi.fn(async () => ({
-			cancelled: false,
-			answers: [{ questionIndex: 0, question: "Which?", kind: "option", answer: "A" }],
-		}));
-		const select = vi.fn(async () => "should-not-be-called");
+		const custom = vi.fn(async () => ({ answers: [], cancelled: true }));
+		const select = vi.fn(async (_t: string, options: string[]) => options[0]);
 		const ctx = createMockCtx({
 			hasUI: true,
 			mode: "tui",
 			ui: { custom: custom as never, select: select as never } as never,
 		});
 		const r = await run(tool, SINGLE, ctx);
-		expect(custom).toHaveBeenCalledOnce();
-		expect(select).not.toHaveBeenCalled();
+		expect(select).toHaveBeenCalledOnce();
+		expect(custom).not.toHaveBeenCalled();
 		expect(r?.content[0]).toMatchObject({ text: expect.stringContaining('"Which?"="A"') });
+	});
+
+	it("routes native-ui mode to openDecision instead of select/custom", async () => {
+		const tool = register();
+		const openDecision = vi.fn(async () => ({ values: { "q:0": "B" } }));
+		const select = vi.fn(async () => "should-not-be-called");
+		const ctx = createMockCtx({
+			hasUI: true,
+			mode: "native-ui",
+			ui: { openDecision: openDecision as never, select: select as never } as never,
+		});
+		const r = await run(tool, SINGLE, ctx);
+		expect(openDecision).toHaveBeenCalledOnce();
+		expect(select).not.toHaveBeenCalled();
+		expect(r?.content[0]).toMatchObject({ text: expect.stringContaining('"Which?"="B"') });
 	});
 });

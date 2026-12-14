@@ -330,45 +330,6 @@ export function computeWriteDiff(
   return { kind: "update", rows: built.rows, added: built.added, removed: built.removed };
 }
 
-/** Offloads heavy Myers line diffs to the shared `metis_serve_ipc` daemon, falling back to JS if unavailable. */
-export async function buildDiffRowsAsync(
-  beforeText: string,
-  afterText: string,
-): Promise<{ rows: DiffRow[]; added: number; removed: number } | undefined> {
-  const addon = loadNativeAddon();
-  if (addon) {
-    try {
-      const res = JSON.parse(addon.writeDiffRowsJson(toWellFormedUtf8(beforeText), toWellFormedUtf8(afterText))) as {
-        ok: boolean;
-        rows?: DiffRow[];
-        added?: number;
-        removed?: number;
-      };
-      if (!res.ok) return undefined;
-      return { rows: res.rows ?? [], added: res.added ?? 0, removed: res.removed ?? 0 };
-    } catch {}
-  }
-  const client = getSharedHelperClient();
-  if (client) {
-    try {
-      const res = await client.request<{
-        ok: boolean;
-        rows?: DiffRow[];
-        added?: number;
-        removed?: number;
-      }>("write_diff_rows", {
-        before: toWellFormedUtf8(beforeText),
-        after: toWellFormedUtf8(afterText),
-      });
-      if (!res.ok) return undefined;
-      return { rows: res.rows ?? [], added: res.added ?? 0, removed: res.removed ?? 0 };
-    } catch {
-      // Fall back to in-process diff below.
-    }
-  }
-  return buildDiffRows(beforeText, afterText);
-}
-
 /** Offloads post-write file snapshot + Myers diff to `metis_serve_ipc` off the Node event loop. */
 export async function computeWriteDiffFileAsync(
   pre: WriteSnapshot | undefined,

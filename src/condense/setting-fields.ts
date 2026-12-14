@@ -1,11 +1,8 @@
-// Scalar settings fields shared by the SettingsList overlay (settings.ts) and
+// Scalar settings fields shared by the native settings form (settings.ts) and
 // the /pruner command verbs (commands.ts). Each row is one config location
 // with its option cycle, raw-string parsing and description text. Config owns
-// the legal fields, values and typed accessors. The two entry
-// points keep their own illegal-value policy — the overlay stores
-// `fallbackValue(row)`, a command reports an error and saves nothing — so
-// `parseScalar` only answers legality. Complex shapes (model picker, protected
-// lists) keep their dedicated code in settings.ts.
+// the legal fields, values and typed accessors; `parseScalar` only answers
+// legality. Complex shapes (model picker, protected lists) stay in settings.ts.
 
 import type { ContextPruneConfig } from "./types.ts";
 import {
@@ -319,11 +316,6 @@ export function displayValue(row: ScalarRow, config: ContextPruneConfig): string
   return row.options.some((option) => option.value === raw)
     ? raw
     : defaultPreset(row.options, readScalarConfig(DEFAULT_CONFIG, row.path));
-}
-
-/** Value the overlay stores when `parseScalar` rejects a raw string. */
-export function fallbackValue(row: ScalarRow): ScalarValue {
-  return scalarConfigKind(row.path) === "boolean" ? false : readScalarConfig(DEFAULT_CONFIG, row.path);
 }
 
 export function writeScalar(config: ContextPruneConfig, row: ScalarRow, value: ScalarValue): ContextPruneConfig {

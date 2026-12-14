@@ -39,14 +39,6 @@ export interface NativePdfExtractResult {
 	supported: boolean;
 }
 
-export interface NativeSsrfCheckResult {
-	allowed: boolean;
-	normalizedIp: string;
-	family: 4 | 6;
-	reason?: string;
-	fakeIpHint?: boolean;
-}
-
 export interface NativeFetchExtractParams {
 	url: string;
 	headers?: Record<string, string>;
@@ -707,34 +699,6 @@ export async function extractPdfWithNativeWorker(
 		if (tempPath && !tempOwnedByWorker) {
 			await unlink(tempPath).catch(() => {});
 		}
-	}
-}
-
-export async function checkSsrfIpWithNativeWorker(
-	ip: string,
-	allowRanges?: string[],
-	options?: NativeWorkerCallOptions,
-): Promise<NativeSsrfCheckResult | null> {
-	if (options?.signal?.aborted) throw createAbortError();
-	try {
-		const raw = await sendWorkerRequest<unknown>(
-			"check_ssrf_ip",
-			{ ip, ...(allowRanges ? { allow_ranges: allowRanges } : {}) },
-			options,
-		);
-		if (!raw || typeof raw !== "object") return null;
-		const obj = raw as Record<string, unknown>;
-		if (typeof obj.allowed !== "boolean" || typeof obj.normalizedIp !== "string") return null;
-		return {
-			allowed: obj.allowed,
-			normalizedIp: obj.normalizedIp,
-			family: obj.family === 6 ? 6 : 4,
-			...(typeof obj.reason === "string" ? { reason: obj.reason } : {}),
-			...(obj.fakeIpHint === true ? { fakeIpHint: true } : {}),
-		};
-	} catch (err) {
-		if (options?.signal?.aborted || isAbortErr(err)) throw err;
-		return null;
 	}
 }
 

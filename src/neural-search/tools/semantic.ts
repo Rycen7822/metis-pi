@@ -9,8 +9,7 @@ import { SEMANTIC_EXECUTABLE } from "../runtime/catalog.mjs";
 import { ensureSemanticRuntime } from "../runtime/install.mjs";
 import { HOME_DIR, scanOptOutReason } from "../native/paths.ts";
 import type { SearchRuntime } from "../session.ts";
-import { safeText, toolBullet } from "../../presentation/terminal-text.ts";
-import { CollapsedText, renderTextResult } from "../ui/render.ts";
+import { safeText } from "../../presentation/terminal-text.ts";
 import {
   buildSearchArgv,
   DIAGNOSTIC_BYTES,
@@ -114,12 +113,6 @@ export function createSemanticAction(runtime: SearchRuntime, toolName: string): 
           structuredContent: { ...details, results, diagnostics: wire.stderr || null } };
       } finally { clearTimeout(timer); }
     },
-    renderCall(args, theme, context) {
-      const bullet = toolBullet(context, theme);
-      return new CollapsedText(`${bullet} ${theme.fg("toolTitle", theme.bold("Semantic"))} `
-        + theme.fg("text", safeText(`${args.query ?? ""} in ${args.path ?? "."}`)), "", theme.fg("muted", "..."));
-    },
-    renderResult: renderTextResult,
   };
 }
 

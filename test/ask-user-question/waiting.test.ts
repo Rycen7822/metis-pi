@@ -1,10 +1,8 @@
-import { getKeybindings } from "@earendil-works/pi-tui";
 import { createMockCtx, createMockPi } from "./support/index.ts";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { buildQuestionnaireResponse, registerAskUserQuestionTool } from "../../src/ask-user-question/ask-user-question.ts";
 import { ASK_USER_BLOCKED_EVENT } from "../../src/ask-user-question/events.ts";
 import { runRpcQuestionnaire } from "../../src/ask-user-question/rpc-fallback.ts";
-import type { QuestionnaireSessionComponent } from "../../src/ask-user-question/state/questionnaire-session.ts";
 import type { QuestionParams } from "../../src/ask-user-question/tool/types.ts";
 import { waitForQuestionnaire } from "../../src/ask-user-question/tool/wait.ts";
 
@@ -12,37 +10,30 @@ const questions = [{ question: "Which approach?", header: "Approach", options: [
 	{ label: "First", description: "First approach" },
 	{ label: "Second", description: "Second approach" },
 ] }];
-const theme = {
-	fg: (_: string, text: string) => text,
-	bg: (_: string, text: string) => text,
-	bold: (text: string) => text,
-	strikethrough: (text: string) => text,
-};
 
-function start(mode: "tui" | "rpc", waitMode: QuestionParams["mode"]) {
+function start(mode: "native-ui" | "rpc", waitMode: QuestionParams["mode"]) {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	const { pi, captured } = createMockPi();
-	// Hidden registration avoids the unrelated session prewarm timer in this fixture.
 	registerAskUserQuestionTool(pi, "hidden");
 	const controller = new AbortController();
 	let opened!: () => void;
 	const ready = new Promise<void>(resolve => { opened = resolve; });
-	let component!: QuestionnaireSessionComponent;
-	let reply!: (value: string | undefined) => void;
+	let nativeReply!: (value: Record<string, unknown> | undefined) => void;
+	let rpcReply!: (value: string | undefined) => void;
 	const ctx = createMockCtx({ hasUI: true, mode, ui: {
-		custom: vi.fn(factory => new Promise(resolve => {
-			component = factory(
-				{ requestRender() {}, terminal: { columns: 120, rows: 24 }, hasOverlay: () => false },
-				theme, getKeybindings(), resolve,
-			);
-			opened();
-		})) as never,
+		openDecision: vi.fn((_payload: unknown, options?: { signal?: AbortSignal }) =>
+			new Promise<Record<string, unknown> | undefined>(resolve => {
+				nativeReply = resolve;
+				options?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+				opened();
+			}),
+		) as never,
 		select: vi.fn((_title, _options, options) => new Promise<string | undefined>(resolve => {
-			reply = resolve;
+			rpcReply = resolve;
 			options?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
 			opened();
 		})),
-	} });
+	} as never });
 	const pending = captured.tools.get("ask_user_question")!.execute(
 		"wait-mode", { questions, ...(waitMode ? { mode: waitMode } : {}) }, controller.signal, undefined, ctx,
 	);
@@ -51,13 +42,19 @@ function start(mode: "tui" | "rpc", waitMode: QuestionParams["mode"]) {
 		await Promise.resolve(pending).catch(() => {});
 		vi.useRealTimers();
 	});
-	return { pending, ready, controller, captured,
-		submit: () => mode === "tui" ? component.handleInput("\r") : reply("1. First — First approach"),
-		cancel: () => mode === "tui" ? component.handleInput("\x1b") : reply(undefined),
+	return {
+		pending,
+		ready,
+		controller,
+		captured,
+		submit: () => mode === "native-ui"
+			? nativeReply({ values: { "q:0": "First" } })
+			: rpcReply("1. First — First approach"),
+		cancel: () => mode === "native-ui" ? nativeReply({ cancelled: true }) : rpcReply(undefined),
 	};
 }
 
-it.each(["tui", "rpc"] as const)("skip dismisses %s only at ten minutes and clears the blocked lifecycle", async mode => {
+it.each(["native-ui", "rpc"] as const)("skip dismisses %s only at ten minutes and clears the blocked lifecycle", async mode => {
 	const call = start(mode, "skip");
 	await call.ready;
 	let settled = false;
@@ -86,7 +83,7 @@ it.each([undefined, "blocking"] as const)("%s mode keeps waiting past ten minute
 	expect((await call.pending)?.details).toMatchObject({ cancelled: false, answers: [{ answer: "First" }] });
 });
 
-it.each(["tui", "rpc"] as const)("a %s answer before the skip deadline keeps its normal envelope and removes the timer", async mode => {
+it.each(["native-ui", "rpc"] as const)("a %s answer before the skip deadline keeps its normal envelope and removes the timer", async mode => {
 	const call = start(mode, "skip");
 	await call.ready;
 	await vi.advanceTimersByTimeAsync(599_999);
@@ -97,7 +94,7 @@ it.each(["tui", "rpc"] as const)("a %s answer before the skip deadline keeps its
 	expect(vi.getTimerCount()).toBe(0);
 });
 
-it.each(["tui", "rpc"] as const)("a %s decline is not reported as a timeout", async mode => {
+it.each(["native-ui", "rpc"] as const)("a %s decline is not reported as a timeout", async mode => {
 	const call = start(mode, "skip");
 	await call.ready;
 	call.cancel();
@@ -106,7 +103,7 @@ it.each(["tui", "rpc"] as const)("a %s decline is not reported as a timeout", as
 	expect(vi.getTimerCount()).toBe(0);
 });
 
-it.each(["tui", "rpc"] as const)("tool cancellation aborts a skipped %s wait rather than continuing normally", async mode => {
+it.each(["native-ui", "rpc"] as const)("tool cancellation aborts a skipped %s wait rather than continuing normally", async mode => {
 	const call = start(mode, "skip");
 	await call.ready;
 	const rejected = expect(call.pending).rejects.toThrow();

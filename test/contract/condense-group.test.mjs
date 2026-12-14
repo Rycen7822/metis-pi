@@ -323,7 +323,7 @@ test("group semantic members survive independent and shared chain consumption", 
 test("Native and OCC retain surviving group ownership after completion, cancellation or failure", async t => {
   for (const occ of [false, true]) for (const outcome of ["completed", "cancelled", "failed"])
     await t.test(`${occ ? "OCC" : "Native"} ${outcome}`, async t => {
-      const f = await groupFixture(t, { mode: "tui", capacity: occ }), { old, active } = await history(f);
+      const f = await groupFixture(t, { mode: "native-ui", capacity: occ }), { old, active } = await history(f);
       await warmUntilAttempt(f);
       assert.equal(summaries(f).length, 1);
       if (occ) {

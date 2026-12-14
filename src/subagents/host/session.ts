@@ -5,7 +5,6 @@ import { isDeepStrictEqual } from "node:util";
 import {
   hasTrustRequiringProjectResources,
   ProjectTrustStore,
-  SettingsManager,
   type AgentBeforeSettleEvent,
   type TurnEndEvent,
   type ExtensionAPI,
@@ -15,11 +14,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { isDaemonIdle, RuntimeError, SubagentClient } from "./client.ts";
 import type { RuntimePackage } from "./runtime-package.ts";
-import type { AgentInspection, SubagentViewer } from "../ui/viewer.ts";
-import type { subagentWidget as SubagentWidgetFn } from "../ui/widget.ts";
 import { activeAgents, cleanLabel as cleanName, isActiveAgent, type WidgetAgent } from "./agent-summary.ts";
-import type { AppearanceConfig } from "../../appearance/config.ts";
-import { requestEmbeddedPresentation } from "../../appearance/transcript/embedded.ts";
 import { installSamplingMailbox } from "./sampling.ts";
 import { readBranchCustomEntries, readHistoryEntries } from "../../session-history.ts";
 import { ensureNativeBridge as ensureRegisteredBridge, isNativeUiMode } from "../../tui-host/metis-bridges/native-hook.ts";
@@ -85,19 +80,11 @@ interface ReceiptProof extends Ticket {
 }
 const digest = (content: unknown) => createHash("sha256").update(JSON.stringify(content)).digest("hex");
 
-export interface SubagentTuiUi {
-  subagentWidget: typeof SubagentWidgetFn;
-  WIDGET_FRAME_MS: number;
-  SubagentViewer: typeof SubagentViewer;
-}
-
 /** Owns one frontend lease. The daemon remains the sole owner of agents and runs. */
 export class SubagentSession {
   private readonly pi: ExtensionAPI;
   private readonly runtime: RuntimePackage;
   private readonly agentDir: string;
-  private readonly readAppearance: () => AppearanceConfig;
-  private readonly tuiUi?: SubagentTuiUi;
   private readonly client: SubagentClient;
   private readonly watchAbort = new AbortController();
   private watching?: Promise<void>;
@@ -110,9 +97,6 @@ export class SubagentSession {
   private chain: Promise<unknown> = Promise.resolve();
   private readonly sessionId: string;
   private ctx: ExtensionContext;
-  private widgetTimer?: ReturnType<typeof setInterval>;
-  private widgetRefresh?: () => void;
-  private viewerAbort?: AbortController;
   private observed = new Set<string>();
   private claims = new Set<string>();
   private samplingClaim?: Claim;
@@ -174,15 +158,10 @@ export class SubagentSession {
     runtime: RuntimePackage,
     ctx: ExtensionContext,
     agentDir: string,
-    /** Re-reads appearance preferences on demand; the entry owns config IO. */
-    readAppearance: () => AppearanceConfig,
-    tuiUi?: SubagentTuiUi,
   ) {
     this.pi = pi;
     this.runtime = runtime;
     this.agentDir = agentDir;
-    this.readAppearance = readAppearance;
-    this.tuiUi = tuiUi;
     this.ctx = ctx;
     this.sessionId = ctx.sessionManager.getSessionId();
     const binding = [...readBranchCustomEntries(ctx.sessionManager, BINDING)].findLast(
@@ -229,92 +208,12 @@ export class SubagentSession {
     return !this.closed && this.ctx.sessionManager.getSessionId() === this.sessionId;
   }
   private renderWidget() {
-    if (isNativeUiMode(this.ctx)) {
-      this.ensureNativeBridge()?.updateSnapshot({
-        agents: this.agents,
-        notices: this.lastNotices,
-        unconfirmedDeliveries: this.unconfirmed,
-      });
-      return;
-    }
-    if (this.ctx.mode !== "tui") return;
-    if (!activeAgents(this.agents).length) {
-      if (this.widgetTimer) {
-        clearInterval(this.widgetTimer);
-        this.widgetTimer = undefined;
-        this.widgetRefresh = undefined;
-        this.ctx.ui.setWidget("metis-subagents", undefined);
-      }
-      return;
-    }
-    if (this.widgetTimer) {
-      this.widgetRefresh?.();
-      return;
-    }
-    const animate = this.readAppearance().working.animation && process.env.NO_COLOR === undefined;
-    const installWidget = ({ subagentWidget, WIDGET_FRAME_MS }: Pick<SubagentTuiUi, "subagentWidget" | "WIDGET_FRAME_MS">) => {
-      if (!this.valid() || this.ctx.mode !== "tui" || this.widgetTimer || !activeAgents(this.agents).length) return;
-      this.ctx.ui.setWidget(
-        "metis-subagents",
-        (tui, theme) => {
-          this.widgetRefresh = () => tui.requestRender();
-          return subagentWidget(
-            theme,
-            () => this.agents,
-            (id) => {
-              void this.openViewer(id);
-            },
-            animate,
-          );
-        },
-        { placement: "aboveEditor" },
-      );
-      // Keep elapsed time current when motion is disabled.
-      this.widgetTimer = setInterval(() => this.widgetRefresh?.(), animate ? WIDGET_FRAME_MS : 1000);
-      this.widgetTimer.unref();
-    };
-    if (this.tuiUi) {
-      installWidget(this.tuiUi);
-    } else {
-      void import("../ui/widget.ts").then(installWidget);
-    }
-  }
-  private async openViewer(agentId: string, saved?: WidgetAgent) {
-    if (!this.valid()) return;
-    if (isNativeUiMode(this.ctx)) {
-      await this.ensureNativeBridge()?.open({ agentId });
-      return;
-    }
-    if (this.ctx.mode !== "tui" || this.viewerAbort) return;
-    if (!saved && !activeAgents(this.agents).some(agent => agent.id === agentId)) {
-      this.ctx.ui.notify("Subagent is not running", "info");
-      return;
-    }
-    const abort = new AbortController();
-    this.viewerAbort = abort;
-    let viewer: SubagentViewer | undefined;
-    try {
-      const ViewerClass = this.tuiUi?.SubagentViewer ?? (await import("../ui/viewer.ts")).SubagentViewer;
-      const presentation = requestEmbeddedPresentation(this.pi.events);
-      if (!this.valid() || abort.signal.aborted) return;
-      await this.ctx.ui.custom<undefined>(
-        (tui, theme, keys, done) =>
-          (viewer = new ViewerClass({
-            agentId, theme, tui, keys, done, abort, presentation,
-            inspect: async (id, after, signal) =>
-              (await this.client.call("pi_view", { agent_id: id, after }, signal)) as unknown as AgentInspection,
-            appearance: this.readAppearance(), agentSource: () => saved ? [saved] : this.agents, live: !saved,
-            settings: SettingsManager.inMemory(this.pi.getSettings()),
-          })),
-        { overlay: true, overlayOptions: { anchor: "center", width: "90%", maxHeight: "70%" } },
-      );
-    } catch (error) {
-      if (this.valid()) this.ctx.ui.notify(`Subagent view failed: ${String(error)}`, "warning");
-    } finally {
-      viewer?.dispose();
-      abort.abort();
-      if (this.viewerAbort === abort) this.viewerAbort = undefined;
-    }
+    if (!isNativeUiMode(this.ctx)) return;
+    this.ensureNativeBridge()?.updateSnapshot({
+      agents: this.agents,
+      notices: this.lastNotices,
+      unconfirmedDeliveries: this.unconfirmed,
+    });
   }
   private async callAnswerAgent(agentId: string, uiRequestId: string, answer: string | boolean) {
     const res = await this.client.call("subagents_answer_agent", {
@@ -927,10 +826,7 @@ export class SubagentSession {
       await bridge?.open({ agentId: initialId });
       return;
     }
-    if (ctx.mode !== "tui") { ctx.ui.notify(entries.join("\n"), "info"); return; }
-    const selected = await ctx.ui.select(`Subagents · ${snapshot.total}${snapshot.omitted ? ` · ${snapshot.omitted} more not shown` : ""}`, entries);
-    const agent = agents[entries.indexOf(selected ?? "")];
-    if (agent) await this.openViewer(agent.id, isActiveAgent(agent) ? undefined : agent);
+    ctx.ui.notify(entries.join("\n"), "info");
   }
   activeSummary(): { count: number; ids: string[] } {
     if (this.closed) return { count: 0, ids: [] };
@@ -940,12 +836,8 @@ export class SubagentSession {
   async close() {
     if (this.closed) return;
     this.closed = true; this.releaseSampling?.(); this.watchAbort.abort();
-    if (this.widgetTimer) clearInterval(this.widgetTimer);
-    this.widgetTimer = undefined; this.widgetRefresh = undefined;
-    this.viewerAbort?.abort();
     this.nativeBridge?.onSessionTransition("session_shutdown");
     this.nativeBridge = undefined;
-    if (this.ctx.mode === "tui") this.ctx.ui.setWidget("metis-subagents", undefined);
     this.ctx.ui.setStatus("metis-subagent-recovery", undefined);
     await this.client.close(); await this.watching;
   }

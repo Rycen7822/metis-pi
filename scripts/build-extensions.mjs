@@ -331,8 +331,6 @@ const INLINE_DYNAMIC_TARGETS = new Set([
 
 const IMPORT_CALL_RE = /\bimport\(\s*(["'])([^"']+)\1\s*\)/g;
 const CLASSIC_TUI_FILES = new Set([
-  "src/goal/view.ts",
-  "src/btw/view.ts",
   "src/appearance/transcript/embedded-host.ts",
   "@earendil-works/pi-tui",
 ]);
@@ -345,8 +343,6 @@ function bucketForPath(rel) {
   if (rel.startsWith("src/mcp/")) return "mcp";
   if (
     CLASSIC_TUI_FILES.has(rel) ||
-    rel.startsWith("src/subagents/ui/") ||
-    rel.startsWith("src/ask-user-question/state/") ||
     (rel.startsWith("src/appearance/") && rel !== "src/appearance/config.ts")
   ) {
     return "classic-tui";

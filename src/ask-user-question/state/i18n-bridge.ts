@@ -21,7 +21,8 @@
  */
 
 import { SENTINEL_LABELS } from "../tool/types.ts";
-import type { SentinelKind } from "./row-intent.ts";
+
+export type SentinelKind = "other" | "next";
 
 export const I18N_NAMESPACE = "@juicesharp/rpiv-ask-user-question";
 

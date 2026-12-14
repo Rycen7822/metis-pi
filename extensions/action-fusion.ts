@@ -8,17 +8,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { resolveNativeMutationPath } from "../src/file-changes/path.ts";
 export { resolveNativeMutationPath } from "../src/file-changes/path.ts";
-import { lazyModule, lazyRequireSync } from "../src/lazy-extension.ts";
+import { lazyModule } from "../src/lazy-extension.ts";
 
 const loadActionFusion = lazyModule(() => import("../src/execution/action-fusion.ts"));
 const loadActionFusionCommand = lazyModule(() => import("../src/execution/action-fusion-command.ts"));
 const loadFileDiff = lazyModule(() => import("../src/file-changes/diff.ts"));
-const loadPiTui = lazyRequireSync<typeof import("@earendil-works/pi-tui")>(
-  import.meta.url,
-  "@earendil-works/pi-tui",
-  typeof require === "function" ? require : undefined,
-);
-const loadTextSync = () => loadPiTui().Text;
 
 const THEN_RUN_SCHEMA = Type.Optional(
   Type.Object(
@@ -35,9 +29,10 @@ const THEN_RUN_SCHEMA = Type.Optional(
 );
 
 function wrapNative<P extends TProperties, D, S>(base: ToolDefinition<TObject<P>, D, S>) {
+  const { renderCall: _rc, renderResult: _rr, ...rest } = base;
   const parameters = Type.Object({ ...base.parameters.properties, then_run: THEN_RUN_SCHEMA });
   return defineTool({
-    ...base,
+    ...rest,
     parameters,
     prepareArguments(args) {
       const prepared = base.prepareArguments?.(args) ?? args;
@@ -64,11 +59,18 @@ function wrapNative<P extends TProperties, D, S>(base: ToolDefinition<TObject<P>
             ctx,
           );
           if (!before || !diff || typeof raw.content !== "string") return result;
+          const oversizedExpected = Buffer.byteLength(raw.content, "utf8") > diff.MAX_SNAPSHOT_BYTES;
+          const metisWriteDiff = await diff.computeWriteDiffFileAsync(
+            before,
+            path,
+            oversizedExpected ? undefined : raw.content,
+            oversizedExpected,
+          );
           return {
             ...result,
             details: {
               ...(result.details && typeof result.details === "object" ? result.details : {}),
-              metisWriteDiff: diff.computeWriteDiff(before, diff.snapshotFile(path), raw.content),
+              metisWriteDiff,
             },
           };
         },
@@ -79,21 +81,12 @@ function wrapNative<P extends TProperties, D, S>(base: ToolDefinition<TObject<P>
         onUpdate,
       });
     },
-    renderCall: (args, theme, context) => base.renderCall!(args as Static<TObject<P>>, theme, context as never),
-    renderResult: (result, options, theme, context) => {
-      if (result.details && typeof result.details === "object" && "metisActionFusion" in result.details) {
-        const Text = loadTextSync();
-        return new Text(result.content.filter(b => b.type === "text").map(b => b.text).join("\n"), 0, 0);
-      }
-      return base.renderResult!(result as never, options, theme, context as never);
-    },
   } satisfies ToolDefinition<typeof parameters, unknown, S>);
 }
 
 export function createNativeFusionTool(name: "edit" | "write", cwd: string) {
   return name === "write" ? wrapNative(createWriteToolDefinition(cwd)) : wrapNative(createEditToolDefinition(cwd));
 }
-
 
 export default function actionFusion(pi: ExtensionAPI): void {
   const owned = new Set<string>();

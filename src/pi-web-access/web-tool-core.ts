@@ -8,7 +8,6 @@ import { runWithProxy } from "./proxy-transport.ts";
 // WebToolCoreHost hook. This module must stay free of runtime imports from
 // index.ts, curator/summary/activation modules, and @earendil-works/* packages.
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { KeyId } from "@earendil-works/pi-tui";
 import pLimit from "p-limit";
 import type { ExtractedContent, ExtractOptions } from "./content.ts";
 import { normalizeFetchContentParams, type FetchContentParams } from "./fetch-params.ts";
@@ -91,8 +90,8 @@ export interface WebSearchConfig {
 	commands?: Partial<Record<"websearch" | "curator" | "search" | "google-account", { enabled?: boolean }>>;
 	toolNames?: Partial<ToolNames>;
 	shortcuts?: {
-		curate?: KeyId;
-		activity?: KeyId;
+		curate?: string;
+		activity?: string;
 	};
 	ssrf?: {
 		/** CIDR ranges exempted from the SSRF guard (e.g. fake-IP proxy ranges). */

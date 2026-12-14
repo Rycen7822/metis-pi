@@ -1,5 +1,4 @@
 import type { InputEvent, InputEventResult } from "@earendil-works/pi-coding-agent";
-import type { AutocompleteItem, AutocompleteProvider } from "@earendil-works/pi-tui";
 import { SKILL_TOKEN_EOL, splitLeadingSkillHeads } from "./tokens.ts";
 
 export interface SkillSummary {
@@ -117,68 +116,4 @@ export function matchSkillContext(beforeCursor: string): SkillContext | null {
     return null; // cursor sits after a space with no new trigger typed yet
   }
   return { partial: rest, trigger, needle: body.startsWith("skill:") ? body.slice(6) : body };
-}
-
-const MAX_COMPLETION_ITEMS = 20;
-
-const buildCompletionItems = (ctx: SkillContext, skills: SkillSummary[]): AutocompleteItem[] => {
-  const needle = ctx.needle.toLowerCase();
-  const prefix = ctx.trigger === "/" ? "/skill:" : "￥";
-  return skills
-    .filter((skill) => needle.length === 0 || skill.name.toLowerCase().includes(needle))
-    .slice(0, MAX_COMPLETION_ITEMS)
-    .map((skill) => ({
-      value: `${prefix}${skill.name} `,
-      label: `skill:${skill.name}`,
-      ...(skill.description ? { description: skill.description } : {}),
-    }));
-};
-
-export type SkillListFn = () => SkillSummary[];
-
-/**
- * Wrap the host's autocomplete provider (ui.addAutocompleteProvider): keep
- * every built-in behavior (first-token slash menus, file paths, arguments),
- * and add skill-name completions for the second-and-later skill tokens —
- * `/skill:a /…` and `￥…` — which the built-in provider abandons (it only
- * completes command names at position 0 and has no skill argument support).
- */
-export function createSkillAutocompleteWrapper(listSkills: SkillListFn): (current: AutocompleteProvider) => AutocompleteProvider {
-  return (current) => ({
-    triggerCharacters: ["￥"],
-    async getSuggestions(lines, cursorLine, cursorCol, options) {
-      const line = lines[cursorLine] ?? "";
-      const beforeCursor = line.slice(0, cursorCol);
-      const ctx = matchSkillContext(beforeCursor);
-      // Force queries (Tab): in a multi-skill context the user asked for THIS
-      // menu, so answer before the built-in (which would serve file paths for
-      // a "/…" partial). Regular queries stay built-in-first, zero regression.
-      if (ctx && options.force) {
-        const items = buildCompletionItems(ctx, listSkills());
-        if (items.length > 0) return { items, prefix: ctx.partial };
-      }
-      const base = await current.getSuggestions(lines, cursorLine, cursorCol, options);
-      if (base) return base; // built-in wins everywhere it already answers
-      if (!ctx) return null;
-      const items = buildCompletionItems(ctx, listSkills());
-      return items.length > 0 ? { items, prefix: ctx.partial } : null;
-    },
-    applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-      // Same generic prefix replacement the built-in provider uses for
-      // non-slash items (our prefix never matches its slash-command branch).
-      return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
-    },
-    shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
-      // The editor gates ALL forced queries (Tab) behind this hook. In a
-      // multi-skill context a forced query means "show me the skill menu"
-      // (e.g. Tab right after the second "/", which the editor's printable
-      // path refuses to auto-trigger) — let it through even though nothing
-      // file-like is under the cursor. Everywhere else: built-in semantics.
-      const line = lines[cursorLine] ?? "";
-      if (matchSkillContext(line.slice(0, cursorCol))) return true;
-      return current.shouldTriggerFileCompletion
-        ? current.shouldTriggerFileCompletion(lines, cursorLine, cursorCol)
-        : true;
-    },
-  });
 }

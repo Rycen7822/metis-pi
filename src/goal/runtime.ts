@@ -9,11 +9,9 @@
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { GOAL_TOOL_DESCRIPTOR } from "./descriptors.ts";
 import {
-  GOAL_SIMPLE_MESSAGE_RENDERERS, GOAL_TOOL_DESCRIPTOR,
-} from "./descriptors.ts";
-import {
-  METIS_EVENTS, METIS_STATUS_IDS, isGoalJudgeOpenRequest, isGoalProjectRequest, isGoalSnapshotRequest,
+  METIS_EVENTS, METIS_STATUS_IDS, isGoalProjectRequest, isGoalSnapshotRequest,
   isOccFinished, type ExecutionStatusRequest, type OccStatusRequest, type SubagentsStatusRequest,
 } from "../collaboration.ts";
 import { isOpenAICybersecurityRefusal, type OpenAISafetyMessage } from "../openai-safety.ts";
@@ -43,7 +41,6 @@ import {
   GoalState, formatElapsedSeconds, formatGoalContract, parseInlineGoalContract, validateObjective,
   type Goal, type GoalContract, type GoalControlAction, type GoalGateMode, type GoalWaitBarrier,
 } from "./state.ts";
-import type { GoalPopup } from "./view.ts";
 import {
   GOAL_BRIDGE_ID,
   GoalBridge,
@@ -51,19 +48,6 @@ import {
   isUserGoalCancelReason,
 } from "../tui-host/metis-bridges/goal.ts";
 import { ensureNativeBridge, isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
-import { lazyRequireSync } from "../lazy-extension.ts";
-
-const loadGoalPiTuiSync = lazyRequireSync<Pick<typeof import("@earendil-works/pi-tui"), "Text" | "matchesKey">>(
-  import.meta.url,
-  "@earendil-works/pi-tui",
-  typeof require === "function" ? require : undefined,
-);
-const loadGoalView = lazyRequireSync<typeof import("./view.ts")>(
-  import.meta.url,
-  "./view.ts",
-  typeof require === "function" ? require : undefined,
-);
-const loadClickableJudgeSummarySync = () => loadGoalView().ClickableJudgeSummary;
 
 const STATE_TYPE = "goal";
 const UI_MESSAGE_TYPE = "goal-ui";
@@ -91,7 +75,6 @@ export interface GoalRuntimeOptions {
 }
 
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-const isInteractiveGoalUi = (ctx: ExtensionContext): boolean => ctx.mode === "tui" || isNativeUiMode(ctx);
 
 export function createGoalExtension(options: GoalRuntimeOptions = {}) {
   return function goalExtension(pi: ExtensionAPI) {
@@ -102,24 +85,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       ...options.configOverride,
       judge: { ...baseConfig.judge, ...(options.configOverride?.judge ?? {}) },
     };
-
-    for (const [customType, role, label] of GOAL_SIMPLE_MESSAGE_RENDERERS) {
-      pi.registerMessageRenderer(customType, (_message, { outputPad }, theme) => {
-        const { Text } = loadGoalPiTuiSync();
-        return new Text(theme.fg(role, label), outputPad, 0);
-      });
-    }
-    pi.registerMessageRenderer(JUDGE_SUMMARY_MESSAGE_TYPE, (message, { outputPad }, theme) => {
-      const details = (message.details ?? {}) as { turnId?: string; verdict?: string; summaryLine?: string };
-      const line = details.summaryLine ?? (typeof message.content === "string" ? message.content : "Goal Judge");
-      const color = details.verdict === "done" ? "success"
-        : details.verdict === "blocked" || details.verdict === "paused" ? "warning"
-          : "muted";
-      const ClickableJudgeSummary = loadClickableJudgeSummarySync();
-      return new ClickableJudgeSummary(theme.fg(color, line), outputPad, () => {
-        pi.events.emit(METIS_EVENTS.goalJudgeOpen, { turnId: details.turnId });
-      });
-    });
 
     const state = new GoalState();
     const planStore = new GoalPlanStore();
@@ -212,21 +177,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let parkedSubagentCount = 0;
     let statusTimer: ReturnType<typeof setInterval> | undefined;
     let goalCtx: ExtensionContext | undefined;
-    let viewAbort: AbortController | undefined;
-    let popup: GoalPopup | undefined;
-    let judgeViewAbort: AbortController | undefined;
-
-    function installEscapeAbortListener(ctx: ExtensionContext, onEscape: () => void): (() => void) | undefined {
-      if (isNativeUiMode(ctx) || !ctx.hasUI || typeof ctx.ui.onTerminalInput !== "function") return undefined;
-      return ctx.ui.onTerminalInput(data => {
-        const { matchesKey } = loadGoalPiTuiSync();
-        if (matchesKey(data, "escape") || data === "\x1b") {
-          onEscape();
-          return { consume: true };
-        }
-        return undefined;
-      });
-    }
 
     function resolveJudgeContext(ctx: ExtensionContext, respectEnabled: boolean) {
       const resolved = respectEnabled && !config.judge.enabled
@@ -239,7 +189,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     }
 
     function notifyOrShow(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error" = "warning"): void {
-      if (isInteractiveGoalUi(ctx)) ctx.ui.notify(message, level);
+      if (isNativeUiMode(ctx)) ctx.ui.notify(message, level);
       else showGoalMessage(message);
     }
 
@@ -353,84 +303,16 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       pendingError = undefined;
       clearDeferredContinuation();
     });
-    const stopGoalOpen = pi.events.on(METIS_EVENTS.goalOpen, () => { void openGoalPopup(); });
-    const stopGoalJudgeOpen = pi.events.on(METIS_EVENTS.goalJudgeOpen, request => {
-      if (!isGoalJudgeOpenRequest(request)) return;
-      void openJudgeViewer(goalCtx, request.turnId);
-    });
+    const stopGoalOpen = pi.events.on(METIS_EVENTS.goalOpen, () => { openGoalPopup(); });
 
-    async function openGoalOverlay(
-      ctx: ExtensionContext,
-      kind: "goal" | "judge",
-      errorPrefix: string,
-      build: (
-        viewMod: typeof import("./view.ts"),
-        controller: AbortController,
-        tui: Parameters<Parameters<ExtensionContext["ui"]["custom"]>[0]>[0],
-        theme: Parameters<Parameters<ExtensionContext["ui"]["custom"]>[0]>[1],
-        done: () => void,
-      ) => ReturnType<Parameters<ExtensionContext["ui"]["custom"]>[0]>,
-      guardStale?: () => boolean,
-    ): Promise<void> {
-      const activeAbort = kind === "goal" ? viewAbort : judgeViewAbort;
-      if (ctx.mode !== "tui" || activeAbort) return;
-      const controller = new AbortController();
-      if (kind === "goal") viewAbort = controller;
-      else judgeViewAbort = controller;
-      try {
-        const viewMod = await import("./view.ts");
-        if (controller.signal.aborted || guardStale?.()) return;
-        await ctx.ui.custom<void>(
-          (tui, theme, _keys, done) => build(viewMod, controller, tui, theme, () => done(undefined)),
-          { overlay: true, overlayOptions: { anchor: "center", width: "90%", maxHeight: "70%" } },
-        );
-      } catch (error) {
-        if (!controller.signal.aborted) ctx.ui.notify(`${errorPrefix}: ${errorMessage(error)}`, "error");
-      } finally {
-        if (kind === "goal" && viewAbort === controller) { popup = undefined; viewAbort = undefined; }
-        if (kind === "judge" && judgeViewAbort === controller) judgeViewAbort = undefined;
-      }
+    function openGoalPopup(ctx = goalCtx): void {
+      if (!ctx || !ctx.hasUI || !state.current || !isNativeUiMode(ctx)) return;
+      ensureNativeGoalBridge(ctx)?.openGoalView();
     }
 
-    async function openGoalPopup(ctx = goalCtx): Promise<void> {
-      if (!ctx || !ctx.hasUI || !state.current) return;
-      if (isNativeUiMode(ctx)) { ensureNativeGoalBridge(ctx)?.openGoalView(); return; }
-      const goalId = state.current.id;
-      await openGoalOverlay(ctx, "goal", "Failed to open goal", ({ GoalPopup: PopupClass, goalPopupControls }, controller, tui, theme, done) => {
-        popup = new PopupClass(tui, theme, state.snapshot()!, {
-          done,
-          signal: controller.signal,
-          control: action => {
-            if (controller.signal.aborted || state.current?.id !== goalId || !goalPopupControls(state.current.status).includes(action)) {
-              throw new Error("The goal changed. Reopen the popup to use its current controls.");
-            }
-            controlGoal(action, ctx);
-          },
-          save: (objective, original) => {
-            if (controller.signal.aborted || state.current?.id !== goalId || state.current.objective !== original) {
-              throw new Error("The goal changed while editing. Cancel and reopen Edit to load the current goal.");
-            }
-            editGoal(objective, ctx);
-          },
-        });
-        return popup;
-      }, () => state.current?.id !== goalId);
-    }
-
-    async function openJudgeViewer(ctx = goalCtx, selectedTurnId?: string): Promise<void> {
-      if (!ctx || !ctx.hasUI) return;
-      if (isNativeUiMode(ctx)) { ensureNativeGoalBridge(ctx)?.openJudgeView(selectedTurnId); return; }
-      await openGoalOverlay(ctx, "judge", "Failed to open Judge viewer", ({ GoalJudgeViewer: ViewerClass }, controller, tui, theme, done) => {
-        const goal = state.current;
-        const archive = goal ? judgeArchivePath(getAgentDir(), ctx.sessionManager.getSessionId(), goal.id) : undefined;
-        return new ViewerClass(tui, theme, {
-          turns: judgeStream.allTurns,
-          selectedTurnId,
-          archivePath: archive,
-          done,
-          signal: controller.signal,
-        });
-      });
+    function openJudgeViewer(ctx = goalCtx, selectedTurnId?: string): void {
+      if (!ctx || !ctx.hasUI || !isNativeUiMode(ctx)) return;
+      ensureNativeGoalBridge(ctx)?.openJudgeView(selectedTurnId);
     }
 
     function editGoal(objective: string, ctx: ExtensionContext): void {
@@ -519,7 +401,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       goalCtx = ctx.hasUI ? ctx : undefined;
       if (!ctx.hasUI) return;
       const goal = state.snapshot();
-      popup?.update(goal);
       nativeGoalBridge?.syncViews();
       if (!goal || goal.status !== "active") syncStatusTimer(false);
       if (!goal) {
@@ -729,8 +610,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       loopGuardAbortedTurn = false;
       loopGuardAbortedSignal = undefined;
       parkedSubagentCount = 0;
-      viewAbort?.abort();
-      judgeViewAbort?.abort();
       stopStatusTimer();
       pendingError = undefined;
       inAgentTurn = false;
@@ -794,7 +673,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       resetRuntimeState();
       goalCtx = undefined;
       stopGoalOpen();
-      stopGoalJudgeOpen();
       stopGoalSnapshot();
       stopGoalProjection();
       stopOccFinished();
@@ -932,17 +810,12 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       const nativeOp = isNativeUiMode(ctx)
         ? ensureNativeGoalBridge(ctx)?.beginGateOperation(ac)
         : undefined;
-      const offTerminalInput = installEscapeAbortListener(ctx, () => {
-        cancelledByUser = true;
-        ac.abort();
-      });
       let run: QualityGatesRun;
       try {
         run = await runQualityGates(gates, mode, cwd, ac.signal);
       } finally {
         if (nativeOp?.cancelledByUser()) cancelledByUser = true;
         nativeOp?.finish();
-        offTerminalInput?.();
         externalAbortSignal?.removeEventListener("abort", onHostAbort);
         if (gateAbort === ac) gateAbort = undefined;
       }
@@ -1277,7 +1150,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
             abortThisJudge(isUserGoalCancelReason(reason) ? "escape" : "system");
           })
         : undefined;
-      const offTerminalInput = installEscapeAbortListener(ctx, () => abortThisJudge("escape"));
 
       const archive = judgeArchivePath(getAgentDir(), ctx.sessionManager.getSessionId(), goal.id);
       const gatesSummary = goal.gates?.map(g => `${g.command} [${g.mode}]`).join("; ");
@@ -1315,7 +1187,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         });
       } finally {
         nativeJudgeOp?.finish();
-        offTerminalInput?.();
         externalAbortSignal?.removeEventListener("abort", onHostAbort);
         if (judgeAbort === ac) {
           judgeAbort = undefined;
@@ -1559,7 +1430,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           return;
         }
         if (!trimmed) {
-          if (isInteractiveGoalUi(ctx) && ctx.hasUI && state.current) { await openGoalPopup(ctx); return; }
+          if (isNativeUiMode(ctx) && ctx.hasUI && state.current) { openGoalPopup(ctx); return; }
           const snapshot = state.snapshot();
           showGoalMessage(snapshot ? goalSummary(snapshot, currentPlanSummary()) : "Usage: /goal <objective>\n\nNo goal is currently set.");
           updateStatus(ctx);
@@ -1575,7 +1446,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         }
 
         if (command === "judge") {
-          if (isInteractiveGoalUi(ctx) && ctx.hasUI) { await openJudgeViewer(ctx); return; }
+          if (isNativeUiMode(ctx) && ctx.hasUI) { openJudgeViewer(ctx); return; }
           const last = judgeStream.allTurns.at(-1);
           showGoalMessage(last ? formatJudgeCompactLine(last) : "No Judge evaluations recorded for this Goal yet.");
           return;
@@ -1739,7 +1610,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
             display: true,
             details: { goalId: resumeGrant.goalId, resumeToken: resumeGrant.token },
           }, ctx.isIdle() ? { triggerTurn: true } : { triggerTurn: true, deliverAs: "steer" });
-          if (isInteractiveGoalUi(ctx)) ctx.ui.notify("Goal agent resume authorized for this turn.", "info");
+          if (isNativeUiMode(ctx)) ctx.ui.notify("Goal agent resume authorized for this turn.", "info");
           return;
         }
 
@@ -1765,7 +1636,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
               display: true,
               details: { goalId: editGrant.goalId, editToken: editGrant.token },
             }, ctx.isIdle() ? { triggerTurn: true } : { triggerTurn: true, deliverAs: "steer" });
-            if (isInteractiveGoalUi(ctx)) {
+            if (isNativeUiMode(ctx)) {
               ctx.ui.notify(instructions ? "Goal edit instructions submitted (one-time authorization)."
                 : "Goal agent edit authorized (once).", "info");
             }

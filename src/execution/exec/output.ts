@@ -28,16 +28,6 @@ function stripTerminalControlSequences(text: string): string {
 		.replaceAll("\u001B", "");
 }
 
-const DISALLOWED_OUTPUT_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\ufff9-\ufffb]/g;
-
-function sanitizeBinaryOutput(text: string): string {
-	return text.replace(DISALLOWED_OUTPUT_CHARS, "");
-}
-
-export function normalizePipeOutput(text: string): string {
-	return sanitizeBinaryOutput(stripTerminalControlSequences(text)).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-}
-
 export function renderTerminalOutput(text: string): string {
 	let committed = "";
 	let line: string[] = [];

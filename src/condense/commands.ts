@@ -15,23 +15,13 @@ import {
   PROGRESS_WIDGET_ID,
 } from "./types.ts";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { lazyRequireSync } from "../lazy-extension.ts";
 import { saveConfig, persistConfig } from "./config.ts";
 import { formatTokens, formatCharProgress, formatCompactCount } from "./stats.ts";
 import { openPrunerSettings, protectedToolsDisplay } from "./settings.ts";
-import { isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
-
-const loadPiTui = lazyRequireSync<typeof import("@earendil-works/pi-tui")>(
-  import.meta.url,
-  "@earendil-works/pi-tui",
-  typeof require === "function" ? require : undefined,
-);
-const loadCondenseTextSync = () => loadPiTui().Text;
 import {
   optionLabel, optionValues, parseScalar, rowDescription, scalarRow,
   type ScalarValue, writeScalar,
 } from "./setting-fields.ts";
-import { normalizeSummaryToolCallRefs } from "./summary-refs.ts";
 
 export function pruneStatusText(
   config: ContextPruneConfig,
@@ -245,8 +235,9 @@ function startPrunerWidget(
     receivedChars: 0,
   }));
 
-  let requestRender: (() => void) | undefined;
   let animationTimer: ReturnType<typeof setInterval> | undefined;
+  let lastPushAt = 0;
+  let deferredPush: ReturnType<typeof setTimeout> | undefined;
 
   const hasRunningRows = () => rows.some((row) => row.status === "running");
 
@@ -254,30 +245,6 @@ function startPrunerWidget(
     if (!animationTimer) return;
     clearInterval(animationTimer);
     animationTimer = undefined;
-  };
-
-  // The widget only re-renders when Pi is asked to draw again. Drive a tiny
-  // timer while any row is running so the spinner advances even before the
-  // summarizer streams its first text chunk.
-  const ensureAnimationLoop = () => {
-    if (animationTimer || !requestRender || !hasRunningRows()) return;
-    animationTimer = setInterval(() => {
-      if (!hasRunningRows()) {
-        stopAnimationLoop();
-        return;
-      }
-      requestRender?.();
-    }, SPINNER_INTERVAL_MS);
-    animationTimer.unref?.();
-  };
-
-  const syncAnimationLoop = () => {
-    if (hasRunningRows()) {
-      ensureAnimationLoop();
-    } else {
-      stopAnimationLoop();
-    }
-    requestRender?.();
   };
 
   const formatRows = (): string[] =>
@@ -299,40 +266,33 @@ function startPrunerWidget(
       }
     });
 
-  let pushNative: ((immediate: boolean) => void) | undefined;
-  let clearDeferred: (() => void) | undefined;
+  const pushLines = () => {
+    if (deferredPush) { clearTimeout(deferredPush); deferredPush = undefined; }
+    lastPushAt = Date.now();
+    ctx.ui.setWidget(PROGRESS_WIDGET_ID, formatRows(), { placement: "aboveEditor" });
+  };
 
-  if (isNativeUiMode(ctx)) {
-    let lastPushAt = 0;
-    let deferredPush: ReturnType<typeof setTimeout> | undefined;
-    const pushLines = () => {
-      if (deferredPush) { clearTimeout(deferredPush); deferredPush = undefined; }
-      lastPushAt = Date.now();
-      ctx.ui.setWidget(PROGRESS_WIDGET_ID, formatRows(), { placement: "aboveEditor" });
-    };
-    pushNative = (immediate) => {
-      const elapsed = Date.now() - lastPushAt;
-      if (immediate || elapsed >= 50) { pushLines(); return; }
-      if (!deferredPush) {
-        deferredPush = setTimeout(() => { deferredPush = undefined; pushLines(); }, 50 - elapsed);
-        deferredPush.unref?.();
+  const ensureAnimationLoop = () => {
+    if (animationTimer || !hasRunningRows()) return;
+    animationTimer = setInterval(() => {
+      if (!hasRunningRows()) {
+        stopAnimationLoop();
+        return;
       }
-    };
-    clearDeferred = () => { if (deferredPush) { clearTimeout(deferredPush); deferredPush = undefined; } };
-    requestRender = pushLines;
-    pushLines();
-    syncAnimationLoop();
-  } else {
-    ctx.ui.setWidget(
-      PROGRESS_WIDGET_ID,
-      (tui, _theme) => {
-        requestRender = () => tui.requestRender();
-        syncAnimationLoop();
-        return { invalidate() {}, render: () => formatRows() };
-      },
-      { placement: "aboveEditor" },
-    );
-  }
+      pushLines();
+    }, SPINNER_INTERVAL_MS);
+    animationTimer.unref?.();
+  };
+
+  const schedulePush = (immediate: boolean) => {
+    const elapsed = Date.now() - lastPushAt;
+    if (immediate || elapsed >= 50) { pushLines(); return; }
+    if (!deferredPush) {
+      deferredPush = setTimeout(() => { deferredPush = undefined; pushLines(); }, 50 - elapsed);
+      deferredPush.unref?.();
+    }
+  };
+  pushLines();
 
   return {
     updateRow(index: number, status: RowStatus, chars?: number) {
@@ -340,13 +300,13 @@ function startPrunerWidget(
       const statusChanged = rows[index]!.status !== status;
       rows[index]!.status = status;
       if (chars !== undefined) rows[index]!.receivedChars = chars;
-      syncAnimationLoop();
-      pushNative?.(statusChanged);
+      if (hasRunningRows()) ensureAnimationLoop();
+      else stopAnimationLoop();
+      schedulePush(statusChanged);
     },
     clearWidget() {
-      clearDeferred?.();
+      if (deferredPush) { clearTimeout(deferredPush); deferredPush = undefined; }
       stopAnimationLoop();
-      requestRender = undefined;
       ctx.ui.setWidget(PROGRESS_WIDGET_ID, undefined);
     },
   };
@@ -766,22 +726,5 @@ export function registerCommands(
           );
       }
     },
-  });
-
-  pi.registerMessageRenderer("context-prune-summary", (message, { expanded }, theme) => {
-    const details = message.details as {
-      toolCallRefs?: { shortId: string; toolCallId: string }[];
-      toolCallIds?: string[];
-      turnIndex: number;
-      toolNames: string[];
-    };
-    const turnIndex = details?.turnIndex ?? "?";
-    const toolCount = normalizeSummaryToolCallRefs(details).length;
-    const header = theme.fg("accent", `[pruner] Turn ${turnIndex} summary (${toolCount} tool${toolCount === 1 ? "" : "s"})`);
-    const Text = loadCondenseTextSync();
-    if (expanded) {
-      return new Text(header + "\n" + message.content, 0, 0);
-    }
-    return new Text(header, 0, 0);
   });
 }

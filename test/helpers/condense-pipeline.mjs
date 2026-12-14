@@ -121,7 +121,7 @@ export async function fixture(
     model,
     cwd: dir,
     mode,
-    hasUI: mode === "tui" || mode === "rpc",
+    hasUI: mode === "native-ui" || mode === "rpc",
     isIdle: () => true,
     hasPendingMessages: () => false,
     getSystemPrompt: () => "Condense test system prompt",

@@ -3,7 +3,6 @@
 // Local changes use Metis TOML and the host ModelRuntime. See METIS.md.
 
 
-import { createRequire } from "node:module";
 import type { Model, Api } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
@@ -20,27 +19,6 @@ import { searchFiles, searchLines } from "./search.ts";
 import { loadQueryHistory } from "./query-history.ts";
 import { recallScope, searchRecall } from "./runtime.ts";
 import { safeText } from "../presentation/terminal-text.ts";
-import { loadHostPackageSync } from "../lazy-extension.ts";
-
-type RecallUi = typeof import("./render-tui.ts") &
-	Pick<typeof import("@earendil-works/pi-coding-agent"), "getMarkdownTheme">;
-
-let cachedRecallUi: RecallUi | undefined;
-
-function loadRecallUiSync(): RecallUi {
-	if (!cachedRecallUi) {
-		const hostRequire = typeof require === "function" ? require : undefined;
-		const req = hostRequire ?? createRequire(import.meta.url);
-		const tui = req("./render-tui.ts") as typeof import("./render-tui.ts");
-		const sdk = loadHostPackageSync<Pick<typeof import("@earendil-works/pi-coding-agent"), "getMarkdownTheme">>(
-			import.meta.url,
-			"@earendil-works/pi-coding-agent",
-			hostRequire,
-		);
-		cachedRecallUi = { ...tui, getMarkdownTheme: sdk.getMarkdownTheme };
-	}
-	return cachedRecallUi;
-}
 
 
 function resolveQueryModel(ctx: ExtensionContext): Model<Api> | undefined {
@@ -135,8 +113,6 @@ export default function sessionRecallExtension(pi: ExtensionAPI, options: {
 	toolName?: string;
 } = {}) {
 	const registerTool = <T extends TSchema, D = unknown>(action: string, tool: ToolDefinition<T, D>) => {
-		const result = tool.renderResult;
-		if (result) tool.renderResult = (value, options, theme, context) => loadRecallUiSync().toolGutter(result(value, options, theme, context), theme);
 		if (options.registerTool) options.registerTool(action, tool);
 		else pi.registerTool(tool);
 	};
@@ -157,35 +133,6 @@ export default function sessionRecallExtension(pi: ExtensionAPI, options: {
 			"Do not combine independent keywords into one search string. If you need multiple unrelated terms, call session_search multiple times. " +
 			`Returns up to ${MAX_SEARCH_RESULTS} readable results and discloses omitted matches; refine the query if limited. ` +
 			`After finding a likely session, use ${queryName} for semantic questions.`,
-		renderResult: (result, options, theme) => {
-			const { Container, Markdown, Spacer, Text, getMarkdownTheme } = loadRecallUiSync();
-			const container = new Container();
-			const text = result.content?.[0]?.type === "text" ? result.content[0].text : "";
-			const details = result.details as { matchCount?: number; totalMatches?: number; query?: string; error?: boolean; mode?: string } | undefined;
-
-			if (details?.error || !details?.matchCount) {
-				container.addChild(new Text(theme.fg("toolOutput", text), 0, 0));
-				return container;
-			}
-
-			const total = details.totalMatches ?? details.matchCount;
-			const count = total > details.matchCount ? `Showing ${details.matchCount} of ${total} sessions` :
-				`${details.matchCount} session${details.matchCount > 1 ? "s" : ""}`;
-			const summary = details?.mode === "hybrid" || details?.mode === "enhanced" ? text.split("\n", 1)[0] : `${count} matching "${details.query}"`;
-			container.addChild(new Text(theme.fg("toolOutput", summary), 0, 0));
-
-			if (options.expanded) {
-				container.addChild(new Spacer(1));
-				const body = text.replace(/^[^\n]*\n\n/, "");
-				container.addChild(
-					new Markdown(body, 0, 0, getMarkdownTheme(), {
-						color: (text: string) => theme.fg("toolOutput", text),
-					}),
-				);
-			}
-
-			return container;
-		},
 		parameters: Type.Object({
 			query: Type.String({
 				minLength: 1,
@@ -337,39 +284,6 @@ export default function sessionRecallExtension(pi: ExtensionAPI, options: {
 			`Query a specific session file to get detailed information. Use after ${searchName} to dig into a particular session, ` +
 			"or when you already have a session path (e.g., from a handoff). " +
 			"Sends the conversation and tool calls, without assistant thinking or tool output, to an LLM for analysis.",
-		renderResult: (result, options, theme) => {
-			const { Container, Markdown, Spacer, Text, getMarkdownTheme } = loadRecallUiSync();
-			const container = new Container();
-			const text = result.content?.[0]?.type === "text" ? result.content[0].text : "";
-			const match = text.match(/\*\*Query:\*\* (.+?)\n\n---\n\n([\s\S]+)/);
-
-			if (!match) {
-				container.addChild(new Text(theme.fg("toolOutput", text), 0, 0));
-				return container;
-			}
-
-			const [, query, answer] = match;
-
-			if (options.expanded) {
-				container.addChild(new Text(theme.bold("Query: ") + theme.fg("accent", query), 0, 0));
-				container.addChild(new Spacer(1));
-				container.addChild(
-					new Markdown(answer.trim(), 0, 0, getMarkdownTheme(), {
-						color: (text: string) => theme.fg("toolOutput", text),
-					}),
-				);
-			} else {
-				const firstLine = answer
-					.trim()
-					.split("\n")
-					.find((l) => l.trim().length > 0 && !l.startsWith("#") && !l.startsWith("---"))
-					?.trim() ?? query;
-				const summary = firstLine.length > 120 ? firstLine.slice(0, 120) + "..." : firstLine;
-				container.addChild(new Text(theme.fg("toolOutput", summary), 0, 0));
-			}
-
-			return container;
-		},
 		parameters: Type.Object({
 			sessionPath: Type.String({
 				description:

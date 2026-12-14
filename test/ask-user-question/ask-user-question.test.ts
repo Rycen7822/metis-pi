@@ -1,7 +1,6 @@
 import { createMockPi } from "./support/index.ts";
 import { describe, expect, it } from "vitest";
 import {
-	buildItemsForQuestion,
 	buildQuestionnaireResponse,
 	buildToolResult,
 	registerAskUserQuestionTool,
@@ -14,22 +13,6 @@ const params = { questions: [makeQuestion({ question: "Pick?", header: "Differen
 const suffix = "You can now continue with the user's answers in mind.";
 
 describe("questionnaire protocol", () => {
-	it.each([false, true])("preserves options and appends ordered sentinels (multiSelect=%s)", multiSelect => {
-		const items = buildItemsForQuestion(makeQuestion({
-			multiSelect,
-			options: [
-				{ label: "A", description: "a", preview: "## Preview" },
-				{ label: "B", description: "b" },
-			],
-		}));
-		expect(items).toEqual([
-			{ kind: "option", label: "A", description: "a" },
-			{ kind: "option", label: "B", description: "b" },
-			{ kind: "other", label: "Type something." },
-			...(multiSelect ? [{ kind: "next", label: "Next" }] : []),
-		]);
-	});
-
 	it.each([null, undefined, { cancelled: false, answers: [] }])("declines an absent or unanswered result: %j", result => {
 		expect(buildQuestionnaireResponse(result, params)).toEqual({
 			content: [{ type: "text", text: "User declined to answer questions" }],

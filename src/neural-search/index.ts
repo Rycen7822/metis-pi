@@ -5,7 +5,6 @@ import { commandChoices } from "../command-completions.ts";
 import { createSearchActions } from "./tools/actions.ts";
 import { scanOptOutReason } from "./native/paths.ts";
 import { loadConfig } from "./config.ts";
-import { createMentionWrapper } from "./ui/mentions.ts";
 import { SearchRuntime } from "./session.ts";
 import { COMPLETION_BRIDGE_ID, CompletionBridge } from "../tui-host/metis-bridges/completions.ts";
 import { ensureNativeBridge, isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
@@ -103,10 +102,7 @@ export default function createNeuralSearch(pi: ExtensionAPI, isAvailable?: () =>
     registerCommand();
     const refusal = scanOptOutReason(ctx.cwd, config);
     if (refusal) ctx.ui.notify(refusal, "warning");
-    if (config.mentions && ctx.mode === "tui") ctx.ui.addAutocompleteProvider(
-      createMentionWrapper(runtime, () => epoch === sessionEpoch && isActive()),
-    );
-    else if (config.mentions && isNativeUiMode(ctx)) {
+    if (config.mentions && isNativeUiMode(ctx)) {
       ensureNativeBridge(ctx.ui, COMPLETION_BRIDGE_ID, () => new CompletionBridge())
         ?.setMentionSource(async (query, signal, limit) => {
         if (signal.aborted || epoch !== sessionEpoch || !isActive()) return [];

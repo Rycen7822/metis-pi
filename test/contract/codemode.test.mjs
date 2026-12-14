@@ -725,30 +725,6 @@ test("live bash retains Running and Ran independently of parent script status", 
   assert.doesNotMatch(plain(row), /Running printf LIVE_COMMAND/);
 });
 
-test("nested execution-wrapped Bash and session poll share the same header column across phases", async t => {
-  const { createEnhancedShellTool } = await import("../../src/execution/shell-tool.ts");
-  const { OWNED_EXECUTION_ENTRY } = await import("../../src/presentation/tool-source.mjs");
-  const { row, capture } = setup(t, { bash: createEnhancedShellTool("bash", process.cwd(), {}) }, true, {
-    bash: { source: "local", path: OWNED_EXECUTION_ENTRY },
-  });
-  const bash = { command: "printf nested-bash" }, poll = { session_id: 7 };
-  const done = output => ({ content: [{ type: "text", text: output }], details: { exit_code: 0 } });
-  capture(1, "bash", bash, done("bash output"));
-  capture(2, "bash", poll);
-  const phase = status => row.updateResult({ content: [], details: { calls: [
-    call(1, "bash", bash), { ...call(2, "bash", poll, status), id: status === "running" ? parent + "/?" : parent + "/2" },
-  ] } }, status === "running");
-  try {
-    phase("running");
-    assert.match(plain(row), /^• Ran printf nested-bash\b[\s\S]*^• Waiting for background shell #7\b/m);
-  } finally {
-    capture(2, "bash", poll, done("poll output"));
-    phase("ok");
-    plain(row);
-  }
-  assert.match(plain(row), /^• Ran printf nested-bash\b[\s\S]*^• Waited for background shell #7\b[\s\S]*^  └ poll output/m);
-});
-
 test("unavailable or mismatched history arguments keep a builtin bash phase without guessing", (t) => {
   const { row } = setup(t);
   for (const record of [

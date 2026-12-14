@@ -1,7 +1,6 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { auxiliaryToolRenderers, displayRecord } from "./ui/auxiliary-tool.ts";
 
 type Level = ReturnType<ExtensionAPI["getThinkingLevel"]>;
 const levels: readonly Level[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -42,14 +41,6 @@ export function createAutoReasoning(pi: ExtensionAPI, enabled: () => boolean): A
       description:
         "Adjust effort by work phase, not per tool call; user starting level is the floor, restored when the run settles",
       parameters: PARAMETERS,
-      ...auxiliaryToolRenderers("Reasoning adjustment failed", (_args, result) => {
-        const details = displayRecord(result?.details);
-        return {
-          active: "Adjusting reasoning",
-          complete: "Adjusted reasoning",
-          ...(result ? { summary: `${details["level"]} effort · user floor ${details["floor"]}`, body: "" } : {}),
-        };
-      }),
       async execute(
         _id: string,
         params: { level: "low" | "medium" | "high" },

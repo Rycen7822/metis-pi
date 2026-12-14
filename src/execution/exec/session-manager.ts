@@ -1,12 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { ExecOutputArchive } from "./output-archive.ts";
-import { normalizePipeOutput, truncateOutput, truncateToTail } from "./output.ts";
+import { truncateOutput, truncateToTail } from "./output.ts";
 import type { BridgeArchiveResponse } from "./bridge-client.ts";
 import {
   createBridgeSessionRuntime,
   type BridgeExecProcess,
-  type BridgeOutputMeta,
 } from "./bridge-session.ts";
 import {
   DEFAULT_EXEC_YIELD_TIME_MS,
@@ -193,7 +191,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
 
   function applyArchiveInfo(
     target: UnifiedExecResult,
-    archive: ReturnType<ExecOutputArchive["info"]>,
+    archive: ReturnType<typeof archiveInfoFromNative>,
     outputError: string | undefined,
   ): void {
     if (!archive) return;
@@ -240,7 +238,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     result: UnifiedExecResult,
     totalChars: number,
     maxOutputTokens: number | undefined,
-    allowLocalArchive: boolean,
+    allowDeferredFinalize: boolean,
     options?: { terminated?: boolean; forceFinalize?: boolean },
   ): Promise<UnifiedExecResult> {
     const usesNativeArchive = session.process.usesNativeArchive;
@@ -266,9 +264,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
       replaySnapshot.terminated = true;
     }
     const truncated = deliveryTruncated || replayTruncated;
-    const localArchive = (allowLocalArchive || options?.forceFinalize) && !usesNativeArchive ? session.buffer.archive : undefined;
-    if (truncated) localArchive?.preserve();
-    if (!options?.forceFinalize && allowLocalArchive && session.emittedOffset !== session.buffer.endOffset) {
+    if (!options?.forceFinalize && allowDeferredFinalize && session.emittedOffset !== session.buffer.endOffset) {
       if (usesNativeArchive && truncated) {
         const archive = await preserveNativeArchive(session);
         if (shuttingDown) throw new Error("exec manager is shut down");
@@ -282,9 +278,9 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
       ? await session.process.finalizeArchive(archiveAction, session.outputError).catch(() => uncertainNativeArchive(session))
       : undefined;
     if (shuttingDown) throw new Error("exec manager is shut down");
-    // Close the local archive before reading its receipt; publish replay only after cleanup.
+    // Publish replay only after releasing the live session.
     deleteSession(session);
-    const archive = usesNativeArchive ? archiveInfoFromNative(receipt) : localArchive?.info();
+    const archive = usesNativeArchive ? archiveInfoFromNative(receipt) : undefined;
     applyArchiveInfo(result, archive, session.outputError);
     applyArchiveInfo(replaySnapshot, archive, session.outputError);
     rememberCompletedResult(session.id, replaySnapshot);
@@ -386,7 +382,6 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
 
   function finalizeSession(session: ExecSession, reason: ExecSessionChangeReason = "exit"): void {
     if (session.finalized) return;
-    if (session.outputError) session.buffer.archive?.markIncomplete(session.outputError);
     session.finalized = true;
     notify(session, reason);
   }
@@ -397,12 +392,9 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     notifyChanged("start");
   }
 
-  function appendOutput(session: ExecSession, text: string, meta?: BridgeOutputMeta): void {
-    if (session.outputError && !meta?.nativeArchive) session.buffer.archive?.markIncomplete(session.outputError);
+  function appendOutput(session: ExecSession, text: string): void {
     if (text.length === 0) return;
-    if (!meta?.nativeArchive) session.buffer.archive?.append(text);
-    const output = session.tty || meta?.sanitized ? text : normalizePipeOutput(text);
-    session.buffer.append(output);
+    session.buffer.append(text);
     session.outputVersion += 1;
     notify(session);
   }
@@ -423,7 +415,6 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
       const buffer = new ExecOutputBuffer(
         configuredMaxSessionBufferChars ??
           (input.tty ? DEFAULT_MAX_TTY_SESSION_BUFFER_CHARS : DEFAULT_MAX_PIPE_SESSION_BUFFER_CHARS),
-        input.archiveDirectory ? new ExecOutputArchive(input.archiveDirectory, archiveThreshold) : undefined,
         Boolean(archivePath && !input.tty),
       );
       const processHandle = bridgeSessions.create({
@@ -442,9 +433,9 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         ...(signal ? { signal } : {}),
         hooks: {
           isOwned: () => !shuttingDown && sessions.get(id)?.process === processHandle,
-          onOutput: (text, meta) => {
+          onOutput: (text) => {
             const session = sessions.get(id);
-            if (session) appendOutput(session, text, meta);
+            if (session) appendOutput(session, text);
           },
           onDelivery: (view) => {
             const session = sessions.get(id);

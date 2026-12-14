@@ -7,20 +7,7 @@
   "factory.test.ts",
   "import-graph.test.ts",
   "locales.test.ts",
-  "presentation.test.ts",
   "reconcile.test.ts",
-  "state/key-router.test.ts",
-  "state/questionnaire-session.test.ts",
-  "state/questionnaire-state.test.ts",
-  "state/state-reducer.test.ts",
   "tool/normalize-params.test.ts",
-  "tool/types.test.ts",
-  "view/components/multi-select-view.test.ts",
-  "view/components/preview/preview-fit.test.ts",
-  "view/components/preview/preview-layout-decider.test.ts",
-  "view/components/submit-picker.test.ts",
-  "view/components/tab-bar.test.ts",
-  "view/dialog-builder.test.ts",
-  "view/dialog-container.test.ts",
-  "view/dialog-overflow.test.ts"
+  "tool/types.test.ts"
 ]

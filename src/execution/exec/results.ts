@@ -28,8 +28,6 @@ function fromSnapshot(
   if (session.exitCode === undefined || session.exitCode === null) result.session_id = session.id;
   else result.exit_code = session.exitCode;
   if (snapshot.output.length < originalChars || snapshot.outputOmitted) result.truncated = true;
-  if (snapshot.output.length < originalChars) session.buffer.archive?.preserve();
-  Object.assign(result, session.buffer.archive?.info());
   if (session.outputError || (result.outputOmitted && !result.fullOutputPath && !session.process.usesNativeArchive)) {
     result.fullOutputComplete = false;
     result.fullOutputError ??= session.outputError ?? "Full output archive unavailable";

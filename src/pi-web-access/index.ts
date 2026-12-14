@@ -4,19 +4,9 @@ import { runWithProxy } from "./proxy-transport.ts";
 // Local changes retain OpenAI / OpenAI Codex provider compatibility. See METIS.md.
 
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { KeyId } from "@earendil-works/pi-tui";
-import { safeText } from "../presentation/terminal-text.ts";
 import { Type, type TSchema } from "typebox";
 import { webPreferencesPath } from "./config.ts";
 import type { ExtractedContent } from "./content.ts";
-import {
-	configureWebToolRenderLoaders,
-	loadWebPiTuiSync,
-	loadWebToolLayoutSync,
-	renderFetchCall,
-	renderFetchResult,
-	renderSearchErrorPlan,
-} from "./pi-tool-rendering.ts";
 import { answerFromPage } from "./page-query.ts";
 import { rewriteSearchQuery } from "./query-rewrite.ts";
 import { clearCloneCache, releaseClonesUnusedSince, touchClones } from "./github-extract.ts";
@@ -41,7 +31,6 @@ import {
 } from "./summary-review.ts";
 import { randomUUID } from "node:crypto";
 import { parseStringifiedArrays } from "./tool-arguments.ts";
-import { buildSearchErrorPlan, type SearchErrorDetails } from "./render-search-error.ts";
 import { registerCuratorRunLifecycle } from "./curator-run.ts";
 import { registerWebToolActivation } from "./tool-activation.ts";
 import { registerWebSearchCommand, registerCuratorCommand, registerGoogleAccountCommand, registerStoredSearchCommand } from "./tool-commands.ts";
@@ -72,7 +61,6 @@ import {
 	withRegisteredFetchOptions,
 	type FetchedContentData,
 	type FetchMode,
-	type SummaryWorkflow,
 	type ToolNames,
 	type WebSearchCallOptions,
 	type WebSearchConfig,
@@ -89,6 +77,7 @@ function StringEnum<T extends string[]>(values: T, options?: { description?: str
 }
 
 type ExtensionTheme = ExtensionContext["ui"]["theme"];
+type ShortcutKey = Parameters<ExtensionAPI["registerShortcut"]>[0];
 
 // structuredContent shapes that codemode scripts receive (web-tool-contract.ts),
 // on success and on isError results.
@@ -119,7 +108,7 @@ const fetchContentOutputSchema = Type.Object({
 });
 
 const TOOL_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
-const DEFAULT_SHORTCUTS = { curate: "ctrl+shift+s", activity: "ctrl+shift+w" } satisfies Record<string, KeyId>;
+const DEFAULT_SHORTCUTS = { curate: "ctrl+shift+s", activity: "ctrl+shift+w" } satisfies Record<string, ShortcutKey>;
 const FETCH_MODE_DESCRIPTIONS: Record<FetchMode, string> = {
 	readable: "extract readable content as markdown",
 	raw: "return the exact textual body using direct HTTP only",
@@ -209,9 +198,7 @@ interface PendingCurate {
 function updateWidget(ctx: ExtensionContext): void {
 	const theme = ctx.ui.theme as ExtensionTheme | undefined;
 	const fg = (role: Parameters<ExtensionTheme["fg"]>[0], text: string) => (theme ? theme.fg(role, text) : text);
-	const clip = theme
-		? (text: string, width: number) => loadWebPiTuiSync().truncateToWidth(text, width, "")
-		: (text: string, width: number) => (text.length > width ? text.slice(0, width) : text);
+	const clip = (text: string, width: number) => (text.length > width ? text.slice(0, width) : text);
 	const entries = activityMonitor.getEntries();
 	const lines: string[] = [];
 
@@ -281,10 +268,7 @@ export default function (pi: ExtensionAPI, options: {
 	registerTool?: <T extends TSchema, D = unknown>(action: string, tool: ToolDefinition<T, D>) => void;
 	toolName?: string;
 	formatStoredContentCall?: (args: string) => string;
-	loadPiTui?: () => typeof import("@earendil-works/pi-tui");
-	loadToolLayout?: () => typeof import("../presentation/components/tool-layout.ts");
 } = {}) {
-	configureWebToolRenderLoaders(options);
 	let widgetVisible = false;
 	let widgetUnsubscribe: (() => void) | null = null;
 	const pendingCurates = new Map<string, PendingCurate>();
@@ -331,10 +315,6 @@ export default function (pi: ExtensionAPI, options: {
 
 	const initConfig = loadConfigForExtensionInit();
 	const registerTool = <T extends TSchema, D = unknown>(action: string, tool: ToolDefinition<T, D>) => {
-		const render = tool.renderResult;
-		if (render) tool.renderResult = (result, options, theme, context) =>
-			loadWebToolLayoutSync().toolGutter(render(result, options, theme, context), theme);
-		tool.renderShell = "self";
 		if (options.registerTool) options.registerTool(action, tool);
 		else pi.registerTool(tool);
 	};
@@ -380,8 +360,8 @@ export default function (pi: ExtensionAPI, options: {
 	const fetchModeDescription = fetchModeConfig.allowedModes
 		.map(mode => `${mode}${mode === fetchModeConfig.defaultMode ? " (default)" : ""}: ${FETCH_MODE_DESCRIPTIONS[mode]}`)
 		.join("; ");
-	const curateKey = initConfig.shortcuts?.curate || DEFAULT_SHORTCUTS.curate;
-	const activityKey = initConfig.shortcuts?.activity || DEFAULT_SHORTCUTS.activity;
+	const curateKey = (initConfig.shortcuts?.curate || DEFAULT_SHORTCUTS.curate) as ShortcutKey;
+	const activityKey = (initConfig.shortcuts?.activity || DEFAULT_SHORTCUTS.activity) as ShortcutKey;
 
 	// Session state is this instance's. Pi runs one instance and switches its session; a host
 	// that serves several sessions at once runs one instance per session, and one session
@@ -1100,252 +1080,6 @@ export default function (pi: ExtensionAPI, options: {
 			return core.webSearch(params, signal, { extensionContext: ctx, onUpdate, summarize, awaitContent: nested });
 			}));
 		},
-
-		renderCall(args, theme, context) {
-			const { toolCall } = loadWebToolLayoutSync();
-			const input = args as { query?: unknown; queries?: unknown };
-			const rawQueryList: unknown[] = Array.isArray(input.queries)
-				? input.queries
-				: (input.query !== undefined ? expandQueryString(input.query) : []);
-			const queryList = normalizeQueryList(rawQueryList);
-			const title = theme.fg("toolTitle", theme.bold("search "));
-			if (queryList.length === 0) return toolCall(title, [theme.fg("error", "(no query)")], theme, context);
-			const count = `${queryList.length} ${queryList.length === 1 ? "query" : "queries"}`;
-			const color = queryList.length === 1 ? "accent" : "muted";
-			const lines = queryList.slice(0, 5).map(q => theme.fg(color, `"${q}"`));
-			if (queryList.length > 5) lines.push(theme.fg("muted", `... and ${queryList.length - 5} more`));
-			return toolCall(title + theme.fg("accent", count), lines, theme, context);
-		},
-
-		renderResult(result, { expanded, isPartial }, theme) {
-			const { Box, Text } = loadWebPiTuiSync();
-			type QueryDetail = {
-				query: string;
-				provider: string | null;
-				answer: string | null;
-				sources: Array<{ title: string; url: string }>;
-				error: string | null;
-			};
-			const details = result.details as {
-				queryCount?: number;
-				successfulQueries?: number;
-				totalResults?: number;
-				error?: string;
-				fetchId?: string;
-				fetchUrls?: string[];
-				phase?: string;
-				progress?: number;
-				currentQuery?: string;
-				curated?: boolean;
-				curatedFrom?: number;
-				curatedQueries?: QueryDetail[];
-				cancelled?: boolean;
-				cancelReason?: string;
-				browserConnected?: boolean;
-				lastHeartbeatAgeMs?: number | null;
-				cancelledQueries?: import("./render-search-error.ts").CancelledQueryDetail[];
-				curatorUrl?: string;
-				browserOpenError?: string;
-				timeoutSeconds?: number;
-				shortcut?: string;
-				summary?: {
-					text: string;
-					workflow: SummaryWorkflow;
-					model: string | null;
-					durationMs: number;
-					tokenEstimate: number;
-					fallbackUsed: boolean;
-					fallbackReason?: string;
-					phase?: "summary-model" | "deterministic-fallback";
-					edited?: boolean;
-				};
-			};
-
-			if (isPartial) {
-				if (details?.phase === "curator-fallback") {
-					const lines = [theme.fg("warning", "Open the search curator manually:")];
-					if (details?.curatorUrl) lines.push(theme.fg("muted", details.curatorUrl));
-					if (details?.browserOpenError) lines.push(theme.fg("dim", `auto-open failed: ${details.browserOpenError}`));
-					const timeout = typeof details?.timeoutSeconds === "number" ? details.timeoutSeconds : undefined;
-					const shortcut = typeof details?.shortcut === "string" ? details.shortcut : curateKey;
-					lines.push(theme.fg("dim", timeout ? `auto-submits after ${timeout}s idle; ${shortcut} reopens` : `${shortcut} reopens`));
-					return new Text(lines.join("\n"), 0, 0);
-				}
-				if (details?.phase === "curating" || details?.phase === "waiting-for-approval" || details?.phase === "generating-summary") {
-					const phaseText = details?.phase === "generating-summary"
-						? "generating summary draft..."
-						: details?.phase === "waiting-for-approval"
-							? "summary draft ready; approve in browser..."
-							: "waiting for summary approval in browser...";
-					const lines = [theme.fg("accent", phaseText)];
-					if (details?.curatorUrl) {
-						lines.push(theme.fg("muted", details.curatorUrl));
-					}
-					const timeout = typeof details?.timeoutSeconds === "number" ? details.timeoutSeconds : undefined;
-					const shortcut = typeof details?.shortcut === "string" ? details.shortcut : curateKey;
-					if (timeout) {
-						lines.push(theme.fg("dim", `auto-submits after ${timeout}s idle; ${shortcut} reopens`));
-					} else {
-						lines.push(theme.fg("dim", `${shortcut} reopens`));
-					}
-					return new Text(lines.join("\n"), 0, 0);
-				}
-				if (details?.phase === "searching") {
-					const progress = details?.progress ?? 0;
-					const bar = "\u2588".repeat(Math.floor(progress * 10)) + "\u2591".repeat(10 - Math.floor(progress * 10));
-					const query = details?.currentQuery || "";
-					const display = query.length > 40 ? query.slice(0, 37) + "..." : query;
-					return new Text(theme.fg("accent", `[${bar}] ${display}`), 0, 0);
-				}
-				const progress = details?.progress ?? 0;
-				const bar = "\u2588".repeat(Math.floor(progress * 10)) + "\u2591".repeat(10 - Math.floor(progress * 10));
-				return new Text(theme.fg("accent", `[${bar}] ${details?.phase || "searching"}`), 0, 0);
-			}
-
-			if (details?.error) {
-				// Expandable Ctrl+O diagnostics: which queries completed, per-query errors,
-				// browser connection state, cancel reason. See render-search-error.ts.
-				const plan = buildSearchErrorPlan(details as SearchErrorDetails);
-				if (plan) return renderSearchErrorPlan(plan, expanded, theme);
-				return new Text(theme.fg("error", `Error: ${details.error}`), 0, 0);
-			}
-
-			let statusLine: string;
-			const queryInfo = details?.queryCount === 1 ? "" : `${details?.successfulQueries}/${details?.queryCount} queries, `;
-			statusLine = theme.fg("success", `${queryInfo}${details?.totalResults ?? 0} sources`);
-			if (details?.curated && details?.curatedFrom) {
-				statusLine += theme.fg("muted", ` (${details.queryCount}/${details.curatedFrom} queries curated)`);
-			}
-			if (details?.fetchId && details?.fetchUrls) {
-				statusLine += theme.fg("muted", ` (fetching ${details.fetchUrls.length} URLs)`);
-			} else if (details?.fetchId) {
-				statusLine += theme.fg("muted", " (content ready)");
-			}
-
-			const lines = [statusLine];
-			if (details?.summary?.text) {
-				lines.push("");
-				lines.push(theme.fg("accent", `── Summary (${details.summary.workflow}) ` + "─".repeat(32)));
-				lines.push("");
-				for (const line of details.summary.text.split("\n")) {
-					lines.push(line);
-				}
-				lines.push("");
-				const metaParts = [
-					details.summary.model ? `model=${details.summary.model}` : "model=deterministic",
-					`duration=${details.summary.durationMs}ms`,
-					`tokens~${details.summary.tokenEstimate}`,
-					details.summary.fallbackUsed ? "fallback=true" : "fallback=false",
-					details.summary.phase ? `phase=${details.summary.phase}` : "",
-					details.summary.edited ? "edited=true" : "edited=false",
-				];
-				if (details.summary.fallbackReason) {
-					metaParts.push(`reason=${details.summary.fallbackReason}`);
-				}
-				lines.push(theme.fg("dim", metaParts.filter(Boolean).join(" · ")));
-			}
-
-			const queryDetails = details?.curatedQueries;
-			if (queryDetails?.length) {
-				const kept = queryDetails.length;
-				const from = details?.curatedFrom ?? kept;
-				lines.push("");
-				lines.push(theme.fg("accent", `\u2500\u2500 Curated Results (${kept} of ${from} queries kept) ` + "\u2500".repeat(24)));
-
-				for (const cq of queryDetails) {
-					lines.push("");
-					const dq = cq.query.length > 65 ? cq.query.slice(0, 62) + "..." : cq.query;
-					const providerLabel = cq.provider ? ` (${cq.provider})` : "";
-					lines.push(theme.fg("accent", `"${dq}"${providerLabel}`));
-
-					if (cq.error) {
-						lines.push(theme.fg("error", cq.error));
-					} else if (cq.answer) {
-						lines.push("");
-						for (const line of cq.answer.split("\n")) {
-							lines.push(line);
-						}
-					}
-
-					if (cq.sources.length > 0) {
-						lines.push("");
-						for (const s of cq.sources) {
-							const domain = s.url.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
-							const title = s.title.length > 50 ? s.title.slice(0, 47) + "..." : s.title;
-							lines.push(theme.fg("muted", `\u25b8 ${title}`) + theme.fg("dim", ` \u00b7 ${domain}`));
-						}
-					}
-				}
-				lines.push("");
-			} else {
-				const textContent = result.content.find((c) => c.type === "text")?.text || "";
-				const preview = textContent.length > 500 ? textContent.slice(0, 500) + "..." : textContent;
-				for (const line of preview.split("\n")) {
-					lines.push(theme.fg("dim", line));
-				}
-			}
-
-			if (details?.fetchUrls && details.fetchUrls.length > 0) {
-				if (details.curated) {
-					lines.push(theme.fg("muted", `Fetching ${details.fetchUrls.length} URLs in background`));
-				} else {
-					lines.push(theme.fg("muted", "Fetching:"));
-					for (const u of details.fetchUrls.slice(0, 5)) {
-						const display = u.length > 60 ? u.slice(0, 57) + "..." : u;
-						lines.push(theme.fg("dim", display));
-					}
-					if (details.fetchUrls.length > 5) {
-						lines.push(theme.fg("dim", `... and ${details.fetchUrls.length - 5} more`));
-					}
-				}
-			}
-
-			const totalLines = lines.length;
-
-			if (!expanded) {
-				const box = new Box(0, 0);
-				box.addChild(new Text(statusLine, 0, 0));
-
-				let collapsedLines = 1;
-				const summaryPreview = details?.summary?.text?.trim() || "";
-				if (summaryPreview) {
-					const preview = summaryPreview.length > 120 ? summaryPreview.slice(0, 117) + "..." : summaryPreview;
-					box.addChild(new Text(theme.fg("dim", preview), 0, 0));
-					collapsedLines++;
-				} else if (details?.curatedQueries?.length) {
-					for (const cq of details.curatedQueries.slice(0, 3)) {
-						const dq = cq.query.length > 55 ? cq.query.slice(0, 52) + "..." : cq.query;
-						const srcCount = cq.sources?.length ?? 0;
-						const suffix = cq.error ? theme.fg("error", " (error)") : theme.fg("dim", ` · ${srcCount} sources`);
-						box.addChild(new Text(theme.fg("accent", `"${dq}"`) + suffix, 0, 0));
-						collapsedLines++;
-					}
-					if (details.curatedQueries.length > 3) {
-						box.addChild(new Text(theme.fg("dim", `... and ${details.curatedQueries.length - 3} more`), 0, 0));
-						collapsedLines++;
-					}
-				} else {
-					const textContent = result.content.find((c) => c.type === "text")?.text || "";
-					const firstContentLine = textContent.split("\n").find(l => {
-						const t = l.trim();
-						return t && !t.startsWith("[") && !t.startsWith("#") && !t.startsWith("---");
-					});
-					const fallbackLine = (firstContentLine?.trim() || "").replace(/\*\*/g, "");
-					if (fallbackLine) {
-						const preview = fallbackLine.length > 120 ? fallbackLine.slice(0, 117) + "..." : fallbackLine;
-						box.addChild(new Text(theme.fg("dim", preview), 0, 0));
-						collapsedLines++;
-					}
-				}
-				const moreLines = Math.max(0, totalLines - collapsedLines);
-				if (moreLines > 0) {
-					box.addChild(new Text(theme.fg("muted", `\n... (${moreLines} more lines, ${totalLines} total, ctrl+o to expand)`), 0, 0));
-				}
-				return box;
-			}
-
-			return new Text(lines.join("\n"), 0, 0);
-		},
 	});
 
 	if (sourceCheckEnabled) registerTool("source_check", {
@@ -1367,16 +1101,6 @@ export default function (pi: ExtensionAPI, options: {
 		}),
 		async execute(_callId, params, signal, _onUpdate, ctx) {
 			return markToolError(await core.sourceCheck(params, signal, { extensionContext: ctx }));
-		},
-		renderCall(args, theme, context) {
-			const { toolCall } = loadWebToolLayoutSync();
-			const claim = typeof args.claim === "string" ? safeText(args.claim) : "";
-			return toolCall(theme.fg("toolTitle", theme.bold("source_check")), claim ? [theme.fg("accent", claim)] : [], theme, context);
-		},
-		renderResult(result, _options, theme, context) {
-			const { Text } = loadWebPiTuiSync();
-			const text = result.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
-			return new Text(theme.fg(context?.isError ? "error" : "toolOutput", safeText(text)), 0, 0);
 		},
 	});
 
@@ -1428,9 +1152,6 @@ export default function (pi: ExtensionAPI, options: {
 		async execute(_toolCallId, params, signal, onUpdate, ctx): Promise<AgentToolResult<Record<string, unknown>>> {
 			return markToolError(await core.fetchContent(params, signal, { extensionContext: ctx, onUpdate }));
 		},
-
-		renderCall: renderFetchCall,
-		renderResult: (result, options, theme) => renderFetchResult(result, options, theme, getSearchContentEnabled),
 	});
 
 	if (getSearchContentEnabled) {
@@ -1458,80 +1179,6 @@ export default function (pi: ExtensionAPI, options: {
 
 		async execute(_toolCallId, rawParams, signal): Promise<AgentToolResult<Record<string, unknown>>> {
 			return markToolError(await core.getSearchContent(rawParams, signal));
-		},
-
-		renderCall(args, theme, context) {
-			const { responseId, query, queryIndex, url, urlIndex, offset, findText } = args as {
-				responseId: string;
-				query?: string;
-				queryIndex?: number;
-				url?: string;
-				urlIndex?: number;
-				offset?: number;
-				findText?: string | string[];
-			};
-			let target = "";
-			if (query) target = `query="${query}"`;
-			else if (queryIndex !== undefined) target = `queryIndex=${queryIndex}`;
-			else if (url) target = url.length > 30 ? url.slice(0, 27) + "..." : url;
-			else if (urlIndex !== undefined) target = `urlIndex=${urlIndex}`;
-			if (offset !== undefined) target += target ? ` @ ${offset}` : `offset=${offset}`;
-			if (findText !== undefined) {
-				const queries = Array.isArray(findText) ? findText : [findText];
-				target += `${target ? " · " : ""}find ${queries.length}`;
-			}
-			const label = target || (typeof responseId === "string" ? responseId.slice(0, 8) : "(waiting for responseId)");
-			return loadWebToolLayoutSync().toolCall(theme.fg("toolTitle", theme.bold("get_content")), [theme.fg("accent", label)], theme, context);
-		},
-
-		renderResult(result, { expanded }, theme) {
-			const { Text } = loadWebPiTuiSync();
-			const details = result.details as {
-				error?: string;
-				query?: string;
-				url?: string;
-				title?: string;
-				resultCount?: number;
-				contentLength?: number;
-				offset?: number;
-				returnedChars?: number;
-				nextOffset?: number | null;
-				matchCount?: number;
-				returnedMatches?: number;
-			};
-
-			if (details?.error) {
-				const extras: string[] = [];
-				if (details.query) extras.push(`query: ${details.query}`);
-				if (details.url) extras.push(`url: ${details.url}`);
-				else if (details.title) extras.push(`resource: ${details.title}`);
-				const plan = buildSearchErrorPlan({ error: details.error, extraLines: extras });
-				if (plan) return renderSearchErrorPlan(plan, expanded, theme);
-				return new Text(theme.fg("error", `Error: ${details.error}`), 0, 0);
-			}
-
-			let statusLine: string;
-			if (typeof details?.matchCount === "number") {
-				statusLine = theme.fg("success", details?.title || details?.query || "Content") + theme.fg("muted", ` (${details.matchCount} matches, ${details.returnedMatches ?? 0} shown)`);
-			} else if (details?.query) {
-				statusLine = theme.fg("success", `"${details.query}"`) + theme.fg("muted", ` (${details.resultCount} results)`);
-			} else {
-				const start = details?.offset ?? 0;
-				const returned = details?.returnedChars ?? details?.contentLength ?? 0;
-				const end = start + returned;
-				const slice = details?.nextOffset !== undefined || start > 0
-					? `, showing ${start}-${end}`
-					: "";
-				statusLine = theme.fg("success", details?.title || "Content") + theme.fg("muted", ` (${details?.contentLength ?? 0} chars${slice})`);
-			}
-
-			if (!expanded) {
-				return new Text(statusLine, 0, 0);
-			}
-
-			const textContent = result.content.find((c) => c.type === "text")?.text || "";
-			const preview = textContent.length > 500 ? textContent.slice(0, 500) + "..." : textContent;
-			return new Text(statusLine + "\n" + theme.fg("dim", preview), 0, 0);
 		},
 	});
 	}

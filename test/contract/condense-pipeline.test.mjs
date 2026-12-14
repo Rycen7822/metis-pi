@@ -4,10 +4,9 @@ import test from "node:test";
 import { writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
-  SessionManager, ExtensionRunner, convertToLlm, createEventBus, createExtensionRuntime, estimateTokens, initTheme,
+  SessionManager, ExtensionRunner, convertToLlm, createEventBus, createExtensionRuntime, estimateTokens,
 } from "@earendil-works/pi-coding-agent";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
-import { SettingsList } from "@earendil-works/pi-tui";
 import { fixture, usage } from "../helpers/condense-pipeline.mjs";
 import { TokenEstimator } from "../../src/condense/token-estimator.ts";
 import { summaryBudget, shouldBudgetFlush } from "../../src/condense/budget.ts";
@@ -32,24 +31,24 @@ async function waitForSummarizer(f, count = 1) {
 }
 
 async function changeSetting(f, id, selectedValue) {
-  initTheme("dark", false);
-  f.ctx.ui.custom = async (factory) => {
-    const overlay = factory(null, null, null, () => {});
-    const list = overlay.children.find(child => child instanceof SettingsList);
-    assert.ok(list, "the settings command must open the actual SettingsList");
-    list.selectItem(id);
-    if (selectedValue === undefined) list.handleInput(" ");
-    else {
-      const row = list.items.find(item => item.id === id);
-      for (let i = 0; row.currentValue !== selectedValue && i < row.values.length; i++) list.handleInput(" ");
-      assert.equal(row.currentValue, selectedValue, "the settings list reaches the requested preset");
-    }
+  const prevMode = f.ctx.mode;
+  f.ctx.mode = "native-ui";
+  f.ctx.ui.openDecision = async (payload) => {
+    const field = payload.fields.find(item => item.id === id);
+    assert.ok(field, `the native settings form must expose ${id}`);
+    const next = selectedValue ?? field.options.find(opt => opt.id !== field.defaultValue)?.id;
+    assert.notEqual(next, undefined, `field ${id} must have a selectable option`);
+    return { values: { [id]: next } };
   };
-  await f.commands.get("pruner").handler("settings", f.ctx);
+  try {
+    await f.commands.get("pruner").handler("settings", f.ctx);
+  } finally {
+    f.ctx.mode = prevMode;
+  }
 }
 
 test("a busy TUI tool loop leaves automatic paid summaries for the idle session", { timeout: 20000 }, async t => {
-  const f = await fixture(t, { mode: "tui", pruneOn: "on-demand", defer: true });
+  const f = await fixture(t, { mode: "native-ui", pruneOn: "on-demand", defer: true });
   const contextUpdates = [];
   t.after(f.events.on(METIS_EVENTS.condenseContextUsage, update => contextUpdates.push(update)));
   let idle = false;
@@ -84,7 +83,7 @@ test("a busy TUI tool loop leaves automatic paid summaries for the idle session"
 });
 
 test("fresh input does not wait for an idle summary and late output cannot replace its evidence", { timeout: 20000 }, async t => {
-  const f = await fixture(t, { mode: "tui", pruneOn: "on-demand", defer: true, ignoreAbort: true });
+  const f = await fixture(t, { mode: "native-ui", pruneOn: "on-demand", defer: true, ignoreAbort: true });
   let idle = false;
   f.ctx.isIdle = () => idle;
   const { id, result: original } = f.add(buildLog, "produce-output");
@@ -229,7 +228,7 @@ function observeProjectionReads(t, manager, onRead) {
 }
 
 test("TUI context gives pending UI work a turn before reading its projection", async t => {
-  const f = await fixture(t, { mode: "tui" });
+  const f = await fixture(t, { mode: "native-ui" });
   const steps = [];
   observeProjectionReads(t, f.sm, () => steps.push("projected"));
   const pending = f.emit("context", { messages: [{ role: "user", content: "Next", timestamp: 2 }] });
@@ -240,7 +239,7 @@ test("TUI context gives pending UI work a turn before reading its projection", a
 });
 
 test("TUI boundary maintenance is deferred, coalesced and remains awaitable", async t => {
-  const f = await fixture(t, { mode: "tui" });
+  const f = await fixture(t, { mode: "native-ui" });
   let reads = 0;
   observeProjectionReads(t, f.sm, () => reads++);
   await f.emit("turn_end", { toolResults: [] });
@@ -254,7 +253,7 @@ test("TUI boundary maintenance is deferred, coalesced and remains awaitable", as
 });
 
 test("foreground TUI projection preempts older queued maintenance", async t => {
-  const f = await fixture(t, { mode: "tui" });
+  const f = await fixture(t, { mode: "native-ui" });
   await f.emit("agent_settled", { aborted: false });
   const queued = {};
   f.events.emit("metis:condense-maintenance", queued);
@@ -277,7 +276,7 @@ test("foreground TUI projection preempts older queued maintenance", async t => {
 
 for (const boundary of ["session_tree", "session_start"])
   test(`TUI ${boundary} waits for handed-off shared-chain validation`, async t => {
-    const f = await fixture(t, { mode: "tui", pruneOn: "on-demand",
+    const f = await fixture(t, { mode: "native-ui", pruneOn: "on-demand",
       chainCompression: { enabled: true, rollingWindow: 0, fuseRangeSummary: true } });
     addClosedChains(f);
     await f.emit("agent_settled");
@@ -302,7 +301,7 @@ for (const boundary of ["session_tree", "session_start"])
   });
 
 test("shutdown cancels TUI maintenance before its deferred source read", async t => {
-  const f = await fixture(t, { mode: "tui" });
+  const f = await fixture(t, { mode: "native-ui" });
   let reads = 0;
   observeProjectionReads(t, f.sm, () => reads++);
   await f.emit("agent_settled", { aborted: false });
@@ -314,14 +313,13 @@ test("shutdown cancels TUI maintenance before its deferred source read", async t
   assert.equal(reads, 0, "cancelled background work must not touch the old session");
 });
 
-test("queued TUI details retain reclaim metrics without notices; RPC keeps notifications", async t => {
-  for (const mode of ["tui", "native-ui", "rpc"]) await t.test(mode, async t => {
+test("queued native-ui details retain reclaim metrics without notices; RPC keeps notifications", async t => {
+  for (const mode of ["native-ui", "rpc"]) await t.test(mode, async t => {
     const f = await fixture(t, { mode, showPruneStatusLine: true });
     assert.match(f.statuses.get("context-prune"), /\nNo pending turns$/);
     f.add("semantic source ".repeat(2000), "unknown-command", "already-pruned");
     await f.finish();
-    assert.equal(f.notices.length, mode === "tui" ? 1 : 0, "only TUI gains a confirmed automatic action notice");
-    if (mode === "tui") assert.match(f.notices[0][0], /pruner: pruned 1 tool batch/);
+    assert.equal(f.notices.length, 0);
     if (mode === "native-ui") assert.match(f.statuses.get("context-prune"), /\npruned 1 tool batch$/);
     const messages = f.sm.buildSessionProjection().messages;
     await f.emit("context", { messages });
@@ -356,7 +354,7 @@ test("queued TUI details retain reclaim metrics without notices; RPC keeps notif
 });
 
 test("recovered queue instructions follow the current prune trigger", async t => {
-  const f = await fixture(t, { mode: "tui", showPruneStatusLine: true, pruneOn: "on-demand" });
+  const f = await fixture(t, { mode: "native-ui", showPruneStatusLine: true, pruneOn: "on-demand" });
   f.add("semantic source ".repeat(2000), "unknown-command", "reload-pending");
   await f.emit("session_tree");
   assert.match(f.statuses.get("context-prune"), /pending batch\(es\) recovered.*\/pruner now$/);
@@ -791,7 +789,10 @@ test("automatic chain payback waits for three matching high-cache main requests,
 test("automatic chain compression follows its switch and retains three recent tasks with exact recovery", async (t) => {
   for (const enabled of [false, true])
     await t.test(`enabled=${enabled}`, async (t) => {
-      const f = await fixture(t, { mode: "tui", chainCompression: { enabled, rollingWindow: 3, fuseRangeSummary: false } });
+      const f = await fixture(t, { mode: "native-ui", showPruneStatusLine: true, chainCompression: { enabled, rollingWindow: 3, fuseRangeSummary: false } });
+      const statusHistory = [];
+      const setStatus = f.ctx.ui.setStatus;
+      f.ctx.ui.setStatus = (id, value) => { if (id === "context-prune") statusHistory.push(value); return setStatus(id, value); };
       const body = "first task evidence\n".repeat(1400);
       for (let i = 0; i < 4; i++) {
         if (i) f.sm.appendMessage({ role: "user", content: `Task ${i}`, timestamp: f.nextTimestamp() });
@@ -818,8 +819,8 @@ test("automatic chain compression follows its switch and retains three recent ta
       }
       const chains = () => f.sm.getBranch().filter((e) => e.customType === "context-prune-chain");
       assert.equal(chains().length, enabled ? 1 : 0, "the fourth closing message counts before Pi persists it");
-      assert.equal(f.notices.filter(([message]) => /compacted 1 chain/.test(message)).length, enabled ? 1 : 0,
-        "automatic maintenance announces only newly published chains");
+      assert.equal(statusHistory.filter(text => /\n.*compacted 1 chain/.test(text ?? "")).length, enabled ? 1 : 0,
+        "automatic maintenance reports newly published chains in status");
       const original = f.sm.buildSessionProjection().messages;
       const projected = (await f.emit("context", { messages: original })).messages;
       const text = JSON.stringify(projected);
@@ -835,11 +836,12 @@ test("automatic chain compression follows its switch and retains three recent ta
         .get("context_tree_query")
         .execute("q", { toolCallIds: ["chain-0"] }, undefined, undefined, f.ctx);
       assert.equal(recalled.details.results[0].text, body);
-      const noticeCount = f.notices.length;
+      const statusCount = statusHistory.filter(text => /\n.*compacted 1 chain/.test(text ?? "")).length;
       await f.emit("session_start");
       assert.deepEqual((await f.emit("context", { messages: original })).messages, projected);
       await f.finish();
-      assert.equal(f.notices.length, noticeCount, "reload/revalidation cannot announce already committed actions again");
+      assert.equal(statusHistory.filter(text => /\n.*compacted 1 chain/.test(text ?? "")).length, statusCount,
+        "reload/revalidation cannot announce already committed actions again");
       assert.equal(chains().length, enabled ? 1 : 0);
       assert.equal(
         f.calls.length,
@@ -973,7 +975,7 @@ for (const boundary of ["settled", "session_tree", "session_start", "session_shu
   });
 
 test("session restore drops the previous queue while a tree switch keeps its own records and never reloads config", async (t) => {
-  const f = await fixture(t, { mode: "tui" });
+  const f = await fixture(t, { mode: "native-ui" });
   // A body that reaches the summarizer (buildLog packs into an archive instead).
   const body = "important detail\n".repeat(1500);
   // agent-message queues this batch and returns before the budget gate.
@@ -1065,7 +1067,10 @@ test("nested results retain prepared arguments, structured output and denied evi
 
 for (const eager of [true, false])
   test(`fused evidence preserves mutation, packs only successful logs and reloads exact output; turn_end=${eager}`, async (t) => {
-    const f = await fixture(t, { mode: "tui" });
+    const f = await fixture(t, { mode: "native-ui", showPruneStatusLine: true });
+    const statusHistory = [];
+    const setStatus = f.ctx.ui.setStatus;
+    f.ctx.ui.setStatus = (id, value) => { if (id === "context-prune") statusHistory.push(value); return setStatus(id, value); };
     const path = join(f.dir, "fused-command.log");
     writeFileSync(path, buildLog);
     const prefix = `Updated file.ts\n+saved\nCommand succeeded; log ${path}`;
@@ -1095,8 +1100,9 @@ for (const eager of [true, false])
     if (eager) await f.emit("turn_end", { message: call.assistant, toolResults: [call.result], turnIndex: 0 });
     await f.finish();
     assert.equal(f.calls.length, 0);
-    assert.equal(f.notices.length, 1, "eager and flush-time recovery stubs each announce only their committed rewrite");
-    assert.match(f.notices[0][0], /pruned 1 tool output.*recovery stubs/);
+    assert.equal(f.notices.length, 0);
+    const stubStatuses = () => statusHistory.filter(text => /\n.*pruned 1 tool output.*recovery stubs/.test(text ?? ""));
+    assert.equal(stubStatuses().length, 1, "eager and flush-time recovery stubs each announce only their committed rewrite");
     const query = () =>
       f.tools
         .get("context_tree_query")
@@ -1113,7 +1119,7 @@ for (const eager of [true, false])
     assert.match(visible, /lines omitted/);
     assert.match(visible, /BUILD COMPLETE/);
     assert.match(visible, /fused-command.log/);
-    assert.equal(f.notices.length, 1, "reload does not reannounce historical recovery stubs");
+    assert.equal(stubStatuses().length, 1, "reload does not reannounce historical recovery stubs");
   });
 
 test("goal continuation counters change only the appended message, preserving system instructions", async (t) => {
@@ -1153,7 +1159,7 @@ test("goal continuation counters change only the appended message, preserving sy
 
 test("manual paid fusion budgets the full chain wrapper and retains concatenation on rejection", async t => {
   for (const rejected of [false, true]) await t.test(rejected ? "budget rejected" : "accepted", async t => {
-    const f = await fixture(t, { mode: "tui", reply: n => n <= 2 ? "界".repeat(2500) : rejected ? "界".repeat(3500) : "Fused evidence.",
+    const f = await fixture(t, { mode: "native-ui", reply: n => n <= 2 ? "界".repeat(2500) : rejected ? "界".repeat(3500) : "Fused evidence.",
       chainCompression: { enabled: true, rollingWindow: 100, fuseRangeSummary: true } });
     for (let i = 0; i < 26; i++) f.add(`evidence-${i}\n` + "界 ".repeat(3000), `cat evidence-${i}.txt`);
     await f.finish();
@@ -1297,7 +1303,7 @@ test("complete-message budgets include refs, reject without hiding and charge re
   let badReply;
   const f = await fixture(t, {
     showPruneStatusLine: true,
-    mode: "tui",
+    mode: "native-ui",
     quietOversizedSkips: false,
     reply: (n) => (n === 1 ? badReply : "Inspection complete."),
   });
@@ -1324,8 +1330,8 @@ test("complete-message budgets include refs, reject without hiding and charge re
   const size = await encoder.measure([summary], []);
   assert.ok(size.before <= budget.limit && size.before <= 6144);
   assert.match(f.statuses.get("context-prune"), /usage: 40 tokens/);
-  assert.equal(f.notices.length, 1);
-  assert.match(f.notices[0][0], /pruner: pruned 1 tool batch/);
+  assert.equal(f.notices.length, 0);
+  assert.match(f.statuses.get("context-prune"), /\npruned 1 tool batch$/);
 });
 
 test("short summaries can shrink the soft target without relaxing net gain or the minimum useful body", async t => {
@@ -1453,7 +1459,7 @@ test("minBatchChars is only a character guard; paid summaries must also earn the
 });
 
 for (const stopReason of ["error", "length"]) test(`summary ${stopReason} records its cause, retains raw output and can retry`, async t => {
-  const f = await fixture(t, { mode: "tui", stopReason });
+  const f = await fixture(t, { mode: "native-ui", stopReason });
   const body = "important detail\n".repeat(1800), call = f.add(body, "inspect-unknown-tool");
   await f.finish();
   const metric = f.sm.getBranch().findLast(entry => entry.customType === "context-prune-flush-metrics").data;
@@ -1498,7 +1504,7 @@ test("historical oversized frontiers retain their boundary without becoming live
 });
 
 test("failed tree recovery cannot expose the old archive but raw source recall remains available", async t => {
-  const f = await fixture(t, { mode: "tui", chainCompression: { enabled: true, rollingWindow: 0, fuseRangeSummary: true } });
+  const f = await fixture(t, { mode: "native-ui", chainCompression: { enabled: true, rollingWindow: 0, fuseRangeSummary: true } });
   const root = f.sm.getLeafId();
   f.sm.appendCustomEntry("context-prune-index", { toolCalls: [{ toolCallId: "old-branch", toolName: "read",
     args: { path: "old" }, resultText: "OLD_BRANCH", turnIndex: 0, timestamp: 3, resultTimestamp: 3 }] });
@@ -1752,7 +1758,7 @@ test("parallel summaries commit in order within a three-record window and reject
   for (const change of ["none", "append", "content", "details"])
     await t.test(change === "none" ? "out of order" : `source changed (${change})`, async (t) => {
       const changed = change !== "none";
-      const f = await fixture(t, { defer: true, mode: "tui", showPruneStatusLine: true });
+      const f = await fixture(t, { defer: true, mode: "native-ui", showPruneStatusLine: true });
       for (let i = 0; i < 5; i++) {
         f.sm.appendMessage({ role: "user", content: `Task ${i}`, timestamp: 100 + i });
         f.add(`source-${i}\n` + "界".repeat(6000), `cat source-${i}.txt`, `parallel-${i}`);
@@ -1816,7 +1822,7 @@ test("parallel summaries commit in order within a three-record window and reject
 test("unchanged budget gaps retain evidence without scaling whole-context reads with the pending queue", async t => {
   const reads = [];
   for (const count of [2, 12]) await t.test(`${count} deferred/trivial pairs`, async t => {
-    const f = await fixture(t, { mode: "tui", batchingMode: "turn" });
+    const f = await fixture(t, { mode: "native-ui", batchingMode: "turn" });
     for (let i = 0; i < count; i++) {
       f.add("x".repeat(6000), "opaque", `budget-${i}`);
       f.add(`retained tail ${i}`, "opaque", `small-${i}`);
@@ -1852,7 +1858,7 @@ test("unchanged budget gaps retain evidence without scaling whole-context reads 
 });
 
 test("dedup staging rejects an earlier source mutation while archiving a later occurrence", async t => {
-  const f = await fixture(t, { mode: "tui" });
+  const f = await fixture(t, { mode: "native-ui" });
   const body = "DURABLE evidence ".repeat(1000);
   f.sm.appendCustomEntry("context-prune-index", { toolCalls: [{ toolCallId: "known", toolName: "bash",
     args: { command: "opaque" }, resultText: body, isError: false, turnIndex: 0, timestamp: 3, resultTimestamp: 3 }] });
@@ -1918,7 +1924,7 @@ test("a non-beneficial duplicate cannot rebase the source of a later summary", a
 
 test("TUI flush yields to queued input and rechecks source freshness before publishing", async t => {
   const f = await fixture(t);
-  f.ctx.mode = "tui";
+  f.ctx.mode = "native-ui";
   for (let i = 0; i < 5; i++) f.add("Short evidence", "inspect", `yield-${i}`);
   let clock = 0;
   t.mock.method(performance, "now", () => clock += 20);
@@ -1982,7 +1988,7 @@ test(
 );
 
 test("closed large write arguments become stable historical records with exact recall and edit recovery", async (t) => {
-  const f = await fixture(t, { mode: "tui" });
+  const f = await fixture(t, { mode: "native-ui", showPruneStatusLine: true });
   const args = { path: "large.ts", content: "ORIGINAL_CODE\n".repeat(3000) };
   const assistant = {
     role: "assistant",
@@ -2012,8 +2018,8 @@ test("closed large write arguments become stable historical records with exact r
     ),
   );
   assert.match(JSON.stringify(projected), /component=arguments/);
-  assert.equal(f.notices.length, 1, "argument-only work gets one confirmed action notice, not a trivial-skip notice");
-  assert.match(f.notices[0][0], /pruned 1 argument group/);
+  assert.equal(f.notices.length, 0);
+  assert.match(f.statuses.get("context-prune"), /\npruned 1 argument group$/);
   const tool = f.tools.get("context_tree_query");
   let page = (
     await tool.execute("q", { toolCallIds: ["large-write@3"], component: "arguments" }, undefined, undefined, f.ctx)
@@ -2044,7 +2050,7 @@ test("closed large write arguments become stable historical records with exact r
 });
 
 test("screening already stubbed write groups after recovery does not read their archive bodies", async (t) => {
-  const f = await fixture(t, { mode: "tui" });
+  const f = await fixture(t, { mode: "native-ui" });
   const args = { path: "large.ts", content: "ORIGINAL_CODE\n".repeat(600) };
   const assistant = {
     role: "assistant", api: f.ctx.model.api, provider: f.ctx.model.provider, model: f.ctx.model.id,
@@ -2206,7 +2212,7 @@ test("published shared chains reach the next Pi request without dropping system 
 });
 
 test("Native completion drops the stale queue while retaining pending work in its new window", async t => {
-  const f = await fixture(t, { mode: "tui", pruneOn: "on-demand", showPruneStatusLine: true,
+  const f = await fixture(t, { mode: "native-ui", pruneOn: "on-demand", showPruneStatusLine: true,
     autoBudgetThreshold: null, budgetTurnDelta: 0, frontierGapThresholdTokens: 0 });
   const start = f.sm.appendMessage({ role: "user", content: "old task", timestamp: 1000 });
   const call = f.add("pending evidence ".repeat(500), "unknown-command", "queued");
@@ -2241,7 +2247,7 @@ test("Native completion drops the stale queue while retaining pending work in it
 });
 
 test("a flush finishing after Native compaction cannot restore the old window's queued payloads", async t => {
-  const f = await fixture(t, { mode: "tui", pruneOn: "on-demand", showPruneStatusLine: true, defer: true,
+  const f = await fixture(t, { mode: "native-ui", pruneOn: "on-demand", showPruneStatusLine: true, defer: true,
     autoBudgetThreshold: null, budgetTurnDelta: 0, frontierGapThresholdTokens: 0 });
   const call = f.add("semantic evidence ".repeat(2000), "unknown-command", "old-window");
   await f.emit("turn_end", { message: call.assistant, toolResults: [call.result], turnIndex: 0 });
@@ -2265,7 +2271,7 @@ test("a flush finishing after Native compaction cannot restore the old window's 
 test("Native completion, cancellation and failure preserve published views before the next request", async t => {
   for (const occ of [false, true]) for (const outcome of ["completed", "cancelled", "failed"]) {
     await t.test(`${occ ? "OCC" : "Native"} ${outcome}`, async t => {
-      const f = await fixture(t, { mode: "tui", pruneOn: "on-demand", occ, capacity: occ,
+      const f = await fixture(t, { mode: "native-ui", pruneOn: "on-demand", occ, capacity: occ,
         chainCompression: { enabled: true, rollingWindow: 0, fuseRangeSummary: true } });
       f.ctx.getContextUsage = () => ({ tokens: 80000, contextWindow: 100000 });
       f.sm.appendCustomMessageEntry("legacy-prefix", "Legacy context", false);
@@ -2302,7 +2308,7 @@ test("Native completion, cancellation and failure preserve published views befor
 });
 
 test("Native window changes validate surviving members without publishing newly eligible chains", async t => {
-  const f = await fixture(t, { mode: "tui", pruneOn: "on-demand",
+  const f = await fixture(t, { mode: "native-ui", pruneOn: "on-demand",
     chainCompression: { enabled: true, rollingWindow: 0, fuseRangeSummary: true } });
   for (let generation = 0; generation < 2; generation++) {
     addClosedChains(f);
@@ -2331,7 +2337,7 @@ test("Native window changes validate surviving members without publishing newly 
 });
 
 test("Native handoff restores published shared views without admitting new chains", async t => {
-  const f = await fixture(t, { mode: "tui", pruneOn: "on-demand", occ: true, capacity: true,
+  const f = await fixture(t, { mode: "native-ui", pruneOn: "on-demand", occ: true, capacity: true,
     chainCompression: { enabled: true, rollingWindow: 0, fuseRangeSummary: true } });
   let tokens = 80000;
   f.ctx.getContextUsage = () => ({ tokens, contextWindow: 100000 });
@@ -2489,7 +2495,7 @@ test("display changes do not cancel in-flight chain maintenance", async t => {
 });
 
 test("manual progress uses the same packed/semantic runs as execution", async t => {
-  const f = await fixture(t, { mode: "tui", showPruneStatusLine: true, defer: true, pruneOn: "on-demand" });
+  const f = await fixture(t, { mode: "native-ui", showPruneStatusLine: true, defer: true, pruneOn: "on-demand" });
   f.add(buildLog, "npm run build", "packed-run");
   f.add("unpackable semantic evidence ".repeat(1000), "unknown-command", "semantic-run");
   const flushing = f.commands.get("pruner").handler("now", f.ctx);
@@ -2500,22 +2506,22 @@ test("manual progress uses the same packed/semantic runs as execution", async t 
   const deadline = Date.now() + 3000;
   while (!packed() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
   assert.ok(packed(), "packed work must commit while the semantic provider is still pending");
-  const create = f.widgets.findLast(([, value]) => typeof value === "function")[1];
-  const widget = create({ requestRender() {} }, { fg: (_color, text) => text });
-  const pending = widget.render(120);
+  const pending = f.widgets.findLast(([id, value]) => id === "context-prune-progress" && Array.isArray(value))[1];
   assert.equal(pending.length, 2);
   assert.match(pending[0], /^✓ Batch 1\/2/);
   assert.ok(pending[1] && !pending[1].startsWith("✓"), "semantic work cannot be marked done before the provider completes");
   f.releaseAll();
   await flushing;
-  assert.ok(widget.render(120).every(row => row.startsWith("✓")));
+  const completedRows = f.widgets.findLast(([id, value]) => id === "context-prune-progress" && Array.isArray(value))[1];
+  assert.ok(completedRows.every(row => row.startsWith("✓")));
+  assert.deepEqual(f.widgets.at(-1), ["context-prune-progress", undefined]);
   assert.ok(f.notices.some(([message, type]) => /pruner: pruned .*from 2 batches/.test(message) && type === "info"),
-    "the explicit prune action reply remains visible in TUI mode");
+    "the explicit prune action reply remains visible in native-ui mode");
   assert.ok(!f.notices.some(([message]) => /[3-9]\/2|2\/1/.test(message)));
 });
 
-test("measurement deferral respects TUI disclosure and quiet while retaining raw evidence", async t => {
-  for (const mode of ["tui", "rpc"]) for (const quietOversizedSkips of [false, true])
+test("measurement deferral respects native-ui disclosure and quiet while retaining raw evidence", async t => {
+  for (const mode of ["native-ui", "rpc"]) for (const quietOversizedSkips of [false, true])
     await t.test(`${mode}, quiet=${quietOversizedSkips}`, async t => {
       const f = await fixture(t, { mode, showPruneStatusLine: true, quietOversizedSkips, batchingMode: "agent-turn" });
       const source = f.add("semantic source ".repeat(2000), "unknown-command", "measurement-gap");
@@ -2532,10 +2538,10 @@ test("measurement deferral respects TUI disclosure and quiet while retaining raw
       assert.equal(/\n.*retained pending — token measurement unavailable/.test(status), !quietOversizedSkips);
       assert.equal(/\n.*1 small batch skipped.*5 total raw chars retained/.test(status), !quietOversizedSkips,
         "disclosure summarizes small batches unless explicitly quieted");
-      assert.equal(f.notices.some(([message]) => /retained pending/.test(message)), mode !== "tui" && !quietOversizedSkips);
-      assert.equal(f.notices.some(([message]) => /skipped pruning turn/.test(message)), mode !== "tui" && !quietOversizedSkips);
+      assert.equal(f.notices.some(([message]) => /retained pending/.test(message)), mode !== "native-ui" && !quietOversizedSkips);
+      assert.equal(f.notices.some(([message]) => /skipped pruning turn/.test(message)), mode !== "native-ui" && !quietOversizedSkips);
       assert.ok(!f.notices.some(([message]) => /pressure\/budget|summarization failed/.test(message)));
-      if (mode === "tui") assert.deepEqual(f.notices, [], "trivial bookkeeping behind a pending gap is not a rewrite");
+      if (mode === "native-ui") assert.deepEqual(f.notices, [], "trivial bookkeeping behind a pending gap is not a rewrite");
       await f.emit("agent_end");
       assert.equal(f.statuses.get("context-prune"), status, "pending work cannot replace the detailed skip reasons");
       assert.equal(f.calls.length, 0);
@@ -2546,7 +2552,10 @@ test("measurement deferral respects TUI disclosure and quiet while retaining raw
 });
 
 test("automatic-disabled deferral is distinct from pressure and keeps packing below the gap", async t => {
-  const f = await fixture(t, { mode: "tui", showPruneStatusLine: true, quietOversizedSkips: false, autoBudgetThreshold: null });
+  const f = await fixture(t, { mode: "native-ui", showPruneStatusLine: true, quietOversizedSkips: false, autoBudgetThreshold: null });
+  const statusHistory = [];
+  const setStatus = f.ctx.ui.setStatus;
+  f.ctx.ui.setStatus = (id, value) => { if (id === "context-prune") statusHistory.push(value); return setStatus(id, value); };
   f.add("semantic source ".repeat(2000), "unknown-command", "automatic-gap");
   f.add(buildLog, "npm run build", "later-packed");
   await f.finish();
@@ -2558,9 +2567,11 @@ test("automatic-disabled deferral is distinct from pressure and keeps packing be
   assert.equal(f.calls.length, 0);
   assert.ok(f.sm.getBranch().some(e => e.details?.representation === "packed"));
   assert.ok(!f.sm.getBranch().some(e => e.customType === "context-prune-frontier"));
-  assert.equal(f.notices.length, 1, "a partial flush announces only committed packing, not its deferred gap");
-  assert.match(f.notices[0][0], /pruner: pruned 1 tool batch/);
-  assert.match(f.statuses.get("context-prune"), /\n.*retained pending — automatic summarization disabled/);
+  assert.equal(f.notices.length, 0);
+  assert.ok(statusHistory.some(text => /\npruned 1 tool batch$/.test(text ?? "")),
+    "a partial flush reports committed packing in status");
+  assert.ok(statusHistory.some(text => /\n.*retained pending — automatic summarization disabled/.test(text ?? "")),
+    "a partial flush also reports the automatic-disabled deferral in status");
 });
 
 test("an unavailable post-summary measurement retains evidence without calling it inadequate budget", async t => {
@@ -2580,7 +2591,7 @@ test("an unavailable post-summary measurement retains evidence without calling i
 });
 
 test("manual capture errors report retained pending work and the unchanged work can retry", async t => {
-  const f = await fixture(t, { mode: "tui", pruneOn: "on-demand" });
+  const f = await fixture(t, { mode: "native-ui", pruneOn: "on-demand" });
   f.add("semantic source ".repeat(2000), "unknown-command", "scan-pending");
   const getBranch = f.sm.getBranch.bind(f.sm);
   const mock = t.mock.method(f.sm, "getBranchMetadata", () => { throw new Error("offline branch read failed"); });
@@ -2597,7 +2608,7 @@ test("manual capture errors report retained pending work and the unchanged work 
 
 test("trivial aggregate sizes are retention totals, not a comparison against one batch gate", async t => {
   const f = await fixture(t, {
-    mode: "tui", showPruneStatusLine: true, quietOversizedSkips: false, pruneOn: "on-demand", batchingMode: "agent-turn",
+    mode: "native-ui", showPruneStatusLine: true, quietOversizedSkips: false, pruneOn: "on-demand", batchingMode: "agent-turn",
   });
   f.add("x".repeat(3200), "unknown-command", "small-one");
   f.add("y".repeat(3300), "unknown-command", "small-two");
@@ -2619,7 +2630,7 @@ test("trivial aggregate sizes are retention totals, not a comparison against one
 });
 
 test("dedup totals exclude unrelated trivial results", async t => {
-  const f = await fixture(t, { mode: "tui", quietOversizedSkips: false, pruneOn: "on-demand", batchingMode: "agent-turn" });
+  const f = await fixture(t, { mode: "native-ui", showPruneStatusLine: true, quietOversizedSkips: false, pruneOn: "on-demand", batchingMode: "agent-turn" });
   const body = "semantic evidence ".repeat(1500);
   f.add(body, "unknown-command", "original-dedup");
   await f.commands.get("pruner").handler("now", f.ctx);
@@ -2635,9 +2646,8 @@ test("dedup totals exclude unrelated trivial results", async t => {
   const duplicate = f.add(body, "unknown-command", "copy-again");
   const witness = f.add("Still needed by the next request", "another-unknown-command", "dedup-unread");
   await f.emit("turn_end", { message: witness.assistant, toolResults: [witness.result], turnIndex: 4 });
-  assert.equal(f.notices.length, 1, "automatic dedup has one confirmed-action notice, not a pre-flush hint plus success");
-  assert.match(f.notices[0][0], /pruner: deduplicated 1 tool call/);
-  assert.equal(f.notices[0][1], "info");
+  assert.equal(f.notices.length, 0);
+  assert.match(f.statuses.get("context-prune"), /\ndeduplicated 1 tool call$/);
   const raw = f.sm.buildSessionProjection().messages;
   const projected = (await f.emit("context", { messages: raw })).messages;
   assert.notEqual(projected.find(m => m.toolCallId === duplicate.id).content[0].text, body);
@@ -2649,13 +2659,13 @@ test("dedup totals exclude unrelated trivial results", async t => {
   f.add("distinct new semantic source ".repeat(2000), "unknown-command", "mixed-semantic");
   const next = f.add("Newest unread evidence", "another-unknown-command", "mixed-unread");
   await f.emit("turn_end", { message: next.assistant, toolResults: [next.result], turnIndex: 8 });
-  assert.equal(f.notices.length, 1, "multiple committed action kinds are combined in one automatic-flush notice");
-  assert.match(f.notices[0][0], /pruned 2 tool batches.*deduplicated 1 tool call/);
+  assert.equal(f.notices.length, 0);
+  assert.match(f.statuses.get("context-prune"), /\npruned 2 tool batches; deduplicated 1 tool call$/);
   assert.equal(f.calls.length, 2);
 });
 
 test("stats distinguish completed usage from an in-flight summarizer request", async t => {
-  const f = await fixture(t, { mode: "tui", showPruneStatusLine: true, defer: true });
+  const f = await fixture(t, { mode: "native-ui", showPruneStatusLine: true, defer: true });
   f.add("semantic source ".repeat(2000), "unknown-command", "usage-in-flight");
   const summary = f.statuses.get("context-prune").split("\n")[0];
   const finishing = f.finish(false);

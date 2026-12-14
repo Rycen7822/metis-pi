@@ -8,7 +8,6 @@ import { after, test } from "node:test";
 import { stringify } from "smol-toml";
 import { makePdf } from "./pdf-fixture.mjs";
 import {
-	checkSsrfIpWithNativeWorker,
 	extractHtmlWithNativeWorker,
 	extractPdfWithNativeWorker,
 	fetchAndExtractWithNativeWorker,
@@ -143,20 +142,9 @@ test("native worker extracts local PDFs without loading unpdf or pdf.js", {
 	}
 });
 
-test("native worker checks SSRF IPs and marks unsupported PDFs cleanly for fallback", {
+test("native worker marks unsupported PDFs and thin HTML cleanly for fallback", {
 	skip: !nativeBin && "metis_web_worker binary not configured via METIS_WEB_WORKER_BIN",
 }, async () => {
-	const blocked = await checkSsrfIpWithNativeWorker("198.18.0.5");
-	assert.equal(blocked?.allowed, false);
-	assert.equal(blocked?.fakeIpHint, true);
-
-	const allowed = await checkSsrfIpWithNativeWorker("198.18.0.5", ["198.18.0.0/15"]);
-	assert.equal(allowed?.allowed, true);
-
-	const publicV6 = await checkSsrfIpWithNativeWorker("[2606:2800:220:1:248:1893:25c8:1946]");
-	assert.equal(publicV6?.allowed, true);
-	assert.equal(publicV6?.family, 6);
-
 	const encryptedPdf = new TextEncoder().encode(
 		"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R /Encrypt << /V 2 >> >>\n%%EOF\n",
 	).buffer;

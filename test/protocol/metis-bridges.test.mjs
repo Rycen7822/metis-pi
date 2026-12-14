@@ -1325,7 +1325,6 @@ test("fresh Node process: activating all Metis bridges + native-ui extensions lo
 	const appearanceUrl = new URL("../../extensions/appearance.ts", import.meta.url).href;
 	const askUrl = new URL("../../extensions/ask-user-question.ts", import.meta.url).href;
 	const executionUrl = new URL("../../extensions/execution.ts", import.meta.url).href;
-	const skillEntryUrl = new URL("../../extensions/skill-entry.ts", import.meta.url).href;
 
 	const script = `
 		import { registerHooks } from "node:module";
@@ -1373,7 +1372,6 @@ test("fresh Node process: activating all Metis bridges + native-ui extensions lo
 		(await import(${JSON.stringify(askUrl)})).default(fakePi);
 		(await import(${JSON.stringify(executionUrl)})).default(fakePi);
 		if (!host.isNativeUiHostActive()) throw new Error("Expected NativeHostServer to activate native-ui host lease");
-		(await import(${JSON.stringify(skillEntryUrl)})).default(fakePi);
 
 		await server.shutdown("probe_done");
 		if (host.isNativeUiHostActive()) throw new Error("Expected shutdown() to release native-ui host lease");
@@ -1409,7 +1407,6 @@ test("fresh Node process: all guarded Metis extension entrypoints have zero Meti
 		"subagents",
 		"execution",
 		"condense",
-		"skill-entry",
 		"skill-mux",
 		"neural-search",
 		"action-fusion",

@@ -1,9 +1,7 @@
 import { createMockCtx, createMockPi, mockStdout } from "./support/index.ts";
 import { describe, expect, it, vi } from "vitest";
 import { BEL, registerAskUserQuestionTool } from "../../src/ask-user-question/ask-user-question.ts";
-import { MAX_QUESTIONS, type QuestionParams, type QuestionnaireResult } from "../../src/ask-user-question/tool/types.ts";
-
-type CustomFn = (...args: unknown[]) => Promise<unknown>;
+import { MAX_QUESTIONS, type QuestionParams } from "../../src/ask-user-question/tool/types.ts";
 
 function register() {
 	const { pi, captured } = createMockPi();
@@ -11,9 +9,9 @@ function register() {
 	return captured.tools.get("ask_user_question")!;
 }
 
-function ctxWithCustom(result: QuestionnaireResult | null) {
-	const custom = vi.fn(async () => result) as unknown as CustomFn;
-	return createMockCtx({ hasUI: true, ui: { custom } as never });
+function ctxWithSelect(choice: string | undefined = undefined) {
+	const select = vi.fn(async () => choice);
+	return createMockCtx({ hasUI: true, ui: { select } as never });
 }
 
 const BASE_PARAMS = {
@@ -40,7 +38,7 @@ describe("ask_user_question.execute — early returns", () => {
 
 	it("returns cancelled result when any question has empty options", async () => {
 		const tool = register();
-		const ctx = ctxWithCustom(null);
+		const ctx = ctxWithSelect();
 		const r = await tool.execute("tc",
 			{ questions: [{ question: "Q?", options: [] }] } as never,
 			undefined,
@@ -55,7 +53,7 @@ describe("ask_user_question.execute — early returns", () => {
 		const { pi, captured } = createMockPi();
 		registerAskUserQuestionTool(pi);
 		const tool = captured.tools.get("ask_user_question")!;
-		const ctx = ctxWithCustom(null);
+		const ctx = ctxWithSelect();
 		const r = await tool.execute("tc",
 			{ questions: [] } as never,
 			undefined,
@@ -69,7 +67,7 @@ describe("ask_user_question.execute — early returns", () => {
 
 	it("returns error: too_many_questions when questions exceed MAX_QUESTIONS", async () => {
 		const tool = register();
-		const ctx = ctxWithCustom(null);
+		const ctx = ctxWithSelect();
 		const tooMany = Array.from({ length: MAX_QUESTIONS + 1 }, (_, i) => ({
 			question: `Q${i}?`,
 			options: [{ label: "A", description: "" }],
@@ -86,7 +84,7 @@ describe("ask_user_question.execute — early returns", () => {
 });
 
 describe("ask_user_question.execute — terminal attention", () => {
-	it("writes exactly one BEL after blocked=true and immediately before the TUI wait", async () => {
+	it("writes exactly one BEL after blocked=true and immediately before the UI wait", async () => {
 		const stdout = mockStdout(true);
 		try {
 			const mockEmit = vi.fn();
@@ -95,8 +93,8 @@ describe("ask_user_question.execute — terminal attention", () => {
 			});
 			registerAskUserQuestionTool(pi);
 			const tool = captured.tools.get("ask_user_question")!;
-			const custom = vi.fn(async () => ({ answers: [], cancelled: true }));
-			const ctx = createMockCtx({ hasUI: true, ui: { custom } as never });
+			const select = vi.fn(async () => undefined);
+			const ctx = createMockCtx({ hasUI: true, ui: { select } as never });
 
 			await tool.execute("tc", BASE_PARAMS as never, undefined, undefined, ctx as never);
 
@@ -105,7 +103,7 @@ describe("ask_user_question.execute — terminal attention", () => {
 			expect(mockEmit).toHaveBeenNthCalledWith(2, "rpiv:ask-user:blocked", { active: true });
 			expect(mockEmit).toHaveBeenNthCalledWith(3, "rpiv:ask-user:blocked", { active: false });
 			expect(mockEmit.mock.invocationCallOrder[1]).toBeLessThan(stdout.stdoutWrite.mock.invocationCallOrder[0]);
-			expect(stdout.stdoutWrite.mock.invocationCallOrder[0]).toBeLessThan(custom.mock.invocationCallOrder[0]);
+			expect(stdout.stdoutWrite.mock.invocationCallOrder[0]).toBeLessThan(select.mock.invocationCallOrder[0]);
 		} finally {
 			stdout.restore();
 		}
@@ -118,7 +116,7 @@ describe("ask_user_question.execute — terminal attention", () => {
 			const noUi = createMockCtx({ hasUI: false });
 			await tool.execute("tc", BASE_PARAMS as never, undefined, undefined, noUi as never);
 
-			const invalid = createMockCtx({ hasUI: true, ui: { custom: vi.fn() } as never });
+			const invalid = createMockCtx({ hasUI: true, ui: { select: vi.fn() } as never });
 			await tool.execute("tc",
 				{ questions: [] } as never,
 				undefined,
@@ -133,8 +131,8 @@ describe("ask_user_question.execute — terminal attention", () => {
 
 		const nonTtyStdout = mockStdout(false);
 		try {
-			const custom = vi.fn(async () => ({ answers: [], cancelled: true }));
-			const nonTty = createMockCtx({ hasUI: true, ui: { custom } as never });
+			const select = vi.fn(async () => undefined);
+			const nonTty = createMockCtx({ hasUI: true, ui: { select } as never });
 			await tool.execute("tc", BASE_PARAMS as never, undefined, undefined, nonTty as never);
 
 			expect(nonTtyStdout.stdoutWrite).not.toHaveBeenCalled();
@@ -155,11 +153,8 @@ describe("ask_user_question.execute — terminal attention", () => {
 			});
 			registerAskUserQuestionTool(pi);
 			const tool = captured.tools.get("ask_user_question")!;
-			const custom = vi.fn(async () => ({
-				cancelled: false,
-				answers: [{ questionIndex: 0, question: "Which?", kind: "option", answer: "A" }],
-			}));
-			const ctx = createMockCtx({ hasUI: true, ui: { custom } as never });
+			const select = vi.fn(async (_title: string, options: string[]) => options[0]);
+			const ctx = createMockCtx({ hasUI: true, ui: { select } as never });
 
 			const result = await tool.execute("tc",
 				BASE_PARAMS as never,
@@ -183,12 +178,12 @@ describe("ask_user_question.execute — terminal attention", () => {
 		});
 		try {
 			const tool = register();
-			const custom = vi.fn(async () => ({ answers: [], cancelled: true }));
-			const ctx = createMockCtx({ hasUI: true, ui: { custom } as never });
+			const select = vi.fn(async () => undefined);
+			const ctx = createMockCtx({ hasUI: true, ui: { select } as never });
 
 			await tool.execute("tc", BASE_PARAMS as never, undefined, undefined, ctx as never);
 
-			expect(custom).toHaveBeenCalledOnce();
+			expect(select).toHaveBeenCalledOnce();
 			expect(stdout.stdoutWrite).not.toHaveBeenCalled();
 		} finally {
 			stdout.restore();
@@ -196,31 +191,10 @@ describe("ask_user_question.execute — terminal attention", () => {
 	});
 });
 
-describe("ask_user_question.execute — missing TUI custom result", () => {
-	it("reports no_custom_ui without reopening dialogs or pretending the user declined", async () => {
-		const tool = register();
-		const custom = vi.fn(async () => undefined) as unknown as CustomFn;
-		const select = vi.fn(), input = vi.fn();
-		const ctx = createMockCtx({
-			hasUI: true, mode: "tui",
-			ui: { custom, select, input } as never,
-		});
-		const params = {
-			questions: [{ question: "Q?", header: "H", options: [{ label: "A", description: "" }, { label: "B", description: "" }] }],
-		};
-		const r = await tool.execute("tc", params as never, undefined, undefined, ctx as never);
-		expect(r?.details).toMatchObject({ answers: [], cancelled: true, error: "no_custom_ui" });
-		expect(r?.content[0]).toMatchObject({ text: expect.stringContaining("cannot render the questionnaire") });
-		expect(r?.content[0]).toMatchObject({ text: expect.not.stringContaining("declined") });
-		expect(select).not.toHaveBeenCalled();
-		expect(input).not.toHaveBeenCalled();
-	});
-});
-
 describe("ask_user_question.execute — new runtime guards (CC parity)", () => {
 	it("widens empty_options check to < MIN_OPTIONS (single-option rejected)", async () => {
 		const tool = register();
-		const ctx = ctxWithCustom(null);
+		const ctx = ctxWithSelect();
 		const params = { questions: [{ question: "Q?", header: "H", options: [{ label: "A", description: "" }] }] };
 		const r = await tool.execute("tc", params as never, undefined, undefined, ctx as never);
 		expect(r?.details).toMatchObject({ cancelled: true, error: "empty_options" });
@@ -229,7 +203,7 @@ describe("ask_user_question.execute — new runtime guards (CC parity)", () => {
 
 	it("returns error: duplicate_question when two questions share text", async () => {
 		const tool = register();
-		const ctx = ctxWithCustom(null);
+		const ctx = ctxWithSelect();
 		const params = {
 			questions: [
 				{ question: "Same?", header: "H1", options: [{ label: "A", description: "" }, { label: "B", description: "" }] },
@@ -243,7 +217,7 @@ describe("ask_user_question.execute — new runtime guards (CC parity)", () => {
 
 	it("returns error: duplicate_option_label when two options in a question share label", async () => {
 		const tool = register();
-		const ctx = ctxWithCustom(null);
+		const ctx = ctxWithSelect();
 		const params = {
 			questions: [
 				{
@@ -260,7 +234,7 @@ describe("ask_user_question.execute — new runtime guards (CC parity)", () => {
 
 	it("returns error: reserved_label when an option uses 'Other' / 'Type something.'", async () => {
 		const tool = register();
-		const ctx = ctxWithCustom(null);
+		const ctx = ctxWithSelect();
 		const params = {
 			questions: [
 				{
@@ -277,7 +251,7 @@ describe("ask_user_question.execute — new runtime guards (CC parity)", () => {
 
 	it("rejects 'Type something.' as a reserved label even on multiSelect questions (Decision 9)", async () => {
 		const tool = register();
-		const ctx = ctxWithCustom(null);
+		const ctx = ctxWithSelect();
 		const params = {
 			questions: [
 				{
@@ -309,10 +283,10 @@ describe("ask_user_question.execute — event emission", () => {
 		};
 	}
 
-	function ctxWithCustomFn() {
-		const custom = vi.fn(async () => ({ answers: [], cancelled: false }));
-		const ctx = createMockCtx({ hasUI: true, ui: { custom } as never });
-		return { custom, ctx };
+	function ctxWithSelectFn() {
+		const select = vi.fn(async (_title: string, options: string[]) => options[0]);
+		const ctx = createMockCtx({ hasUI: true, ui: { select } as never });
+		return { select, ctx };
 	}
 
 	it("emits ASK_USER_PROMPT event via pi.events.emit before showing dialog", async () => {
@@ -322,7 +296,7 @@ describe("ask_user_question.execute — event emission", () => {
 		});
 		registerAskUserQuestionTool(pi);
 		const tool = captured.tools.get("ask_user_question")!;
-		const { custom, ctx } = ctxWithCustomFn();
+		const { select, ctx } = ctxWithSelectFn();
 
 		await tool.execute("tc", validParams() as never, undefined, undefined, ctx as never);
 
@@ -343,9 +317,9 @@ describe("ask_user_question.execute — event emission", () => {
 		expect(mockEmit).toHaveBeenNthCalledWith(2, "rpiv:ask-user:blocked", { active: true });
 		expect(mockEmit).toHaveBeenNthCalledWith(3, "rpiv:ask-user:blocked", { active: false });
 
-		expect(mockEmit.mock.invocationCallOrder[0]).toBeLessThan(custom.mock.invocationCallOrder[0]);
-		expect(mockEmit.mock.invocationCallOrder[1]).toBeLessThan(custom.mock.invocationCallOrder[0]);
-		expect(mockEmit.mock.invocationCallOrder[2]).toBeGreaterThan(custom.mock.invocationCallOrder[0]);
+		expect(mockEmit.mock.invocationCallOrder[0]).toBeLessThan(select.mock.invocationCallOrder[0]);
+		expect(mockEmit.mock.invocationCallOrder[1]).toBeLessThan(select.mock.invocationCallOrder[0]);
+		expect(mockEmit.mock.invocationCallOrder[2]).toBeGreaterThan(select.mock.invocationCallOrder[0]);
 	});
 
 	it("clears ask-user blocked lifecycle after cancellation and UI rejection", async () => {
@@ -360,14 +334,14 @@ describe("ask_user_question.execute — event emission", () => {
 			validParams() as never,
 			undefined,
 			undefined,
-			ctxWithCustom({ answers: [], cancelled: true }) as never,
+			ctxWithSelect(undefined) as never,
 		);
 		expect(cancelled?.details).toMatchObject({ cancelled: true });
 
 		const rejected = createMockCtx({
 			hasUI: true,
 			ui: {
-				custom: vi.fn(async () => {
+				select: vi.fn(async () => {
 					throw new Error("UI failed");
 				}),
 			} as never,
@@ -388,7 +362,7 @@ describe("ask_user_question.execute — event emission", () => {
 		const { pi, captured } = createMockPi();
 		registerAskUserQuestionTool(pi);
 		const tool = captured.tools.get("ask_user_question")!;
-		const { ctx } = ctxWithCustomFn();
+		const { ctx } = ctxWithSelectFn();
 
 		const params = {
 			questions: [

@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { computeWriteDiff, buildDiffRows } from "../../src/file-changes/diff.ts";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MAX_SNAPSHOT_BYTES, buildDiffRows, computeWriteDiff, computeWriteDiffFileAsync, snapshotFile } from "../../src/file-changes/diff.ts";
+import { createNativeFusionTool } from "../../extensions/action-fusion.ts";
 
 test("oversize pre-image cannot fabricate a diff", () => {
   const oversize = computeWriteDiff(
@@ -61,3 +65,27 @@ for (const [name, before, after, added, removed] of [
     }
   });
 }
+
+test("action-fusion write tool produces metisWriteDiff via computeWriteDiffFileAsync across add, update, unchanged, and oversize", async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "metis-write-diff-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const write = createNativeFusionTool("write", cwd);
+  const ctx = { cwd };
+  const added = await write.execute("w1", { path: "doc.txt", content: "one\ntwo\n" }, undefined, undefined, ctx);
+  assert.equal(added.details.metisWriteDiff.kind, "add");
+  assert.equal(added.details.metisWriteDiff.added, 2);
+  const updated = await write.execute("w2", { path: "doc.txt", content: "one\ntwo-edited\nthree\n" }, undefined, undefined, ctx);
+  assert.equal(updated.details.metisWriteDiff.kind, "update");
+  assert.deepEqual([updated.details.metisWriteDiff.added, updated.details.metisWriteDiff.removed], [2, 1]);
+  const unchanged = await write.execute("w3", { path: "doc.txt", content: "one\ntwo-edited\nthree\n" }, undefined, undefined, ctx);
+  assert.deepEqual(unchanged.details.metisWriteDiff, { kind: "unchanged", rows: [], added: 0, removed: 0 });
+  const largePath = join(cwd, "large.txt");
+  writeFileSync(largePath, "small\n");
+  const pre = snapshotFile(largePath);
+  const huge = "x".repeat(MAX_SNAPSHOT_BYTES + 128);
+  const oversized = await write.execute("w4", { path: "large.txt", content: huge }, undefined, undefined, ctx);
+  assert.equal(oversized.details.metisWriteDiff.kind, "unavailable");
+  assert.match(oversized.details.metisWriteDiff.reason, /too large/);
+  const direct = await computeWriteDiffFileAsync(pre, largePath, undefined, true);
+  assert.deepEqual(oversized.details.metisWriteDiff, direct);
+});

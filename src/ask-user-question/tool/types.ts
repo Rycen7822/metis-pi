@@ -72,8 +72,6 @@ export type QuestionParams = Static<typeof QuestionParamsSchema>;
 
 /**
  * Answer intent uses `kind` to identify the selected interaction.
- * Mirrors the row-side `QuestionRow.kind` vocabulary where possible;
- * `multi` is the multi-select variant (no row-side analog).
  *
  * Variant semantics:
  * - `option`: user picked one of the author-defined options. `answer` is the option's label.
@@ -107,9 +105,7 @@ export type QuestionnaireError =
 	| "duplicate_question"
 	| "duplicate_option_label"
 	| "reserved_label"
-	| "invalid_mode"
-	| "session_load_failed"
-	| "stale_module_cache";
+	| "invalid_mode";
 
 export interface QuestionnaireResult {
 	answers: QuestionAnswer[];

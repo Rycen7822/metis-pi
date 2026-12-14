@@ -21,8 +21,6 @@ import {
 } from "../../src/execution/shell/bash.ts";
 import { queryInputBudget } from "../../src/pi-session-recall/input-budget.ts";
 import {
-	buildDiffRows,
-	buildDiffRowsAsync,
 	computeWriteDiff,
 	computeWriteDiffFileAsync,
 	snapshotFile,
@@ -410,33 +408,29 @@ test("metis_serve_ipc shared IPC daemon serves multiple clients on one process a
 	}
 });
 
-test("metis_serve_ipc write_diff matches JS Myers diff across edits, CRLF, separators, and files", async (t) => {
+test("metis_serve_ipc write_diff_file matches JS Myers diff across edits, CRLF, separators, and files", async (t) => {
 	const bin = helperBinaryOrSkip(t);
 	if (!bin) return;
 
-	const pairs: Array<[string, string]> = [
+	const dir = temporaryDirectory(t, "metis-helper-diff-");
+	const pairs: Array<[string | null, string]> = [
 		["a\nb\nc\n", "a\nB\nc\n"],
 		["1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10\r\n", "1\nX\n3\n4\n5\n6\n7\n8\n9\nY\n"],
 		["only-old-1\nonly-old-2\n", "only-new-1\nonly-new-2\nonly-new-3\n"],
 		["same\n", "same\n"],
-		["", "line1\nline2\n"],
+		[null, "line1\nline2\n"],
+		["alpha\nbeta\ngamma\n", "alpha\nbeta-updated\ngamma\ndelta\n"],
 	];
-	for (const [before, after] of pairs) {
-		const expected = buildDiffRows(before, after);
-		const actual = await buildDiffRowsAsync(before, after);
-		assert.deepEqual(actual, expected);
+	for (const [index, [before, after]] of pairs.entries()) {
+		const filePath = join(dir, `sample-${index}.txt`);
+		if (before !== null) writeFileSync(filePath, before);
+		const pre = snapshotFile(filePath);
+		writeFileSync(filePath, after);
+		const post = snapshotFile(filePath);
+		const expectedDiff = computeWriteDiff(pre, post, after);
+		const actualDiff = await computeWriteDiffFileAsync(pre, filePath, after, false);
+		assert.deepEqual(actualDiff, expectedDiff);
 	}
-
-	const dir = temporaryDirectory(t, "metis-helper-diff-");
-	const filePath = join(dir, "sample.txt");
-	writeFileSync(filePath, "alpha\nbeta\ngamma\n");
-	const pre = snapshotFile(filePath);
-	const nextContent = "alpha\nbeta-updated\ngamma\ndelta\n";
-	writeFileSync(filePath, nextContent);
-	const post = snapshotFile(filePath);
-	const expectedDiff = computeWriteDiff(pre, post, nextContent);
-	const actualDiff = await computeWriteDiffFileAsync(pre, filePath, nextContent, false);
-	assert.deepEqual(actualDiff, expectedDiff);
 });
 
 test("metis_serve_ipc idle shutdown preserves a successor daemon's Unix socket (inode check)", async (t) => {

@@ -5,8 +5,7 @@ import type {
 } from "@earendil-works/pi-codemode/declarations";
 import type { isMcpInputSchemaDeclarable as IsMcpInputSchemaDeclarable } from "@earendil-works/pi-mcp";
 import { Type, type Static } from "typebox";
-import { loadHostPackageSync, loadSharedModuleSync } from "../lazy-extension.ts";
-import { safeText, toolBullet } from "../presentation/terminal-text.ts";
+import { loadHostPackageSync } from "../lazy-extension.ts";
 
 type CodemodeDeclarations = {
   renderToolSignature: typeof RenderToolSignature;
@@ -36,32 +35,6 @@ import {
   DEFAULT_TOOL_SEARCH_LIMIT, TOOL_SEARCH_NAME, describeToolText, isCallable, isLoadable, isVisible,
   rankTools, scriptName,
 } from "./search.ts";
-
-let cachedToolSearchUi:
-  | {
-      createHangingText: (typeof import("../presentation/components/rows.ts"))["createHangingText"];
-      toolResultBody: (typeof import("../presentation/components/tool-layout.ts"))["toolResultBody"];
-    }
-  | undefined;
-function loadToolSearchUiSync() {
-  if (!cachedToolSearchUi) {
-    const hostReq = typeof require === "function" ? require : undefined;
-    const rows = loadSharedModuleSync<typeof import("../presentation/components/rows.ts")>(
-      "metis-pi.rows.v1",
-      import.meta.url,
-      "../presentation/components/rows.ts",
-      hostReq,
-    );
-    const layout = loadSharedModuleSync<typeof import("../presentation/components/tool-layout.ts")>(
-      "metis-pi.tool-layout.v1",
-      import.meta.url,
-      "../presentation/components/tool-layout.ts",
-      hostReq,
-    );
-    cachedToolSearchUi = { createHangingText: rows.createHangingText, toolResultBody: layout.toolResultBody };
-  }
-  return cachedToolSearchUi;
-}
 
 const MAX_LIMIT = 25;
 
@@ -180,16 +153,6 @@ function toolResult(result: ToolSearchResult) {
   return { content: [{ type: "text" as const, text }], details: result, structuredContent: JSON.parse(text) };
 }
 
-function renderSummary(result: ToolSearchResult): string {
-  if (result.action === "describe") {
-    const tool = result.matches[0];
-    if (!tool) return result.message ?? "Not found";
-    const loaded = result.activated.length ? `, activated ${result.activated.length}` : "";
-    return `${tool.name}: description and current parameters${loaded}`;
-  }
-  return `tool_search ${result.query ? `"${result.query}" ` : ""}${result.matches.length} match(es)`;
-}
-
 export function createToolSearchDefinition(
   tools: SessionTools,
   onDescribe?: (tool: ToolInfo) => void,
@@ -208,7 +171,6 @@ export function createToolSearchDefinition(
     parameters,
     outputSchema,
     exposure: "model-only",
-    renderShell: "self",
     reachesTools: () => "all",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     prepareLoadout(loadout) {
@@ -217,34 +179,6 @@ export function createToolSearchDefinition(
     },
     async execute(_id, input) {
       return toolResult(discoveryResult(tools, input, onDescribe));
-    },
-    renderCall(input, theme, context) {
-      const { createHangingText } = loadToolSearchUiSync();
-      const label = input.action === "describe" ? `describe ${input.name ?? ""}` : `search ${input.query ?? ""}`;
-      const scope = input.namespace ? ` namespace=${input.namespace}` : "";
-      const limit = input.limit === undefined ? "" : ` limit=${input.limit}`;
-      const offset = input.offset === undefined ? "" : ` offset=${input.offset}`;
-      const content = safeText(`${label}${scope}${limit}${offset}`.trim());
-      return createHangingText(`${toolBullet(context, theme)} ${theme.fg("toolTitle", TOOL_SEARCH_NAME)} ${theme.fg("text", content)}`);
-    },
-    renderResult(result, options, theme) {
-      const { toolResultBody } = loadToolSearchUiSync();
-      const details = result.details;
-      if (!details || !Array.isArray(details.matches) || !Array.isArray(details.activated)) {
-        const message = safeText(result.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n"));
-        return toolResultBody(theme.fg("toolOutput", message), theme);
-      }
-      const lines = [renderSummary(details)];
-      if (options.expanded && details.matches.length > 0)
-        lines.push(...details.matches.map(item => `${item.name} — ${item.description}` +
-          `${item.namespace ? ` [${item.namespace}]` : ""}${item.active ? " (active)" : ""}${item.callable ? "" : " (not callable)"}`));
-      if (options.expanded && details.action === "describe") {
-        const tool = details.matches[0];
-        if (tool?.signature) lines.push(tool.signature);
-        if (tool?.parameters) lines.push(JSON.stringify(tool.parameters, null, 2));
-      }
-      const color = options.expanded || details.matches.length === 0 ? "toolOutput" : "muted";
-      return toolResultBody(theme.fg(color, safeText(lines.join("\n"))), theme);
     },
   };
 }
