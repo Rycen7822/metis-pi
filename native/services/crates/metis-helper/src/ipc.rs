@@ -22,21 +22,19 @@ pub fn run_ipc_daemon(
         return Ok(());
     };
 
-    let rt_serve = Arc::clone(&runtime);
     listener.serve(
         || true,
         || false,
         move |reader, writer, tracker| {
-            let rt = Arc::clone(&rt_serve);
+            let rt = Arc::clone(&runtime);
             let on_act: Arc<dyn Fn() + Send + Sync> = {
                 let t = Arc::clone(&tracker);
                 Arc::new(move || t.touch())
             };
             let shared_writer = Arc::new(Mutex::new(BufWriter::new(writer)));
-            let _ = serve_ndjson_stream(reader, shared_writer, rt, false, Some(on_act));
+            let _ = serve_ndjson_stream(reader, shared_writer, rt, Some(on_act));
         },
     );
 
-    runtime.active_children.kill_all();
     Ok(())
 }

@@ -8,11 +8,9 @@ import test from "node:test";
 import { Worker } from "node:worker_threads";
 import { Tiktoken } from "tiktoken/lite";
 import {
-	execHelperSyncJson,
 	NativeHelperClient,
 	resolveServeIpcBinary,
 	toWellFormedUtf8,
-	type SyncJsonResult,
 } from "../../src/native-helper/client.ts";
 import { queryInputBudget } from "../../src/pi-session-recall/input-budget.ts";
 import {
@@ -83,17 +81,6 @@ for (const encoderName of ["o200k_base", "cl100k_base"] as const) {
 		assert.deepEqual(response.counts, expectedCounts);
 		assert.equal(response.total, expectedTotal);
 
-		// One-shot --token-count CLI parity
-		const cli = execHelperSyncJson<{ total: number; counts: number[] }>(
-			["--token-count", encoderPath],
-			JSON.stringify({ texts: TOKEN_CORPUS.slice(0, 8).map(toWellFormedUtf8) }),
-			{ binaryPath: bin },
-		);
-		assert.equal(cli.ok, true);
-		if (cli.ok) {
-			assert.deepEqual(cli.value.counts, expectedCounts.slice(0, 8));
-		}
-
 		// stop_after stops early once cumulative total exceeds stop_after
 		const stopAt = expectedCounts[0]! + expectedCounts[1]! + expectedCounts[2]!;
 		const stopped = await client.request<{ total: number; counts: number[] }>("token_count", {
@@ -141,146 +128,44 @@ for (const encoderName of ["o200k_base", "cl100k_base"] as const) {
 	});
 }
 
-test("metis_serve_ipc parse_bash accepts plain command sequences and rejects unsafe constructs", async (t) => {
-	const bin = helperBinaryOrSkip(t);
-	if (!bin) return;
-
-	const client = new NativeHelperClient({ binaryPath: bin });
-	t.after(async () => {
-		await client.dispose();
-	});
-
-	const cases: Array<[string, string[][] | undefined]> = [
-		["", []],
-		["   \n  ", []],
-		["ls -la", [["ls", "-la"]]],
-		["git status -sb", [["git", "status", "-sb"]]],
-		[
-			"cd src && ls -la || echo 'fallback'; cat \"a b\" | head -n 20",
-			[["cd", "src"], ["ls", "-la"], ["echo", "fallback"], ["cat", "a b"], ["head", "-n", "20"]],
-		],
-		["rg --glob='*.ts' \"foo\"bar/baz", [["rg", "--glob=*.ts", "foobar/baz"]]],
-		["echo '' \"\" 'a'\"b\"c123", [["echo", "", "", "abc123"]]],
-		["printf '%s\\n' \"hello world\" 42", [["printf", "%s\\n", "hello world", "42"]]],
-		["sed -n '1,20p' src/main.ts | nl -ba", [["sed", "-n", "1,20p", "src/main.ts"], ["nl", "-ba"]]],
-		["echo hi > out.txt", undefined],
-		["cat < in.txt", undefined],
-		["cmd 2>&1", undefined],
-		["cat <<'EOF'\nhello\nEOF", undefined],
-		["echo $HOME", undefined],
-		["echo $(pwd)", undefined],
-		["(cd src && ls)", undefined],
-		["FOO=bar ls", undefined],
-		["if true; then echo ok; fi", undefined],
-		["sleep 1 &", undefined],
-		["\"ls\" -la", undefined],
-		["echo 'unterminated", undefined],
-		["ls &&", undefined],
-	];
-
-	for (const [script, expected] of cases) {
-		const rpc = await client.request<{ commands: string[][] | null }>("parse_bash", { script });
-		assert.deepEqual(rpc.commands ?? undefined, expected, `NDJSON parse_bash mismatch for: ${JSON.stringify(script)}`);
-
-		const cli: SyncJsonResult<string[][] | null> = execHelperSyncJson<string[][] | null>(
-			["--parse-bash"],
-			script,
-			{ binaryPath: bin },
-		);
-		assert.equal(cli.ok, true, `--parse-bash failed for: ${JSON.stringify(script)}`);
-		if (cli.ok) {
-			assert.deepEqual(cli.value ?? undefined, expected, `CLI --parse-bash mismatch for: ${JSON.stringify(script)}`);
-		}
-	}
-});
-
-test("metis_serve_ipc git_exec matches git, enforces timeout/max_buffer, and never blocks tokenization", async (t) => {
+test("metis_serve_ipc git_changes samples unborn and committed repositories", async (t) => {
 	const bin = helperBinaryOrSkip(t);
 	if (!bin) return;
 
 	const client = new NativeHelperClient({ binaryPath: bin });
 	t.after(() => client.dispose());
 
-	// 1. Unborn repo -> exit code 1, empty stdout
+	const env = Object.fromEntries(
+		Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+	);
+
+	// 1. Unborn repo -> rev null, counts untracked text file
 	const unborn = temporaryDirectory(t, "metis-helper-unborn-");
 	git(unborn, "init", "-q");
-	const unbornHead = await client.request<{ ok: boolean; stdout: string; code: number | null }>("git_exec", {
-		args: ["rev-parse", "--verify", "--quiet", "HEAD"],
-		cwd: unborn,
-		timeout_ms: 5_000,
-		max_buffer: 1024 * 1024,
+	writeFileSync(join(unborn, "u.txt"), "one\ntwo\n");
+	const unbornSample = await client.request<{
+		kind: string;
+		rev?: string | null;
+		stat?: { additions: number; deletions: number; files: number };
+	}>("git_changes", { cwd: unborn, root: unborn, env });
+	assert.deepEqual(unbornSample, {
+		kind: "sample",
+		rev: null,
+		stat: { additions: 2, deletions: 0, files: 1 },
 	});
-	assert.deepEqual(unbornHead, { ok: false, stdout: "", code: 1 });
 
-	// 2. Committed repo + diff + custom env
+	// 2. Committed repo with tracked modification + untracked file
 	const repo = committedRepository(t, { "a.txt": "one\ntwo\n" });
 	writeFileSync(join(repo, "a.txt"), "one\ntwo\nthree\n");
-	const rev = await client.request<{ ok: boolean; stdout: string; code: number | null }>("git_exec", {
-		args: ["rev-parse", "--verify", "--quiet", "HEAD"],
-		cwd: repo,
-		timeout_ms: 5_000,
-		max_buffer: 1024 * 1024,
-	});
-	assert.equal(rev.ok, true);
-	assert.equal(rev.code, 0);
-	assert.match(rev.stdout.trim(), /^[0-9a-f]{40}$/);
-
-	const diff = await client.request<{ ok: boolean; stdout: string; code: number | null }>("git_exec", {
-		args: ["diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", rev.stdout.trim()],
-		cwd: repo,
-		timeout_ms: 5_000,
-		max_buffer: 1024 * 1024,
-	});
-	assert.equal(diff.ok, true);
-	assert.equal(diff.stdout, "1\t0\ta.txt\0");
-
-	// 3. max_buffer overflow kills command cleanly
-	const overflow = await client.request<{ ok: boolean; stdout: string; code: number | null }>("git_exec", {
-		args: ["--version"],
-		cwd: repo,
-		timeout_ms: 5_000,
-		max_buffer: 4,
-	});
-	assert.deepEqual(overflow, { ok: false, stdout: "", code: null });
-
-	// 4. Hard timeout kills sleeping git process
-	const timeoutStart = Date.now();
-	const timedOut = await client.request<{ ok: boolean; stdout: string; code: number | null }>("git_exec", {
-		args: ["-c", "alias.hang=!sleep 5", "hang"],
-		cwd: repo,
-		timeout_ms: 150,
-		max_buffer: 1024,
-	});
-	assert.deepEqual(timedOut, { ok: false, stdout: "", code: null });
-	assert.ok(Date.now() - timeoutStart < 2_000, "timeout must kill git promptly");
-
-	// 5. Slow git_exec runs on worker thread and does not block token_count
-	const encoderPath = require.resolve("tiktoken/encoders/o200k_base.json");
-	// Warm encoder first so timing reflects concurrency, not cold load
-	await client.request("token_count", { encoder_path: encoderPath, texts: ["warm"] });
-
-	const order: string[] = [];
-	const slowGit = client.request<{ ok: boolean; stdout: string; code: number | null }>("git_exec", {
-		args: ["-c", "alias.slow=!sleep 0.4", "slow"],
-		cwd: repo,
-		timeout_ms: 5_000,
-		max_buffer: 1024,
-	}).then((res) => {
-		order.push("git");
-		return res;
-	});
-	const fastToken = client.request<{ total: number; counts: number[] }>("token_count", {
-		encoder_path: encoderPath,
-		texts: ["concurrent token count must not wait for slow git"],
-	}).then((res) => {
-		order.push("token");
-		return res;
-	});
-
-	const [tokRes, gitRes] = await Promise.all([fastToken, slowGit]);
-	assert.ok(tokRes.total > 0);
-	assert.equal(gitRes.ok, true);
-	assert.deepEqual(order, ["token", "git"], "token_count must finish before slow git_exec");
+	writeFileSync(join(repo, "b.txt"), "x\ny\n");
+	const sample = await client.request<{
+		kind: string;
+		rev?: string | null;
+		stat?: { additions: number; deletions: number; files: number };
+	}>("git_changes", { cwd: repo, root: repo, env });
+	assert.equal(sample.kind, "sample");
+	assert.match(sample.rev ?? "", /^[0-9a-f]{40}$/);
+	assert.deepEqual(sample.stat, { additions: 3, deletions: 0, files: 2 });
 });
 
 test("recall input-budget uses metis_serve_ipc without spawning worker_threads", async (t) => {
@@ -345,10 +230,12 @@ test("metis_serve_ipc shared IPC daemon serves multiple clients on one process a
 
 	// Disposing clientA must keep the daemon alive for clientB.
 	await clientA.dispose();
-	const bashRes = await clientB.request<{ commands: string[][] | null }>("parse_bash", {
-		script: "git status -sb",
+	const encoderPath = require.resolve("tiktoken/encoders/o200k_base.json");
+	const tokRes = await clientB.request<{ total: number; counts: number[] }>("token_count", {
+		encoder_path: encoderPath,
+		texts: ["hello shared daemon"],
 	});
-	assert.deepEqual(bashRes.commands, [["git", "status", "-sb"]]);
+	assert.ok(tokRes.total > 0);
 
 	// Disposing the last client lets the daemon exit cleanly after daemonIdleMs.
 	await clientB.dispose();

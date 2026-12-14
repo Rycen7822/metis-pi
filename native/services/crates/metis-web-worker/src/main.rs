@@ -56,13 +56,6 @@ struct ExtractPdfPayload {
     max_pages: Option<usize>,
 }
 
-#[derive(Debug, Deserialize)]
-struct CheckSsrfIpPayload {
-    ip: String,
-    #[serde(default, alias = "allowRanges")]
-    allow_ranges: Vec<String>,
-}
-
 #[derive(Debug, Serialize)]
 struct OkResponse<T: Serialize> {
     id: Value,
@@ -255,9 +248,6 @@ fn handle_request(req: RequestEnvelope) -> (Result<Value, String>, bool) {
             .and_then(cache_page::read_page),
         "extract_html" => run_typed_op("extract_html", req.payload, handle_extract_html),
         "extract_pdf" => run_typed_op("extract_pdf", req.payload, handle_extract_pdf),
-        "check_ssrf_ip" => run_typed_op("check_ssrf_ip", req.payload, |p: CheckSsrfIpPayload| {
-            ssrf::check_ssrf_ip(&p.ip, &p.allow_ranges)
-        }),
         "fetch_and_extract" => {
             run_typed_op("fetch_and_extract", req.payload, http_fetch::fetch_and_extract)
         }
@@ -502,7 +492,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dispatches_ndjson_ping_ssrf_and_extract_html() {
+    fn dispatches_ndjson_ping_unknown_and_shutdown() {
         let (ping_resp, exit) = process_line(br#"{"id":1,"op":"ping"}"#);
         assert!(!exit);
         let ping = ping_resp.unwrap();
@@ -510,13 +500,11 @@ mod tests {
         assert_eq!(ping["ok"], true);
         assert_eq!(ping["result"]["pong"], true);
 
-        let (ssrf_resp, _) = process_line(
-            br#"{"id":"s1","op":"check_ssrf_ip","ip":"192.168.1.10","allow_ranges":[]}"#,
-        );
-        let ssrf = ssrf_resp.unwrap();
-        assert_eq!(ssrf["id"], "s1");
-        assert_eq!(ssrf["ok"], true);
-        assert_eq!(ssrf["result"]["allowed"], false);
+        let (unknown_resp, exit) = process_line(br#"{"id":"u1","op":"check_ssrf_ip"}"#);
+        assert!(!exit);
+        let unknown = unknown_resp.unwrap();
+        assert_eq!(unknown["id"], "u1");
+        assert_eq!(unknown["ok"], false);
 
         let (shutdown_resp, should_exit) = process_line(br#"{"id":99,"op":"shutdown"}"#);
         assert!(should_exit);

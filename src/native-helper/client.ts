@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
@@ -50,16 +50,6 @@ export interface NativeHelperClientOptions {
 	onExit?: (() => void) | undefined;
 }
 
-export type SyncJsonResult<T> =
-	| { readonly ok: true; readonly value: T }
-	| { readonly ok: false; readonly error: unknown };
-
-export interface SyncJsonOptions {
-	binaryPath?: string | undefined;
-	timeoutMs?: number | undefined;
-	maxBuffer?: number | undefined;
-}
-
 /** Replaces unpaired UTF-16 surrogates with U+FFFD so Rust JSON decoding matches UTF-8 / tiktoken. */
 export function toWellFormedUtf8(text: string): string {
 	const native = (String.prototype as unknown as { toWellFormed?: (this: string) => string }).toWellFormed;
@@ -103,36 +93,6 @@ export function sharedServeIpcEndpoint(binaryPath: string): string | undefined {
 		? join(runtimeDir, "metis-pi")
 		: join(tmpdir(), `metis-pi-${typeof process.getuid === "function" ? process.getuid() : "user"}`);
 	return join(baseDir, `serve-ipc-${hash}.sock`);
-}
-
-/** Runs a one-shot native operation and parses its JSON stdout. */
-export function execHelperSyncJson<T>(
-	args: readonly string[],
-	stdinText: string,
-	options: SyncJsonOptions = {},
-): SyncJsonResult<T> {
-	const binary = options.binaryPath ?? resolveServeIpcBinary();
-	if (!binary) return { ok: false, error: new Error("metis_serve_ipc binary is not available") };
-	const result = spawnSync(binary, [...args], {
-		input: stdinText,
-		encoding: "utf8",
-		windowsHide: true,
-		stdio: ["pipe", "pipe", "ignore"],
-		timeout: options.timeoutMs ?? 5_000,
-		maxBuffer: options.maxBuffer ?? 4 * 1024 * 1024,
-		killSignal: "SIGKILL",
-	});
-	if (result.error || result.status !== 0) {
-		return {
-			ok: false,
-			error: result.error ?? new Error(`${basename(binary)} exited with status ${String(result.status)}`),
-		};
-	}
-	try {
-		return { ok: true, value: JSON.parse(result.stdout) as T };
-	} catch (error) {
-		return { ok: false, error };
-	}
 }
 
 function refChild(child: HelperChildProcess): void {

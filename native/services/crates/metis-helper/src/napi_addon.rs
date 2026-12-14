@@ -6,14 +6,10 @@ use std::sync::OnceLock;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::bash_parse::BashParser;
 use crate::bpe::{BpeService, TokenCompareRequest, TokenCountRequest};
 use crate::json_size::json_escaped_length_utf16;
-use crate::result_hash::hash_tool_result;
 use crate::session_store_napi as ss;
-use crate::write_diff::{
-    DiffRowsRequest, WriteDiffFileRequest, handle_write_diff_file_req, handle_write_diff_rows_req,
-};
+use crate::write_diff::{WriteDiffFileRequest, handle_write_diff_file_req};
 
 #[allow(non_camel_case_types)]
 type napi_env = *mut c_void;
@@ -120,7 +116,6 @@ static NAPI: OnceLock<NapiApi> = OnceLock::new();
 static BPE: OnceLock<BpeService> = OnceLock::new();
 
 thread_local! {
-    static BASH_PARSER: RefCell<Option<BashParser>> = const { RefCell::new(None) };
     static UTF16_SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -370,32 +365,12 @@ unsafe extern "C" fn fn_json_escaped_length(env: napi_env, info: napi_callback_i
     }
 }
 
-napi_fn!(fn_parse_bash, "parseBashPlainCommands", (script: String) => {
-    let parsed = BASH_PARSER.with(|slot| -> Result<Option<Vec<Vec<String>>>, String> {
-        let mut guard = slot.borrow_mut();
-        if guard.is_none() {
-            *guard = Some(BashParser::new().map_err(|e| e.to_string())?);
-        }
-        Ok(guard.as_mut().unwrap().parse_plain_commands(&script))
-    })?;
-    parsed.map(|cmds| serde_json::to_string(&cmds).map_err(|e| e.to_string())).transpose()
-});
-
-napi_fn!(fn_hash_tool_result, "hashToolResult", (tool: String, text: String) => {
-    Ok::<_, String>(hash_tool_result(&tool, &text))
-});
-
 napi_fn!(fn_count_tokens_json, "countTokensJson", (raw: String) => {
     run_json_call::<TokenCountRequest, _>(&raw, |r| bpe_service().token_count(r))
 });
 
 napi_fn!(fn_compare_tokens_json, "compareTokensJson", (raw: String) => {
     run_json_call::<TokenCompareRequest, _>(&raw, |r| bpe_service().token_compare(r))
-});
-
-napi_fn!(fn_write_diff_rows_json, "writeDiffRowsJson", (before: String, after: String) => {
-    serde_json::to_string(&handle_write_diff_rows_req(DiffRowsRequest { before, after }))
-        .map_err(|e| e.to_string())
 });
 
 napi_fn!(fn_write_diff_file_json, "writeDiffFileJson", (raw: String) => {
@@ -462,12 +437,9 @@ pub unsafe extern "C" fn napi_register_module_v1(
         return ptr::null_mut();
     }
     let funcs: &[(&CStr, napi_callback)] = &[
-        (c"parseBashPlainCommands", fn_parse_bash),
         (c"jsonEscapedLength", fn_json_escaped_length),
-        (c"hashToolResult", fn_hash_tool_result),
         (c"countTokensJson", fn_count_tokens_json),
         (c"compareTokensJson", fn_compare_tokens_json),
-        (c"writeDiffRowsJson", fn_write_diff_rows_json),
         (c"writeDiffFileJson", fn_write_diff_file_json),
         (c"sessionStoreOpen", fn_ss_open),
         (c"sessionStoreClose", fn_ss_close),

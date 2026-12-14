@@ -3,12 +3,9 @@ import { createRequire } from "node:module";
 import { resolveNativeBinary } from "../native-bin/resolve.mjs";
 
 export interface NativeAddon {
-	parseBashPlainCommands(script: string): string | null;
 	jsonEscapedLength(text: string): number;
-	hashToolResult(toolName: string, resultText: string): string;
 	countTokensJson(reqJson: string): string;
 	compareTokensJson(reqJson: string): string;
-	writeDiffRowsJson(before: string, after: string): string;
 	writeDiffFileJson(reqJson: string): string;
 	sessionStoreOpen?: (reqJson: string) => number;
 	sessionStoreClose?: (handle: number, truncateCheckpoint: number) => number;
@@ -64,7 +61,13 @@ export function loadNativeAddon(respectHelperOverride = true): NativeAddon | und
 	cachedPath = path;
 	try {
 		const loaded = require(path) as Partial<NativeAddon>;
-		if (typeof loaded.parseBashPlainCommands === "function" && typeof loaded.jsonEscapedLength === "function") {
+		if (
+			typeof loaded.jsonEscapedLength === "function" &&
+			typeof loaded.countTokensJson === "function" &&
+			typeof loaded.compareTokensJson === "function" &&
+			typeof loaded.writeDiffFileJson === "function" &&
+			typeof loaded.sessionStoreOpen === "function"
+		) {
 			cachedAddon = loaded as NativeAddon;
 			return cachedAddon;
 		}

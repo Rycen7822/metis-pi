@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { join } from "node:path";
 import test from "node:test";
 import { TokenEstimator } from "../../src/condense/token-estimator.ts";
+import { snapshotFile } from "../../src/file-changes/diff.ts";
 import { loadNativeAddon } from "../../src/native-helper/addon.ts";
 import { NativeHelperClient, resolveServeIpcBinary } from "../../src/native-helper/client.ts";
+import { temporaryDirectory } from "../helpers/temp-dir.mjs";
 
 const require = createRequire(import.meta.url);
 const O200K_PATH = require.resolve("tiktoken/encoders/o200k_base.json");
@@ -23,11 +27,15 @@ function withEnv(t, overrides) {
   });
 }
 
-test("metis_native.node matches metis_serve_ipc on jsonEscapedLength, countTokensJson, and compareTokensJson", async t => {
+test("metis_native.node matches metis_serve_ipc on active exports and drops removed ones", async t => {
   const addon = loadNativeAddon(false);
   const serveBin = resolveServeIpcBinary();
   assert.ok(addon, "bundled metis_native.node must load on supported platform");
   assert.ok(serveBin, "bundled metis_serve_ipc must exist on supported platform");
+  assert.equal(typeof addon.sessionStoreOpen, "function");
+  assert.equal("parseBashPlainCommands" in addon, false);
+  assert.equal("hashToolResult" in addon, false);
+  assert.equal("writeDiffRowsJson" in addon, false);
 
   const samples = [
     "",
@@ -85,6 +93,25 @@ test("metis_native.node matches metis_serve_ipc on jsonEscapedLength, countToken
     const ipcCmp = await client.request("token_compare", { encoder_path: O200K_PATH, before, after, absolute });
     assert.deepEqual(addonCmp, ipcCmp, `compareTokensJson mismatch for absolute=${absolute}`);
   }
+
+  const diffDir = temporaryDirectory(t, "metis-addon-diff-");
+  const diffPath = join(diffDir, "sample.txt");
+  writeFileSync(diffPath, "alpha\nbeta\ngamma\n");
+  const pre = snapshotFile(diffPath);
+  const nextContent = "alpha\nbeta-updated\ngamma\ndelta\n";
+  writeFileSync(diffPath, nextContent);
+  const diffPayload = {
+    preExisted: pre.existed,
+    preContent: pre.content,
+    preBinary: pre.binary,
+    preTruncated: pre.truncated,
+    path: diffPath,
+    expectedContent: nextContent,
+    oversizedExpected: false,
+  };
+  const addonDiff = JSON.parse(addon.writeDiffFileJson(JSON.stringify(diffPayload)));
+  const ipcDiff = await client.request("write_diff_file", diffPayload);
+  assert.deepEqual(addonDiff, ipcDiff, "writeDiffFileJson must match write_diff_file IPC");
 });
 
 test("token-worker.mjs fallback matches metis_native.node when native addon and serve-ipc are disabled", { timeout: 20_000 }, async t => {

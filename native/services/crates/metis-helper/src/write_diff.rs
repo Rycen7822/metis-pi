@@ -24,17 +24,6 @@ pub struct DiffRow {
 }
 
 #[derive(Debug, Serialize)]
-pub struct BuildDiffRowsResult {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rows: Option<Vec<DiffRow>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub added: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub removed: Option<usize>,
-}
-
-#[derive(Debug, Serialize)]
 pub struct WriteDiffResult {
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,12 +32,6 @@ pub struct WriteDiffResult {
     pub removed: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DiffRowsRequest {
-    pub before: String,
-    pub after: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,7 +274,7 @@ fn diff_line_ops<'a>(before: &[&'a str], after: &[&'a str]) -> Option<Vec<HunkOp
     Some(ops)
 }
 
-pub fn build_diff_rows(before_text: &str, after_text: &str) -> Option<(Vec<DiffRow>, usize, usize)> {
+fn build_diff_rows(before_text: &str, after_text: &str) -> Option<(Vec<DiffRow>, usize, usize)> {
     let norm_before = normalize_lf(before_text);
     let norm_after = normalize_lf(after_text);
     let before = to_lines(&norm_before);
@@ -499,23 +482,6 @@ fn unavailable(reason: impl Into<String>) -> WriteDiffResult {
     }
 }
 
-pub(crate) fn handle_write_diff_rows_req(req: DiffRowsRequest) -> BuildDiffRowsResult {
-    match build_diff_rows(&req.before, &req.after) {
-        Some((rows, added, removed)) => BuildDiffRowsResult {
-            ok: true,
-            rows: Some(rows),
-            added: Some(added),
-            removed: Some(removed),
-        },
-        None => BuildDiffRowsResult {
-            ok: false,
-            rows: None,
-            added: None,
-            removed: None,
-        },
-    }
-}
-
 pub(crate) fn handle_write_diff_file_req(req: WriteDiffFileRequest) -> Result<WriteDiffResult, String> {
     let post = snapshot_file(&req.path);
     if req.oversized_expected
@@ -593,14 +559,6 @@ pub(crate) fn handle_write_diff_file_req(req: WriteDiffFileRequest) -> Result<Wr
 
 pub fn dispatch_op_raw(op: &str, raw: &str) -> Option<Result<Box<serde_json::value::RawValue>, String>> {
     match op {
-        "write_diff_rows" => Some(
-            serde_json::from_str::<DiffRowsRequest>(raw)
-                .map_err(|e| format!("invalid write_diff_rows params: {e}"))
-                .and_then(|req| {
-                    serde_json::value::to_raw_value(&handle_write_diff_rows_req(req))
-                        .map_err(|e| e.to_string())
-                }),
-        ),
         "write_diff_file" => Some(
             serde_json::from_str::<WriteDiffFileRequest>(raw)
                 .map_err(|e| format!("invalid write_diff_file params: {e}"))

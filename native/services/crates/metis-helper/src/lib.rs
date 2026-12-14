@@ -1,4 +1,3 @@
-pub mod bash_parse;
 pub mod bpe;
 pub mod json_size;
 #[cfg(feature = "napi")]

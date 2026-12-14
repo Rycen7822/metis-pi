@@ -1,24 +1,21 @@
 mod condense_blob;
 mod git_changes;
-mod git_exec;
 mod ipc;
 
-use metis_helper::{bash_parse, bpe, result_hash, write_diff};
+use metis_helper::{bpe, result_hash, write_diff};
 
 use std::env;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
-use crate::bash_parse::BashParser;
 use crate::bpe::{BpeService, TokenCompareRequest, TokenCountRequest};
 use crate::git_changes::{GitChangesCache, GitChangesRequest, GitChangesResult};
-use crate::git_exec::{ActiveChildren, GitExecRequest, run_git_exec};
 
 const MAX_CONCURRENT_GIT_JOBS: usize = 16;
 const DEFAULT_IPC_IDLE_MS: u64 = 60_000;
@@ -57,56 +54,30 @@ impl RpcResponse<Value> {
     }
 }
 
-#[derive(Deserialize)]
-struct ParseBashRequest {
-    script: String,
-}
-
-#[derive(Deserialize)]
-struct TokenCountCliInput {
-    texts: Vec<String>,
-    #[serde(default)]
-    stop_after: Option<f64>,
-    #[serde(default)]
-    max_bpe_run: Option<usize>,
-}
-
 pub struct JobLimiter {
     limit: usize,
-    active: Mutex<usize>,
-    cv: Condvar,
+    active: AtomicUsize,
 }
 
 impl JobLimiter {
     fn new(limit: usize) -> Self {
         Self {
             limit,
-            active: Mutex::new(0),
-            cv: Condvar::new(),
+            active: AtomicUsize::new(0),
         }
-    }
-
-    fn acquire(&self) {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        while *guard >= self.limit {
-            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        *guard += 1;
     }
 
     fn try_acquire(self: &Arc<Self>) -> Option<GitJobPermit> {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard >= self.limit {
-            return None;
-        }
-        *guard += 1;
-        Some(GitJobPermit(Arc::clone(self)))
+        self.active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.limit).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| GitJobPermit(Arc::clone(self)))
     }
 
     fn release(&self) {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = guard.saturating_sub(1);
-        self.cv.notify_one();
+        self.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -160,8 +131,6 @@ impl Drop for FooterJobs {
 
 pub struct HelperRuntime {
     pub bpe: BpeService,
-    pub bash_parser: Mutex<Option<BashParser>>,
-    pub active_children: Arc<ActiveChildren>,
     pub git_limiter: Arc<JobLimiter>,
 }
 
@@ -169,8 +138,6 @@ impl HelperRuntime {
     fn new() -> Self {
         Self {
             bpe: BpeService::new(),
-            bash_parser: Mutex::new(None),
-            active_children: Arc::new(ActiveChildren::default()),
             git_limiter: Arc::new(JobLimiter::new(MAX_CONCURRENT_GIT_JOBS)),
         }
     }
@@ -187,15 +154,6 @@ fn write_response<W: Write, T: Serialize>(writer: &Arc<Mutex<BufWriter<W>>>, res
         return false;
     }
     out.flush().is_ok()
-}
-
-fn write_json_stdout<T: Serialize>(value: &T) -> Result<()> {
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    serde_json::to_writer(&mut out, value)?;
-    out.write_all(b"\n")?;
-    out.flush()?;
-    Ok(())
 }
 
 fn respond_json_op<Req, Res, W>(
@@ -219,36 +177,10 @@ where
     }
 }
 
-fn run_parse_bash_cli() -> Result<()> {
-    let mut script = String::new();
-    io::stdin()
-        .read_to_string(&mut script)
-        .context("failed to read bash script from stdin")?;
-    let mut parser = BashParser::new()?;
-    write_json_stdout(&parser.parse_plain_commands(&script))
-}
-
-fn run_token_count_cli(encoder_path: String) -> Result<()> {
-    let mut input = String::new();
-    io::stdin()
-        .read_to_string(&mut input)
-        .context("failed to read token_count JSON from stdin")?;
-    let req: TokenCountCliInput =
-        serde_json::from_str(&input).context("invalid token_count JSON on stdin")?;
-    let resp = BpeService::new().token_count(TokenCountRequest {
-        encoder_path,
-        texts: req.texts,
-        stop_after: req.stop_after,
-        max_bpe_run: req.max_bpe_run,
-    })?;
-    write_json_stdout(&resp)
-}
-
 pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
     mut reader: R,
     writer: Arc<Mutex<BufWriter<W>>>,
     runtime: Arc<HelperRuntime>,
-    kill_children_on_shutdown: bool,
     on_activity: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<()> {
     let mut line = String::new();
@@ -292,9 +224,6 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
             }
             "shutdown" => {
                 footer_jobs.stop();
-                if kill_children_on_shutdown {
-                    runtime.active_children.kill_all();
-                }
                 let _ = write_response(&writer, &RpcResponse::ok(req.id, Value::Null));
                 break;
             }
@@ -311,53 +240,6 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                 }) {
                     break;
                 }
-            }
-            "parse_bash" => {
-                #[derive(Serialize)]
-                struct BashResp {
-                    commands: Option<Vec<Vec<String>>>,
-                }
-                let ok = respond_json_op::<ParseBashRequest, _, _>(&writer, req.id, "parse_bash", trimmed, |params| {
-                    let mut guard = runtime.bash_parser.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.is_none() {
-                        *guard = Some(BashParser::new()?);
-                    }
-                    Ok(BashResp {
-                        commands: guard.as_mut().expect("parser initialized").parse_plain_commands(&params.script),
-                    })
-                });
-                if !ok {
-                    break;
-                }
-            }
-            "git_exec" => {
-                let params = match serde_json::from_str::<GitExecRequest>(trimmed) {
-                    Ok(params) => params,
-                    Err(err) => {
-                        if !write_response(
-                            &writer,
-                            &RpcResponse::err(req.id, format!("invalid git_exec params: {err}")),
-                        ) {
-                            break;
-                        }
-                        continue;
-                    }
-                };
-                let writer_clone = Arc::clone(&writer);
-                let active_clone = Arc::clone(&runtime.active_children);
-                let limiter_clone = Arc::clone(&runtime.git_limiter);
-                let on_act_clone = on_activity.clone();
-                let req_id = req.id;
-                limiter_clone.acquire();
-                thread::spawn(move || {
-                    let result = run_git_exec(params, &active_clone);
-                    limiter_clone.release();
-                    if let Some(ref touch) = on_act_clone {
-                        touch();
-                    }
-                    let resp = RpcResponse::ok(req_id, result);
-                    let _ = write_response(&writer_clone, &resp);
-                });
             }
             "git_changes" => {
                 let params = match serde_json::from_str::<GitChangesRequest>(trimmed) {
@@ -411,9 +293,6 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
         }
     }
 
-    if kill_children_on_shutdown {
-        runtime.active_children.kill_all();
-    }
     Ok(())
 }
 
@@ -422,7 +301,7 @@ fn run_ndjson_server() -> Result<()> {
     let reader = BufReader::new(stdin.lock());
     let writer = Arc::new(Mutex::new(BufWriter::new(io::stdout())));
     let runtime = Arc::new(HelperRuntime::new());
-    serve_ndjson_stream(reader, writer, runtime, true, None)
+    serve_ndjson_stream(reader, writer, runtime, None)
 }
 
 fn run_ipc_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -452,11 +331,6 @@ fn run_ipc_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
 fn main() {
     let mut args = env::args().skip(1);
     let outcome = match args.next().as_deref() {
-        Some("--parse-bash") => run_parse_bash_cli(),
-        Some("--token-count") => match args.next() {
-            Some(encoder_path) => run_token_count_cli(encoder_path),
-            None => Err(anyhow::anyhow!("--token-count requires <encoder_path>")),
-        },
         Some("--listen") => run_ipc_cli(args),
         None => run_ndjson_server(),
         Some(flag) => Err(anyhow::anyhow!("unknown argument: {flag}")),
