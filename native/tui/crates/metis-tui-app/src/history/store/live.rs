@@ -109,9 +109,10 @@ impl DocStore {
         } else {
             None
         };
-        let effective_id = matched_link
-            .as_ref()
-            .map_or_else(|| id.clone(), |(eid, _, _)| eid.clone());
+        let (effective_id, link_meta, resolved_text) = match matched_link {
+            Some((eid, parent_id, durability, user_text)) => (eid, Some((parent_id, durability)), user_text.unwrap_or(text)),
+            None => (id, None, text),
+        };
         if self.id_to_index.contains_key(&effective_id) {
             return;
         }
@@ -119,14 +120,14 @@ impl DocStore {
         body.blocks.push(ContentBlock {
             part_id: "0".into(),
             block_kind: "text".into(),
-            text,
+            text: resolved_text,
             next_byte_offset: 0,
         });
         body.images = images;
         body.recompute_bytes();
         let raw_bytes = body.accounted_bytes as u64;
         let idx = self.push_entry(effective_id, kind, is_live, raw_bytes, body);
-        if let Some((_, parent_id, durability)) = matched_link {
+        if let Some((parent_id, durability)) = link_meta {
             self.entries[idx].parent_id = parent_id;
             self.entries[idx].durability = Some(durability);
         }
@@ -598,12 +599,16 @@ impl DocStore {
         if live_id.starts_with("local-") {
             if let Some(&idx) = self.id_to_index.get(live_id) {
                 self.rebind_entry_id(idx, payload.entry_id, payload.parent_id, payload.durability);
+                if let Some(user_text) = payload.user_text {
+                    self.apply_linked_user_text(idx, user_text);
+                }
             } else if let Some((text, images)) = self.pending_queued_users.remove(live_id) {
-                self.push_linked_user_entry(payload.entry_id, payload.parent_id, payload.durability, text, images);
+                let effective_text = payload.user_text.unwrap_or(text);
+                self.push_linked_user_entry(payload.entry_id, payload.parent_id, payload.durability, effective_text, images);
             } else if !self.id_to_index.contains_key(&payload.entry_id) {
                 self.unmatched_user_links.insert(
                     live_id.to_string(),
-                    (payload.entry_id, payload.parent_id, payload.durability),
+                    (payload.entry_id, payload.parent_id, payload.durability, payload.user_text),
                 );
             }
             return;
@@ -746,9 +751,31 @@ impl DocStore {
         self.entries[idx].durability = Some(durability);
     }
 
+    fn apply_linked_user_text(&mut self, idx: usize, user_text: String) {
+        if self.entries[idx].kind != EntryKind::User {
+            return;
+        }
+        let body = self.entries[idx].hydrated.get_or_insert_with(HydratedBody::empty);
+        let byte_len = user_text.len() as u64;
+        body.blocks.clear();
+        body.blocks.push(ContentBlock {
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            text: user_text,
+            next_byte_offset: byte_len,
+        });
+        body.recompute_bytes();
+        let raw_bytes = body.accounted_bytes as u64;
+        let preview = super::extract_prompt_preview(body);
+        self.entries[idx].raw_bytes = raw_bytes;
+        self.entries[idx].cached_prompt_preview = preview;
+        self.entries[idx].rendered = None;
+        self.invalidate_row_starts();
+    }
+
     pub fn queue_pending_user_prompt(&mut self, local_id: String, text: String, images: Vec<EntryImage>) {
-        if let Some((entry_id, parent_id, durability)) = self.unmatched_user_links.remove(&local_id) {
-            self.push_linked_user_entry(entry_id, parent_id, durability, text, images);
+        if let Some((entry_id, parent_id, durability, user_text)) = self.unmatched_user_links.remove(&local_id) {
+            self.push_linked_user_entry(entry_id, parent_id, durability, user_text.unwrap_or(text), images);
             return;
         }
         self.pending_queued_users.insert(local_id, (text, images));

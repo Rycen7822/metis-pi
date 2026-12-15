@@ -2187,6 +2187,7 @@ fn rehydration_preserves_user_link_tool_status_and_drains_visible_viewport_in_on
             durability: metis_tui_protocol::Durability::Written,
             snapshot_leaf_id: Some("persisted-user-99".into()),
             store_generation: 1,
+            user_text: None,
         }),
     ));
     assert!(app.store.doc.entries().iter().any(|e| e.id == "persisted-user-99"));
@@ -2425,6 +2426,7 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
             durability: metis_tui_protocol::Durability::Written,
             snapshot_leaf_id: Some("queued-user-1".into()),
             store_generation: 1,
+            user_text: None,
         }),
     ));
     let dump = app.store.doc.plain_transcript_dump(50);
@@ -2486,6 +2488,7 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
             durability: metis_tui_protocol::Durability::Written,
             snapshot_leaf_id: Some("tool-entry-1".into()),
             store_generation: 1,
+            user_text: None,
         }),
     ));
     let expand_cmds = app.handle_key_sequence("\x0f", ctx, now);
@@ -2623,6 +2626,7 @@ fn round3_user_link_ignores_system_and_handles_both_orderings() {
             durability: metis_tui_protocol::Durability::Written,
             snapshot_leaf_id: Some("sys-entry-1".into()),
             store_generation: 1,
+            user_text: None,
         }),
     ));
     assert!(!app.store.doc.entries().iter().any(|e| e.id == "sys-entry-1"));
@@ -2637,6 +2641,7 @@ fn round3_user_link_ignores_system_and_handles_both_orderings() {
             durability: metis_tui_protocol::Durability::Written,
             snapshot_leaf_id: Some("user-entry-1".into()),
             store_generation: 1,
+            user_text: None,
         }),
     ));
     assert!(app.store.doc.entries().iter().any(|e| e.id == "user-entry-1"));
@@ -2662,6 +2667,7 @@ fn round3_user_link_ignores_system_and_handles_both_orderings() {
             durability: metis_tui_protocol::Durability::Written,
             snapshot_leaf_id: Some("user-entry-2".into()),
             store_generation: 1,
+            user_text: None,
         }),
     ));
     let _ = app.handle_host_envelope(WireEnvelope::control(
@@ -3019,6 +3025,7 @@ fn round4_external_handoff_custom_message_tool_merge_over_256k_and_buffered_delt
             durability: metis_tui_protocol::Durability::Written,
             snapshot_leaf_id: Some("btw-handoff-1".into()),
             store_generation: 1,
+            user_text: None,
         }),
     ));
     assert!(ext_cmds.iter().any(|c| matches!(
@@ -3037,6 +3044,7 @@ fn round4_external_handoff_custom_message_tool_merge_over_256k_and_buffered_delt
             durability: metis_tui_protocol::Durability::Written,
             snapshot_leaf_id: Some("judge-1".into()),
             store_generation: 1,
+            user_text: None,
         }),
     ));
     assert!(cust_cmds.iter().any(|c| matches!(
@@ -3292,6 +3300,7 @@ fn round4_external_handoff_custom_message_tool_merge_over_256k_and_buffered_delt
             durability: metis_tui_protocol::Durability::Written,
             snapshot_leaf_id: Some("tail-1".into()),
             store_generation: 99,
+            user_text: None,
         }),
     ));
     assert_eq!(app.store.doc.snapshot().unwrap().snapshot_leaf_id, frozen_leaf);
@@ -4227,6 +4236,7 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
             durability: metis_tui_protocol::Durability::Written,
             store_generation: 1,
             snapshot_leaf_id: Some("entry-large-img".into()),
+            user_text: None,
         }),
     ));
     let mut next_offset = link_cmds
@@ -4401,6 +4411,7 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
             durability: metis_tui_protocol::Durability::Written,
             store_generation: 1,
             snapshot_leaf_id: Some("entry-giant-img".into()),
+            user_text: None,
         }),
     ));
     assert!(
@@ -5803,6 +5814,7 @@ fn thinking_block_live_timer_auto_fold_exact_hit_area_and_left_right_clicks() {
             durability: metis_tui_protocol::Durability::Written,
             snapshot_leaf_id: Some("persisted-msg-1".into()),
             store_generation: 1,
+            user_text: None,
         }),
     ));
     let _ = app.handle_host_envelope(WireEnvelope::control(

@@ -132,6 +132,7 @@ mod tests {
                 durability: Durability::Written,
                 snapshot_leaf_id: Some("e001".into()),
                 store_generation: 2,
+                user_text: None,
             }),
         );
         let mut stream = encode_wire_frame(&WireFrame::Json(Box::new(json_env.clone())), 4096, 4096).unwrap();

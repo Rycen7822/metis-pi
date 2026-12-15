@@ -641,6 +641,8 @@ pub struct EntryLinkPayload {
     pub durability: Durability,
     pub snapshot_leaf_id: Option<String>,
     pub store_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

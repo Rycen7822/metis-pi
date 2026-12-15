@@ -244,6 +244,30 @@ function extractErrorCode(error: unknown): string | undefined {
 		: undefined;
 }
 
+const MAX_INLINE_LINK_USER_TEXT_BYTES = 256 * 1024;
+
+function extractExpandedSkillUserText(message: unknown): string | undefined {
+	if (!message || typeof message !== "object") return undefined;
+	const { role, content } = message as { role?: unknown; content?: unknown };
+	if (role !== "user") return undefined;
+	const text =
+		typeof content === "string"
+			? content
+			: Array.isArray(content)
+				? content
+						.filter((b): b is { type: "text"; text: string } => {
+							if (!b || typeof b !== "object") return false;
+							const rec = b as { type?: unknown; text?: unknown };
+							return rec.type === "text" && typeof rec.text === "string";
+						})
+						.map((b) => b.text)
+						.join("\n")
+				: "";
+	const trimmed = text.trimStart();
+	if (!trimmed.startsWith("<skill ") && !trimmed.startsWith("<skill>")) return undefined;
+	return Buffer.byteLength(text, "utf8") <= MAX_INLINE_LINK_USER_TEXT_BYTES ? text : undefined;
+}
+
 /**
  * Bidirectional Node headless host server.
  * Key invariant: IPC reader, stdin EOF lease, and control handlers attach BEFORE any
@@ -811,6 +835,10 @@ export class NativeHostServer {
 		} else if (info.entryType === "context_edit") {
 			this.historyView.absorbChatContextEditEpoch();
 		}
+		const userText =
+			info.entryType === "message" && info.liveId?.startsWith("local-")
+				? extractExpandedSkillUserText(info.message)
+				: undefined;
 		const payload: EntryLinkPayload = {
 			...(info.liveId !== undefined ? { liveId: info.liveId } : {}),
 			entryId: info.entryId,
@@ -819,6 +847,7 @@ export class NativeHostServer {
 			durability: info.durability,
 			snapshotLeafId: this.session?.sessionManager.getLeafId() ?? null,
 			storeGeneration: this.historyView.currentSnapshotKey("chat").storeGeneration,
+			...(userText !== undefined ? { userText } : {}),
 		};
 		this.emit("data", "entry.link", payload);
 	}

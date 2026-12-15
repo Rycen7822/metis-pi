@@ -626,6 +626,7 @@ export interface EntryLinkPayload {
 	durability: Durability;
 	snapshotLeafId: string | null;
 	storeGeneration: number;
+	userText?: string;
 }
 
 export interface QueueUpdatePayload {

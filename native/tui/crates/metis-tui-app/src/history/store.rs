@@ -74,7 +74,7 @@ pub struct DocStore {
     in_flight_body_reqs: HashMap<String, String>,
     pending_body_chunks: HashMap<String, (u64, String)>,
     pending_queued_users: HashMap<String, (String, Vec<super::EntryImage>)>,
-    unmatched_user_links: HashMap<String, (String, Option<String>, Durability)>,
+    unmatched_user_links: HashMap<String, (String, Option<String>, Durability, Option<String>)>,
     awaiting_initial_open: bool,
     pending_live_events: VecDeque<WireEnvelope>,
 

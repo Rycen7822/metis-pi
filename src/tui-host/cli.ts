@@ -480,7 +480,10 @@ export function adaptRuntimeToAdapter(
 				return raw === entryText || (raw.length > 0 && entryText.startsWith(`${raw}\n\n`));
 			});
 			if (idx < 0 && entryText.length > 0) {
-				idx = pendingClientPrompts.findIndex((p) => p.text.trimStart().startsWith("/"));
+				idx = pendingClientPrompts.findIndex((p) => {
+					const trimmed = p.text.trimStart();
+					return trimmed.startsWith("/") || trimmed.startsWith("￥");
+				});
 			}
 			if (idx >= 0) return pendingClientPrompts.splice(idx, 1)[0]!.liveId;
 			return `external-user:${entry.id}`;

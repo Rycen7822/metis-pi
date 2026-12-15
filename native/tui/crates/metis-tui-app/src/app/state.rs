@@ -1163,6 +1163,7 @@ mod tests {
                 durability: Durability::Written,
                 snapshot_leaf_id: Some("e-persisted-2".into()),
                 store_generation: 1,
+                user_text: None,
             }),
         ));
         assert!(st.store.doc.get_entry("e-persisted-2").is_some());

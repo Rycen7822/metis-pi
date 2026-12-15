@@ -2212,6 +2212,7 @@ test("cli host preserves liveIds on retry, routes streaming commands via prompt,
 	emitPiAppend({ id: "usr-1", type: "message", message: { role: "user", content: "Run task" } });
 	const usrLink = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "usr-1");
 	assert.equal(usrLink.payload.liveId, "local-p-main");
+	assert.equal(usrLink.payload.userText, undefined);
 
 	piSub({ type: "agent_start" });
 	const rs1 = await harness.nextFrame((f) => f.type === "run.started");
@@ -2252,6 +2253,18 @@ test("cli host preserves liveIds on retry, routes streaming commands via prompt,
 	piSub({ type: "agent_settled", aborted: false, willRetry: false });
 	const settled = await harness.nextFrame((f) => f.type === "run.settled");
 	assert.equal(settled.payload.runId, runId);
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "p-skill", type: "turn.prompt", payload: { text: "￥alpha Continue" } });
+	const skillAck = await harness.nextFrame((f) => f.type === "turn.ack" && f.id === "p-skill");
+	assert.equal(skillAck.payload.disposition, "started");
+	const expandedSkill = "<skill name=\"alpha\" location=\"/s/alpha/SKILL.md\">\nBody\n</skill>\n\nContinue";
+	emitPiAppend({ id: "usr-skill-1", type: "message", message: { role: "user", content: [{ type: "text", text: expandedSkill }] } });
+	const skillLink = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "usr-skill-1");
+	assert.equal(skillLink.payload.liveId, "local-p-skill");
+	assert.equal(skillLink.payload.userText, expandedSkill);
+	streaming = false;
+	piSub({ type: "agent_settled", aborted: false, willRetry: false });
+	await harness.nextFrame((f) => f.type === "run.settled" && f.payload.runId === skillAck.payload.runId);
 
 	let cursor = undefined;
 	let pages = 0;

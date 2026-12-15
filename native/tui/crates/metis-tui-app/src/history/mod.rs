@@ -744,6 +744,7 @@ mod tests {
             durability: Durability::Written,
             snapshot_leaf_id: Some("persisted-001".into()),
             store_generation: 2,
+            user_text: None,
         });
         assert!(store.get_entry("persisted-001").is_some());
         assert!(store.get_entry("live-msg-1").is_none());
@@ -1678,6 +1679,7 @@ mod tests {
             durability: Durability::Written,
             snapshot_leaf_id: Some("entry-img".into()),
             store_generation: 2,
+            user_text: None,
         });
         store.register_body_request("req-2".into(), "entry-img".into());
         store.apply_body_part_for_req(
@@ -1980,6 +1982,7 @@ mod tests {
             durability: Durability::Written,
             snapshot_leaf_id: Some("a1".into()),
             store_generation: 1,
+            user_text: None,
         });
 
         store.apply_tool_started(ToolStartedPayload {
@@ -2068,6 +2071,7 @@ mod tests {
             durability: Durability::Written,
             snapshot_leaf_id: Some("t1".into()),
             store_generation: 1,
+            user_text: None,
         });
 
         let reload_req = "reload-initial".to_string();
@@ -2158,6 +2162,60 @@ mod tests {
         assert!(
             !text.contains("Nested results unavailable"),
             "live nested results must not regress to unavailable after reload:\n{text}"
+        );
+    }
+
+    #[test]
+    fn live_skill_entry_link_updates_user_entry_and_renders_skill_badge() {
+        let mut store = DocStore::new(1024 * 1024);
+        let theme = Theme::metis_default();
+        let expanded = "<skill name=\"research-search\" location=\"/s/r/SKILL.md\">\nSearch rules\n\n\
+            <skill name=\"delphi-idea-spark\" location=\"/s/d/SKILL.md\">\nDelphi rules\n</skill>\n</skill>\n\n\
+            Continue deep research";
+
+        store.push_local_entry(
+            "local-p1".into(),
+            EntryKind::User,
+            "/skill:research-search /skill:delphi-idea-spark Continue deep research".into(),
+            false,
+        );
+        store.apply_entry_link(EntryLinkPayload {
+            live_id: Some("local-p1".into()),
+            entry_id: "u-skill-1".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            durability: Durability::Written,
+            snapshot_leaf_id: Some("u-skill-1".into()),
+            store_generation: 1,
+            user_text: Some(expanded.into()),
+        });
+
+        store.apply_entry_link(EntryLinkPayload {
+            live_id: Some("local-p2".into()),
+            entry_id: "u-skill-2".into(),
+            parent_id: Some("u-skill-1".into()),
+            entry_type: "message".into(),
+            durability: Durability::Written,
+            snapshot_leaf_id: Some("u-skill-2".into()),
+            store_generation: 2,
+            user_text: Some("<skill name=\"solo\" location=\"/s/solo/SKILL.md\">\nSolo body\n</skill>\n\nDo solo".into()),
+        });
+        store.push_local_entry("local-p2".into(), EntryKind::User, "/skill:solo Do solo".into(), false);
+
+        let view = store.build_viewport(100, 40, &theme, false, ThinkingDisplayMode::Hidden);
+        let text: String = view.rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+        assert!(
+            text.contains("[skill] research-search + delphi-idea-spark (Ctrl+O to expand)"),
+            "expected multi-skill badge live:\n{text}"
+        );
+        assert!(text.contains("Continue deep research"), "expected remainder prompt:\n{text}");
+        assert!(
+            !text.contains("/skill:research-search"),
+            "raw /skill: token should be replaced by collapsed skill badge:\n{text}"
+        );
+        assert!(
+            text.contains("[skill] solo (Ctrl+O to expand)"),
+            "expected single-skill badge when link arrives before local entry:\n{text}"
         );
     }
 }
