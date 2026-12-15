@@ -557,12 +557,12 @@ export class HistoryViewService {
 		let result: HistoryEntryMetadata[];
 		if (viewKind === "tree") {
 			result = [...this.source.getEntriesMetadata()];
-		} else if (viewKind === "branch") {
+		} else if (viewKind === "branch" || viewKind === "chat") {
 			result = [...this.source.getBranchMetadata(snapshotLeafId)];
 		} else {
 			const win = this.source.getActiveWindowBranch?.(snapshotLeafId ?? undefined);
 			const branch = win ? win.path : this.source.getBranchMetadata(snapshotLeafId);
-			result = selectCompactionAwareBranch(branch, { chronological: viewKind === "chat" });
+			result = selectCompactionAwareBranch(branch, { chronological: false });
 		}
 		if (this.projectedCache.size >= 4) {
 			const oldest = this.projectedCache.keys().next().value;

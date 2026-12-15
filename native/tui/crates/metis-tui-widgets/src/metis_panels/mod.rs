@@ -237,7 +237,14 @@ pub(super) fn project_tagged_panel_rows(
                     .copied()
                     .unwrap_or(tools_expanded);
                 let toggle = has_details.then_some(PanelRowToggle::Tool(block_id));
-                push_wrapped(&rows[idx], toggle);
+                if has_details {
+                    let mut summary_row = rows[idx].clone();
+                    let cue = if expanded { " ▾" } else { " ▸" };
+                    summary_row.cells.push(StyledSpan::new(cue, dim));
+                    push_wrapped(&summary_row, toggle);
+                } else {
+                    push_wrapped(&rows[idx], toggle);
+                }
                 current_tool = has_details.then_some((block_id, expanded));
                 idx += 1;
             }

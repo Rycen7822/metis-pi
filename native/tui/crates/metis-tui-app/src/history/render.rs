@@ -124,7 +124,7 @@ fn unix_secs_to_civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     (y, m, d, hh, mm, ss)
 }
 
-fn parse_skill_blocks(text: &str) -> Option<(String, String, String)> {
+pub(super) fn parse_skill_blocks(text: &str) -> Option<(String, String, String)> {
     let trimmed = text.trim_start();
     if !trimmed.starts_with("<skill ") {
         return None;

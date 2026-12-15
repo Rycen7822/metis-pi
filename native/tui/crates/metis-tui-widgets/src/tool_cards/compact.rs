@@ -550,14 +550,23 @@ impl CompactToolCard {
             preserve_whitespace: use_highlight || matches!(kind, KnownToolKind::Read),
         };
 
+        let mut body_rows: Vec<StyledRow> = Vec::new();
         if use_highlight && let Some(lang) = self.language.as_deref() {
-            append_wrapped_highlighted_lines(shown_slice, lang, theme, out_style, wrap_w, &opts, &mut rows);
+            append_wrapped_highlighted_lines(shown_slice, lang, theme, out_style, wrap_w, &opts, &mut body_rows);
         } else {
-            append_wrapped_plain_lines(shown_slice, out_style, wrap_w, &opts, &mut rows);
+            append_wrapped_plain_lines(shown_slice, out_style, wrap_w, &opts, &mut body_rows);
         }
+        let wrapped_hidden = if !expanded && body_rows.len() > cap {
+            let overflow = body_rows.len() - cap;
+            body_rows.truncate(cap);
+            overflow
+        } else {
+            0
+        };
+        rows.extend(body_rows);
 
         let extra_truncated = self.total_lines.map_or(0, |t| t.saturating_sub(all_lines.len()));
-        let remaining = hidden_count + extra_truncated;
+        let remaining = hidden_count + extra_truncated + wrapped_hidden;
         if remaining > 0 || self.truncated {
             let hint = if remaining > 0 {
                 format!("… +{remaining} lines (Ctrl+O to expand)")

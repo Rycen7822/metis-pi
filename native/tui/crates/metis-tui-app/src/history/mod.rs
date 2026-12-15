@@ -419,17 +419,8 @@ impl DocEntry {
             return None;
         }
         if let Some(body) = self.hydrated.as_ref() {
-            let mut parts = Vec::new();
-            for block in &body.blocks {
-                for line in block.text.lines() {
-                    let t = line.trim();
-                    if !t.is_empty() {
-                        parts.push(t);
-                    }
-                }
-            }
-            if !parts.is_empty() {
-                return Some(parts.join(" "));
+            if let Some(preview) = store::extract_prompt_preview(body) {
+                return Some(preview);
             }
         }
         self.cached_prompt_preview.clone()
@@ -2217,5 +2208,7 @@ mod tests {
             text.contains("[skill] solo (Ctrl+O to expand)"),
             "expected single-skill badge when link arrives before local entry:\n{text}"
         );
+        let sticky = store.get_entry("u-skill-1").and_then(DocEntry::first_user_line).unwrap_or_default();
+        assert_eq!(sticky, "[skill] research-search + delphi-idea-spark · Continue deep research");
     }
 }

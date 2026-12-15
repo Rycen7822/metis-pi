@@ -1221,16 +1221,22 @@ impl DocStore {
     }
 }
 
-fn extract_prompt_preview(body: &HydratedBody) -> Option<String> {
-    let mut parts = Vec::new();
-    for blk in &body.blocks {
-        for line in blk.text.lines() {
-            let t = line.trim();
-            if !t.is_empty() {
-                parts.push(t);
-            }
-        }
+pub(super) fn extract_prompt_preview(body: &HydratedBody) -> Option<String> {
+    let raw = body
+        .blocks
+        .iter()
+        .map(|blk| blk.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some((skill_title, _, remainder)) = super::render::parse_skill_blocks(&raw) {
+        let rest: Vec<&str> = remainder.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        return Some(if rest.is_empty() {
+            format!("[skill] {skill_title}")
+        } else {
+            format!("[skill] {skill_title} · {}", rest.join(" "))
+        });
     }
+    let parts: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 

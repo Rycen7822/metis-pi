@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use metis_tui_render::{
-    CellBuffer, Rect, RowBreakKind, SanitizeMode, StyledRow, StyledSpan, Theme, ThemeToken,
+    CellBuffer, Color, Rect, RowBreakKind, SanitizeMode, StyledRow, StyledSpan, Theme, ThemeToken,
     clip_styled_spans, sanitize_untrusted, truncate_to_width,
 };
 
@@ -13,9 +13,9 @@ use super::{
 
 use crate::input::{InlineEditEvent, KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
 use crate::ui::{
-    CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, SelectorOutcome, centered_percent_rect,
-    draw_codex_rail_surface, format_tokens_compact, handle_scroll_key, handle_wheel_scroll,
-    hit_test, paint_clipped, paint_hit_bar, paint_rows_clamped, wrap_step,
+    HitTarget, SelectorOutcome, centered_percent_rect, draw_panel_box, format_tokens_compact,
+    handle_scroll_key, handle_wheel_scroll, hit_test, paint_clipped, paint_hit_bar,
+    paint_rows_clamped, paint_scrollbar, wrap_step,
 };
 
 const SUBAGENT_SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
@@ -115,9 +115,9 @@ impl SubagentWidget {
 
         let attn = self.attention_count();
         let header_text = if attn > 0 {
-            format!("● Subagents · {} active · {attn} needs input", active.len())
+            format!("• Subagents · {} active · {attn} needs input", active.len())
         } else {
-            format!("● Subagents · {} active", active.len())
+            format!("• Subagents · {} active", active.len())
         };
         let mut rows = vec![StyledRow::decoration(
             vec![StyledSpan::new(truncate_to_width(&header_text, width, "…"), accent)],
@@ -313,9 +313,11 @@ pub struct SubagentViewer {
     pub tools_expanded: bool,
     pub thinking_visible: bool,
     tab_row_kinds: HashMap<String, Vec<BtwRowKind>>,
+    tab_follow_tail: HashMap<String, bool>,
     thinking_overrides: HashMap<String, HashMap<usize, bool>>,
     tool_overrides: HashMap<String, HashMap<usize, bool>>,
     last_wrapped_len: usize,
+    last_body_height: usize,
     hits: Vec<HitTarget<ViewerHit>>,
     wrapped_cache: Option<SubagentWrappedCache>,
 }
@@ -333,9 +335,11 @@ impl SubagentViewer {
             tools_expanded: false,
             thinking_visible: false,
             tab_row_kinds: HashMap::new(),
+            tab_follow_tail: HashMap::new(),
             thinking_overrides: HashMap::new(),
             tool_overrides: HashMap::new(),
             last_wrapped_len: 0,
+            last_body_height: 0,
             hits: Vec::new(),
             wrapped_cache: None,
         }
@@ -444,9 +448,21 @@ impl SubagentViewer {
             }
         }
         let wrapped_len = self.last_wrapped_len;
+        let body_h = self.last_body_height;
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            let max_s = wrapped_len.max(tab.rows.len());
-            if handle_scroll_key(key, &mut tab.scroll, max_s, 8) {
+            let max_s = wrapped_len.max(tab.rows.len()).saturating_sub(body_h);
+            let scrolled = if key.modifiers.is_empty() && key.code == KeyCode::Home {
+                tab.scroll = 0;
+                true
+            } else if key.modifiers.is_empty() && key.code == KeyCode::End {
+                tab.scroll = max_s;
+                true
+            } else {
+                handle_scroll_key(key, &mut tab.scroll, max_s, 8)
+            };
+            if scrolled {
+                let follow = matches!(key.code, KeyCode::End) || tab.scroll >= max_s;
+                self.tab_follow_tail.insert(tab.agent_id.clone(), follow);
                 return SelectorOutcome::Handled;
             }
         }
@@ -455,9 +471,12 @@ impl SubagentViewer {
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<SubagentViewerAction> {
         let wrapped_len = self.last_wrapped_len;
+        let body_h = self.last_body_height;
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            let max_s = wrapped_len.max(tab.rows.len());
+            let max_s = wrapped_len.max(tab.rows.len()).saturating_sub(body_h);
             if handle_wheel_scroll(event, &mut tab.scroll, max_s, 3) {
+                let follow = event.kind != MouseKind::WheelUp && tab.scroll >= max_s;
+                self.tab_follow_tail.insert(tab.agent_id.clone(), follow);
                 return SelectorOutcome::Handled;
             }
         }
@@ -505,11 +524,21 @@ impl SubagentViewer {
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
         self.hits.clear();
         let modal = self.modal_rect(area);
-        let inner = draw_codex_rail_surface(buf, modal, CODEX_ORANGE, CODEX_SURFACE_BG);
+        let badge = self.active().map(|tab| {
+            match tab.model.as_deref().filter(|m| !m.is_empty()) {
+                Some(m) => format!(
+                    "{} · {}",
+                    sanitize_untrusted(&tab.state, SanitizeMode::SingleLine),
+                    sanitize_untrusted(m, SanitizeMode::SingleLine),
+                ),
+                None => sanitize_untrusted(&tab.state, SanitizeMode::SingleLine).into_owned(),
+            }
+        });
+        let inner = draw_panel_box(buf, modal, "Subagents", badge.as_deref(), theme);
         if inner.is_empty() {
             return;
         }
-        let bg = CODEX_SURFACE_BG;
+        let bg = theme.color(ThemeToken::CustomMessageBg);
         let accent = theme.fg(ThemeToken::Accent).bg(bg).bold();
         let warn = theme.fg(ThemeToken::Warning).bg(bg).bold();
         let dim = theme.fg(ThemeToken::Dim).bg(bg);
@@ -550,24 +579,12 @@ impl SubagentViewer {
         if inner.height < 3 {
             return;
         }
-        let meta_line = self.active().and_then(|tab| {
-            tab.model.as_deref().filter(|m| !m.is_empty()).map(|m| {
-                format!(
-                    "{} · {}",
-                    sanitize_untrusted(&tab.state, SanitizeMode::SingleLine),
-                    sanitize_untrusted(m, SanitizeMode::SingleLine),
-                )
-            })
-        });
-        let has_meta = meta_line.is_some() && inner.height >= 4;
-        if let Some(meta) = meta_line.as_deref()
-            && has_meta
-        {
-            paint_clipped(buf, inner.x, inner.y + 1, inner.width, meta, dim);
-        }
-        let body_top = inner.y + 1 + u16::from(has_meta);
-        let body_h = inner.height.saturating_sub(2 + u16::from(has_meta));
-        let body_rect = Rect::new(inner.x, body_top, inner.width, body_h);
+        let body_top = inner.y + 1;
+        let body_h = inner.height.saturating_sub(2);
+        let has_scrollbar = inner.width >= 10;
+        let body_w = if has_scrollbar { inner.width.saturating_sub(2) } else { inner.width };
+        let body_rect = Rect::new(inner.x, body_top, body_w, body_h);
+        self.last_body_height = usize::from(body_h);
         if self.active_tab < self.tabs.len() {
             let wrap_w = usize::from(body_rect.width);
             let empty_overrides = HashMap::new();
@@ -599,7 +616,7 @@ impl SubagentViewer {
                     .unwrap_or(&[]);
                 let t_ov = self.thinking_overrides.get(&tab.agent_id).unwrap_or(&empty_overrides);
                 let tool_ov = self.tool_overrides.get(&tab.agent_id).unwrap_or(&empty_overrides);
-                let (wrapped, toggles) = project_tagged_panel_rows(
+                let (mut wrapped, toggles) = project_tagged_panel_rows(
                     &tab.rows,
                     kinds,
                     wrap_w,
@@ -609,6 +626,15 @@ impl SubagentViewer {
                     t_ov,
                     tool_ov,
                 );
+                if bg != Color::Default {
+                    for row in &mut wrapped {
+                        for span in &mut row.cells {
+                            if span.style.bg == Color::Default {
+                                span.style.bg = bg;
+                            }
+                        }
+                    }
+                }
                 self.wrapped_cache = Some(SubagentWrappedCache {
                     tab_idx: self.active_tab,
                     agent_id: tab.agent_id.clone(),
@@ -628,9 +654,24 @@ impl SubagentViewer {
             self.last_wrapped_len = wrapped.len();
             let max_s = wrapped.len().saturating_sub(usize::from(body_h));
             let tab = &mut self.tabs[self.active_tab];
-            tab.scroll = tab.scroll.min(max_s);
+            let follow_tail = self.tab_follow_tail.get(&tab.agent_id).copied().unwrap_or(true);
+            if follow_tail {
+                tab.scroll = max_s;
+            } else {
+                tab.scroll = tab.scroll.min(max_s);
+            }
             let scroll = tab.scroll;
             buf.paint_rows(wrapped, body_rect, scroll);
+            if has_scrollbar && wrapped.len() > usize::from(body_h) {
+                paint_scrollbar(
+                    buf,
+                    Rect::new(inner.x, body_top, inner.width, body_h),
+                    wrapped.len(),
+                    usize::from(body_h),
+                    scroll,
+                    theme,
+                );
+            }
             push_panel_toggle_hits(body_rect, scroll, toggles, &mut self.hits, |t| match t {
                 PanelRowToggle::Thinking(id) => ViewerHit::ToggleThinking(id),
                 PanelRowToggle::Tool(id) => ViewerHit::ToggleTool(id),
@@ -653,7 +694,7 @@ impl SubagentViewer {
                 inner.x,
                 fy,
                 inner.width,
-                "←/→ tab · a answer · r inspect · Ctrl+X interrupt · Esc close",
+                "←/→ tab · ↑/↓ scroll · Ctrl+O tools · Ctrl+T thinking · a answer · r refresh · Ctrl+X interrupt · Esc close",
                 dim,
             );
         }

@@ -19,6 +19,42 @@ const MAX_STREAMED_VIEW_ENTRIES = 200;
 const MAX_STREAMED_VIEW_BYTES = 64 * 1024;
 const MAX_SINGLE_ENTRY_BYTES = 12 * 1024;
 
+function slimToolArgs(args: unknown): Record<string, unknown> | undefined {
+	if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+	const rec = args as Record<string, unknown>;
+	const out: Record<string, unknown> = {};
+	for (const key of ["toolSummary", "path", "command", "query", "pattern", "url", "name", "action"]) {
+		if (typeof rec[key] === "string" && rec[key]) out[key] = truncateUtf8(rec[key] as string, 240);
+	}
+	for (const key of ["code", "script"]) {
+		if (typeof rec[key] === "string" && rec[key]) out[key] = `${truncateUtf8(rec[key] as string, 1200)}\n…(truncated)`;
+	}
+	return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function slimNestedCalls(details: unknown, nested: unknown): Record<string, unknown> | undefined {
+	const raw =
+		details && typeof details === "object" && !Array.isArray(details)
+			? (details as Record<string, unknown>).nestedCalls
+			: nested;
+	const calls =
+		raw && typeof raw === "object" && !Array.isArray(raw)
+			? (raw as Record<string, unknown>).calls
+			: raw;
+	if (!Array.isArray(calls) || calls.length === 0) return undefined;
+	const slimmed = calls.slice(0, 16).map((c) => {
+		if (!c || typeof c !== "object" || Array.isArray(c)) return {};
+		const rec = c as Record<string, unknown>;
+		const args = slimToolArgs(rec.arguments ?? rec.args);
+		return {
+			...(typeof rec.name === "string" ? { name: rec.name } : typeof rec.toolName === "string" ? { name: rec.toolName } : {}),
+			...(rec.isError === true ? { isError: true } : {}),
+			...(args ? { arguments: args } : {}),
+		};
+	});
+	return { calls: slimmed };
+}
+
 function summarizeMessageBody(msg: Record<string, unknown>): string {
 	const parts: string[] = [];
 	if (typeof msg.content === "string" && msg.content) {
@@ -69,13 +105,39 @@ function clampInspectionEntry(entry: unknown, maxBytes: number): ClampedInspecti
 			? (rec.message as Record<string, unknown>)
 			: undefined;
 		if (msg) {
-			const body = summarizeMessageBody(msg) || rawJson;
+			const preservedBlocks: unknown[] = [];
+			if (Array.isArray(msg.content)) {
+				for (const block of msg.content) {
+					if (!block || typeof block !== "object" || Array.isArray(block)) continue;
+					const b = block as Record<string, unknown>;
+					if (b.type === "toolCall" && typeof b.name === "string") {
+						const args = slimToolArgs(b.arguments);
+						preservedBlocks.push({ type: "toolCall", name: truncateUtf8(b.name, 128), ...(args ? { arguments: args } : {}) });
+					} else if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking) {
+						preservedBlocks.push({ type: "thinking", thinking: `${truncateUtf8(b.thinking, 1024)}…` });
+					} else if (b.type === "text" && typeof b.text === "string" && b.text) {
+						preservedBlocks.push({ type: "text", text: `${truncateUtf8(b.text, Math.floor(textBudget / 2))}\n…(truncated)` });
+					}
+				}
+			}
+			const body = preservedBlocks.length === 0 ? summarizeMessageBody(msg) || rawJson : "";
+			const nested = slimNestedCalls(msg.details, msg.nestedCalls);
 			candidate = {
 				...(typeof rec.id === "string" || typeof rec.id === "number" ? { id: rec.id } : {}),
 				message: {
 					...(typeof msg.role === "string" ? { role: truncateUtf8(msg.role, 64) } : {}),
 					...(typeof msg.toolName === "string" ? { toolName: truncateUtf8(msg.toolName, 128) } : {}),
-					content: [{ type: "text", text: `${truncateUtf8(body, textBudget)}\n…(truncated)` }],
+					...(typeof msg.toolCallId === "string" ? { toolCallId: truncateUtf8(msg.toolCallId, 128) } : {}),
+					...(msg.isError === true ? { isError: true } : {}),
+					...(typeof msg.durationMs === "number" ? { durationMs: msg.durationMs } : {}),
+					...(typeof msg.errorMessage === "string" && msg.errorMessage
+						? { errorMessage: truncateUtf8(msg.errorMessage, 512) }
+						: {}),
+					...(nested ? { details: { nestedCalls: nested } } : {}),
+					content:
+						preservedBlocks.length > 0
+							? preservedBlocks
+							: [{ type: "text", text: `${truncateUtf8(body, textBudget)}\n…(truncated)` }],
 				},
 			};
 		} else {
@@ -362,17 +424,18 @@ export class SubagentsBridge implements MetisBridge {
 			cursor: after,
 			entries: previous ? [...previous.entries] : [],
 			truncated: previous?.truncated ?? false,
-			loading: true,
+			loading: reset || (previous?.entries.length ?? 0) === 0,
 			lastUpdatedAt: Date.now(),
 			readDoesNotConsume: true,
 		};
-		this.syncView();
+		if (reset) this.syncView();
 
 		const ac = new AbortController();
 		const opId = `subagent-view-${randomUUID()}`;
 		const unregister = this.host?.registerCancellableOp(opId, () => ac.abort()) ?? (() => {});
 		const currentAbort = { controller: ac, unregister };
 		this.inspectAbort = currentAbort;
+		let shouldSync = reset;
 
 		try {
 			const delta = await controller.viewAgent(agentId, after, ac.signal);
@@ -384,15 +447,23 @@ export class SubagentsBridge implements MetisBridge {
 			const merged = didReset ? [...incoming] : [...(previous?.entries ?? []), ...incoming];
 			const { entries: bounded, truncated: entriesTruncated } = boundInspectionEntries(merged);
 			const truncated = Boolean((!didReset && previous?.truncated) || delta.truncated || entriesTruncated);
+			let agentChanged = false;
 			if (delta.agent) {
 				const idx = this.agents.findIndex((a) => a.id === delta.agent!.id);
-				if (idx >= 0) this.agents[idx] = delta.agent;
-				else this.agents.push(delta.agent);
+				if (idx >= 0) {
+					agentChanged = JSON.stringify(this.agents[idx]) !== JSON.stringify(delta.agent);
+					this.agents[idx] = delta.agent;
+				} else {
+					agentChanged = true;
+					this.agents.push(delta.agent);
+				}
 			}
+			const nextCursor = didReset ? undefined : (delta.cursor !== undefined ? delta.cursor : after);
 			this.lastHasMore = delta.hasMore === true;
+			shouldSync = shouldSync || didReset || incoming.length > 0 || agentChanged || nextCursor !== after || Boolean(previous?.error);
 			this.inspection = {
 				agentId,
-				cursor: didReset ? undefined : (delta.cursor !== undefined ? delta.cursor : after),
+				cursor: nextCursor,
 				entries: bounded,
 				truncated,
 				loading: false,
@@ -401,6 +472,7 @@ export class SubagentsBridge implements MetisBridge {
 			};
 		} catch (error) {
 			this.lastHasMore = false;
+			shouldSync = true;
 			if (!ac.signal.aborted && this.inspectAbort === currentAbort && this.selectedAgentId === agentId && this.inspection) {
 				this.inspection = {
 					...this.inspection,
@@ -413,7 +485,7 @@ export class SubagentsBridge implements MetisBridge {
 			unregister();
 			if (this.inspectAbort === currentAbort) {
 				this.inspectAbort = null;
-				this.syncView();
+				if (shouldSync) this.syncView();
 				this.schedulePoll();
 			}
 		}

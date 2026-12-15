@@ -2276,3 +2276,83 @@ test("AppearanceMetricsBridge tracks live text/toolcall speed, calibrates withou
 	assert.equal(done2.throughput?.seq, 2);
 	assert.equal(done2.throughput?.sampleCount, 2);
 });
+
+test("SubagentsBridge preserves tool metadata when clamping large entries and avoids empty poll loading flashes", async (t) => {
+	const harness = await createBridgeHarness(t);
+	let pollCount = 0;
+	const bridge = new SubagentsBridge({
+		viewAgent: async (_agentId, after) => {
+			pollCount += 1;
+			if (after === undefined) {
+				return mapPiViewResponse({
+					agent: { id: "ag-rich", name: "worker", state: "running" },
+					messages: [
+						{
+							id: "m-call",
+							message: {
+								role: "assistant",
+								content: [
+									{
+										type: "toolCall",
+										name: "codemode",
+										arguments: {
+											toolSummary: "Analyze papers",
+											code: "x".repeat(20 * 1024),
+										},
+									},
+								],
+							},
+						},
+						{
+							id: "m-res",
+							message: {
+								role: "toolResult",
+								toolName: "codemode",
+								isError: true,
+								durationMs: 1250,
+								details: {
+									nestedCalls: {
+										calls: [{ name: "read", arguments: { path: "paper.md" } }],
+									},
+								},
+								content: [{ type: "text", text: "y".repeat(20 * 1024) }],
+							},
+						},
+					],
+					next_cursor: 42,
+					has_more: false,
+				});
+			}
+			return mapPiViewResponse({
+				agent: { id: "ag-rich", name: "worker", state: "running" },
+				messages: [],
+				next_cursor: 42,
+				has_more: false,
+			});
+		},
+		answerAgent: async () => ({}),
+		interruptAgent: async () => ({}),
+	});
+	harness.server.bridges.register(bridge);
+	const initial = await bridge.open({ agentId: "ag-rich" });
+	assert.equal(initial.inspection.entries.length, 2);
+	const callBlock = initial.inspection.entries[0].message.content.find((b) => b.type === "toolCall");
+	assert.equal(callBlock?.name, "codemode");
+	assert.equal(callBlock?.arguments?.toolSummary, "Analyze papers");
+	const resMsg = initial.inspection.entries[1].message;
+	assert.equal(resMsg.role, "toolResult");
+	assert.equal(resMsg.isError, true);
+	assert.equal(resMsg.durationMs, 1250);
+	assert.equal(resMsg.details?.nestedCalls?.calls?.[0]?.name, "read");
+
+	await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === SUBAGENTS_VIEW_ID);
+	const patches = [];
+	const origPatch = harness.server.bridges.host.patchView;
+	harness.server.bridges.host.patchView = (viewId, patch) => {
+		if (viewId === SUBAGENTS_VIEW_ID) patches.push(patch);
+		return origPatch(viewId, patch);
+	};
+	await bridge.inspect("ag-rich", { reset: false });
+	assert.equal(pollCount, 2);
+	assert.equal(patches.length, 0, "unchanged incremental poll must not emit loading/redundant patches");
+});

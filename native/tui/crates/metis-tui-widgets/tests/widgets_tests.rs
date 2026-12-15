@@ -244,6 +244,29 @@ fn tool_cards_all_builtin_verbs_generic_cap_and_nested_codemode_tree() {
     assert!(expanded.len() <= GENERIC_FALLBACK_MAX_LINES + 3);
     assert!(!expanded[1].plain_text().contains('\x1b'));
 
+    let mut mcp_json = CompactToolCard::new("t-pwc", "paperswithcode/search_papers");
+    mcp_json.status = ToolCardStatus::Succeeded { duration_ms: Some(4000) };
+    let json_items = (0..40)
+        .map(|i| format!(r#"{{"id":"{i}","title":"Spatial Reasoning Paper {i}"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    mcp_json.output_preview = format!(r#"{{"results":[{json_items}]}}"#);
+    let mcp_json_collapsed = mcp_json.render_rows(80, &theme, false, ColorCapability::TrueColor);
+    assert_eq!(mcp_json_collapsed.len(), COLLAPSED_PREVIEW_LINES + 2);
+    assert!(mcp_json_collapsed.last().unwrap().plain_text().contains("(Ctrl+O to expand)"));
+    let mcp_json_expanded = mcp_json.render_rows(80, &theme, true, ColorCapability::TrueColor);
+    assert!(mcp_json_expanded.len() > COLLAPSED_PREVIEW_LINES + 2);
+
+    let mut mcp_para = CompactToolCard::new("t-ax", "alphaxiv/discover_papers");
+    mcp_para.status = ToolCardStatus::Succeeded { duration_ms: Some(900) };
+    mcp_para.output_preview = (1..=8)
+        .map(|i| format!("{i}. [ID=2611.0000{i}] {}", "long wrapped abstract text ".repeat(12)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mcp_para_collapsed = mcp_para.render_rows(80, &theme, false, ColorCapability::TrueColor);
+    assert_eq!(mcp_para_collapsed.len(), COLLAPSED_PREVIEW_LINES + 2);
+    assert!(mcp_para_collapsed.last().unwrap().plain_text().contains("(Ctrl+O to expand)"));
+
     let mut root = CompactToolCard::new("cm-1", "codemode");
     root.args_summary = Some(r#"{"code":"const x = 1;"}"#.into());
     root.codemode_script = Some("const x = await tools.read({ path: 'src/lib.rs' });\nreturn x;".into());
