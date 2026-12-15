@@ -67,6 +67,7 @@ export interface NativeExtensionUIContext {
 	patchView(viewId: string, patch: unknown): number;
 	closeView(viewId: string, reason?: string): void;
 	notify(message: string, type?: NotifyLevel): void;
+	getNotifySeq?(): number;
 	setStatus(key: string, text: string | undefined): void;
 	setWorkingMessage(message?: string): void;
 	setWorkingVisible(visible: boolean): void;
@@ -126,6 +127,7 @@ export class NativeUiController {
 	private readonly pendingEditorReads = new Map<string, PendingEditorRead>();
 	private readonly viewGenerations = new Map<string, number>();
 	private readonly nextViewGeneration = new Map<string, number>();
+	private notifySeq = 0;
 	private workingVisible = true;
 	private workingMessage: string | undefined;
 	private hiddenThinkingLabel: string | undefined;
@@ -409,8 +411,10 @@ export class NativeUiController {
 				this.bridge.sendViewClose(viewId, reason);
 			},
 			notify: (message, type = "info") => {
+				this.notifySeq += 1;
 				this.bridge.sendNotify(type, message);
 			},
+			getNotifySeq: () => this.notifySeq,
 			setStatus: (key, text) => {
 				if ((!key.startsWith("metis:") || key === "metis:telemetry") && key !== "codex-summary") {
 					if (text === undefined) this.trackedStatuses.delete(key);

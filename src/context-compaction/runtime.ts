@@ -6,7 +6,7 @@ import {
   METIS_EVENTS, codexCompactionOwner, requestCondenseProjection, textCompactionMode,
   type BeforeRemoteCompactRequest, type GoalProjectRequest,
 } from "../collaboration.ts";
-import { CompactionFailureBackoff, compactionFingerprint } from "./backoff.ts";
+import { CompactionFailureBackoff, compactionFingerprint, notifyCompactionBackoffSkip } from "./backoff.ts";
 import { findSafeCompactionCut } from "./cut-boundary.ts";
 import { fitHandoff } from "./handoff.ts";
 import {
@@ -121,7 +121,6 @@ export function registerTextCompaction(pi: ExtensionAPI) {
     try {
       const model = ctx.model;
       if (!model) throw new Error("Select a model before compacting");
-      const before = source(pi, ctx);
       fingerprint = compactionFingerprint({
         sessionId: ctx.sessionManager.getSessionId(),
         model,
@@ -131,11 +130,15 @@ export function registerTextCompaction(pi: ExtensionAPI) {
         turnPrefixMessages: preparation.turnPrefixMessages,
         isSplitTurn: preparation.isSplitTurn,
       });
-      if (backoff.shouldSkip(fingerprint, event.reason)) return { cancel: true };
+      if (backoff.shouldSkip(fingerprint, event.reason)) {
+        notifyCompactionBackoffSkip(ctx);
+        return { cancel: true };
+      }
       if (ctx.hasPendingMessages()) throw new Error("Wait for queued messages before compacting");
       const handoff: BeforeRemoteCompactRequest = { waits: [], signal };
       pi.events.emit(METIS_EVENTS.beforeRemoteCompact, handoff);
       await Promise.all(handoff.waits);
+      const before = source(pi, ctx);
       const manager = ctx.sessionManager;
       const id = manager.getSessionId();
       // Keep metadata-only entries: Pi can use one as the boundary.

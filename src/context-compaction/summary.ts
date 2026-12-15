@@ -26,6 +26,7 @@ type Details = { metisTextCompaction: 1; keyFiles?: string[]; readFiles: string[
 
 const split = "\n\n---\n\n**Turn Context (split turn):**\n\n";
 const summaryOutputTokens = 4096;
+const reasoningSummaryOutputTokens = 32_768;
 
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -197,7 +198,10 @@ export async function summarize(ctx: ExtensionContext, model: Model<Api>, opts: 
   if (opts.messages.some(message => message.role === "compactionSummary" && message.summary.startsWith(MARKER))) {
     throw new Error("An encrypted checkpoint has no portable handoff; restore its original route before compacting");
   }
-  const maxTokens = Math.min(summaryOutputTokens, opts.limit ?? Infinity, model.maxTokens || Infinity);
+  const targetOutputTokens = model.reasoning
+    ? Math.max(summaryOutputTokens, Math.min(reasoningSummaryOutputTokens, Math.floor(model.contextWindow * 0.25)))
+    : summaryOutputTokens;
+  const maxTokens = Math.min(targetOutputTokens, opts.limit ?? Infinity, model.maxTokens || Infinity);
   const messages = convertToLlm(opts.messages);
   const draft = (slim: boolean) => {
     const projected = projectCompactionReceipts(
@@ -223,7 +227,7 @@ export async function summarize(ctx: ExtensionContext, model: Model<Api>, opts: 
       const response = await ctx.modelRegistry.streamSimple(model, transcript, {
         // The SDK derives required provider routing headers (e.g. for OpenCode Go) from the session ID.
         sessionId: ctx.sessionManager.getSessionId(),
-        signal: opts.signal, cacheRetention: "none", maxTokens, maxRetries: 0,
+        signal: opts.signal, cacheRetention: "none", maxTokens, maxRetries: 1,
         onPayload(payload, routed) {
           const bytes = routed.inputLimits?.maxRequestBytes;
           tooLarge = tokens > inputWindow(routed, Math.min(maxTokens, routed.maxTokens || Infinity))
@@ -243,7 +247,13 @@ export async function summarize(ctx: ExtensionContext, model: Model<Api>, opts: 
         return { ...decodeHandoff(text, source, maxTokens), usage: response.usage };
       }
       if (!tooLarge && !isContextOverflow(response)) {
-        throw new CompactionSummaryError(`Metis compaction summary did not complete (${response.stopReason})`, response.usage);
+        const detail = typeof response.errorMessage === "string" && response.errorMessage.trim()
+          ? `: ${response.errorMessage.trim()}`
+          : "";
+        throw new CompactionSummaryError(
+          `Metis compaction summary did not complete (${response.stopReason}${detail})`,
+          response.usage,
+        );
       }
     }
     if (retry) break;

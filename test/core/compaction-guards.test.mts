@@ -4,6 +4,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { CompactionFailureBackoff, compactionFingerprint } from "../../src/context-compaction/backoff.ts";
 import { findSafeCompactionCut } from "../../src/context-compaction/cut-boundary.ts";
 import { COMPACTION_TOOL_RESULT_MAX_CHARS, clipTextHeadTail, projectCompactionReceipts } from "../../src/context-compaction/receipts.ts";
+import { summarize } from "../../src/context-compaction/summary.ts";
 
 test("projectCompactionReceipts preserves failure metadata within budget and marks unmatched calls", () => {
   const longOutput = `${"ok line\n".repeat(400)}FINAL_FAIL_MARKER`;
@@ -97,4 +98,43 @@ test("CompactionFailureBackoff gates only threshold retries by prefix fingerprin
   assert.equal(backoff.recordFailure(fpA, 6_000), 15_000);
   backoff.recordSuccess(fpA);
   assert.equal(backoff.shouldSkip(fpA, "threshold", 6_500), false);
+});
+
+test("summarize grants reasoning models higher output budget and surfaces provider errorMessage", async () => {
+  let capturedMaxTokens = 0;
+  let capturedMaxRetries = -1;
+  const ctx = {
+    sessionManager: { getSessionId: () => "sess-1" },
+    modelRegistry: {
+      streamSimple(_model: unknown, _ctx: unknown, opts: { maxTokens?: number; maxRetries?: number }) {
+        capturedMaxTokens = opts.maxTokens ?? 0;
+        capturedMaxRetries = opts.maxRetries ?? -1;
+        return {
+          result: async () => ({
+            stopReason: "error",
+            errorMessage: "gemini-4-neon is currently experiencing high demand",
+            content: [],
+            usage: { input: 10, output: 0, totalTokens: 10 },
+          }),
+        };
+      },
+    },
+  };
+  const reasoningModel = {
+    provider: "google-ai-ultra",
+    id: "gemini-4-neon",
+    api: "google-interactions",
+    reasoning: true,
+    contextWindow: 1_048_576,
+    maxTokens: 65_536,
+  };
+  await assert.rejects(
+    () => summarize(ctx as never, reasoningModel as never, {
+      messages: [{ role: "user", content: "Summarize this research", timestamp: 1 }],
+      signal: new AbortController().signal,
+    }),
+    /Metis compaction summary did not complete \(error: gemini-4-neon is currently experiencing high demand\)/,
+  );
+  assert.equal(capturedMaxTokens, 32_768);
+  assert.equal(capturedMaxRetries, 1);
 });

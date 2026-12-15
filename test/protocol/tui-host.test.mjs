@@ -2113,6 +2113,7 @@ test("cli host preserves liveIds on retry, routes streaming commands via prompt,
 	let piSub = null;
 	let streaming = false;
 	let listCalls = 0;
+	let boundUi = null;
 	const promptLog = [];
 	const sm = new FakeSessionManager("sess-r3");
 	const rawAppendListeners = new Set();
@@ -2155,7 +2156,9 @@ test("cli host preserves liveIds on retry, routes streaming commands via prompt,
 					piSub = null;
 				};
 			},
-			bindExtensions: async () => {},
+			bindExtensions: async (opts) => {
+				boundUi = opts?.uiContext;
+			},
 			async prompt(text, opts) {
 				promptLog.push({ text, opts, streaming });
 				if (text.startsWith("/btw")) {
@@ -2265,6 +2268,16 @@ test("cli host preserves liveIds on retry, routes streaming commands via prompt,
 	streaming = false;
 	piSub({ type: "agent_settled", aborted: false, willRetry: false });
 	await harness.nextFrame((f) => f.type === "run.settled" && f.payload.runId === skillAck.payload.runId);
+
+	piSub({ type: "compaction_start", reason: "threshold" });
+	boundUi.notify("Metis kept the current context: summary did not complete (length)", "warning");
+	piSub({ type: "compaction_end", reason: "threshold", aborted: true });
+	piSub({ type: "compaction_start", reason: "manual" });
+	piSub({ type: "compaction_end", reason: "manual", aborted: true });
+	const extWarn = await harness.nextFrame((f) => f.type === "notify");
+	assert.match(extWarn.payload.message, /Metis kept the current context/);
+	const manualCancel = await harness.nextFrame((f) => f.type === "notify");
+	assert.equal(manualCancel.payload.message, "Compaction cancelled");
 
 	let cursor = undefined;
 	let pages = 0;

@@ -251,6 +251,8 @@ export function adaptRuntimeToAdapter(
 	let currentAssistantLiveId: string | undefined;
 	let boundUiContext: NativeExtensionUIContext | undefined;
 	let compactionInFlight: Promise<unknown> | undefined;
+	let compactionNotifySeq = 0;
+	let compactionAbortedByUser = false;
 	let startupPromptConsumed = false;
 	let retryCountdownTimer: ReturnType<typeof setInterval> | undefined;
 	const pendingAssistantLiveIds: string[] = [];
@@ -885,6 +887,8 @@ export function adaptRuntimeToAdapter(
 						...(error ? { error } : {}),
 					});
 				} else if (type === "compaction_start") {
+					compactionNotifySeq = boundUiContext?.getNotifySeq?.() ?? 0;
+					compactionAbortedByUser = false;
 					const reason = typeof ev.reason === "string" ? ev.reason : "manual";
 					const label =
 						reason === "overflow"
@@ -899,10 +903,13 @@ export function adaptRuntimeToAdapter(
 					clearCompactionIndicator();
 					const reason = typeof ev.reason === "string" ? ev.reason : "manual";
 					if (ev.aborted) {
-						boundUiContext?.notify(
-							reason === "manual" ? "Compaction cancelled" : "Auto-compaction cancelled",
-							"warning",
-						);
+						const extensionNotified = (boundUiContext?.getNotifySeq?.() ?? 0) > compactionNotifySeq;
+						if (compactionAbortedByUser || !extensionNotified) {
+							boundUiContext?.notify(
+								reason === "manual" ? "Compaction cancelled" : "Auto-compaction cancelled",
+								"warning",
+							);
+						}
 					} else if (typeof ev.errorMessage === "string" && ev.errorMessage.trim().length > 0) {
 						boundUiContext?.notify(ev.errorMessage, "error");
 					} else if (ev.result && typeof ev.result === "object") {
@@ -926,6 +933,7 @@ export function adaptRuntimeToAdapter(
 							}
 						}
 					}
+					compactionAbortedByUser = false;
 				} else if (type === "auto_retry_start") {
 					const attempt = typeof ev.attempt === "number" ? ev.attempt : 1;
 					const maxAttempts = typeof ev.maxAttempts === "number" ? ev.maxAttempts : 3;
@@ -1014,11 +1022,13 @@ export function adaptRuntimeToAdapter(
 		},
 		async abort(targetRunId?: string) {
 			if (targetRunId && currentRunId && targetRunId !== currentRunId) return;
+			compactionAbortedByUser = true;
 			await currentSession().abort();
 			currentSession().abortCompaction?.();
 			currentSession().abortRetry?.();
 		},
 		async abortCompaction() {
+			compactionAbortedByUser = true;
 			currentSession().abortCompaction?.();
 		},
 		async abortRetry() {

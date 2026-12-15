@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { codexCompactionOwner, textCompactionMode } from "../collaboration.ts";
-import { CompactionFailureBackoff, compactionFingerprint } from "./backoff.ts";
+import { CompactionFailureBackoff, compactionFingerprint, notifyCompactionBackoffSkip } from "./backoff.ts";
 import { projectCompactionReceipts } from "./receipts.ts";
 
 export function registerNativeCompactionGuards(pi: ExtensionAPI): void {
@@ -26,6 +26,7 @@ export function registerNativeCompactionGuards(pi: ExtensionAPI): void {
     });
     if (backoff.shouldSkip(fingerprint, event.reason)) {
       activeFingerprint = undefined;
+      notifyCompactionBackoffSkip(ctx);
       return { cancel: true };
     }
     activeFingerprint = fingerprint;

@@ -3,6 +3,10 @@ import { createHash } from "node:crypto";
 export const COMPACTION_BACKOFF_SCHEDULE_MS = [5_000, 15_000, 30_000] as const;
 const MAX_BACKOFF_ENTRIES = 32;
 
+export function notifyCompactionBackoffSkip(ctx: { ui?: { notify?(msg: string, level?: "info" | "warning" | "error"): void } }): void {
+  try { ctx.ui?.notify?.("Auto-compaction paused briefly after a recent failure (run /compact to retry now)", "info"); } catch {}
+}
+
 interface BackoffEntry {
   failures: number;
   until: number;
