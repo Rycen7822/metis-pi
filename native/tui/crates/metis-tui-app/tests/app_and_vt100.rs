@@ -4511,8 +4511,12 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
         .map(|y| (0..60).map(|x| sub_buf.get(x, y).map_or(" ", |c| c.grapheme.as_str())).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
+    let sub_joined: String = sub_text
+        .lines()
+        .map(|l| l.trim().trim_start_matches('▏').trim_end_matches(['│', '█']).trim())
+        .collect();
     assert!(
-        sub_text.contains("SUBAGENT_TAIL_END"),
+        sub_joined.contains("SUBAGENT_TAIL_END"),
         "wrapped SubagentViewer rows must scroll to reveal tail; rendered=\n{sub_text}"
     );
 

@@ -827,6 +827,9 @@ fn push_subagent_inspection_entry(
         }
     }
     let line = format_subagent_inspection_entry(entry);
+    if line.is_empty() {
+        return;
+    }
     for sub in line.lines() {
         push(plain_styled_row(sub, theme), BtwRowKind::Normal);
     }
@@ -866,9 +869,13 @@ fn format_subagent_inspection_entry(entry: &Value) -> String {
             parts.push(format!("error: {err}"));
         }
         let body = parts.join("\n");
-        if !body.is_empty() {
-            return if prefix.is_empty() { body } else { format!("{prefix}: {body}") };
-        }
+        return if body.is_empty() {
+            String::new()
+        } else if prefix.is_empty() {
+            body
+        } else {
+            format!("{prefix}: {body}")
+        };
     }
     if let Some(txt) = str_field(entry, &["text", "message", "summary", "content"]) {
         let role = str_field(entry, &["role", "kind", "type"]).unwrap_or_default();
@@ -1082,7 +1089,7 @@ pub(super) fn plain_styled_row(line: &str, theme: &Theme) -> StyledRow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use metis_tui_render::{CellBuffer, Color, Rect};
+    use metis_tui_render::{CellBuffer, Rect};
     use metis_tui_widgets::{KeyCode, KeyEvent, SubagentWidget};
     use serde_json::json;
 
@@ -1105,6 +1112,7 @@ mod tests {
                 "truncated": true,
                 "loading": false,
                 "entries": [
+                    { "id": "e0", "message": { "role": "system", "content": "" } },
                     {
                         "id": "e1",
                         "message": {
@@ -1153,6 +1161,7 @@ mod tests {
         let tab = viewer.active().expect("active tab");
         let raw_lines: Vec<String> = tab.rows.iter().map(StyledRow::plain_text).collect();
         assert_eq!(raw_lines[0], "… older entries truncated");
+        assert!(!raw_lines.iter().any(|l| l.contains("\"role\":\"system\"")));
         assert!(raw_lines.iter().any(|l| l.contains("codemode") && l.contains("Inspect research notes")));
         assert!(raw_lines.iter().any(|l| l.contains("read") && l.contains("/repo/notes.md")));
         assert!(raw_lines.iter().any(|l| l.contains("✓ codemode") && l.contains("2 calls: read, bash")));
@@ -1171,10 +1180,19 @@ mod tests {
         assert!(rendered.contains("thinking... · 5 tools · 82.5k tokens"), "tail follow should show bottom:\n{rendered}");
         assert!(rendered.contains("▸"), "collapsible tool summary should show disclosure cue:\n{rendered}");
         let modal = viewer.modal_rect(Rect::new(0, 0, 100, 14));
-        for y in (modal.y + 2)..(modal.bottom() - 2) {
-            for x in (modal.x + 1)..(modal.right() - 1) {
+        assert!(!rendered.contains('╭'), "subagent viewer must use Codex rail surface, not rounded box:\n{rendered}");
+        let rail = buf.get(modal.x, modal.y).unwrap();
+        assert_eq!(rail.grapheme.as_str(), "▏");
+        assert_eq!(rail.fg, metis_tui_widgets::CODEX_ORANGE);
+        assert_eq!(rail.bg, metis_tui_widgets::CODEX_SURFACE_BG);
+        for y in modal.y..modal.bottom() {
+            for x in modal.x..modal.right() {
                 let cell = buf.get(x, y).unwrap();
-                assert_eq!(cell.bg, Color::Default, "body cell ({x},{y}) must not paint mismatched bg");
+                assert_eq!(
+                    cell.bg,
+                    metis_tui_widgets::CODEX_SURFACE_BG,
+                    "surface cell ({x},{y}) must uniformly use CODEX_SURFACE_BG (#1f1f1f)"
+                );
             }
         }
 

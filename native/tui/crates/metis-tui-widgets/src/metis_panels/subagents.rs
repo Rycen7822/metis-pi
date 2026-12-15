@@ -13,9 +13,9 @@ use super::{
 
 use crate::input::{InlineEditEvent, KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
 use crate::ui::{
-    HitTarget, SelectorOutcome, centered_percent_rect, draw_panel_box, format_tokens_compact,
-    handle_scroll_key, handle_wheel_scroll, hit_test, paint_clipped, paint_hit_bar,
-    paint_rows_clamped, paint_scrollbar, wrap_step,
+    CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, SelectorOutcome, centered_percent_rect,
+    draw_codex_rail_surface, format_tokens_compact, handle_scroll_key, handle_wheel_scroll,
+    hit_test, paint_clipped, paint_hit_bar, paint_rows_clamped, paint_scrollbar, wrap_step,
 };
 
 const SUBAGENT_SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
@@ -524,25 +524,14 @@ impl SubagentViewer {
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
         self.hits.clear();
         let modal = self.modal_rect(area);
-        let badge = self.active().map(|tab| {
-            match tab.model.as_deref().filter(|m| !m.is_empty()) {
-                Some(m) => format!(
-                    "{} · {}",
-                    sanitize_untrusted(&tab.state, SanitizeMode::SingleLine),
-                    sanitize_untrusted(m, SanitizeMode::SingleLine),
-                ),
-                None => sanitize_untrusted(&tab.state, SanitizeMode::SingleLine).into_owned(),
-            }
-        });
-        let inner = draw_panel_box(buf, modal, "Subagents", badge.as_deref(), theme);
+        let inner = draw_codex_rail_surface(buf, modal, CODEX_ORANGE, CODEX_SURFACE_BG);
         if inner.is_empty() {
             return;
         }
-        let bg = theme.color(ThemeToken::CustomMessageBg);
+        let bg = CODEX_SURFACE_BG;
         let accent = theme.fg(ThemeToken::Accent).bg(bg).bold();
         let warn = theme.fg(ThemeToken::Warning).bg(bg).bold();
         let dim = theme.fg(ThemeToken::Dim).bg(bg);
-        let sel_bg = theme.color(ThemeToken::SelectedBg);
 
         let top_y = inner.y;
         let tab_limit = inner.right().saturating_sub(18).max(inner.x);
@@ -552,9 +541,10 @@ impl SubagentViewer {
             .enumerate()
             .map(|(i, tab)| {
                 let attn = if tab.state == "needs_input" { "? " } else { "" };
-                let chip = format!(" {attn}{} ", sanitize_untrusted(&tab.name, SanitizeMode::SingleLine));
+                let label = format!("{attn}{}", sanitize_untrusted(&tab.name, SanitizeMode::SingleLine));
+                let chip = if i == self.active_tab { format!("[{label}]") } else { label };
                 let st = if i == self.active_tab {
-                    accent.bg(sel_bg)
+                    accent
                 } else if tab.state == "needs_input" {
                     warn
                 } else {
@@ -579,10 +569,21 @@ impl SubagentViewer {
         if inner.height < 3 {
             return;
         }
-        let body_top = inner.y + 1;
-        let body_h = inner.height.saturating_sub(2);
-        let has_scrollbar = inner.width >= 10;
-        let body_w = if has_scrollbar { inner.width.saturating_sub(2) } else { inner.width };
+        let meta_line = self.active().map(|tab| {
+            let state = sanitize_untrusted(&tab.state, SanitizeMode::SingleLine);
+            match tab.model.as_deref().filter(|m| !m.is_empty()) {
+                Some(m) => format!("{state} · {}", sanitize_untrusted(m, SanitizeMode::SingleLine)),
+                None => state.into_owned(),
+            }
+        });
+        let has_meta = meta_line.as_deref().is_some_and(|m| !m.is_empty()) && inner.height >= 4;
+        if has_meta && let Some(meta) = meta_line.as_deref() {
+            paint_clipped(buf, inner.x, inner.y + 1, inner.width, meta, dim);
+        }
+        let body_top = inner.y + 1 + u16::from(has_meta);
+        let body_h = inner.height.saturating_sub(2 + u16::from(has_meta));
+        let has_scrollbar = inner.width >= 10 && modal.right() > inner.right();
+        let body_w = if has_scrollbar { inner.width.saturating_sub(1) } else { inner.width };
         let body_rect = Rect::new(inner.x, body_top, body_w, body_h);
         self.last_body_height = usize::from(body_h);
         if self.active_tab < self.tabs.len() {
@@ -626,12 +627,10 @@ impl SubagentViewer {
                     t_ov,
                     tool_ov,
                 );
-                if bg != Color::Default {
-                    for row in &mut wrapped {
-                        for span in &mut row.cells {
-                            if span.style.bg == Color::Default {
-                                span.style.bg = bg;
-                            }
+                for row in &mut wrapped {
+                    for span in &mut row.cells {
+                        if span.style.bg == Color::Default {
+                            span.style.bg = bg;
                         }
                     }
                 }
@@ -665,7 +664,7 @@ impl SubagentViewer {
             if has_scrollbar && wrapped.len() > usize::from(body_h) {
                 paint_scrollbar(
                     buf,
-                    Rect::new(inner.x, body_top, inner.width, body_h),
+                    Rect::new(modal.right() - 1, body_top, 1, body_h),
                     wrapped.len(),
                     usize::from(body_h),
                     scroll,

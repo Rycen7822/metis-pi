@@ -4,8 +4,8 @@ use metis_tui_render::{
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind};
 
-pub const CODEX_ORANGE: Color = Color::Rgb(229, 126, 70);
-pub const CODEX_SURFACE_BG: Color = Color::Rgb(30, 32, 42);
+pub const CODEX_ORANGE: Color = Color::Rgb(217, 119, 6);
+pub const CODEX_SURFACE_BG: Color = Color::Rgb(31, 31, 31);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectorOutcome<A> {
@@ -277,11 +277,13 @@ pub fn paint_scrollbar(
     let thumb_style = theme.fg(ThemeToken::ScrollbarThumb);
     for dy in 0..track_h {
         let y = area.y + dy as u16;
-        if dy >= thumb_top && dy < thumb_top + thumb_h {
-            buf.set_cell(x, y, "█", 1, thumb_style, 0);
+        let cell_bg = buf.get(x, y).map_or(Color::Default, |c| c.bg);
+        let (glyph, style) = if dy >= thumb_top && dy < thumb_top + thumb_h {
+            ("█", thumb_style)
         } else {
-            buf.set_cell(x, y, "│", 1, track_style, 0);
-        }
+            ("│", track_style)
+        };
+        buf.set_cell(x, y, glyph, 1, style.bg(cell_bg), 0);
     }
 }
 
