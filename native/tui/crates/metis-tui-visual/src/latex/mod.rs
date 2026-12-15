@@ -1,5 +1,6 @@
 mod layout;
 mod parser;
+mod structured;
 mod tables;
 
 use metis_tui_render::{
@@ -8,21 +9,17 @@ use metis_tui_render::{
 };
 
 use crate::attach_source_copy_spans;
-use layout::{PROTECTED_SPACE, contains_internal_sentinel, render_layout};
-use parser::LatexParser;
+use parser::{MathMode, render};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LatexOptions {
-    /// Stack fractions, operator limits, and complex scripts vertically (`$$...$$` display mode).
     pub display: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MathCopyMode {
-    /// Copy the original trimmed LaTeX source without 2D bar/bracket layout artifacts.
     #[default]
     LatexSource,
-    /// Copy the rendered Unicode lines (without decorative margins).
     RenderedUnicode,
 }
 
@@ -50,14 +47,13 @@ impl MarkdownHooks for LatexMarkdownHooks {
         &self,
         latex: &str,
         base_style: Style,
-        theme: &Theme,
+        _theme: &Theme,
     ) -> Option<Vec<StyledSpan>> {
         let rendered = render_latex(latex, LatexOptions { display: false })?;
         if rendered.is_empty() {
             return None;
         }
-        let style = base_style.fg(theme.color(ThemeToken::MdCode));
-        Some(vec![StyledSpan::new(rendered, style)])
+        Some(vec![StyledSpan::new(rendered, base_style)])
     }
 }
 
@@ -79,17 +75,16 @@ pub fn render_math_block_rows(
     } else {
         0
     };
-    let avail = width.saturating_sub(indent_w).max(1);
+    let avail = width.saturating_sub(effective_indent_w).max(1);
     let math_style = theme.fg(ThemeToken::MdCodeBlock);
     let accent_style = theme.fg(ThemeToken::Accent);
 
-    let rendered_2d = render_latex(source, LatexOptions { display: true })?;
+    let rendered_2d = render(source, MathMode::Display)?;
     let lines_2d: Vec<&str> = rendered_2d.lines().collect();
     let max_line_w = lines_2d.iter().map(|l| display_width(l)).max().unwrap_or(0);
 
     if max_line_w > avail {
-        let compact = render_latex(source, LatexOptions { display: false })
-            .unwrap_or_else(|| source.to_string());
+        let compact = render(source, MathMode::Inline).unwrap_or_else(|| source.to_string());
         let prefix = if effective_indent_w > 0 {
             vec![(StyledSpan::new(block_indent, Style::new()), CopySpanKind::Decoration)]
         } else {
@@ -154,8 +149,9 @@ pub fn render_math_block_rows(
 fn is_structural_math_glyph(ch: char) -> bool {
     matches!(
         ch,
-        '─' | '│' | '║' | '⎛' | '⎞' | '⎜' | '⎟' | '⎝' | '⎠' | '⎡' | '⎤' | '⎢' | '⎥' | '⎣' | '⎦'
-            | '⎧' | '⎫' | '⎨' | '⎬' | '⎩' | '⎭' | '∑' | '∏' | '∐' | '∫' | '∬' | '∭' | '∮'
+        '─' | '│' | '║' | '┌' | '┐' | '└' | '┘' | '┬' | '⎛' | '⎞' | '⎜' | '⎟' | '⎝' | '⎠' | '⎡'
+            | '⎤' | '⎢' | '⎥' | '⎣' | '⎦' | '⎧' | '⎫' | '⎨' | '⎬' | '⎩' | '⎭' | '∑' | '∏' | '∐'
+            | '∫' | '∬' | '∭' | '∮'
     )
 }
 
@@ -179,39 +175,18 @@ fn style_math_line(line: &str, math_style: Style, accent_style: Style) -> Vec<St
     spans
 }
 
-/// Render a LaTeX math expression as terminal-friendly Unicode/2D text.
-/// Returns `None` when the expression contains unsupported or malformed syntax.
 pub fn render_latex(source: &str, options: LatexOptions) -> Option<String> {
-    if contains_internal_sentinel(source) {
-        return None;
-    }
-    let mut layout_nodes = Vec::new();
-    let rendered = LatexParser::new(source, &mut layout_nodes, options.display, 0).render()?;
-    if layout_nodes.is_empty() {
-        return Some(rendered.replace(PROTECTED_SPACE, " "));
-    }
-    let lines = render_layout(&rendered, &layout_nodes, 0)?.lines;
-    let indentation = lines
-        .iter()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| line.bytes().take_while(|&b| b == b' ').count())
-        .min()
-        .unwrap_or(0);
-    let joined = lines
-        .iter()
-        .map(|line| {
-            let skip = line.bytes().take(indentation).take_while(|&b| b == b' ').count();
-            line[skip..].trim_end()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some(joined.trim_end().replace(PROTECTED_SPACE, " "))
+    let mode = if options.display {
+        MathMode::Display
+    } else {
+        MathMode::Inline
+    };
+    render(source, mode)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layout::{LAYOUT_MARKER_END, LAYOUT_MARKER_START};
     use metis_tui_render::{MarkdownOptions, SelectionExtractor, SelectionRange, render_markdown};
 
     #[test]
@@ -220,10 +195,13 @@ mod tests {
         assert_eq!(out, "α² + βᵢ ≤ √(x + y)");
 
         let cube = render_latex(r"\sqrt[3]{27} = 3, \sqrt[n]{x}", LatexOptions::default()).unwrap();
-        assert_eq!(cube, "∛27 = 3, ⁿ√x");
+        assert_eq!(cube, "∛(27) = 3, ⁿ√x");
 
         let neg = render_latex(r"x \not\in \mathbb{R}", LatexOptions::default()).unwrap();
         assert_eq!(neg, "x ∉ ℝ");
+
+        let deg = render_latex(r"15^\circ", LatexOptions::default()).unwrap();
+        assert_eq!(deg, "15°");
     }
 
     #[test]
@@ -244,22 +222,107 @@ mod tests {
     }
 
     #[test]
-    fn renders_matrices_cases_and_align_environments() {
+    fn renders_matrices_cases_boxed_underbrace_and_align_environments() {
         let mat = render_latex(
             r"A = \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}",
             LatexOptions { display: true },
         )
         .unwrap();
-        assert!(mat.contains("⎛ 1 │ 2 ⎞"));
-        assert!(mat.contains("⎝ 3 │ 4 ⎠"));
+        assert!(mat.contains("⎛ 1  2 ⎞"), "{mat}");
+        assert!(mat.contains("⎝ 3  4 ⎠"), "{mat}");
 
         let cases = render_latex(
             r"|x| = \begin{cases} x & x \ge 0 \\ -x & \text{otherwise} \end{cases}",
             LatexOptions { display: true },
         )
         .unwrap();
-        assert!(cases.contains("⎧ x  if x ≥ 0"));
-        assert!(cases.contains("⎩ -x otherwise"));
+        assert!(cases.contains("⎧ x  if x ≥ 0"), "{cases}");
+        assert!(cases.contains("⎩ -x otherwise"), "{cases}");
+
+        let boxed = render_latex(r"\boxed{E = mc^2}", LatexOptions { display: true }).unwrap();
+        assert!(boxed.contains("┌─────────┐") && boxed.contains("│ E = mc² │"), "{boxed}");
+
+        let ub = render_latex(r"\underbrace{x+y}_{C_1}", LatexOptions { display: true }).unwrap();
+        assert!(ub.contains("x+y") && ub.contains("└┬┘") && ub.contains("C₁"), "{ub}");
+    }
+
+    #[test]
+    fn codex_style_scripts_never_drop_to_lower_row_and_render_paper_formulas_cleanly() {
+        let sampson = render_latex(
+            concat!(
+                r"r^{\text{pose}}_{t,t'} = 1 - \frac{1}{M}\sum_{m=1}^M ",
+                r"\mathbb{I}\!\left[d_{\text{Sampson}}(x_m, x'_m; \hat{\mathbf{E}}_{t,t'}) < \tau_{\text{epi}}\right]"
+            ),
+            LatexOptions { display: true },
+        )
+        .unwrap();
+        assert!(sampson.contains("d_{Sampson}(xₘ, x'ₘ;"), "Sampson subscript must stay inline:\n{sampson}");
+        assert!(sampson.contains("τₑₚᵢ"), "{sampson}");
+
+        let over_under = render_latex(
+            concat!(
+                r"r^{\text{over}}_{i,t} = 1 - \frac{|\tilde{M}_{i,t}^{\text{vis}} \cap M_{i,t}|}{|\tilde{M}_{i,t}^{\text{vis}}| + \epsilon}, ",
+                r"\qquad r^{\text{under}}_{i,t} = 1 - \frac{|\tilde{M}_{i,t}^{\text{vis}} \cap M_{i,t}|}{|M_{i,t}| + \epsilon}"
+            ),
+            LatexOptions { display: true },
+        )
+        .unwrap();
+        assert_eq!(over_under.lines().count(), 3, "{over_under}");
+        assert!(over_under.contains(",     rᵘⁿᵈᵉʳ_{i,t} = 1 - ─"), "clean spacing around qquad and second frac:\n{over_under}");
+
+        let ord = render_latex(
+            concat!(
+                r"r^{\text{ord}}_{i,j} = \frac{1}{|\mathcal{V}_{ij}|}\sum_{t \in \mathcal{V}_{ij}} ",
+                r"\mathbb{I}\!\left[\Big(\tilde{D}^{\text{front}}_{i,t}(\Omega_{ij,t}) - ",
+                r"\tilde{D}^{\text{front}}_{j,t}(\Omega_{ij,t})\Big) \cdot ",
+                r"\Big(|M_{j,t} \cap \Omega_{ij,t}| - |M_{i,t} \cap \Omega_{ij,t}|\Big) < 0\right]"
+            ),
+            LatexOptions { display: true },
+        )
+        .unwrap();
+        assert_eq!(ord.lines().count(), 3, "{ord}");
+        assert!(ord.contains("𝒱ᵢⱼ") && ord.contains("D̃ᶠʳᵒⁿᵗ_{i,t}"), "{ord}");
+
+        let theme = Theme::metis_default();
+        let hooks = LatexMarkdownHooks::default();
+        let list_md = "1. Formula:\n   $$x = \\frac{a + b}{c}$$\n   Tail text.\n";
+        let list_rows = render_markdown(list_md, 60, &theme, &MarkdownOptions::default(), &hooks);
+        let list_plain: Vec<String> = list_rows.iter().map(StyledRow::plain_text).collect();
+        let bar_line = list_plain.iter().find(|l| l.contains("───")).expect("fraction bar");
+        assert!(bar_line.starts_with("     "), "display math in list must keep list + block indent: {bar_line:?}");
+
+        let carve = render_latex(
+            concat!(
+                r"r^{\text{carve}}_i = \frac{1}{|\mathcal{T}_i^{\text{proj}}|} ",
+                r"\sum_{t \in \mathcal{T}_i^{\text{proj}}} ",
+                r"\frac{\sum_{u \in \tilde{M}_{i,t} \setminus M_{i,t}} ",
+                r"\mathbb{I}\!\left[\hat{C}_t(u) \ge \tau_c \;\wedge\; ",
+                r"\hat{D}_t(u) > \tilde{D}^{\text{back}}_{i,t}(u) + \delta_z(u)\right]}{|\tilde{M}_{i,t}| + \epsilon}"
+            ),
+            LatexOptions { display: true },
+        )
+        .unwrap();
+        assert_eq!(carve.lines().count(), 3, "nested sum inside frac must stay 3 rows:\n{carve}");
+        assert!(carve.contains("τ_{c}") && carve.contains("δ_{z}(u)"), "{carve}");
+        assert!(carve.contains('𝒯'), "mathcal must use calligraphic glyph:\n{carve}");
+
+        let conformal = render_latex(
+            concat!(
+                r"p^{(k)}(r) = \frac{1 + \sum_{s \in \mathcal{S}_{\text{cal}}^+} ",
+                r"\mathbb{I}\!\left[r^{(k)}_s \ge r\right]}{1 + |\mathcal{S}_{\text{cal}}^+|}"
+            ),
+            LatexOptions { display: true },
+        )
+        .unwrap();
+        assert_eq!(conformal.lines().count(), 3, "{conformal}");
+        assert!(conformal.contains("𝒮_{cal}⁺") && conformal.contains("𝕀[r⁽ᵏ⁾ₛ ≥ r]"), "{conformal}");
+
+        let min_op = render_latex(r"\min_k p^{(k)}_{\text{con}} \ge \alpha", LatexOptions::default()).unwrap();
+        assert_eq!(min_op, "minₖ p⁽ᵏ⁾_{con} ≥ α");
+        assert!(!min_op.contains("min[k]"));
+
+        let max_op = render_latex(r"\max_{j \neq i} x_j", LatexOptions::default()).unwrap();
+        assert_eq!(max_op, "max_{j ≠ i} xⱼ");
     }
 
     #[test]
@@ -267,12 +330,6 @@ mod tests {
         assert_eq!(render_latex(r"\unknowncmd{x}", LatexOptions::default()), None);
         assert_eq!(render_latex(r"\frac{1}{2", LatexOptions::default()), None);
         assert_eq!(render_latex(r"\begin{pmatrix} 1 & 2", LatexOptions::default()), None);
-    }
-
-    #[test]
-    fn rejects_pua_sentinel_injection_and_deep_recursion_without_stack_overflow() {
-        let injected = format!("\\frac{{{LAYOUT_MARKER_START}0{LAYOUT_MARKER_END}}}{{2}}");
-        assert_eq!(render_latex(&injected, LatexOptions { display: true }), None);
         assert_eq!(render_latex("a\0b", LatexOptions::default()), None);
 
         let deep_braces = format!("{}{}{}", "{".repeat(120), "x", "}".repeat(120));

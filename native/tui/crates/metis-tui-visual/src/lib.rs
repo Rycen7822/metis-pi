@@ -155,7 +155,7 @@ mod integration_tests {
         let rows = md.render(doc, 80, &theme, &hooks, true);
         let plain: String = rows.iter().map(StyledRow::plain_text).collect::<Vec<_>>().join("\n");
         assert!(plain.contains("E = mc²"), "{plain}");
-        assert!(plain.contains("lim[x→0]"), "{plain}");
+        assert!(plain.contains("lim_{x → 0}"), "{plain}");
         assert!(plain.contains('∫') && plain.contains("√π"), "{plain}");
         assert!(plain.contains("Input") && plain.contains("Parse") && plain.contains("Render"), "{plain}");
 

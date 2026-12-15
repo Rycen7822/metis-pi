@@ -1118,18 +1118,19 @@ impl<'a> BlockRenderer<'a> {
             }
             Event::DisplayMath(latex) => {
                 self.flush_inline(RowBreakKind::HardNewline);
-                let quote_p = self.quote_prefix();
-                let avail = self.width.saturating_sub(quote_p.len() * 2).max(1);
+                let block_p = self.display_block_prefix();
+                let prefix_w: usize = block_p.iter().map(|(s, _)| s.display_width()).sum();
+                let avail = self.width.saturating_sub(prefix_w).max(1);
                 if let Some(mut custom_rows) = self.hooks.render_math_block(&latex, avail, self.theme) {
                     for row in &mut custom_rows {
-                        row.prepend(&quote_p);
+                        row.prepend(&block_p);
                     }
                     self.rows.extend(custom_rows);
                 } else {
                     let style = self.current_style().fg(self.theme.color(ThemeToken::MdCodeBlock));
                     let wrap_opts = WrapOptions {
-                        first_prefix: quote_p.clone(),
-                        continuation_prefix: quote_p,
+                        first_prefix: block_p.clone(),
+                        continuation_prefix: block_p,
                         final_break: RowBreakKind::BlockBoundary,
                         preserve_whitespace: true,
                     };
@@ -1421,6 +1422,23 @@ impl<'a> BlockRenderer<'a> {
             preserve_whitespace: false,
         };
         self.rows.extend(wrap_spans(&spans, self.width, &wrap_opts));
+    }
+
+    fn display_block_prefix(&self) -> PrefixList {
+        let mut p = self.quote_prefix();
+        if let Some(list) = self.list_stack.last() {
+            let depth = self.list_stack.len().saturating_sub(1);
+            if depth > 0 {
+                p.push((StyledSpan::new("    ".repeat(depth), Style::new()), CopySpanKind::Decoration));
+            }
+            let marker_w = if list.ordered {
+                display_width(&format!("{}. ", list.next_number))
+            } else {
+                2
+            };
+            p.push((StyledSpan::new(" ".repeat(marker_w), Style::new()), CopySpanKind::Decoration));
+        }
+        p
     }
 
     fn build_line_prefixes(&mut self) -> (PrefixList, PrefixList) {

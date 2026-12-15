@@ -704,13 +704,6 @@
     "0753f666cd1e4077eeb5747761fbabdbb93ab098eac52f362cb92aed7dbe47da",
     "b273b26d2da444ace15033bcc228dc94f14778dec037a73acb18d631c5b1628b"
   ],
-  "native/tui/crates/metis-tui-visual/src/latex/mod.rs": [
-    "4f5aca61b425ce2d8bab8332ad8789442affda81e4cc26e91d61b6cbbc3d6460",
-    "034f83074a09b67b17d66245b992e37e9ddb31563ee9921d8d950667a1984604",
-    "b4b4c6cf4e441c36d30161f67ea50c8621467da2f18fdfff50344200af4d7215",
-    "c1a294a993f7d134cf2b2bc7c3c4da6a3cfb46b8971fc68b4cdfc495577bb8af",
-    "b157c3037f7586e43766d1faed17eddefccfa1dc3f077c59386bbcf3705aacf1"
-  ],
   "native/tui/crates/metis-tui-visual/src/lib.rs": [
     "73ae8efeb92d2d4104bb08c30c2ce001e53d910a179dd37536ff312aae537dad",
     "a62fe071bf50ee482536b91701066b5a54567a18e55efd47c0ad1d29404c31f4"
