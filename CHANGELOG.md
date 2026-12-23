@@ -2,6 +2,14 @@
 
 仅保留版本差异摘要。当前行为见 [功能手册](docs/README.md)。此前的详细发布/排查记录可用 `git show 4b1319a:CHANGELOG.md` 查看。
 
+## 1.1.3
+
+### Pi 1.11.0 升级与路径/补全对齐
+
+- 唯一基线升级至 Pi 1.11.0（7 个 [SDK 补丁](sdk-patches/pi-1.11.0/README.md) 全部重放至 `0000`–`0006`）。适配文件工具不再剥离前导 `@` 与 `stripAtPrefix`/`normalizeUnicodeSpaces` 移除：原生 TUI 与 `tui-host` 文件补全改为插入纯路径（保留真实 `@types` 等前导 `@`，处理空格引号与行首 `!`、`/...` 避让），`action-fusion` 写前路径解析同步采用字面量 `resolveToCwd` 语义。
+- `SessionManager.getSessionName()` 在 `SessionEntryStore` 内维护 O(1) 增量缓存（含 MTSX 热尾 pre-tail 名称回退与回滚/重载失效）；冷目录 `warmConfiguredBuiltins` 贯通 lifetime signal 并在分作用域刷新时跳过全量快照推断。
+- 原生 TUI 与宿主对齐上游体验：模型模糊搜索词首锚点对齐与换序优选（`opus55`/`55opus`/`opus5`），footer 展示 `(sub)`/`(payg)` 计费标签并联动 PAYG 告警，OAuth `select` 登录默认项置顶。
+
 ## 1.1.2
 
 ### 执行会话统一与 `bash`/`powershell` 增强
@@ -10,7 +18,7 @@
 
 ### 传统 Classic Pi TS TUI 全面退役与原生化收敛
 
-- 全面移除传统 Classic Pi TS TUI 核心、扩展自定义 `pi-tui` 渲染器/弹窗与直接 `@earendil-works/pi-tui` 依赖，并退役 SDK 补丁 `0007`（精简为 `0000`–`0006` 共 7 个 [SDK 补丁](sdk-patches/pi-1.10.0/README.md)）；同步从 `metis-helper` 与 `metis-web-worker` 清理遗留 Classic TUI 操作及 `tree-sitter` 依赖。
+- 全面移除传统 Classic Pi TS TUI 核心、扩展自定义 `pi-tui` 渲染器/弹窗与直接 `@earendil-works/pi-tui` 依赖，并退役 SDK 补丁 `0007`（精简为 `0000`–`0006` 共 7 个 [SDK 补丁](sdk-patches/pi-1.11.0/README.md)）；同步从 `metis-helper` 与 `metis-web-worker` 清理遗留 Classic TUI 操作及 `tree-sitter` 依赖。
 - 将 Rust 原生 `write_diff` 接入 Action Fusion 写文件差异计算。
 
 ### 原生 Web 抓取统一、SSRF 简化与 N-API 归档写入
@@ -22,7 +30,7 @@
 
 ### Pi 1.10.0 升级与补丁精简整合
 
-- 唯一基线升级至 Pi 1.10.0（要求 Node.js 22.19.0 或更新版本）。退役零引用的 `read` 分页补丁，并将原 36 个有效 SDK 补丁按领域整合为 8 个连续编号的 [SDK 补丁](sdk-patches/pi-1.10.0/README.md)（`0000`–`0007`）。
+- 唯一基线升级至 Pi 1.10.0（要求 Node.js 22.19.0 或更新版本）。退役零引用的 `read` 分页补丁，并将原 36 个有效 SDK 补丁按领域整合为 8 个连续编号的 [SDK 补丁](sdk-patches/pi-1.11.0/README.md)（`0000`–`0007`）。
 - MCP 扩展接入 Pi 1.10.0 原生 `registerPendingNamespace` 协议：延迟连接或刷新中的 MCP 服务自动向 Codemode 注册 pending 命名空间并精准传播连接/鉴权失败原因，避免并发刷新提前打断在途脚本调用。
 - 模型目录同步补齐 `gpt-6.3-astra`（含 `272k` 分档计费与 `128k` 输出上限），`/context` 提示词分段新增 `<model>` 归属统计；原生 Rust TUI（`metis`）与子代理工作进程同步对齐 Pi 1.10.0。
 

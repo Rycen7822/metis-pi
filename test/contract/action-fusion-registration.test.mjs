@@ -143,17 +143,27 @@ for (const foreignWrite of [false, true])
       /Exit code: 3/,
       "Pi codemode rejects failed built-ins with their text, so the actual exit code must survive there",
     );
-    const normalizedTarget = join(cwd, "fusion path");
-    writeFileSync(normalizedTarget, "before");
-    const normalized = await write.definition.execute(
-      "normalized",
-      { path: "@fusion\u00a0path", content: "after" },
+    const spaceTarget = join(cwd, "fusion path");
+    writeFileSync(spaceTarget, "before");
+    const spaced = await write.definition.execute(
+      "spaced",
+      { path: "fusion path", content: "after" },
       undefined,
       undefined,
       ctx,
     );
-    assert.equal(readFileSync(normalizedTarget, "utf8"), "after");
-    assert.equal(normalized.details.metisWriteDiff.kind, "update");
+    assert.equal(readFileSync(spaceTarget, "utf8"), "after");
+    assert.equal(spaced.details.metisWriteDiff.kind, "update");
+    const literalAtTarget = join(cwd, "@fusion path");
+    await write.definition.execute(
+      "literal-at",
+      { path: "@fusion path", content: "literal-at" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(readFileSync(literalAtTarget, "utf8"), "literal-at");
+    assert.equal(readFileSync(spaceTarget, "utf8"), "after");
     await session.extensionRunner.emit({ type: "session_start" });
     assert.equal(
       session.extensionRunner.getAllRegisteredTools().filter((tool) => tool.definition.name === "write").length,

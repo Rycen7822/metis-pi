@@ -106,8 +106,9 @@ test("resolveNativeMutationPath agrees with native write target across normalize
   });
   const cases = [
     ["nested/../relative.txt", join(dir, "relative.txt")],
-    ["@prefixed.txt", join(dir, "prefixed.txt")],
-    ["unicode\u00a0space.txt", join(dir, "unicode space.txt")],
+    ["@prefixed.txt", join(dir, "@prefixed.txt")],
+    ["unicode\u00a0space.txt", join(dir, "unicode\u00a0space.txt")],
+    ["plain space.txt", join(dir, "plain space.txt")],
     [pathToFileURL(join(dir, "url.txt")).href, join(dir, "url.txt")],
     ["~/home.txt", join(dir, "home.txt")],
   ];
