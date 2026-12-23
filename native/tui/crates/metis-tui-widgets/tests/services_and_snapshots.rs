@@ -342,7 +342,7 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
         wi.render(&mut buf, area, &theme);
 
         let hdr = CodexHeader {
-            pi_version: "1.10.0".into(),
+            pi_version: "1.11.0".into(),
             metis_version: "0.9.0".into(),
             cwd: "/home/dev/proj".into(),
             ..Default::default()

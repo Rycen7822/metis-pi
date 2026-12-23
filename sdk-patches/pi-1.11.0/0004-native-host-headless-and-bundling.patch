@@ -1,5 +1,5 @@
 diff --git a/packages/coding-agent/package.json b/packages/coding-agent/package.json
-index cf954377b..41cf15a62 100644
+index 50c58b9de..a0ee2e3f7 100644
 --- a/packages/coding-agent/package.json
 +++ b/packages/coding-agent/package.json
 @@ -16,6 +16,18 @@
@@ -577,7 +577,7 @@ index 000000000..3da683d8c
 +	return SessionManager.create(cwd, sessionDir, { id: parsed.sessionId });
 +}
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index da2cf61a9..bb01e34b9 100644
+index 2e5b2881a..afd91a9c6 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -57,7 +57,6 @@ import {
@@ -639,7 +639,7 @@ index da2cf61a9..bb01e34b9 100644
  	private _extensionCommandContextActions?: ExtensionCommandContextActions;
  	private _extensionAbortHandler?: () => void;
  	private _extensionShutdownHandler?: ShutdownHandler;
-@@ -1388,7 +1392,11 @@ export class AgentSession {
+@@ -1416,7 +1420,11 @@ export class AgentSession {
  				event.message.role === "toolResult"
  			) {
  				// Regular LLM message - persist as SessionMessageEntry
@@ -652,7 +652,7 @@ index da2cf61a9..bb01e34b9 100644
  			}
  			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
  			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
-@@ -2149,12 +2157,16 @@ export class AgentSession {
+@@ -2182,12 +2190,16 @@ export class AgentSession {
  	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
  	 * @param onStarted Called once the run's messages are prepared, before the first request.
  	 */
@@ -671,7 +671,7 @@ index da2cf61a9..bb01e34b9 100644
  		} catch (error) {
  			this._isAgentRunActive = false;
  			this._flushPendingBashMessages();
-@@ -2202,7 +2214,10 @@ export class AgentSession {
+@@ -2235,7 +2247,10 @@ export class AgentSession {
  	 * message followed by pending nextTurn messages (consumed here) and handler messages, with a
  	 * system patch first when the prompt changed.
  	 */
@@ -683,7 +683,7 @@ index da2cf61a9..bb01e34b9 100644
  		// Check if we need to compact before sending (catches aborted responses).
  		// The starting message is sent below, so do not call agent.continue() here.
  		const lastAssistant = this._findLastAssistantMessage();
-@@ -2229,11 +2244,15 @@ export class AgentSession {
+@@ -2262,11 +2277,15 @@ export class AgentSession {
  			const normalized = await this._normalizePromptImages(trigger.images);
  			const text =
  				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
@@ -701,7 +701,7 @@ index da2cf61a9..bb01e34b9 100644
  		}
  		// Inject any pending "nextTurn" messages as context alongside the starting message
  		messages.push(...this._pendingNextTurnMessages);
-@@ -2416,8 +2435,10 @@ export class AgentSession {
+@@ -2449,8 +2468,10 @@ export class AgentSession {
  			await this._queuePrompt(prepared.text, prepared.images, options);
  			return;
  		}
@@ -714,7 +714,7 @@ index da2cf61a9..bb01e34b9 100644
  		);
  	}
  
-@@ -2489,9 +2510,9 @@ export class AgentSession {
+@@ -2522,9 +2543,9 @@ export class AgentSession {
  			);
  		}
  		if (options.streamingBehavior === "followUp") {
@@ -726,7 +726,7 @@ index da2cf61a9..bb01e34b9 100644
  		}
  		options.preflightResult?.("queued");
  	}
-@@ -2621,7 +2642,7 @@ export class AgentSession {
+@@ -2654,7 +2675,7 @@ export class AgentSession {
  	/**
  	 * Internal: Queue a steering message (already expanded, no extension command check).
  	 */
@@ -735,7 +735,7 @@ index da2cf61a9..bb01e34b9 100644
  		this._steeringMessages.push(text);
  		this._emitQueueUpdate();
  		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
-@@ -2630,13 +2651,14 @@ export class AgentSession {
+@@ -2663,13 +2684,14 @@ export class AgentSession {
  		}
  		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
  		if (images?.length) this._queuedMessagesWithImages.add(message);
@@ -751,7 +751,7 @@ index da2cf61a9..bb01e34b9 100644
  		this._followUpMessages.push(text);
  		this._emitQueueUpdate();
  		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
-@@ -2645,6 +2667,7 @@ export class AgentSession {
+@@ -2678,6 +2700,7 @@ export class AgentSession {
  		}
  		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
  		if (images?.length) this._queuedMessagesWithImages.add(message);
@@ -759,7 +759,7 @@ index da2cf61a9..bb01e34b9 100644
  		this.agent.followUp(message);
  	}
  
-@@ -3682,6 +3705,9 @@ export class AgentSession {
+@@ -3715,6 +3738,9 @@ export class AgentSession {
  		if (bindings.mode !== undefined) {
  			this._extensionMode = bindings.mode;
  		}
@@ -769,7 +769,7 @@ index da2cf61a9..bb01e34b9 100644
  		if (bindings.commandContextActions !== undefined) {
  			this._extensionCommandContextActions = bindings.commandContextActions;
  		}
-@@ -3755,7 +3781,7 @@ export class AgentSession {
+@@ -3788,7 +3814,7 @@ export class AgentSession {
  	}
  
  	private _applyExtensionBindings(runner: ExtensionRunner): void {
@@ -778,7 +778,7 @@ index da2cf61a9..bb01e34b9 100644
  		runner.bindCommandContext(this._extensionCommandContextActions);
  
  		this._extensionErrorUnsubscriber?.();
-@@ -4719,6 +4745,13 @@ export class AgentSession {
+@@ -4752,6 +4778,13 @@ export class AgentSession {
  	 * @returns Path to exported file
  	 */
  	async exportToHtml(outputPath?: string, options: { themeName?: string } = {}): Promise<string> {
@@ -792,7 +792,7 @@ index da2cf61a9..bb01e34b9 100644
  		const themeName = [options.themeName, this.settingsManager.getTheme()].find(
  			(candidate) => candidate !== undefined && getThemeByName(candidate) !== undefined,
  		);
-@@ -4726,7 +4759,10 @@ export class AgentSession {
+@@ -4759,7 +4792,10 @@ export class AgentSession {
  		// Create tool renderer if we have an extension runner (for custom tool HTML rendering)
  		const toolRenderer: ToolHtmlRenderer = createToolHtmlRenderer({
  			getToolRenderers: (name) =>
@@ -942,7 +942,7 @@ index 760356609..95a8e18e2 100644
  	ExtensionRuntime,
  	ExtensionShortcut,
 diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
-index 30994bc56..921a12182 100644
+index 1c09e071e..353052003 100644
 --- a/packages/coding-agent/src/core/extensions/loader.ts
 +++ b/packages/coding-agent/src/core/extensions/loader.ts
 @@ -6,13 +6,13 @@
@@ -1327,7 +1327,7 @@ index 30994bc56..921a12182 100644
 +	batchBundles?: Map<string, Map<string, ExtensionFactory> | null>,
 +	batchJitiCacheEntries?: Map<Record<string, unknown>, Set<string>>,
  ): Promise<{ extension: Extension | null; error: string | null }> {
- 	const resolvedPath = resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
+ 	const resolvedPath = resolvePath(extensionPath, cwd);
  
  	try {
 -		const factory = await loadExtensionModule(resolvedPath, cacheToken);
@@ -1473,7 +1473,7 @@ index 96e388b25..41dd06b4d 100644
  				runner.assertActive();
  				return runner.hasUI();
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index 3780ff43c..5c9dafc6e 100644
+index 798e0cf10..3f5ceb1c1 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
 @@ -267,6 +267,9 @@ export interface ExtensionUIContext {
@@ -1925,7 +1925,7 @@ index b6f571a3c..4a696d861 100644
  export interface ResolveProjectTrustedOptions {
  	cwd: string;
 diff --git a/packages/coding-agent/src/core/resource-loader.ts b/packages/coding-agent/src/core/resource-loader.ts
-index 38b6ce97f..17385b8d1 100644
+index 120ba7baf..0579fc77d 100644
 --- a/packages/coding-agent/src/core/resource-loader.ts
 +++ b/packages/coding-agent/src/core/resource-loader.ts
 @@ -1,10 +1,33 @@
@@ -2069,10 +2069,10 @@ index b68083c49..1dfd2af8e 100644
  	}
  
 diff --git a/packages/coding-agent/src/core/tools/bash.ts b/packages/coding-agent/src/core/tools/bash.ts
-index 2c4b56f45..2d9e67afc 100644
+index af75b4a5d..17f6a6c14 100644
 --- a/packages/coding-agent/src/core/tools/bash.ts
 +++ b/packages/coding-agent/src/core/tools/bash.ts
-@@ -14,11 +14,13 @@ import {
+@@ -15,11 +15,13 @@ import {
  	untrackDetachedChildPid,
  } from "../../utils/shell.ts";
  import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
@@ -2087,7 +2087,7 @@ index 2c4b56f45..2d9e67afc 100644
  const MAX_TIMEOUT_MS = 2_147_483_647;
  /** Output limit of `structuredContent.output`, which programmatic callers such as codemode scripts receive. */
  const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024;
-@@ -464,7 +466,7 @@ export function createShellToolDefinition(
+@@ -468,7 +470,7 @@ export function createShellToolDefinition(
  				clearUpdateTimer();
  			}
  		},
@@ -2128,22 +2128,22 @@ index 000000000..fba841af6
 +	return registered;
 +}
 diff --git a/packages/coding-agent/src/core/tools/edit.ts b/packages/coding-agent/src/core/tools/edit.ts
-index 1223ebc1c..de6310af3 100644
+index f50271743..d4c53a33b 100644
 --- a/packages/coding-agent/src/core/tools/edit.ts
 +++ b/packages/coding-agent/src/core/tools/edit.ts
-@@ -12,7 +12,8 @@ import {
+@@ -13,7 +13,8 @@ import {
  } from "./edit-diff.ts";
- import { withFileMutationQueue } from "./file-mutation-queue.ts";
- import { resolveToCwd } from "./path-utils.ts";
+ import { withFileMutationQueues } from "./file-mutation-queue.ts";
+ import { findFile, readCandidates } from "./path-utils.ts";
 -import { type EditRenderState, editRenderers } from "./renderers/edit.ts";
 +import type { EditRenderState } from "./renderers/edit.ts";
 +import { getBuiltinToolRenderers } from "./builtin-renderers.ts";
  import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
  
  const replaceEditSchema = Type.Object(
-@@ -212,7 +213,7 @@ export function createEditToolDefinition(
- 				};
- 			});
+@@ -223,7 +224,7 @@ export function createEditToolDefinition(
+ 				},
+ 			);
  		},
 -		...editRenderers,
 +		...(getBuiltinToolRenderers().edit ?? {}),
@@ -2151,19 +2151,19 @@ index 1223ebc1c..de6310af3 100644
  }
  
 diff --git a/packages/coding-agent/src/core/tools/find.ts b/packages/coding-agent/src/core/tools/find.ts
-index 57b71993d..ec651342a 100644
+index 2c1800788..fd6fc4807 100644
 --- a/packages/coding-agent/src/core/tools/find.ts
 +++ b/packages/coding-agent/src/core/tools/find.ts
 @@ -6,7 +6,7 @@ import { type Static, Type } from "typebox";
  import { ensureTool } from "../../utils/tools-manager.ts";
  import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
- import { pathExists, resolveToCwd } from "./path-utils.ts";
+ import { existing, findExisting, localEntry, lookupFailure, pathExists, readCandidates } from "./path-utils.ts";
 -import { findRenderers } from "./renderers/find.ts";
 +import { getBuiltinToolRenderers } from "./builtin-renderers.ts";
  import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
  import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
  
-@@ -359,7 +359,7 @@ export function createFindToolDefinition(
+@@ -373,7 +373,7 @@ export function createFindToolDefinition(
  				})();
  			});
  		},
@@ -2173,19 +2173,19 @@ index 57b71993d..ec651342a 100644
  }
  
 diff --git a/packages/coding-agent/src/core/tools/grep.ts b/packages/coding-agent/src/core/tools/grep.ts
-index defc63b1e..9228d0265 100644
+index 51557d26a..766008068 100644
 --- a/packages/coding-agent/src/core/tools/grep.ts
 +++ b/packages/coding-agent/src/core/tools/grep.ts
 @@ -6,7 +6,7 @@ import { type Static, Type } from "typebox";
  import { ensureTool } from "../../utils/tools-manager.ts";
  import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
- import { resolveToCwd } from "./path-utils.ts";
+ import { findExisting, isAbsence, localEntry, lookupFailure, readCandidates } from "./path-utils.ts";
 -import { grepRenderers } from "./renderers/grep.ts";
 +import { getBuiltinToolRenderers } from "./builtin-renderers.ts";
  import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
  import {
  	DEFAULT_MAX_BYTES,
-@@ -328,7 +328,7 @@ export function createGrepToolDefinition(
+@@ -366,7 +366,7 @@ export function createGrepToolDefinition(
  				})();
  			});
  		},
@@ -2195,19 +2195,19 @@ index defc63b1e..9228d0265 100644
  }
  
 diff --git a/packages/coding-agent/src/core/tools/ls.ts b/packages/coding-agent/src/core/tools/ls.ts
-index a06a50820..5a43d24d4 100644
+index ce3c86f9a..5f9237613 100644
 --- a/packages/coding-agent/src/core/tools/ls.ts
 +++ b/packages/coding-agent/src/core/tools/ls.ts
 @@ -3,7 +3,7 @@ import nodePath from "path";
  import { type Static, Type } from "typebox";
  import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
- import { pathExists, resolveToCwd } from "./path-utils.ts";
+ import { existing, findExisting, localEntry, lookupFailure, pathExists, readCandidates } from "./path-utils.ts";
 -import { lsRenderers } from "./renderers/ls.ts";
 +import { getBuiltinToolRenderers } from "./builtin-renderers.ts";
  import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
  import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
  
-@@ -166,7 +166,7 @@ export function createLsToolDefinition(
+@@ -179,7 +179,7 @@ export function createLsToolDefinition(
  				})();
  			});
  		},
@@ -2240,19 +2240,19 @@ index 000000000..9c2709de6
 +	return `:${start}${end ? `-${end}` : ""}`;
 +}
 diff --git a/packages/coding-agent/src/core/tools/read.ts b/packages/coding-agent/src/core/tools/read.ts
-index f3fb60494..7b22cf247 100644
+index dc379418e..c638c72f0 100644
 --- a/packages/coding-agent/src/core/tools/read.ts
 +++ b/packages/coding-agent/src/core/tools/read.ts
 @@ -7,7 +7,7 @@ import { processImage } from "../../utils/image-process.ts";
  import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
  import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
- import { resolveReadPathAsync } from "./path-utils.ts";
+ import { findFile, readCandidates } from "./path-utils.ts";
 -import { readRenderers } from "./renderers/read.ts";
 +import { getBuiltinToolRenderers } from "./builtin-renderers.ts";
  import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
  import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
  
-@@ -354,7 +354,7 @@ export function createReadToolDefinition(
+@@ -364,7 +364,7 @@ export function createReadToolDefinition(
  				},
  			).then((result) => ({ ...result, structuredContent: toReadOutput(result.content) }));
  		},
@@ -2374,7 +2374,7 @@ index 9e6b296dc..1dabaf421 100644
  }
  
 diff --git a/packages/coding-agent/src/extensions/codemode/tool.ts b/packages/coding-agent/src/extensions/codemode/tool.ts
-index d9206e7ed..11ceec6d1 100644
+index 4b30d5064..d99000c12 100644
 --- a/packages/coding-agent/src/extensions/codemode/tool.ts
 +++ b/packages/coding-agent/src/extensions/codemode/tool.ts
 @@ -41,9 +41,9 @@ import type {
@@ -2388,7 +2388,7 @@ index d9206e7ed..11ceec6d1 100644
  
  export const CODEMODE_TOOL_NAME = "codemode";
  
-@@ -262,7 +262,7 @@ export function createCodemodeToolDefinition(
+@@ -274,7 +274,7 @@ export function createCodemodeToolDefinition(
  		// The sandbox (worker, QuickJS wasm) loads on the first call, not at startup.
  		execute: async (toolCallId, params, signal, onUpdate, ctx) =>
  			(await loadCodemodeExecutor()).executeCodemode(toolCallId, params, signal, onUpdate, ctx, options),
@@ -3124,7 +3124,7 @@ index 5aacb6e59..22a1bd535 100644
  
  export { type Args, parseArgs } from "./cli/args.ts";
 diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
-index 60b8c2d28..eca0827fd 100644
+index 55c2fbb72..6797e2acb 100644
 --- a/packages/coding-agent/src/main.ts
 +++ b/packages/coding-agent/src/main.ts
 @@ -6,8 +6,8 @@
@@ -3467,10 +3467,10 @@ index 54be87fb8..99bc44cc6 100644
  let currentThemeName: string | undefined;
 diff --git a/packages/coding-agent/src/modes/native-host/index.ts b/packages/coding-agent/src/modes/native-host/index.ts
 new file mode 100644
-index 000000000..e07da475e
+index 000000000..4caf9f5e4
 --- /dev/null
 +++ b/packages/coding-agent/src/modes/native-host/index.ts
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,60 @@
 +/**
 + * Headless native-host bootstrap entry point.
 + * Reuses CLI trust/session/cwd/migrations/builtInExtensions with prepareSessionRestore(false)
@@ -3530,6 +3530,7 @@ index 000000000..e07da475e
 +}
 +
 +export type { BootstrapStartupPrompter, RuntimeBootstrapResult } from "../../cli/runtime-bootstrap.ts";
++export { getBillingLabel } from "../../core/billing.ts";
 diff --git a/packages/coding-agent/src/utils/image-convert.ts b/packages/coding-agent/src/utils/image-convert.ts
 index 6a7c77d05..527d0ab6e 100644
 --- a/packages/coding-agent/src/utils/image-convert.ts
@@ -3727,6 +3728,18 @@ index 000000000..376066052
 +		expect(reloaded.extensions[0]!.commands.get("ver")?.description).toBe("v2");
 +	});
 +});
+diff --git a/packages/coding-agent/test/output-file-failures.test.ts b/packages/coding-agent/test/output-file-failures.test.ts
+index 573e8b444..ff2ba28e5 100644
+--- a/packages/coding-agent/test/output-file-failures.test.ts
++++ b/packages/coding-agent/test/output-file-failures.test.ts
+@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import { Writable } from "node:stream";
+ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
++import "../src/core/tools/register-renderers.ts";
+ 
+ const fsMocks = vi.hoisted(() => ({
+ 	failure: undefined as "write" | "close" | "exists" | undefined,
 diff --git a/packages/coding-agent/test/session-binary-index.test.ts b/packages/coding-agent/test/session-binary-index.test.ts
 index 6eead0e76..1dda28523 100644
 --- a/packages/coding-agent/test/session-binary-index.test.ts

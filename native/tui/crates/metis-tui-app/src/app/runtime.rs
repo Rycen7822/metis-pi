@@ -1853,7 +1853,7 @@ mod tests {
         let release_bin = base
             .join("managed")
             .join("releases")
-            .join("1.10.0")
+            .join("1.11.0")
             .join("node_modules")
             .join(".bin");
         let project_cwd = base.join("unrelated-project");

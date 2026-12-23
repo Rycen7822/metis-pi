@@ -91,7 +91,7 @@ fn working_indicator_shimmer_ticks_reduced_motion_and_zero_idle_timers() {
 fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     let theme = Theme::metis_default();
     let header = CodexHeader {
-        pi_version: "1.10.0".into(),
+        pi_version: "1.11.0".into(),
         metis_version: "0.9.0".into(),
         session_name: Some("rust-tui".into()),
         model_id: Some("claude-sonnet-4".into()),
@@ -108,7 +108,7 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     };
     let hrows = header.render_rows(120, &theme);
     assert_eq!(hrows.len(), 2);
-    assert_eq!(hrows[0].plain_text(), "Pi 1.10.0 · metis-pi 0.9.0");
+    assert_eq!(hrows[0].plain_text(), "Pi 1.11.0 · metis-pi 0.9.0");
     assert_eq!(hrows[1].plain_text(), "claude-sonnet-4 · /home/alice/repo");
 
     let mut tracker = OutputSpeedTracker::default();

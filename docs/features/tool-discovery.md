@@ -1,6 +1,6 @@
 # 工具发现
 
-直接调用工具时使用 Metis `tool_search`（`model-only`）按需搜索并激活；在 Codemode JS 脚本内使用 Pi 1.10.0 原生 `await api(...)` 查询紧凑 TypeScript 签名。
+直接调用工具时使用 Metis `tool_search`（`model-only`）按需搜索并激活；在 Codemode JS 脚本内使用 Pi 1.11.0 原生 `await api(...)` 查询紧凑 TypeScript 签名。
 
 - **脚本外（`tool_search`）**：
   - `search`（默认）按关键词列出候选，激活由 `describe` 完成。传 `namespace` 可缩小范围；只传 `namespace` 则列出该分组及其可用说明。结果有 `nextOffset` 时，用相同条件和 `offset` 继续。

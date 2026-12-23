@@ -1,8 +1,8 @@
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 75805ac14..da2cf61a9 100644
+index f8c1384c4..2e5b2881a 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
-@@ -851,13 +851,116 @@ export class AgentSession {
+@@ -879,13 +879,116 @@ export class AgentSession {
  		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
  	}
  
@@ -120,7 +120,7 @@ index 75805ac14..da2cf61a9 100644
  		);
  	}
  
-@@ -872,10 +975,7 @@ export class AgentSession {
+@@ -900,10 +1003,7 @@ export class AgentSession {
  			const tokens = projection
  				? estimateProjectedContextTokens(projection, session.getActiveWindowBranch().path).tokens
  				: fast;
@@ -132,7 +132,7 @@ index 75805ac14..da2cf61a9 100644
  				await this._runAutoCompaction("threshold", false);
  			} else if (projection) {
  				return { ...context, messages: projection.messages };
-@@ -3274,8 +3374,7 @@ export class AgentSession {
+@@ -3307,8 +3407,7 @@ export class AgentSession {
  	 * @returns Whether the post-run loop should call `agent.continue()` for overflow recovery or queued messages
  	 */
  	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
@@ -142,7 +142,7 @@ index 75805ac14..da2cf61a9 100644
  
  		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
  		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
-@@ -3288,6 +3387,7 @@ export class AgentSession {
+@@ -3321,6 +3420,7 @@ export class AgentSession {
  		const messageModel = this._modelForMessage(assistantMessage);
  		const sameModel = messageModel !== undefined;
  		const contextWindow = (messageModel ?? this.model)?.contextWindow ?? 0;
@@ -150,7 +150,7 @@ index 75805ac14..da2cf61a9 100644
  
  		// Skip compaction checks if this assistant message is older than the latest
  		// compaction boundary. This prevents a stale pre-compaction usage/error
-@@ -3422,7 +3522,7 @@ export class AgentSession {
+@@ -3455,7 +3555,7 @@ export class AgentSession {
  	 */
  	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
  		const model = this.model;
@@ -159,7 +159,7 @@ index 75805ac14..da2cf61a9 100644
  		let abortController: AbortController | undefined;
  		let started = false;
  		let fromExtension = false;
-@@ -3747,6 +3847,9 @@ export class AgentSession {
+@@ -3780,6 +3880,9 @@ export class AgentSession {
  				getActiveTools: () => this.getActiveToolNames(),
  				getAllTools: () => this.getAllTools(),
  				getSettings: () => this.settingsManager.getSettings(),
@@ -170,7 +170,7 @@ index 75805ac14..da2cf61a9 100644
  				refreshTools: () => this._refreshToolRegistry(),
  				getCommands,
 diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
-index c2bed56ca..30994bc56 100644
+index 3902a0ee6..1c09e071e 100644
 --- a/packages/coding-agent/src/core/extensions/loader.ts
 +++ b/packages/coding-agent/src/core/extensions/loader.ts
 @@ -399,6 +399,15 @@ function createExtensionAPI(
@@ -245,10 +245,10 @@ index 0d034ceef..96e388b25 100644
  		for (const ext of this.extensions) {
  			const renderer = ext.entryRenderers?.get(customType);
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index 74d052635..3780ff43c 100644
+index 8aeaf9cde..798e0cf10 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
-@@ -1813,6 +1813,9 @@ export interface ExtensionAPI {
+@@ -1822,6 +1822,9 @@ export interface ExtensionAPI {
  	/** Choose how tool calls are drawn. Resolvers run in extension load order. */
  	registerToolRenderer(resolver: ToolRendererResolver): void;
  
@@ -258,7 +258,7 @@ index 74d052635..3780ff43c 100644
  	// =========================================================================
  	// Actions
  	// =========================================================================
-@@ -1878,6 +1881,24 @@ export interface ExtensionAPI {
+@@ -1887,6 +1890,24 @@ export interface ExtensionAPI {
  
  	/** Get a copy of the effective settings (global and project settings merged, with overrides). */
  	getSettings(): Settings;
@@ -283,7 +283,7 @@ index 74d052635..3780ff43c 100644
  
  	/**
  	 * Set the active tools by name. Unknown and `hidden` tools are ignored. Tools with `codemode` or
-@@ -2269,6 +2290,9 @@ export interface ExtensionActions {
+@@ -2283,6 +2304,9 @@ export interface ExtensionActions {
  	getActiveTools: GetActiveToolsHandler;
  	getAllTools: GetAllToolsHandler;
  	getSettings: GetSettingsHandler;
@@ -293,7 +293,7 @@ index 74d052635..3780ff43c 100644
  	setActiveTools: SetActiveToolsHandler;
  	refreshTools: RefreshToolsHandler;
  	getCommands: GetCommandsHandler;
-@@ -2337,6 +2361,11 @@ export interface ExtensionCommandContextActions {
+@@ -2351,6 +2375,11 @@ export interface ExtensionCommandContextActions {
   */
  export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {}
  
@@ -305,7 +305,7 @@ index 74d052635..3780ff43c 100644
  /** Loaded extension with all registered items. */
  export interface Extension {
  	path: string;
-@@ -2349,6 +2378,7 @@ export interface Extension {
+@@ -2363,6 +2392,7 @@ export interface Extension {
  	tools: Map<string, RegisteredTool>;
  	messageRenderers: Map<string, MessageRenderer>;
  	toolRenderers?: ToolRendererResolver[];

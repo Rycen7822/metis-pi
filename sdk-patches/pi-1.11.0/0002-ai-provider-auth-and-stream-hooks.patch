@@ -80,7 +80,7 @@ index dfeb0300e..2b1dd2afa 100644
  		throw new ModelsError("oauth", `OAuth auth derivation failed for ${providerId}`, { cause: error });
  	}
 diff --git a/packages/ai/src/auth/types.ts b/packages/ai/src/auth/types.ts
-index cb343ec3a..a09d5335a 100644
+index f65265592..a4f2fe510 100644
 --- a/packages/ai/src/auth/types.ts
 +++ b/packages/ai/src/auth/types.ts
 @@ -31,6 +31,8 @@ export interface OAuthCredentials {
@@ -103,7 +103,7 @@ index cb343ec3a..a09d5335a 100644
  	env?: ProviderEnv;
  	/** Human-readable label for status UI: "ANTHROPIC_API_KEY", "OAuth", "~/.aws/credentials". */
 diff --git a/packages/ai/src/models.ts b/packages/ai/src/models.ts
-index d89c77f35..9d4fc5d5c 100644
+index fe742baf8..eabfd4cde 100644
 --- a/packages/ai/src/models.ts
 +++ b/packages/ai/src/models.ts
 @@ -6,6 +6,7 @@ import {
@@ -114,17 +114,17 @@ index d89c77f35..9d4fc5d5c 100644
  } from "./auth/resolve.ts";
  import type {
  	AuthCheck,
-@@ -815,7 +816,8 @@ class ModelsImpl implements MutableModels {
- 			throw new ModelsError("auth", `${provider.name} does not support ${type} login`);
- 		}
- 		const loginOperation: Promise<Credential> = method.login({ ...interaction, signal }, options);
+@@ -853,7 +854,8 @@ class ModelsImpl implements MutableModels {
+ 			{ ...interaction, signal, catchRedirect: interaction.catchRedirect?.bind(interaction) },
+ 			options,
+ 		);
 -		const credential = await raceWithAbortSignal(loginOperation, signal);
 +		const result = await raceWithAbortSignal(loginOperation, signal);
 +		const credential = result.type === "oauth" ? await withOAuthSession(result) : result;
  		let mutationStarted = false;
  		let markMutationStarted: (() => void) | undefined;
  		const started = new Promise<void>((resolve) => {
-@@ -931,20 +933,7 @@ class ModelsImpl implements MutableModels {
+@@ -969,20 +971,7 @@ class ModelsImpl implements MutableModels {
  		context: Context,
  		options?: ModelsApiStreamOptions<TApi>,
  	): AssistantMessageEventStream {
@@ -146,7 +146,7 @@ index d89c77f35..9d4fc5d5c 100644
  	}
  
  	async complete<TApi extends Api>(
-@@ -952,20 +941,39 @@ class ModelsImpl implements MutableModels {
+@@ -990,20 +979,39 @@ class ModelsImpl implements MutableModels {
  		context: Context,
  		options?: ModelsApiStreamOptions<TApi>,
  	): Promise<AssistantMessage> {
@@ -188,7 +188,7 @@ index d89c77f35..9d4fc5d5c 100644
  		);
  	}
  
-@@ -974,7 +982,7 @@ class ModelsImpl implements MutableModels {
+@@ -1012,7 +1020,7 @@ class ModelsImpl implements MutableModels {
  		context: Context,
  		options?: ModelsSimpleStreamOptions,
  	): Promise<AssistantMessage> {
@@ -406,7 +406,7 @@ index 000000000..15c061586
 +	});
 +});
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 0eb60b207..75805ac14 100644
+index 194f29883..f8c1384c4 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -124,8 +124,8 @@ import type { ModelRuntime } from "./model-runtime.ts";
@@ -420,7 +420,7 @@ index 0eb60b207..75805ac14 100644
  	type BranchSummaryEntry,
  	type CompactionEntry,
 diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
-index 880ecfb05..c2bed56ca 100644
+index f971000cc..3902a0ee6 100644
 --- a/packages/coding-agent/src/core/extensions/loader.ts
 +++ b/packages/coding-agent/src/core/extensions/loader.ts
 @@ -288,23 +288,28 @@ function createExtensionAPI(
@@ -468,10 +468,10 @@ index 880ecfb05..c2bed56ca 100644
  
  		registerTool(tool: ToolDefinition): void {
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index 4741dd23a..74d052635 100644
+index 5f294fce0..8aeaf9cde 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
-@@ -950,6 +950,14 @@ export interface BeforeProviderRequestEvent {
+@@ -959,6 +959,14 @@ export interface BeforeProviderRequestEvent {
  	payload: unknown;
  }
  
@@ -486,7 +486,7 @@ index 4741dd23a..74d052635 100644
  /**
   * Fired after request headers are assembled, before the provider HTTP call.
   * Handlers mutate `headers` in place (e.g. to inject tracing/session headers);
-@@ -1461,6 +1469,7 @@ export type ExtensionEvent =
+@@ -1470,6 +1478,7 @@ export type ExtensionEvent =
  	| ContextWithSystemEvent
  	| CacheWarmingDecisionEvent
  	| BeforeProviderRequestEvent
@@ -494,7 +494,7 @@ index 4741dd23a..74d052635 100644
  	| BeforeProviderHeadersEvent
  	| AfterProviderResponseEvent
  	| ProviderStreamEvent
-@@ -1669,6 +1678,9 @@ export interface ExtensionAPI {
+@@ -1678,6 +1687,9 @@ export interface ExtensionAPI {
  	// Event Subscription
  	// =========================================================================
  
@@ -527,11 +527,11 @@ index ffd317564..ebdcfd941 100644
  		} catch (error) {
  			const cause = error instanceof Error ? error.cause : undefined;
 diff --git a/packages/coding-agent/src/core/model-runtime.ts b/packages/coding-agent/src/core/model-runtime.ts
-index 08d6474f7..dda333347 100644
+index e8d94515e..f07431a6b 100644
 --- a/packages/coding-agent/src/core/model-runtime.ts
 +++ b/packages/coding-agent/src/core/model-runtime.ts
-@@ -934,7 +934,8 @@ export class ModelRuntime implements Models {
- 		return { aborted: result.aborted || (options.signal?.aborted ?? false), errors };
+@@ -968,7 +968,8 @@ export class ModelRuntime implements Models {
+ 		return { aborted: result.aborted || signal.aborted, errors };
  	}
  
 -	registerNativeProvider(provider: Provider): void {
@@ -540,7 +540,7 @@ index 08d6474f7..dda333347 100644
  		if (!provider.id.trim()) throw new Error("Provider id must not be empty.");
  		this.extensionProviders.delete(provider.id);
  		this.nativeExtensionProviders.set(provider.id, provider);
-@@ -945,7 +946,7 @@ export class ModelRuntime implements Models {
+@@ -979,7 +980,7 @@ export class ModelRuntime implements Models {
  			configuredRequestAuthStatus(this.config.getProvider(provider.id), undefined),
  			provider.auth.oauth && !provider.auth.apiKey ? "oauth" : "api_key",
  		);
@@ -550,10 +550,10 @@ index 08d6474f7..dda333347 100644
  
  	/**
 diff --git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agent/src/core/sdk.ts
-index ec10db754..e73ca34af 100644
+index 4700c01ab..4a6951fa4 100644
 --- a/packages/coding-agent/src/core/sdk.ts
 +++ b/packages/coding-agent/src/core/sdk.ts
-@@ -415,8 +415,27 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
+@@ -408,8 +408,27 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
  			// the current transcript still extends the request's prefix. Agent state may
  			// shallow-copy the messages array or refresh the model object without changing
  			// the provider request, so top-level object identity is not a valid cache key.

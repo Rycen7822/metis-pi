@@ -47,7 +47,7 @@ index 2c889322c..91c2f3425 100644
  
  		ui.addChild(selector);
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 2db93c996..64d94e1e3 100644
+index 13f66df91..d28729a45 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -73,10 +73,11 @@ import {
@@ -114,7 +114,7 @@ index 2db93c996..64d94e1e3 100644
  		const recorded = branch.findLast((entry) => entry.type === "thinking_level_change");
  		if (!recorded) return;
  		const recordedLevel = recorded.thinkingLevel as ThinkingLevel;
-@@ -855,21 +857,33 @@ export class AgentSession {
+@@ -883,21 +885,33 @@ export class AgentSession {
  	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
  		if (model.contextWindow <= 0) return false;
  		return shouldCompact(
@@ -154,7 +154,7 @@ index 2db93c996..64d94e1e3 100644
  	}
  
  	private _installAgentRequestProjection(): void {
-@@ -878,10 +892,15 @@ export class AgentSession {
+@@ -906,10 +920,15 @@ export class AgentSession {
  			const failed = this._failedResponse;
  			this._failedResponse = undefined;
  			const prepare = async () => {
@@ -172,7 +172,7 @@ index 2db93c996..64d94e1e3 100644
  					// Messages declare the provider-visible loadout; context.tools keeps executable implementations.
  					tools: this.agent.state.tools.slice(),
  				};
-@@ -906,7 +925,9 @@ export class AgentSession {
+@@ -934,7 +953,9 @@ export class AgentSession {
  			// start a turn; extension messages can follow them, e.g. from before_agent_start.
  			const lastResponse = context.messages.findLastIndex((message) => message.role === "assistant");
  			const userTurn = context.messages.slice(lastResponse + 1).some((message) => message.role === "user");
@@ -183,7 +183,7 @@ index 2db93c996..64d94e1e3 100644
  			const route = await this._modelRuntime.resolveModel(model, convertToLlm(context.messages), {
  				reason: failed ? "retry" : userTurn ? "user" : "continuation",
  				thinkingLevel,
-@@ -923,7 +944,12 @@ export class AgentSession {
+@@ -951,7 +972,12 @@ export class AgentSession {
  			}
  			// The route stands: the router already decided this request. The state entry does not change
  			// the projection.
@@ -197,7 +197,7 @@ index 2db93c996..64d94e1e3 100644
  				await this._runAutoCompaction("threshold", false);
  				({ previous, context } = await prepare());
  			}
-@@ -1024,7 +1050,7 @@ export class AgentSession {
+@@ -1052,7 +1078,7 @@ export class AgentSession {
  	// =========================================================================
  
  	private _refreshFinalizedContext(): void {
@@ -206,7 +206,7 @@ index 2db93c996..64d94e1e3 100644
  		for (const entry of projection.entries) {
  			for (const message of entry.messages) this._entryIdsByMessage.set(message, entry.sourceEntry.id);
  		}
-@@ -1053,7 +1079,7 @@ export class AgentSession {
+@@ -1081,7 +1107,7 @@ export class AgentSession {
  				case "compaction": {
  					const tokensBefore = estimateProjectedContextTokens(
  						manager.buildSessionProjection(),
@@ -215,7 +215,7 @@ index 2db93c996..64d94e1e3 100644
  					).tokens;
  					entryId = manager.appendCompaction(
  						draft.summary,
-@@ -1073,9 +1099,7 @@ export class AgentSession {
+@@ -1101,9 +1127,7 @@ export class AgentSession {
  	}
  
  	private _createBoundaryPreviewManager(drafts: SessionBoundaryDraft[]): SessionManager {
@@ -226,7 +226,7 @@ index 2db93c996..64d94e1e3 100644
  		this._applyBoundaryDrafts(manager, drafts);
  		return manager;
  	}
-@@ -1088,24 +1112,33 @@ export class AgentSession {
+@@ -1116,24 +1140,33 @@ export class AgentSession {
  		drafts: SessionBoundaryDraft[],
  		boundary: "turn_end" | "agent_before_settle",
  	): BoundaryContextPreview {
@@ -275,7 +275,7 @@ index 2db93c996..64d94e1e3 100644
  		};
  	}
  
-@@ -1308,13 +1341,17 @@ export class AgentSession {
+@@ -1336,13 +1369,17 @@ export class AgentSession {
  	private _findPersistedMessageEntryId(message: AgentMessage): string | undefined {
  		const mapped = this._entryIdsByMessage.get(message);
  		if (mapped) return mapped;
@@ -296,7 +296,7 @@ index 2db93c996..64d94e1e3 100644
  		let projectedIndex = 0;
  		for (const entry of projection.entries) {
  			for (let i = 0; i < entry.messages.length; i++) {
-@@ -1502,6 +1539,7 @@ export class AgentSession {
+@@ -1530,6 +1567,7 @@ export class AgentSession {
  	 * Call this when completely done with the session.
  	 */
  	dispose(): void {
@@ -304,7 +304,7 @@ index 2db93c996..64d94e1e3 100644
  		try {
  			this.abortRetry();
  			this.abortCompaction();
-@@ -1513,7 +1551,10 @@ export class AgentSession {
+@@ -1541,7 +1579,10 @@ export class AgentSession {
  		}
  
  		this._extensionRunner.invalidate(
@@ -316,7 +316,7 @@ index 2db93c996..64d94e1e3 100644
  		);
  		this._disconnectFromAgent();
  		this._eventListeners = [];
-@@ -1956,9 +1997,11 @@ export class AgentSession {
+@@ -1989,9 +2030,11 @@ export class AgentSession {
  		this._restoredToolNames.clear();
  		// All system messages on the branch, including those before a compaction. Compaction snapshots
  		// are derived from these, so replaying them gives the current loadout.
@@ -331,7 +331,7 @@ index 2db93c996..64d94e1e3 100644
  		// No recorded loadout: keep the current tools.
  		if (systemMessages.length === 0) return;
  		// Tools the branch ever added or removed. Removed tools stay inactive.
-@@ -2156,10 +2199,9 @@ export class AgentSession {
+@@ -2189,10 +2232,9 @@ export class AgentSession {
  			);
  			this._commitBoundaryDrafts(result.entries);
  			this._flushPendingCustomMessages();
@@ -343,7 +343,7 @@ index 2db93c996..64d94e1e3 100644
  				if (result.continue) this._reportInvalidBoundaryContinuation("agent_before_settle");
  				return false;
  			}
-@@ -2961,6 +3003,15 @@ export class AgentSession {
+@@ -2994,6 +3036,15 @@ export class AgentSession {
  	// Compaction
  	// =========================================================================
  
@@ -359,7 +359,7 @@ index 2db93c996..64d94e1e3 100644
  	/** Generate Pi's built-in compaction summary for manual and automatic compaction. */
  	private async _runDefaultCompaction(
  		preparation: CompactionPreparation,
-@@ -2992,19 +3043,50 @@ export class AgentSession {
+@@ -3025,19 +3076,50 @@ export class AgentSession {
  		this._resolveIdleWaitIfIdle();
  	}
  
@@ -422,7 +422,7 @@ index 2db93c996..64d94e1e3 100644
  	 * @param customInstructions Optional instructions for the compaction summary
  	 */
  	async compact(customInstructions?: string): Promise<CompactionResult> {
-@@ -3021,12 +3103,12 @@ export class AgentSession {
+@@ -3054,12 +3136,12 @@ export class AgentSession {
  			}
  
  			const settings = this.settingsManager.getCompactionSettings(model);
@@ -439,7 +439,7 @@ index 2db93c996..64d94e1e3 100644
  				if (lastEntry?.type === "compaction") {
  					throw new Error("Already compacted");
  				}
-@@ -3036,15 +3118,14 @@ export class AgentSession {
+@@ -3069,15 +3151,14 @@ export class AgentSession {
  			let extensionCompaction: CompactionResult | undefined;
  
  			if (this._extensionRunner.hasHandlers("session_before_compact")) {
@@ -457,7 +457,7 @@ index 2db93c996..64d94e1e3 100644
  
  				if (result?.cancel) {
  					cancelledByExtension = true;
-@@ -3091,14 +3172,11 @@ export class AgentSession {
+@@ -3124,14 +3205,11 @@ export class AgentSession {
  			}
  
  			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
@@ -473,7 +473,7 @@ index 2db93c996..64d94e1e3 100644
  
  			if (this._extensionRunner && savedCompactionEntry) {
  				await this._extensionRunner.emit({
-@@ -3209,7 +3287,7 @@ export class AgentSession {
+@@ -3242,7 +3320,7 @@ export class AgentSession {
  		// Skip compaction checks if this assistant message is older than the latest
  		// compaction boundary. This prevents a stale pre-compaction usage/error
  		// from retriggering compaction on the first prompt after compaction.
@@ -482,7 +482,7 @@ index 2db93c996..64d94e1e3 100644
  		const assistantIsFromBeforeCompaction =
  			compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
  		if (assistantIsFromBeforeCompaction) {
-@@ -3228,19 +3306,20 @@ export class AgentSession {
+@@ -3261,19 +3339,20 @@ export class AgentSession {
  					entry.sourceEntry.id === assistantEntryId &&
  					entry.messages.some((message) => message.role === "assistant"),
  			);
@@ -510,7 +510,7 @@ index 2db93c996..64d94e1e3 100644
  		const assistantUsageMatchesProjection = assistantIsProjected && !hasPostAssistantContextEdit;
  		const explicitOverflow = assistantMessage.stopReason === "error" && isContextOverflow(assistantMessage);
  		const contextOverflow =
-@@ -3349,14 +3428,12 @@ export class AgentSession {
+@@ -3382,14 +3461,12 @@ export class AgentSession {
  				return false;
  			}
  
@@ -528,7 +528,7 @@ index 2db93c996..64d94e1e3 100644
  			started = true;
  			this._emit({ type: "compaction_start", reason });
  			abortController.signal.throwIfAborted();
-@@ -3364,15 +3441,14 @@ export class AgentSession {
+@@ -3397,15 +3474,14 @@ export class AgentSession {
  			let extensionCompaction: CompactionResult | undefined;
  
  			if (this._extensionRunner.hasHandlers("session_before_compact")) {
@@ -546,7 +546,7 @@ index 2db93c996..64d94e1e3 100644
  
  				if (extensionResult?.cancel) {
  					cancelledByExtension = true;
-@@ -3417,14 +3493,11 @@ export class AgentSession {
+@@ -3450,14 +3526,11 @@ export class AgentSession {
  			abortController.signal.throwIfAborted();
  
  			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
@@ -562,7 +562,7 @@ index 2db93c996..64d94e1e3 100644
  
  			if (this._extensionRunner && savedCompactionEntry) {
  				await this._extensionRunner.emit({
-@@ -4400,12 +4473,12 @@ export class AgentSession {
+@@ -4433,12 +4506,12 @@ export class AgentSession {
  	 * Get all user messages from session for fork selector.
  	 */
  	getUserMessagesForForking(): Array<{ entryId: string; text: string }> {
@@ -579,7 +579,7 @@ index 2db93c996..64d94e1e3 100644
  
  			const text = contentText(entry.message.content, "");
  			if (text) {
-@@ -4429,7 +4502,7 @@ export class AgentSession {
+@@ -4462,7 +4535,7 @@ export class AgentSession {
  		let toolCalls = 0;
  		const usageTotals = createUsageTotals();
  
@@ -588,7 +588,7 @@ index 2db93c996..64d94e1e3 100644
  			if (entry.type === "usage") {
  				addUsageToTotals(usageTotals, entry.usage);
  			} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-@@ -4447,11 +4520,8 @@ export class AgentSession {
+@@ -4480,11 +4553,8 @@ export class AgentSession {
  				}
  			} else if (message.role === "assistant") {
  				assistantMessages++;
@@ -602,7 +602,7 @@ index 2db93c996..64d94e1e3 100644
  			}
  		}
  
-@@ -4482,11 +4552,14 @@ export class AgentSession {
+@@ -4515,11 +4585,14 @@ export class AgentSession {
  		const contextWindow = model.contextWindow ?? 0;
  		if (contextWindow <= 0) return undefined;
  
@@ -1080,10 +1080,10 @@ index ad9b40e7c..523aaa595 100644
  
  /** Tools rendered directly by the HTML template (not pre-rendered via TUI→ANSI→HTML pipeline) */
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index 3f63df0c1..4741dd23a 100644
+index ca2b41836..5f294fce0 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
-@@ -831,6 +831,7 @@ export interface SessionBeforeForkEvent {
+@@ -840,6 +840,7 @@ export interface SessionBeforeForkEvent {
  export interface SessionBeforeCompactEvent {
  	type: "session_before_compact";
  	preparation: CompactionPreparation;
@@ -1092,10 +1092,10 @@ index 3f63df0c1..4741dd23a 100644
  	customInstructions?: string;
  	/** What triggered the compaction: manual /compact, the context threshold, or context overflow recovery */
 diff --git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agent/src/core/sdk.ts
-index bd5779f93..2d843fbf1 100644
+index 185bcb95e..3f4e1664d 100644
 --- a/packages/coding-agent/src/core/sdk.ts
 +++ b/packages/coding-agent/src/core/sdk.ts
-@@ -207,16 +207,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
+@@ -208,16 +208,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
  	}
  
  	// Check if session has existing data to restore
@@ -1236,10 +1236,10 @@ index 000000000..8269222d8
 +}
 diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
 new file mode 100644
-index 000000000..cb5585910
+index 000000000..e9ba2dada
 --- /dev/null
 +++ b/packages/coding-agent/src/core/session-entry-store.ts
-@@ -0,0 +1,630 @@
+@@ -0,0 +1,647 @@
 +import { type FileHandle, open } from "node:fs/promises";
 +import { setImmediate } from "node:timers/promises";
 +import { appendFileSync, closeSync, openSync, readSync, statSync, writeFileSync } from "fs";
@@ -1319,6 +1319,7 @@ index 000000000..cb5585910
 +	private readFdEpoch = -1;
 +	private readFdTimer?: ReturnType<typeof setTimeout>;
 +	private rewriteEpoch = 0;
++	private sessionNameCache?: { length: number; entry?: SessionEntryMetadata };
 +	private retainTreePreviews = true;
 +	private sourceIsCurrent?: () => boolean;
 +
@@ -1514,6 +1515,21 @@ index 000000000..cb5585910
 +	}
 +
 +	getLastMetadata(type: SessionEntryMetadata["type"]): SessionEntryMetadata | undefined {
++		if (type === "session_info") {
++			// Footer reads the name every frame; scan only records appended since the last answer.
++			const cached = this.sessionNameCache;
++			const from = cached && cached.length <= this.records.length ? cached.length : 0;
++			for (let index = this.records.length - 1; index >= from; index--) {
++				const record = this.records[index]!;
++				if (record.kind === "entry" && record.metadata.type === "session_info") {
++					this.sessionNameCache = { length: this.records.length, entry: record.metadata };
++					return record.metadata;
++				}
++			}
++			const entry = from > 0 ? cached?.entry : undefined;
++			this.sessionNameCache = { length: this.records.length, entry };
++			return entry;
++		}
 +		for (let index = this.records.length - 1; index >= 0; index--) {
 +			const record = this.records[index];
 +			if (record.kind === "entry" && record.metadata.type === type) return record.metadata;
@@ -1688,6 +1704,7 @@ index 000000000..cb5585910
 +			throw new Error("Cannot roll back a non-tail session entry");
 +		this.records.pop();
 +		this.byId.delete(id);
++		this.sessionNameCache = undefined;
 +		const cached = this.cache.get(record);
 +		if (cached) {
 +			this.cache.delete(record);
@@ -2119,7 +2136,7 @@ index 000000000..1fc20b5df
 +	}
 +}
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index cf03961ad..dea77376a 100644
+index 410af25c0..dea77376a 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -1,19 +1,14 @@
@@ -2730,11 +2747,13 @@ index cf03961ad..dea77376a 100644
  		);
  		return results.filter((info): info is SessionInfo => info !== null);
  	} catch {
-@@ -1004,11 +904,20 @@ export class SessionManager {
+@@ -1004,13 +904,20 @@ export class SessionManager {
  	private cwd: string;
  	private persist: boolean;
  	private flushed: boolean = false;
 -	private fileEntries: FileEntry[] = [];
+-	/** The last getSessionName() answer and the entries it covers, see getSessionName(). */
+-	private sessionNameCache?: { entries: FileEntry[]; length: number; name: string | undefined };
 -	private byId: Map<string, SessionEntry> = new Map();
 +	private store = new SessionEntryStore();
  	private labelsById: Map<string, string> = new Map();
@@ -2753,7 +2772,7 @@ index cf03961ad..dea77376a 100644
  
  	/**
  	 * @param customSessionDir Custom session directory, or undefined for the cwd's default directory.
-@@ -1035,7 +944,7 @@ export class SessionManager {
+@@ -1037,7 +944,7 @@ export class SessionManager {
  		if (sessionFile) {
  			this._setSessionFile(sessionFile, preloadedFileEntries);
  		} else if (preloadedFileEntries?.length) {
@@ -2762,7 +2781,7 @@ index cf03961ad..dea77376a 100644
  		} else {
  			this.newSession(newSessionOptions);
  		}
-@@ -1047,13 +956,17 @@ export class SessionManager {
+@@ -1049,13 +956,17 @@ export class SessionManager {
  	}
  
  	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
@@ -2782,7 +2801,7 @@ index cf03961ad..dea77376a 100644
  				const explicitPath = this.sessionFile;
  				if (statSync(explicitPath).size > 0) {
  					throw new Error(`Session file is not a valid ${APP_NAME} session: ${explicitPath}`);
-@@ -1065,7 +978,7 @@ export class SessionManager {
+@@ -1067,7 +978,7 @@ export class SessionManager {
  				return;
  			}
  
@@ -2791,7 +2810,7 @@ index cf03961ad..dea77376a 100644
  			this.flushed = true;
  		} else {
  			const explicitPath = this.sessionFile;
-@@ -1075,6 +988,7 @@ export class SessionManager {
+@@ -1077,6 +988,7 @@ export class SessionManager {
  	}
  
  	newSession(options?: NewSessionOptions): string | undefined {
@@ -2799,7 +2818,7 @@ index cf03961ad..dea77376a 100644
  		if (options?.id !== undefined) {
  			assertValidSessionId(options.id);
  		}
-@@ -1088,8 +1002,11 @@ export class SessionManager {
+@@ -1090,8 +1002,11 @@ export class SessionManager {
  			cwd: this.cwd,
  			parentSession: options?.parentSession,
  		};
@@ -2813,7 +2832,7 @@ index cf03961ad..dea77376a 100644
  		this.labelsById.clear();
  		this.labelTimestampsById.clear();
  		this.leafId = null;
-@@ -1102,32 +1019,38 @@ export class SessionManager {
+@@ -1104,32 +1019,38 @@ export class SessionManager {
  		return this.sessionFile;
  	}
  
@@ -2864,7 +2883,7 @@ index cf03961ad..dea77376a 100644
  			this.leafId = entry.id;
  			if (entry.type === "label") {
  				if (entry.label) {
-@@ -1144,14 +1067,45 @@ export class SessionManager {
+@@ -1146,14 +1067,45 @@ export class SessionManager {
  	private _rewriteFile(): void {
  		if (!this.persist || !this.sessionFile) return;
  		mkdirSync(dirname(this.sessionFile), { recursive: true });
@@ -2918,7 +2937,7 @@ index cf03961ad..dea77376a 100644
  	}
  
  	isPersisted(): boolean {
-@@ -1192,46 +1146,76 @@ export class SessionManager {
+@@ -1194,48 +1146,76 @@ export class SessionManager {
  	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
  	 */
  	private _hasConversation(): boolean {
@@ -2971,6 +2990,8 @@ index cf03961ad..dea77376a 100644
  			// Keep memory in line with the file: an entry that was not written must not become the
  			// parent of later entries, or the file would hold entries pointing to a missing parent.
 -			this.fileEntries.pop();
+-			// A later append at the same length would otherwise look covered by the cached session name.
+-			this.sessionNameCache = undefined;
 -			this.byId.delete(entry.id);
 +			this.store.rollbackAppend(entry.id);
  			this.leafId = previousLeafId;
@@ -3012,7 +3033,7 @@ index cf03961ad..dea77376a 100644
  	}
  
  	/** Append a message as child of current leaf, then advance leaf. Returns entry id.
-@@ -1243,7 +1227,7 @@ export class SessionManager {
+@@ -1247,7 +1227,7 @@ export class SessionManager {
  	appendMessage(message: Message | CustomMessage | BashExecutionMessage): string {
  		const entry: SessionMessageEntry = {
  			type: "message",
@@ -3021,7 +3042,7 @@ index cf03961ad..dea77376a 100644
  			parentId: this.leafId,
  			timestamp: new Date().toISOString(),
  			message,
-@@ -1256,7 +1240,7 @@ export class SessionManager {
+@@ -1260,7 +1240,7 @@ export class SessionManager {
  	appendThinkingLevelChange(thinkingLevel: string): string {
  		const entry: ThinkingLevelChangeEntry = {
  			type: "thinking_level_change",
@@ -3030,7 +3051,7 @@ index cf03961ad..dea77376a 100644
  			parentId: this.leafId,
  			timestamp: new Date().toISOString(),
  			thinkingLevel,
-@@ -1269,7 +1253,7 @@ export class SessionManager {
+@@ -1273,7 +1253,7 @@ export class SessionManager {
  	appendModelChange(provider: string, modelId: string): string {
  		const entry: ModelChangeEntry = {
  			type: "model_change",
@@ -3039,7 +3060,7 @@ index cf03961ad..dea77376a 100644
  			parentId: this.leafId,
  			timestamp: new Date().toISOString(),
  			provider,
-@@ -1283,7 +1267,7 @@ export class SessionManager {
+@@ -1287,7 +1267,7 @@ export class SessionManager {
  	appendUsage(kind: string, provider: string, model: string, usage: Usage, note?: string): UsageEntry {
  		const entry: UsageEntry = {
  			type: "usage",
@@ -3048,7 +3069,7 @@ index cf03961ad..dea77376a 100644
  			parentId: this.leafId,
  			timestamp: new Date().toISOString(),
  			kind,
-@@ -1306,8 +1290,8 @@ export class SessionManager {
+@@ -1310,8 +1290,8 @@ export class SessionManager {
  		usage?: Usage,
  	): string {
  		const timestamp = new Date().toISOString();
@@ -3059,7 +3080,7 @@ index cf03961ad..dea77376a 100644
  		const entry: CompactionEntry<T> = {
  			type: "compaction",
  			id,
-@@ -1322,6 +1306,8 @@ export class SessionManager {
+@@ -1326,6 +1306,8 @@ export class SessionManager {
  			...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: new Date(timestamp).getTime() } } : {}),
  		};
  		this._appendEntry(entry);
@@ -3068,7 +3089,7 @@ index cf03961ad..dea77376a 100644
  		return entry.id;
  	}
  
-@@ -1331,7 +1317,7 @@ export class SessionManager {
+@@ -1335,7 +1317,7 @@ export class SessionManager {
  			type: "custom",
  			customType,
  			data,
@@ -3077,7 +3098,7 @@ index cf03961ad..dea77376a 100644
  			parentId: this.leafId,
  			timestamp: new Date().toISOString(),
  		};
-@@ -1344,7 +1330,7 @@ export class SessionManager {
+@@ -1348,7 +1330,7 @@ export class SessionManager {
  		const sanitizedName = name.replace(/[\r\n]+/g, " ").trim();
  		const entry: SessionInfoEntry = {
  			type: "session_info",
@@ -3086,27 +3107,34 @@ index cf03961ad..dea77376a 100644
  			parentId: this.leafId,
  			timestamp: new Date().toISOString(),
  			name: sanitizedName,
-@@ -1355,16 +1341,9 @@ export class SessionManager {
+@@ -1359,23 +1341,9 @@ export class SessionManager {
  
  	/** Get the current session name from the latest session_info entry, if any. */
  	getSessionName(): string | undefined {
--		// Walk entries in reverse to find the latest session_info entry.
--		// Empty names explicitly clear the session title. Reads fileEntries directly: the footer
--		// calls this on every frame, and getEntries() copies the whole session.
--		for (let i = this.fileEntries.length - 1; i >= 0; i--) {
--			const entry = this.fileEntries[i];
+-		// The footer calls this on every frame, and a session without a name has no session_info entry to stop at, so a
+-		// full walk ran over every entry. Entries change only by push, by pop after a failed write, or by replacing the
+-		// array, so the answer is kept with the array and length it covers and only entries appended since are walked.
+-		const entries = this.fileEntries;
+-		const cached = this.sessionNameCache;
+-		const from = cached?.entries === entries && cached.length <= entries.length ? cached.length : 0;
+-		let name = from > 0 ? cached!.name : undefined;
+-		// Walk in reverse: the latest session_info entry wins. Empty names explicitly clear the session title.
+-		for (let i = entries.length - 1; i >= from; i--) {
+-			const entry = entries[i];
 -			if (entry.type === "session_info") {
--				return entry.name?.trim() || undefined;
+-				name = entry.name?.trim() || undefined;
+-				break;
 -			}
 -		}
--		return undefined;
+-		this.sessionNameCache = { entries, length: entries.length, name };
+-		return name;
 +		// The footer calls this every frame; do not copy or hydrate the whole history.
 +		const entry = this.store.getLastMetadata("session_info");
 +		return entry?.type === "session_info" ? entry.name?.trim() || undefined : undefined;
  	}
  
  	/**
-@@ -1387,7 +1366,7 @@ export class SessionManager {
+@@ -1398,7 +1366,7 @@ export class SessionManager {
  			content,
  			display,
  			details,
@@ -3115,7 +3143,7 @@ index cf03961ad..dea77376a 100644
  			parentId: this.leafId,
  			timestamp: new Date().toISOString(),
  		};
-@@ -1405,9 +1384,9 @@ export class SessionManager {
+@@ -1416,9 +1384,9 @@ export class SessionManager {
  		) {
  			throw new Error("Context edit replacement must be null or contain string/array content");
  		}
@@ -3127,7 +3155,7 @@ index cf03961ad..dea77376a 100644
  			throw new Error(`Entry ${targetId} is not on the active branch`);
  		}
  		const editable =
-@@ -1426,7 +1405,7 @@ export class SessionManager {
+@@ -1437,7 +1405,7 @@ export class SessionManager {
  				: replacement;
  		const entry: ContextEditEntry = {
  			type: "context_edit",
@@ -3136,7 +3164,7 @@ index cf03961ad..dea77376a 100644
  			parentId: this.leafId,
  			timestamp: new Date().toISOString(),
  			targetId,
-@@ -1445,24 +1424,96 @@ export class SessionManager {
+@@ -1456,24 +1424,96 @@ export class SessionManager {
  	}
  
  	getLeafEntry(): SessionEntry | undefined {
@@ -3242,7 +3270,7 @@ index cf03961ad..dea77376a 100644
  	}
  
  	/**
-@@ -1478,12 +1529,12 @@ export class SessionManager {
+@@ -1489,12 +1529,12 @@ export class SessionManager {
  	 * Pass undefined or empty string to clear the label.
  	 */
  	appendLabelChange(targetId: string, label: string | undefined): string {
@@ -3257,7 +3285,7 @@ index cf03961ad..dea77376a 100644
  			parentId: this.leafId,
  			timestamp: new Date().toISOString(),
  			targetId,
-@@ -1506,15 +1557,19 @@ export class SessionManager {
+@@ -1517,15 +1557,19 @@ export class SessionManager {
  	 * Use buildSessionContext() to get the resolved messages for the LLM.
  	 */
  	getBranch(fromId?: string): SessionEntry[] {
@@ -3286,7 +3314,7 @@ index cf03961ad..dea77376a 100644
  	}
  
  	/**
-@@ -1522,42 +1577,197 @@ export class SessionManager {
+@@ -1533,42 +1577,197 @@ export class SessionManager {
  	 * Uses tree traversal from current leaf.
  	 */
  	buildContextEntries(): SessionEntry[] {
@@ -3494,7 +3522,7 @@ index cf03961ad..dea77376a 100644
  	}
  
  	/**
-@@ -1566,9 +1776,25 @@ export class SessionManager {
+@@ -1577,9 +1776,25 @@ export class SessionManager {
  	 * Orphaned entries (broken parent chain) are also returned as roots.
  	 */
  	getTree(): SessionTreeNode[] {
@@ -3523,7 +3551,7 @@ index cf03961ad..dea77376a 100644
  
  		// Create nodes with resolved labels
  		for (const entry of entries) {
-@@ -1595,7 +1821,7 @@ export class SessionManager {
+@@ -1606,7 +1821,7 @@ export class SessionManager {
  
  		// Sort children by timestamp (oldest first, newest at bottom)
  		// Use iterative approach to avoid stack overflow on deep trees
@@ -3532,7 +3560,7 @@ index cf03961ad..dea77376a 100644
  		while (stack.length > 0) {
  			const node = stack.pop()!;
  			node.children.sort((a, b) => new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime());
-@@ -1609,6 +1835,129 @@ export class SessionManager {
+@@ -1620,6 +1835,129 @@ export class SessionManager {
  	// Branching
  	// =========================================================================
  
@@ -3662,7 +3690,7 @@ index cf03961ad..dea77376a 100644
  	/**
  	 * Start a new branch from an earlier entry.
  	 * Moves the leaf pointer to the specified entry. The next appendXXX() call
-@@ -1616,10 +1965,13 @@ export class SessionManager {
+@@ -1627,10 +1965,13 @@ export class SessionManager {
  	 * are not modified or deleted.
  	 */
  	branch(branchFromId: string): void {
@@ -3677,7 +3705,7 @@ index cf03961ad..dea77376a 100644
  	}
  
  	/**
-@@ -1628,7 +1980,10 @@ export class SessionManager {
+@@ -1639,7 +1980,10 @@ export class SessionManager {
  	 * Use this when navigating to re-edit the first user message.
  	 */
  	resetLeaf(): void {
@@ -3688,7 +3716,7 @@ index cf03961ad..dea77376a 100644
  	}
  
  	/**
-@@ -1643,14 +1998,16 @@ export class SessionManager {
+@@ -1654,14 +1998,16 @@ export class SessionManager {
  		fromHook?: boolean,
  		usage?: Usage,
  	): string {
@@ -3707,7 +3735,7 @@ index cf03961ad..dea77376a 100644
  			parentId: branchFromId,
  			timestamp: new Date().toISOString(),
  			fromId,
-@@ -1748,7 +2105,11 @@ export class SessionManager {
+@@ -1759,7 +2105,11 @@ export class SessionManager {
  				parentId = labelEntry.id;
  			}
  
@@ -3720,7 +3748,7 @@ index cf03961ad..dea77376a 100644
  			this.sessionId = newSessionId;
  			this.sessionFile = newSessionFile;
  			this._buildIndex();
-@@ -1780,7 +2141,11 @@ export class SessionManager {
+@@ -1791,7 +2141,11 @@ export class SessionManager {
  			labelEntries.push(labelEntry);
  			parentId = labelEntry.id;
  		}
@@ -3733,7 +3761,7 @@ index cf03961ad..dea77376a 100644
  		this.sessionId = newSessionId;
  		this._buildIndex();
  		return undefined;
-@@ -1933,6 +2298,12 @@ export class SessionManager {
+@@ -1944,6 +2298,12 @@ export class SessionManager {
  		return undefined;
  	}
  
@@ -3746,7 +3774,7 @@ index cf03961ad..dea77376a 100644
  	/**
  	 * List all sessions for a directory.
  	 * @param cwd Working directory (used to compute default session directory)
-@@ -1944,6 +2315,7 @@ export class SessionManager {
+@@ -1955,6 +2315,7 @@ export class SessionManager {
  		sessionDir?: string,
  		onProgress?: SessionListProgress,
  		signal?: AbortSignal,
@@ -3754,7 +3782,7 @@ index cf03961ad..dea77376a 100644
  	): Promise<SessionInfo[]> {
  		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
  		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
-@@ -1952,7 +2324,7 @@ export class SessionManager {
+@@ -1963,7 +2324,7 @@ export class SessionManager {
  		const progress: SessionListProgress | undefined = onProgress
  			? (loaded, total, partialSessions) => onProgress(loaded, total, partialSessions?.filter(includeSession))
  			: undefined;
@@ -3763,7 +3791,7 @@ index cf03961ad..dea77376a 100644
  		return sortSessionInfos(sessions);
  	}
  
-@@ -1965,11 +2337,13 @@ export class SessionManager {
+@@ -1976,11 +2337,13 @@ export class SessionManager {
  		sessionDir?: string,
  		onProgress?: SessionListProgress,
  		signal?: AbortSignal,
@@ -3777,7 +3805,7 @@ index cf03961ad..dea77376a 100644
  	): Promise<SessionInfo[]> {
  		const customSessionDir =
  			typeof sessionDirOrOnProgress === "string" ? normalizePath(sessionDirOrOnProgress) : undefined;
-@@ -1985,7 +2359,7 @@ export class SessionManager {
+@@ -1996,7 +2359,7 @@ export class SessionManager {
  				: (onProgressOrSignal ?? signal);
  		abortSignal?.throwIfAborted();
  		if (customSessionDir) {
@@ -3786,7 +3814,7 @@ index cf03961ad..dea77376a 100644
  		}
  
  		const sessionsDir = getSessionsDir();
-@@ -2044,6 +2418,7 @@ export class SessionManager {
+@@ -2055,6 +2418,7 @@ export class SessionManager {
  					progress?.(loaded, totalFiles, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
  				},
  				abortSignal,
@@ -4094,7 +4122,7 @@ index 44eec6ee1..c40e4307b 100644
  
  	for (const entry of entries) {
 diff --git a/packages/coding-agent/src/core/virtual-models.ts b/packages/coding-agent/src/core/virtual-models.ts
-index 269ef6858..d7eec6391 100644
+index 82685c0aa..a0c07a20c 100644
 --- a/packages/coding-agent/src/core/virtual-models.ts
 +++ b/packages/coding-agent/src/core/virtual-models.ts
 @@ -23,8 +23,11 @@ import {
@@ -4171,7 +4199,7 @@ index bdf46907f..5aacb6e59 100644
  	type ThinkingLevelChangeEntry,
  } from "./core/session-manager.ts";
 diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
-index dbd72f52b..60b8c2d28 100644
+index f0cf810a4..55c2fbb72 100644
 --- a/packages/coding-agent/src/main.ts
 +++ b/packages/coding-agent/src/main.ts
 @@ -456,11 +456,7 @@ export async function createSessionManager(
@@ -4196,7 +4224,7 @@ index dbd72f52b..60b8c2d28 100644
  			modelRuntime,
  			settingsManager,
  		);
-@@ -1008,6 +1004,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
+@@ -1010,6 +1006,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
  
  	time("resolveModelScope");
  	if (appMode !== "interactive" || hasRuntimeErrors) {
@@ -4205,10 +4233,10 @@ index dbd72f52b..60b8c2d28 100644
  	}
  	if (hasRuntimeErrors) {
 diff --git a/packages/coding-agent/src/modes/interactive/components/footer.ts b/packages/coding-agent/src/modes/interactive/components/footer.ts
-index 8bb7b353e..361662450 100644
+index 881833eb7..e6f77457a 100644
 --- a/packages/coding-agent/src/modes/interactive/components/footer.ts
 +++ b/packages/coding-agent/src/modes/interactive/components/footer.ts
-@@ -121,7 +121,7 @@ export class FooterComponent implements Component {
+@@ -122,7 +122,7 @@ export class FooterComponent implements Component {
  		const usageTotals = createUsageTotals();
  		let latestCacheHitRate: number | undefined;
  
@@ -5042,7 +5070,7 @@ index 9b3fcf873..ebfbb627f 100644
  	}
  
 diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-index e41f8473b..133c0252e 100644
+index 114d7c1ef..fc13efa48 100644
 --- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 +++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 @@ -79,9 +79,9 @@ import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-ser
@@ -5057,7 +5085,7 @@ index e41f8473b..133c0252e 100644
  } from "../../core/cache-stats.ts";
  import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../core/cache-warmer.ts";
  import { type CrashRecord, findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
-@@ -342,11 +342,15 @@ export function formatCrashExtensionHint(extensionMatches: readonly string[] | u
+@@ -345,11 +345,15 @@ export function formatCrashExtensionHint(extensionMatches: readonly string[] | u
  				: `${quoted.slice(0, -1).join(", ")}, and ${quoted[quoted.length - 1]}`;
  	const noun = matches.length === 1 ? "extension" : "extensions";
  	const pronoun = matches.length === 1 ? "it" : "them";
@@ -5075,7 +5103,7 @@ index e41f8473b..133c0252e 100644
  
  function isAnthropicSubscriptionAuthKey(apiKey: string | undefined): boolean {
  	return typeof apiKey === "string" && apiKey.startsWith("sk-ant-oat");
-@@ -1973,12 +1977,11 @@ export class InteractiveMode {
+@@ -1978,12 +1982,11 @@ export class InteractiveMode {
  			);
  			for (const d of collisionList) {
  				if (d.collision) {
@@ -5092,7 +5120,7 @@ index e41f8473b..133c0252e 100644
  				}
  			}
  		}
-@@ -3720,7 +3723,7 @@ export class InteractiveMode {
+@@ -3727,7 +3730,7 @@ export class InteractiveMode {
  					const entries = this.sessionManager.buildContextEntries();
  					if (entries[0]?.id !== event.entry.id) break;
  					this.chatContainer.clear();
@@ -5101,7 +5129,7 @@ index e41f8473b..133c0252e 100644
  					const compactionIndex = branch.findIndex((entry) => entry.id === event.entry.id);
  					const entriesAfterCompaction = new Set(branch.slice(compactionIndex + 1).map((entry) => entry.id));
  					const retainedEntries = entries.slice(1);
-@@ -4292,8 +4295,8 @@ export class InteractiveMode {
+@@ -4302,8 +4305,8 @@ export class InteractiveMode {
  		// Cache misses are not persisted, unlike successful cache-warming usage.
  		// Re-derive them and inject them after the assistant messages that paid for them.
  		const cacheMisses = this.settingsManager.getNotices().cacheMisses
@@ -5112,7 +5140,7 @@ index e41f8473b..133c0252e 100644
  
  		if (options.updateFooter) {
  			this.footer.invalidate();
-@@ -4359,7 +4362,8 @@ export class InteractiveMode {
+@@ -4369,7 +4372,8 @@ export class InteractiveMode {
  					}
  				}
  				if (message.stopReason !== "aborted" && message.stopReason !== "error") {
@@ -5122,7 +5150,7 @@ index e41f8473b..133c0252e 100644
  					if (miss) this.addCacheMissNotice(miss);
  				}
  			} else if (message.role === "toolResult") {
-@@ -4454,15 +4458,17 @@ export class InteractiveMode {
+@@ -4483,15 +4487,17 @@ export class InteractiveMode {
  		const dropped = getDroppedReasoning(message);
  		if (!dropped) return;
  
@@ -5146,7 +5174,7 @@ index e41f8473b..133c0252e 100644
  				break;
  			}
  		}
-@@ -4489,7 +4495,7 @@ export class InteractiveMode {
+@@ -4518,7 +4524,7 @@ export class InteractiveMode {
  		if (!this.settingsManager.getNotices().cacheMisses) return;
  
  		// Entries don't contain `message` yet: message_end fires before persistence.
@@ -5155,7 +5183,7 @@ index e41f8473b..133c0252e 100644
  		if (miss) this.addCacheMissNotice(miss);
  	}
  
-@@ -4508,16 +4514,21 @@ export class InteractiveMode {
+@@ -4537,16 +4543,21 @@ export class InteractiveMode {
  		this.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `${label}: ${reBilled}`), 1, 0));
  	}
  
@@ -5180,7 +5208,7 @@ index e41f8473b..133c0252e 100644
  		const compactionCount = allEntries.filter((e) => e.type === "compaction").length;
  		if (compactionCount > 0) {
  			const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
-@@ -4538,7 +4549,8 @@ export class InteractiveMode {
+@@ -4567,7 +4578,8 @@ export class InteractiveMode {
  				() =>
  					theme.fg(
  						"warning",
@@ -5190,7 +5218,7 @@ index e41f8473b..133c0252e 100644
  					),
  				1,
  				0,
-@@ -4562,7 +4574,7 @@ export class InteractiveMode {
+@@ -4591,7 +4603,7 @@ export class InteractiveMode {
  
  	private rebuildChatFromMessages(): void {
  		this.chatContainer.clear();
@@ -5199,7 +5227,7 @@ index e41f8473b..133c0252e 100644
  	}
  
  	// =========================================================================
-@@ -5896,11 +5908,11 @@ export class InteractiveMode {
+@@ -5935,11 +5947,11 @@ export class InteractiveMode {
  	}
  
  	private showTreeSelector(initialSelectedId?: string): void {
@@ -5213,7 +5241,7 @@ index e41f8473b..133c0252e 100644
  			this.showStatus("No entries in session");
  			return;
  		}
-@@ -6033,6 +6045,7 @@ export class InteractiveMode {
+@@ -6072,6 +6084,7 @@ export class InteractiveMode {
  				},
  				initialSelectedId,
  				initialFilterMode,
@@ -5221,7 +5249,7 @@ index e41f8473b..133c0252e 100644
  			);
  			selector.onCopy = async (text) => {
  				if (!text) {
-@@ -6052,6 +6065,7 @@ export class InteractiveMode {
+@@ -6091,6 +6104,7 @@ export class InteractiveMode {
  
  	private showSessionSelector(): void {
  		this.showSelector((done) => {
@@ -5229,7 +5257,7 @@ index e41f8473b..133c0252e 100644
  			const selector = new SessionSelectorComponent(
  				(onProgress, signal) =>
  					SessionManager.list(
-@@ -6059,9 +6073,10 @@ export class InteractiveMode {
+@@ -6098,9 +6112,10 @@ export class InteractiveMode {
  						this.sessionManager.getCustomSessionDir(),
  						onProgress,
  						signal,
@@ -5241,7 +5269,7 @@ index e41f8473b..133c0252e 100644
  				async (sessionPath) => {
  					done();
  					await this.handleResumeSession(sessionPath);
-@@ -6083,6 +6098,7 @@ export class InteractiveMode {
+@@ -6122,6 +6137,7 @@ export class InteractiveMode {
  					},
  					showRenameHint: true,
  					keybindings: this.keybindings,
@@ -5249,7 +5277,7 @@ index e41f8473b..133c0252e 100644
  				},
  
  				this.sessionManager.getSessionFile(),
-@@ -7060,7 +7076,7 @@ export class InteractiveMode {
+@@ -7114,7 +7130,7 @@ export class InteractiveMode {
  	private handleSessionCommand(): void {
  		const stats = this.session.getSessionStats();
  		const sessionName = this.sessionManager.getSessionName();
@@ -5258,7 +5286,7 @@ index e41f8473b..133c0252e 100644
  		const cacheWaste = computeCacheWaste(entries, this.session.modelRuntime);
  
  		// Cost/token totals per provider/model actually used (e.g. OpenRouter `auto`
-@@ -7105,7 +7121,10 @@ export class InteractiveMode {
+@@ -7159,7 +7175,10 @@ export class InteractiveMode {
  
  			info += `\n${theme.bold("Cache Warming")}\n`;
  			info += `${theme.fg("dim", "Mode:")} ${cacheWarmingMode}\n`;
@@ -5484,7 +5512,7 @@ index 66fbb043d..512b673cf 100644
 +	});
 +});
 diff --git a/packages/coding-agent/test/cache-warmer.test.ts b/packages/coding-agent/test/cache-warmer.test.ts
-index ab5c3d624..343039335 100644
+index f144ecb1c..f2810a798 100644
 --- a/packages/coding-agent/test/cache-warmer.test.ts
 +++ b/packages/coding-agent/test/cache-warmer.test.ts
 @@ -26,6 +26,7 @@ import { createEventBus } from "../src/core/event-bus.ts";

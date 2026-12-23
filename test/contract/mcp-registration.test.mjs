@@ -267,7 +267,7 @@ test("first native codemode discovery waits for late stdio tools and sees reloca
   assert.doesNotMatch(events, /resources\/list|resources\/templates\/list/);
 });
 
-test("codemode uses Pi 1.10.0 api() while direct tool_search remains model-only for late MCP tools", { timeout: 15000 }, async t => {
+test("codemode uses Pi 1.11.0 api() while direct tool_search remains model-only for late MCP tools", { timeout: 15000 }, async t => {
   const search = { namespace: "late-docs" };
   const describe = { action: "describe", name: "mcp__late_docs__echo" };
   const code = [

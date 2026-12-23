@@ -2,9 +2,9 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A full-featured, high-performance coding agent built for long-horizon engineering — based on Pi. **Metis 1.1.2 targets Pi 1.10.0 only**; Node.js **22.19.0+** is required.
+A full-featured, high-performance coding agent built for long-horizon engineering — based on Pi. **Metis 1.1.3 targets Pi 1.11.0 only**; Node.js **22.19.0+** is required.
 
-![Metis-Pi v1.1.2 System Architecture](docs/assets/architecture.svg)
+![Metis-Pi v1.1.3 System Architecture](docs/assets/architecture.svg)
 
 ## Installation
 
@@ -13,7 +13,7 @@ pi install git:git@github.com:Rycen7822/metis-pi.git
 # Local development: npm install, then pi install .
 ```
 
-Install or update Pi 1.10.0 before installing Metis; older SDKs are not supported. On a managed Pi 1.10.0 installation, normal Git/npm installation and `pi update --extensions` apply the bundled [SDK patches](sdk-patches/pi-1.10.0/README.md) and register the `metis` binary next to `pi` (Linux x64 and Windows x64). Run `metis` to launch the native Rust TUI (using `themes/metis-pi.json` and `[appearance]` settings); non-interactive flags and subcommands pass through to `pi`.
+Install or update Pi 1.11.0 before installing Metis; older SDKs are not supported. On a managed Pi 1.11.0 installation, normal Git/npm installation and `pi update --extensions` apply the bundled [SDK patches](sdk-patches/pi-1.11.0/README.md) and register the `metis` binary next to `pi` (Linux x64 and Windows x64). Run `metis` to launch the native Rust TUI (using `themes/metis-pi.json` and `[appearance]` settings); non-interactive flags and subcommands pass through to `pi`.
 
 Metis switches releases atomically and keeps the immediately previous release for rollback. Exit and restart running `pi`, `metis`, and native helper processes after an update — `/reload` reloads extensions only and cannot replace the SDK or executables. Unmanaged layouts and other Pi versions are left untouched.
 

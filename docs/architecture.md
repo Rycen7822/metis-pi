@@ -5,7 +5,7 @@ Metis 以 Pi 扩展包运行，交互终端由原生 Rust TUI 承担，非交互
 - **Native Rust TUI**：`metis`（`src/pi-sdk/metis-launcher.mjs` 启动 `native/tui/crates/metis-tui-app` 预编译二进制）通过本地协议托管无头 Node 宿主（`scripts/build-tui-host.mjs` 构建自 `src/tui-host/`）；宿主与扩展分包（`scripts/build-extensions.mjs` 构建自 `extensions/*.ts` 到 `src/extensions-bundle/` 下的 `dist/`）均严禁导入 `@earendil-works/pi-tui` 或 `modes/interactive`（构建与协议测试强制拦截）。
 - **Headless / RPC / 子代理**：`-p`/`--print`、`--mode rpc|json`、常规子命令与子代理进程直通无头 Pi CLI 并复用同一套扩展逻辑。
 
-Pi 负责模型、认证、会话、工具权限与 Codemode；缺少扩展接口的宿主集成由随包 [Pi SDK 补丁](../sdk-patches/pi-1.10.0/README.md) 与 `src/pi-sdk/` 提供。
+Pi 负责模型、认证、会话、工具权限与 Codemode；缺少扩展接口的宿主集成由随包 [Pi SDK 补丁](../sdk-patches/pi-1.11.0/README.md) 与 `src/pi-sdk/` 提供。
 
 ## 模块边界
 

@@ -237,7 +237,7 @@ test(`all ${sdkPatchCount} Pi ${sdkVersion} patches replay cleanly on pinned ups
 	assert.equal(patches.length, sdkPatchCount);
 
 	const tempRoot = mkdtempSync(path.join(os.tmpdir(), "metis-pi-headless-audit-"));
-	const archivePath = path.join(tempRoot, "pi-1.10.0.tar");
+	const archivePath = path.join(tempRoot, "pi-1.11.0.tar");
 	const checkoutDir = path.join(tempRoot, "src");
 	try {
 		mkdirSync(checkoutDir, { recursive: true });
@@ -759,7 +759,7 @@ process.on("exit", () => {
 	assert.equal(telemetry.model?.provider, "offline-test");
 	assert.equal(telemetry.model?.id, "offline-alpha");
 	assert.equal(telemetry.model?.thinkingLevel, "medium");
-	assert.equal(telemetry.appearanceVersion, "1.1.2");
+	assert.equal(telemetry.appearanceVersion, "1.1.3");
 
 	socket.write(encodeJsonLine({ v: 1, lane: "control", id: "ml1", type: "models.list", payload: {} }));
 	const listResp = await waitFor((e) => e.type === "response" && e.payload?.requestId === "ml1", "models.list response");

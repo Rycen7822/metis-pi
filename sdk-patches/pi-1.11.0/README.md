@@ -1,7 +1,7 @@
-# Pi 1.10.0 SDK 补丁
+# Pi 1.11.0 SDK 补丁
 
-唯一基线：[Pi v1.10.0](https://github.com/earendil-works/pi/tree/v1.10.0)，提交
-`23b38e60d3506a7fefc2b31db65e680f4d7a8350`。不支持旧版、预发布版或未来版本。
+唯一基线：[Pi v1.11.0](https://github.com/earendil-works/pi/tree/v1.11.0)，提交
+`968e93846beaa5c881d32ed95dd8b7be072e323f`。不支持旧版、预发布版或未来版本。
 上游 MIT 许可见 [LICENSE.upstream](LICENSE.upstream)。补丁随 Metis 的完整预编译 SDK 交付。
 
 ## 作用与边界
@@ -17,6 +17,10 @@
 | `0006` | Codemode 限流、稳定性与工具摘要：CLI codemode 分离在途准入（128）、FIFO 执行（8）与消费背压并有界预览；按分支元数据冷读 `codemode-store`；去除工具说明中的安装路径并规范化工具差异比较；支持 `[toolSummary]` 控制的 `bash`/`codemode` 必填 `toolSummary` 参数、QuickJS 沙箱 `toolSummary(label, fn)` 分组与嵌套调用 `groupId` 追踪。 |
 
 按 `0000`–`0006` 顺序连续应用全部 7 个补丁。
+Pi 1.11.0 对齐补充：`read`/`edit`/`write`/`ls`/`grep`/`find` 不剥离路径前导 `@`（原生 TUI 补全同步插入纯路径）；
+`getSessionName()` 在 `SessionEntryStore` 内做增量缓存，兼容 MTSX 热尾 pre-tail 名称回退与回滚/重载失效；
+冷目录 `warmConfiguredBuiltins` 在分作用域刷新时跳过全量快照推断并贯通 lifetime signal；
+`native-host` 额外导出上游 `getBillingLabel` 供 Rust TUI 计费标签使用。
 保留上游的会话目录及 cwd 恢复规则、model/thinking 分离记录、树切换后的 thinking 恢复及 clamp 判断；
 warming 继续委托 pi-ai 的决策与请求选项，保留 idle/streaming/off 设置、费用格式和连续预热合并展示；
 树选择器保留 SearchLine、IME 光标与 label 输入焦点传播，不恢复旧算法来迁就补丁。
@@ -60,7 +64,7 @@ warming 继续委托 pi-ai 的决策与请求选项，保留 idle/streaming/off 
 ## 开发与CI依赖
 
 `npm ci --ignore-scripts --bin-links=false` 只安装 npm 原版 SDK。运行依赖补丁接口的测试前，执行 `npm run prepare:pi-sdk`：
-它先核对补丁集、归档和八个实体 1.10.0 包，再用随包预编译产物替换本项目 `node_modules` 中的三包 dist 和配套文档。
+它先核对补丁集、归档和八个实体 1.11.0 包，再用随包预编译产物替换本项目 `node_modules` 中的三包 dist 和配套文档。
 仅供开发/CI，不构建 SDK、不访问网络、不触碰受管安装或个人配置。要恢复原版依赖，重新运行 npm ci。
 
 ## 隔离重建
@@ -72,12 +76,12 @@ Pi agent 与受管安装根；清除真实提供商凭据。将 `METIS` 指向�
 ```bash
 set -euo pipefail
 METIS=/absolute/path/to/metis-pi
-SDK=/absolute/path/to/isolated-pi-1.10.0
-SDK_DEPS=/absolute/path/to/isolated-pi-1.10.0-deps
-PATCHES="$METIS/sdk-patches/pi-1.10.0"
+SDK=/absolute/path/to/isolated-pi-1.11.0
+SDK_DEPS=/absolute/path/to/isolated-pi-1.11.0-deps
+PATCHES="$METIS/sdk-patches/pi-1.11.0"
 npm --prefix "$METIS" ci --ignore-scripts --bin-links=false --no-audit --no-fund
-git clone --no-hardlinks --branch v1.10.0 https://github.com/earendil-works/pi.git "$SDK"
-test "$(git -C "$SDK" rev-parse HEAD)" = 23b38e60d3506a7fefc2b31db65e680f4d7a8350
+git clone --no-hardlinks --branch v1.11.0 https://github.com/earendil-works/pi.git "$SDK"
+test "$(git -C "$SDK" rev-parse HEAD)" = 968e93846beaa5c881d32ed95dd8b7be072e323f
 node "$PATCHES/prepare-build.mjs" "$SDK" "$SDK_DEPS"
 for patch in "$PATCHES"/*.patch; do
   git -C "$SDK" apply --check "$patch"
@@ -89,7 +93,7 @@ npm --prefix "$METIS" run verify:pi-sdk
 
 准备脚本根据目标源码 manifest、上游 lock 与 Metis lock 生成独立 npm manifest/lock，
 使用 `npm ci --ignore-scripts --bin-links=false` 安装 SDK 构建与相关测试依赖，不安装上游 workspace 链接。
-保留 `SDK_DEPS/package-lock.json` 可复查构建安装的确切依赖。脚本复制真实的 1.10.0 依赖、未重建的 workspace dist
+保留 `SDK_DEPS/package-lock.json` 可复查构建安装的确切依赖。脚本复制真实的 1.11.0 依赖、未重建的 workspace dist
 及 AI 模型数据，并生成普通文件形式的工具入口；三个随包 dist 由正式构建生成。
 准备不应用补丁，不改写跟踪的源码；上游的 `npm run check` 会先由 Biome 改写源码，不要在最终归档工作树中运行它。
 
@@ -97,18 +101,18 @@ npm --prefix "$METIS" run verify:pi-sdk
 [Metis 开发与验证](../../docs/development.md)所列验收。此准备环境不是上游其他应用、Chord 或 Durable 的全仓库开发环境。
 `build:pi-sdk` 核对官方 SHA，严格重放全部补丁并逐路径比对源码，再构建三个 SDK 包；
 归档包含 `coding-agent/docs/codemode.md` 与 `coding-agent/package.json`（暴露 `./headless` 与 `./native-host` 出口）。
-输出 `assets/pi-sdk/pi-1.10.0.tgz` 与 `src/pi-sdk/distribution.json`，prepack 校验两者和补丁身份。
+输出 `assets/pi-sdk/pi-1.11.0.tgz` 与 `src/pi-sdk/distribution.json`，prepack 校验两者和补丁身份。
 
 ## 生效与撤回
 
 安装只切换完整发行目录；已运行的进程需重启 Pi，`/reload` 不替换进程内 SDK。
-补丁身份以当前发行目录的 `metis-sdk.json` 为准，`pi --version` 仍为 `1.10.0`。
-官方 1.10.0 首次启动可准备补丁；依赖补丁接口的功能需重启后才注册，不维护第二套运行逻辑。
+补丁身份以当前发行目录的 `metis-sdk.json` 为准，`pi --version` 仍为 `1.11.0`。
+官方 1.11.0 首次启动可准备补丁；依赖补丁接口的功能需重启后才注册，不维护第二套运行逻辑。
 npm 脚本策略拦住 `postinstall` 时，会话入口仍会补装并提示重启；不自动修改 `allowScripts` 授权。
 
 撤回前先排空子代理任务，暂停 Metis 安装/更新并禁用其 SDK 安装入口，避免自动重装。
 撤回到同版官方 Pi 时，可将安装根目录的 `current-version` 指向保留的完整官方发行目录并重启。
 `metis-sdk.json` 的 `previousRelease` 指向上一完整发行目录，通常不是跨版本回滚点。
-跨版本回滚前应备份会话 JSONL 和同级 blobs，并恢复匹配的 Pi 与 Metis 整组；不要把 1.10.0 的新会话向后可读视为保证。
+跨版本回滚前应备份会话 JSONL 和同级 blobs，并恢复匹配的 Pi 与 Metis 整组；不要把 1.11.0 的新会话向后可读视为保证。
 安装根通常为 `~/.pi/agent/install`，以 launcher 为准。安装器只清理能确认归属且可安全删除的更早 Metis 副本，
 不清理官方 Pi、个人认证、设置、会话和 blobs。

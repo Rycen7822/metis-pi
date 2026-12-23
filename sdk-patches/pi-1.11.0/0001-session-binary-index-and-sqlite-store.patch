@@ -1,5 +1,5 @@
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 64d94e1e3..0eb60b207 100644
+index d28729a45..194f29883 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -156,7 +156,6 @@ import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapp
@@ -47,7 +47,7 @@ index 64d94e1e3..0eb60b207 100644
  		if (!recorded) return;
  		const recordedLevel = recorded.thinkingLevel as ThinkingLevel;
  		const availableLevels = this.getAvailableThinkingLevels();
-@@ -857,7 +855,7 @@ export class AgentSession {
+@@ -885,7 +883,7 @@ export class AgentSession {
  	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
  		if (model.contextWindow <= 0) return false;
  		return shouldCompact(
@@ -56,7 +56,7 @@ index 64d94e1e3..0eb60b207 100644
  			model.contextWindow,
  			this.settingsManager.getCompactionSettings(this.model),
  		);
-@@ -872,7 +870,7 @@ export class AgentSession {
+@@ -900,7 +898,7 @@ export class AgentSession {
  			const projection =
  				fast === undefined ? session.buildSessionProjection({ entries: "message-sources" }) : undefined;
  			const tokens = projection
@@ -65,7 +65,7 @@ index 64d94e1e3..0eb60b207 100644
  				: fast;
  			if (
  				tokens !== undefined &&
-@@ -925,8 +923,11 @@ export class AgentSession {
+@@ -953,8 +951,11 @@ export class AgentSession {
  			// start a turn; extension messages can follow them, e.g. from before_agent_start.
  			const lastResponse = context.messages.findLastIndex((message) => message.role === "assistant");
  			const userTurn = context.messages.slice(lastResponse + 1).some((message) => message.role === "user");
@@ -79,7 +79,7 @@ index 64d94e1e3..0eb60b207 100644
  			);
  			const route = await this._modelRuntime.resolveModel(model, convertToLlm(context.messages), {
  				reason: failed ? "retry" : userTurn ? "user" : "continuation",
-@@ -1079,7 +1080,7 @@ export class AgentSession {
+@@ -1107,7 +1108,7 @@ export class AgentSession {
  				case "compaction": {
  					const tokensBefore = estimateProjectedContextTokens(
  						manager.buildSessionProjection(),
@@ -88,7 +88,7 @@ index 64d94e1e3..0eb60b207 100644
  					).tokens;
  					entryId = manager.appendCompaction(
  						draft.summary,
-@@ -1341,7 +1342,7 @@ export class AgentSession {
+@@ -1369,7 +1370,7 @@ export class AgentSession {
  	private _findPersistedMessageEntryId(message: AgentMessage): string | undefined {
  		const mapped = this._entryIdsByMessage.get(message);
  		if (mapped) return mapped;
@@ -97,7 +97,7 @@ index 64d94e1e3..0eb60b207 100644
  		for (let i = branch.length - 1; i >= 0; i--) {
  			const metadata = branch[i];
  			if (metadata.type !== "message" || metadata.message.role !== message.role) continue;
-@@ -1540,6 +1541,11 @@ export class AgentSession {
+@@ -1568,6 +1569,11 @@ export class AgentSession {
  	 */
  	dispose(): void {
  		this.sessionManager.discardPreparedRestore();
@@ -109,7 +109,7 @@ index 64d94e1e3..0eb60b207 100644
  		try {
  			this.abortRetry();
  			this.abortCompaction();
-@@ -1997,8 +2003,7 @@ export class AgentSession {
+@@ -2030,8 +2036,7 @@ export class AgentSession {
  		this._restoredToolNames.clear();
  		// All system messages on the branch, including those before a compaction. Compaction snapshots
  		// are derived from these, so replaying them gives the current loadout.
@@ -119,7 +119,7 @@ index 64d94e1e3..0eb60b207 100644
  			const entry = this.sessionManager.getEntry(metadata.id);
  			return entry?.type === "message" && entry.message.role === "system" ? [entry.message] : [];
  		});
-@@ -3287,7 +3292,7 @@ export class AgentSession {
+@@ -3320,7 +3325,7 @@ export class AgentSession {
  		// Skip compaction checks if this assistant message is older than the latest
  		// compaction boundary. This prevents a stale pre-compaction usage/error
  		// from retriggering compaction on the first prompt after compaction.
@@ -128,7 +128,7 @@ index 64d94e1e3..0eb60b207 100644
  		const assistantIsFromBeforeCompaction =
  			compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
  		if (assistantIsFromBeforeCompaction) {
-@@ -3306,7 +3311,7 @@ export class AgentSession {
+@@ -3339,7 +3344,7 @@ export class AgentSession {
  					entry.sourceEntry.id === assistantEntryId &&
  					entry.messages.some((message) => message.role === "assistant"),
  			);
@@ -137,7 +137,7 @@ index 64d94e1e3..0eb60b207 100644
  		const assistantIndex = assistantEntryId ? branch.findIndex((entry) => entry.id === assistantEntryId) : -1;
  		const entriesAfterAssistant = assistantIndex >= 0 ? branch.slice(assistantIndex + 1) : [];
  		const hasPostAssistantContextEdit = entriesAfterAssistant.some((entry) => entry.type === "context_edit");
-@@ -4495,14 +4500,25 @@ export class AgentSession {
+@@ -4528,14 +4533,25 @@ export class AgentSession {
  	 * actually billed across the session.
  	 */
  	getSessionStats(): SessionStats {
@@ -170,7 +170,7 @@ index 64d94e1e3..0eb60b207 100644
  			if (entry.type === "usage") {
  				addUsageToTotals(usageTotals, entry.usage);
  			} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-@@ -4559,7 +4575,7 @@ export class AgentSession {
+@@ -4592,7 +4608,7 @@ export class AgentSession {
  		// We can only trust usage from an assistant that responded after the latest compaction.
  		// If no such assistant exists, context token count is unknown until the next LLM response.
  		const projection = this.sessionManager.buildSessionProjection({ entries: "message-sources" });
@@ -180,10 +180,10 @@ index 64d94e1e3..0eb60b207 100644
  
  		if (latestCompaction) {
 diff --git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agent/src/core/sdk.ts
-index 2d843fbf1..ec10db754 100644
+index 3f4e1664d..4700c01ab 100644
 --- a/packages/coding-agent/src/core/sdk.ts
 +++ b/packages/coding-agent/src/core/sdk.ts
-@@ -38,7 +38,6 @@ import {
+@@ -39,7 +39,6 @@ import {
  	createWriteTool,
  	withFileMutationQueue,
  } from "./tools/index.ts";
@@ -191,7 +191,7 @@ index 2d843fbf1..ec10db754 100644
  
  // Preserve the pre-0.81 fallback for extensions that construct Agent instances
  // or invoke low-level agent loops without supplying streamFn. Agent core remains
-@@ -209,14 +208,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
+@@ -210,14 +209,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
  	// Check if session has existing data to restore
  	const existingSession = sessionManager.consumeSessionRestore();
  	const hasExistingSession = existingSession.messages.length > 0;
@@ -1409,7 +1409,7 @@ index 000000000..10932ca1f
 +	}
 +}
 diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
-index cb5585910..86a51b577 100644
+index e9ba2dada..bede27972 100644
 --- a/packages/coding-agent/src/core/session-entry-store.ts
 +++ b/packages/coding-agent/src/core/session-entry-store.ts
 @@ -1,6 +1,13 @@
@@ -1449,8 +1449,8 @@ index cb5585910..86a51b577 100644
  }
  
  type StoredRecord = StoredSessionEntry | { kind: "header"; header: SessionHeader };
-@@ -79,6 +94,15 @@ export class SessionEntryStore {
- 	private rewriteEpoch = 0;
+@@ -80,6 +95,15 @@ export class SessionEntryStore {
+ 	private sessionNameCache?: { length: number; entry?: SessionEntryMetadata };
  	private retainTreePreviews = true;
  	private sourceIsCurrent?: () => boolean;
 +	private binaryIdx?: BinarySessionIndex;
@@ -1465,7 +1465,7 @@ index cb5585910..86a51b577 100644
  
  	constructor(entries: FileEntry[] = [], path?: string, options?: SessionEntryStoreOpenOptions) {
  		this.path = path;
-@@ -89,7 +113,31 @@ export class SessionEntryStore {
+@@ -90,7 +114,31 @@ export class SessionEntryStore {
  	static open(path: string, options?: SessionEntryStoreOpenOptions): SessionEntryStore {
  		const retainTreePreviews = options?.retainTreePreviews ?? true;
  		const store = new SessionEntryStore([], path, { retainTreePreviews });
@@ -1497,7 +1497,7 @@ index cb5585910..86a51b577 100644
  			const cached = readSessionIndexCache(path);
  			if (cached) {
  				store.loadFromIndexCache(cached.header, cached.offsets, cached.lengths, cached.metadata);
-@@ -111,6 +159,144 @@ export class SessionEntryStore {
+@@ -112,6 +160,144 @@ export class SessionEntryStore {
  		return store;
  	}
  
@@ -1642,7 +1642,7 @@ index cb5585910..86a51b577 100644
  	private loadFromIndexCache(
  		header: SessionHeader,
  		offsets: number[],
-@@ -132,7 +318,7 @@ export class SessionEntryStore {
+@@ -133,7 +319,7 @@ export class SessionEntryStore {
  	}
  
  	private persistIndexCache(): void {
@@ -1651,7 +1651,7 @@ index cb5585910..86a51b577 100644
  		const header = this.getHeader();
  		if (!header || (header.version ?? 1) < 3) return;
  		try {
-@@ -168,20 +354,209 @@ export class SessionEntryStore {
+@@ -169,20 +355,210 @@ export class SessionEntryStore {
  		};
  		this.records.push(record);
  		this.byId.set(entry.id, record);
@@ -1829,6 +1829,7 @@ index cb5585910..86a51b577 100644
 +		}
 +		this._preTailCount = 0;
 +		this.hotTailOnly = false;
++		this.sessionNameCache = undefined;
 +		this.postIndexRecords = [];
 +		this.coldFullMaterializationCount++;
 +		return true;
@@ -1864,7 +1865,7 @@ index cb5585910..86a51b577 100644
  	}
  
  	getHeader(): SessionHeader | null {
-@@ -189,9 +564,17 @@ export class SessionEntryStore {
+@@ -190,9 +566,17 @@ export class SessionEntryStore {
  		return record?.kind === "header" ? record.header : null;
  	}
  
@@ -1882,7 +1883,7 @@ index cb5585910..86a51b577 100644
  		const epoch = this.rewriteEpoch;
  		preview.sourceIsCurrent = () =>
  			epoch === this.rewriteEpoch &&
-@@ -200,7 +583,7 @@ export class SessionEntryStore {
+@@ -201,7 +585,7 @@ export class SessionEntryStore {
  		const header = this.getHeader();
  		if (header) preview.records.push({ kind: "header", header });
  		for (const metadata of branch) {
@@ -1891,7 +1892,7 @@ index cb5585910..86a51b577 100644
  			if (!record) throw new Error(`Session entry not found: ${metadata.id}`);
  			// Copy envelopes: later persistence must not rebind this preview's source locations.
  			const snapshot = { ...record, body: record.body ?? this.cache.get(record)?.entry };
-@@ -211,12 +594,16 @@ export class SessionEntryStore {
+@@ -212,12 +596,16 @@ export class SessionEntryStore {
  	}
  
  	getMetadata(id: string): SessionEntryMetadata | undefined {
@@ -1909,7 +1910,7 @@ index cb5585910..86a51b577 100644
  	}
  
  	/**
-@@ -229,8 +616,24 @@ export class SessionEntryStore {
+@@ -230,8 +618,24 @@ export class SessionEntryStore {
  		byteOffset: number,
  		maxBytes: number,
  	): { bytes: Buffer; totalBytes: number; eof: boolean } | undefined {
@@ -1936,7 +1937,7 @@ index cb5585910..86a51b577 100644
  		this.assertReadableSource();
  		const totalBytes = record.length;
  		const start = Math.max(0, Math.min(Math.floor(byteOffset), totalBytes));
-@@ -246,7 +649,7 @@ export class SessionEntryStore {
+@@ -247,7 +651,7 @@ export class SessionEntryStore {
  	}
  
  	getTreeMessagePreview(id: string): SessionTreeMessagePreview | undefined {
@@ -1945,7 +1946,7 @@ index cb5585910..86a51b577 100644
  		if (!record) return undefined;
  		if (record.treePreview) return record.treePreview;
  		if (record.metadata.type !== "message") return undefined;
-@@ -254,34 +657,89 @@ export class SessionEntryStore {
+@@ -255,21 +659,54 @@ export class SessionEntryStore {
  		return entry.type === "message" ? createSessionTreeMessagePreview(entry.message) : undefined;
  	}
  
@@ -2003,6 +2004,18 @@ index cb5585910..86a51b577 100644
  	}
  
  	getLastMetadata(type: SessionEntryMetadata["type"]): SessionEntryMetadata | undefined {
+@@ -284,20 +721,41 @@ export class SessionEntryStore {
+ 					return record.metadata;
+ 				}
+ 			}
+-			const entry = from > 0 ? cached?.entry : undefined;
++			const preTailName = this.hotTailOnly ? this.binaryIdx?.sessionName : undefined;
++			const entry = (from > 0 ? cached?.entry : undefined) ?? (preTailName
++				? { id: "", parentId: null, timestamp: "", type: "session_info" as const, name: preTailName }
++				: undefined);
+ 			this.sessionNameCache = { length: this.records.length, entry };
+ 			return entry;
+ 		}
  		for (let index = this.records.length - 1; index >= 0; index--) {
 -			const record = this.records[index];
 +			const record = this.records[index]!;
@@ -2010,10 +2023,6 @@ index cb5585910..86a51b577 100644
  		}
 -		return undefined;
 +		if (!this.hotTailOnly || !this.binaryIdx) return undefined;
-+		if (type === "session_info") {
-+			const name = this.binaryIdx.sessionName;
-+			return name ? { id: "", parentId: null, timestamp: "", type: "session_info", name } : undefined;
-+		}
 +		return this.withBinaryIdx(
 +			(idx) => {
 +				let found: SessionEntryMetadata | undefined;
@@ -2041,7 +2050,7 @@ index cb5585910..86a51b577 100644
  			if (!record) throw new Error(`Session entry not found: ${entry.id}`);
  			return this.read(record);
  		});
-@@ -293,9 +751,9 @@ export class SessionEntryStore {
+@@ -309,9 +767,9 @@ export class SessionEntryStore {
  		const admitted = new Set<StoredSessionEntry>();
  		let remaining = MAX_CACHED_SESSION_ENTRY_BYTES;
  		for (let i = path.length - 1; i >= 0 && selected.size; i--) {
@@ -2054,7 +2063,7 @@ index cb5585910..86a51b577 100644
  			const bytes = record.body ? 0 : (record.length ?? 0);
  			if (bytes > MAX_CACHED_SESSION_ENTRY_BYTES) continue;
  			if (bytes > remaining) break;
-@@ -311,14 +769,14 @@ export class SessionEntryStore {
+@@ -327,14 +785,14 @@ export class SessionEntryStore {
  	): SessionEntry[] {
  		if (
  			metadata.every((entry) => {
@@ -2071,7 +2080,7 @@ index cb5585910..86a51b577 100644
  			if (!record) throw new Error(`Session entry not found: ${entry.id}`);
  			return this.read(record, "transient");
  		});
-@@ -329,7 +787,7 @@ export class SessionEntryStore {
+@@ -345,7 +803,7 @@ export class SessionEntryStore {
  	private publishProjectionCache(entries: readonly SessionEntry[], admitted: ReadonlySet<StoredSessionEntry>): void {
  		// A miss must not evict a still-unread hit from this same projection.
  		for (const entry of entries) {
@@ -2080,7 +2089,7 @@ index cb5585910..86a51b577 100644
  			if (record && record.length !== undefined && admitted.has(record) && !this.cachedEntry(record)) {
  				this.remember(record, entry, record.length);
  			}
-@@ -360,11 +818,20 @@ export class SessionEntryStore {
+@@ -376,11 +834,20 @@ export class SessionEntryStore {
  		try {
  			for (const reference of metadata) {
  				assertCurrent();
@@ -2103,7 +2112,7 @@ index cb5585910..86a51b577 100644
  					if (!this.path || record.offset === undefined || record.length === undefined)
  						throw new Error(`Session entry has no body: ${record.metadata.id}`);
  					const offset = record.offset;
-@@ -415,24 +882,42 @@ export class SessionEntryStore {
+@@ -431,24 +898,42 @@ export class SessionEntryStore {
  	}
  
  	getEntry(id: string): SessionEntry | undefined {
@@ -2150,15 +2159,15 @@ index cb5585910..86a51b577 100644
  	}
  
  	append(entry: SessionEntry): void {
-@@ -446,6 +931,7 @@ export class SessionEntryStore {
- 			throw new Error("Cannot roll back a non-tail session entry");
+@@ -463,6 +948,7 @@ export class SessionEntryStore {
  		this.records.pop();
  		this.byId.delete(id);
+ 		this.sessionNameCache = undefined;
 +		if (this.postIndexRecords.at(-1) === record) this.postIndexRecords.pop();
  		const cached = this.cache.get(record);
  		if (cached) {
  			this.cache.delete(record);
-@@ -466,6 +952,24 @@ export class SessionEntryStore {
+@@ -483,6 +969,24 @@ export class SessionEntryStore {
  		if (this.sourceIsCurrent && !this.sourceIsCurrent()) throw new SessionEntryStoreChangedError();
  	}
  
@@ -2183,7 +2192,7 @@ index cb5585910..86a51b577 100644
  	closeReadFd(): void {
  		if (this.readFdTimer) {
  			clearTimeout(this.readFdTimer);
-@@ -515,6 +1019,14 @@ export class SessionEntryStore {
+@@ -532,6 +1036,14 @@ export class SessionEntryStore {
  		const cached = this.cachedEntry(record);
  		if (cached) return cached;
  		this.assertReadableSource();
@@ -2198,7 +2207,7 @@ index cb5585910..86a51b577 100644
  		if (!this.path || record.offset === undefined || record.length === undefined) {
  			throw new Error(`Session entry has no body: ${record.metadata.id}`);
  		}
-@@ -578,6 +1090,20 @@ export class SessionEntryStore {
+@@ -595,6 +1107,21 @@ export class SessionEntryStore {
  
  	/** Rewrites explicitly materialize before truncation, so old offsets cannot refer into an overwritten source. */
  	writeToFile(path: string, flag: "w" | "wx"): void {
@@ -2214,12 +2223,13 @@ index cb5585910..86a51b577 100644
 +			this.binaryIdx = undefined;
 +			this._preTailCount = 0;
 +			this.hotTailOnly = false;
++			this.sessionNameCache = undefined;
 +			this.postIndexRecords = [];
 +		}
  		const files = this.records.map((record) =>
  			record.kind === "header"
  				? { kind: "header" as const, entry: record.header }
-@@ -585,6 +1111,61 @@ export class SessionEntryStore {
+@@ -602,6 +1129,61 @@ export class SessionEntryStore {
  		);
  		this.rewriteEpoch++;
  		this.closeReadFd();
@@ -2281,7 +2291,7 @@ index cb5585910..86a51b577 100644
  		const written: { record: StoredSessionEntry; entry: SessionEntry; offset: number; length: number }[] = [];
  		let offset = 0;
  		const fd = openSync(path, flag);
-@@ -604,11 +1185,18 @@ export class SessionEntryStore {
+@@ -621,11 +1203,18 @@ export class SessionEntryStore {
  		} finally {
  			closeSync(fd);
  		}
@@ -2300,7 +2310,7 @@ index cb5585910..86a51b577 100644
  			record.length = recLength;
  			record.body = undefined;
  			this.remember(record, entry, recLength);
-@@ -619,6 +1207,33 @@ export class SessionEntryStore {
+@@ -636,6 +1225,33 @@ export class SessionEntryStore {
  	appendToFile(entry: SessionEntry): void {
  		const record = this.byId.get(entry.id);
  		if (!this.path || !record) throw new Error(`Session entry is not ready to persist: ${entry.id}`);

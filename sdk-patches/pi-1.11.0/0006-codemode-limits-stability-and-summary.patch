@@ -1320,7 +1320,7 @@ index 1dde42919..b5ffeae83 100644
 +  and host-controlled deterministic start() retain their defaults. Runtime fingerprints change when
 +  the prelude changes; an incompatible durable checkpoint must fail closed, not silently replay.
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 0ae2e321a..fd26f53ec 100644
+index 36023fc3a..7549b1aab 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -204,7 +204,7 @@ export function parseSkillBlock(text: string): ParsedSkillBlock | null {
@@ -1333,7 +1333,7 @@ index 0ae2e321a..fd26f53ec 100644
  
  /** Session-specific events that extend the core AgentEvent */
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index a38485fa2..a2f77d23c 100644
+index 4927529bc..48c548015 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
 @@ -409,6 +409,8 @@ export interface ExecuteToolOptions {
@@ -1380,10 +1380,10 @@ index ad5b79e63..ebbf4d1dd 100644
  
  		const exclusive =
 diff --git a/packages/coding-agent/src/core/tools/bash.ts b/packages/coding-agent/src/core/tools/bash.ts
-index 2d9e67afc..44f4e31f2 100644
+index 17f6a6c14..1a74c42b0 100644
 --- a/packages/coding-agent/src/core/tools/bash.ts
 +++ b/packages/coding-agent/src/core/tools/bash.ts
-@@ -17,6 +17,7 @@ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+@@ -18,6 +18,7 @@ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
  import { getBuiltinToolRenderers } from "./builtin-renderers.ts";
  import { OutputAccumulator, type OutputSnapshot } from "./output-accumulator.ts";
  import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -1391,7 +1391,7 @@ index 2d9e67afc..44f4e31f2 100644
  import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "./truncate.ts";
  
  const BASH_UPDATE_THROTTLE_MS = 100;
-@@ -44,6 +45,12 @@ const bashSchema = Type.Object({
+@@ -45,6 +46,12 @@ const bashSchema = Type.Object({
  	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
  });
  
@@ -1404,7 +1404,7 @@ index 2d9e67afc..44f4e31f2 100644
  export const bashToolSystemPromptContribution = {
  	snippet: "Execute bash commands (ls, grep, find, etc.)",
  	guidelines: ["You can inspect PI_* environment variables for current model and session details."],
-@@ -291,15 +298,26 @@ export function createShellToolDefinition(
+@@ -295,15 +302,26 @@ export function createShellToolDefinition(
  	const commandPrefix = options?.commandPrefix;
  	const exposeSessionEnvironment = options?.exposeSessionEnvironment ?? true;
  	const spawnHook = options?.spawnHook;
@@ -2165,7 +2165,7 @@ index 660803e68..abefafc05 100644
  			}
  			component.addChild(new Spacer(1));
 diff --git a/packages/coding-agent/src/extensions/codemode/tool.ts b/packages/coding-agent/src/extensions/codemode/tool.ts
-index 11ceec6d1..d218f67a9 100644
+index d99000c12..6922d53dd 100644
 --- a/packages/coding-agent/src/extensions/codemode/tool.ts
 +++ b/packages/coding-agent/src/extensions/codemode/tool.ts
 @@ -43,6 +43,7 @@ import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
@@ -2288,7 +2288,7 @@ index 11ceec6d1..d218f67a9 100644
  		outputSchema: (tool.outputSchema as CodemodeJsonSchema | undefined) ?? TEXT_OUTPUT_SCHEMA,
  	};
  }
-@@ -244,21 +300,35 @@ function prepareCodemodeLoadout(loadout: ToolLoadout, options: CodemodeToolOptio
+@@ -255,13 +311,14 @@ function directCallError(name: string, loadout: ToolLoadout): string | undefined
  export function createCodemodeToolDefinition(
  	options: CodemodeToolOptions = {},
  ): ToolDefinition<typeof codemodeSchema, CodemodeToolDetails | undefined> {
@@ -2304,6 +2304,7 @@ index 11ceec6d1..d218f67a9 100644
  		// Scripts must not start other scripts.
  		exposure: "model-only",
  		prepareLoadout: (loadout) => prepareCodemodeLoadout(loadout, options),
+@@ -269,8 +326,21 @@ export function createCodemodeToolDefinition(
  		// A script waits for the tools it calls through pending namespaces itself, so nothing has to be registered
  		// before it starts.
  		reachesTools: () => [],
@@ -2354,7 +2355,7 @@ index 22a1bd535..60826b94f 100644
  export { createMcpExtension, type McpExtensionOptions, type McpTransportFactory } from "./extensions/mcp/index.ts";
  export { createToolSearchExtension } from "./extensions/tool-search/index.ts";
 diff --git a/packages/coding-agent/test/suite/agent-session-codemode.test.ts b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
-index 3166c13a6..c698815b3 100644
+index beaa40d5c..ff11d6e7b 100644
 --- a/packages/coding-agent/test/suite/agent-session-codemode.test.ts
 +++ b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
 @@ -15,9 +15,9 @@ import {
@@ -2369,7 +2370,7 @@ index 3166c13a6..c698815b3 100644
  import {
  	createToolDefinitionFromAgentTool,
  	type TypeBoxAgentTool,
-@@ -457,6 +457,100 @@ describe("AgentSession codemode tool", () => {
+@@ -483,6 +483,100 @@ describe("AgentSession codemode tool", () => {
  		expect(toolResults).toHaveLength(1);
  	});
  
@@ -2470,7 +2471,7 @@ index 3166c13a6..c698815b3 100644
  	it("routes nested calls through extension hooks", async () => {
  		const harness = await setup([
  			(pi) => {
-@@ -854,22 +948,12 @@ describe("codemode options and store", () => {
+@@ -880,22 +974,12 @@ describe("codemode options and store", () => {
  	});
  
  	it("folds store entries from the root, ignoring malformed data", () => {
@@ -2499,7 +2500,7 @@ index 3166c13a6..c698815b3 100644
  	});
  });
  
-@@ -905,23 +989,25 @@ describe("codemode models", () => {
+@@ -931,23 +1015,25 @@ describe("codemode models", () => {
  		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
  	};
  
@@ -2531,7 +2532,7 @@ index 3166c13a6..c698815b3 100644
  		const harness = await createHarness({
  			initialActiveToolNames: ["codemode"],
  			extensionFactories: [createCodemodeExtension()],
-@@ -941,6 +1027,8 @@ describe("codemode models", () => {
+@@ -967,6 +1053,8 @@ describe("codemode models", () => {
  							baseUrl: model.baseUrl,
  							apiKey: options?.apiKey,
  							sessionId: options?.sessionId,
@@ -2540,7 +2541,7 @@ index 3166c13a6..c698815b3 100644
  							input: context.input,
  							aspectRatio: options?.aspectRatio,
  							size: options?.size,
-@@ -967,15 +1055,17 @@ describe("codemode models", () => {
+@@ -993,15 +1081,17 @@ describe("codemode models", () => {
  					classify: async (model, context, options): Promise<ClassifierResult> => {
  						active++;
  						maxActive = Math.max(maxActive, active);
@@ -2560,7 +2561,7 @@ index 3166c13a6..c698815b3 100644
  						if (text === "explode") {
  							return {
  								api: model.api,
-@@ -1020,12 +1110,84 @@ describe("codemode models", () => {
+@@ -1046,12 +1136,84 @@ describe("codemode models", () => {
  		const codemode = harness.session.agent.state.tools.find((tool) => tool.name === "codemode");
  		// The description names the models globals and points to the docs for the API.
  		expect(codemode?.description).toContain("`models`: classifiers and image generation");
@@ -2646,7 +2647,7 @@ index 3166c13a6..c698815b3 100644
  	});
  
  	it("lists models and classifies with catalog auth, ignoring script-supplied fields", async () => {
-@@ -1165,7 +1327,7 @@ describe("codemode models", () => {
+@@ -1191,7 +1353,7 @@ describe("codemode models", () => {
  	});
  
  	it("reports provider errors as results and invalid arguments as exceptions", async () => {
@@ -2655,7 +2656,7 @@ index 3166c13a6..c698815b3 100644
  		const result = await run(
  			harness,
  			`
-@@ -1177,8 +1339,12 @@ describe("codemode models", () => {
+@@ -1203,8 +1365,12 @@ describe("codemode models", () => {
  				questions: ${questions},
  			});
  			const attempt = async (fn) => { try { await fn(); return "ok"; } catch (error) { return error.message; } };
@@ -2668,7 +2669,7 @@ index 3166c13a6..c698815b3 100644
  				textOnly: [textOnly.stopReason, textOnly.errorMessage],
  				badClassifierImage: await attempt(() =>
  					models.classify(model, { state: {}, images: [{ data: "aW1hZ2U=" }], questions: ${questions} }),
-@@ -1295,6 +1461,9 @@ describe("codemode models", () => {
+@@ -1321,6 +1487,9 @@ describe("codemode models", () => {
  		expect(value.badSize).toContain("models.generateImages() options.size must be a non-empty string, got a number.");
  		expect(value.apiKeyOption).toContain("models.generateImages() does not accept options.apiKey.");
  		expect(value.snakeCaseOption).toContain("models.generateImages() does not accept options.aspect_ratio.");

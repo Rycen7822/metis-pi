@@ -2,9 +2,9 @@
 
 [English](README.md) | **简体中文**
 
-基于 Pi 构建的全功能、高性能长程工程 Coding Agent。**Metis 1.1.2 仅适配 Pi 1.10.0**，需要 Node.js **22.19.0+**。
+基于 Pi 构建的全功能、高性能长程工程 Coding Agent。**Metis 1.1.3 仅适配 Pi 1.11.0**，需要 Node.js **22.19.0+**。
 
-![Metis-Pi v1.1.2 系统架构](docs/assets/architecture.svg)
+![Metis-Pi v1.1.3 系统架构](docs/assets/architecture.svg)
 
 ## 安装
 
@@ -13,7 +13,7 @@ pi install git:git@github.com:Rycen7822/metis-pi.git
 # 本地开发：npm install 后执行 pi install .
 ```
 
-安装或更新 Metis 前先安装 Pi 1.10.0；不支持更早 SDK。在官方受管 Pi 1.10.0 布局上，普通 Git/npm 安装或 `pi update --extensions` 会自动应用随包预编译的 [SDK 补丁](sdk-patches/pi-1.10.0/README.md)，并在 `pi` 同目录注册 `metis` 可执行文件（Linux x64 与 Windows x64）。更新后直接运行 `metis` 启动原生 Rust TUI（读取 `themes/metis-pi.json` 与 `[appearance]` 配置）；非交互参数与子命令自动直通 `pi` CLI。
+安装或更新 Metis 前先安装 Pi 1.11.0；不支持更早 SDK。在官方受管 Pi 1.11.0 布局上，普通 Git/npm 安装或 `pi update --extensions` 会自动应用随包预编译的 [SDK 补丁](sdk-patches/pi-1.11.0/README.md)，并在 `pi` 同目录注册 `metis` 可执行文件（Linux x64 与 Windows x64）。更新后直接运行 `metis` 启动原生 Rust TUI（读取 `themes/metis-pi.json` 与 `[appearance]` 配置）；非交互参数与子命令自动直通 `pi` CLI。
 
 Metis 按完整发行目录原子切换，并保留上一版供回退。更新后须完全退出并重启运行中的 `pi`、`metis` 和原生服务进程——`/reload` 仅重载扩展，无法替换运行中的 SDK 与可执行文件。其他 Pi 版本或非受管布局保持原样并提示。
 
