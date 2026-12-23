@@ -169,6 +169,7 @@ export interface HeadlessSessionAdapter {
 	};
 	readonly hasModel: boolean;
 	readonly projectTrusted: boolean;
+	getBillingLabel?(): string | undefined;
 	readonly diagnostics?: DiagnosticItem[];
 	subscribe(listener: (event: HeadlessSessionEvent) => void): () => void;
 	bindExtensions(uiContext: NativeExtensionUIContext, mode: "native-ui"): Promise<void>;
@@ -358,6 +359,7 @@ export class NativeHostServer {
 			ui: this.uiController.context,
 			getViewGeneration: (viewId) => this.uiController.getViewGeneration(viewId),
 			getSessionEpoch: () => this.sessionEpoch,
+			getBillingLabel: () => this.session?.getBillingLabel?.(),
 			setWorking: (visible, message, hiddenThinkingLabel) =>
 				this.uiController.setWorkingState(visible, message, hiddenThinkingLabel),
 			emitStreamStarted: (payload) => this.emit("control", "run.started", payload),

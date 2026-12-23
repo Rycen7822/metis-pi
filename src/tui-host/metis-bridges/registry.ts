@@ -30,6 +30,7 @@ export type MetisBridgeRegistryOptions = Pick<
 	| "emitToolPreview"
 	| "emitToolFinished"
 	| "emitRunSettled"
+	| "getBillingLabel"
 >;
 
 export class StaleViewActionError extends Error {
@@ -74,6 +75,7 @@ export class MetisBridgeRegistry {
 			registerCancellableOp: (opId, onCancel) => this.registerCancellableOp(opId, onCancel),
 			registerCompletionProvider: (provider) => this.registerCompletionProvider(provider),
 			getSessionEpoch: () => options.getSessionEpoch(),
+			...(options.getBillingLabel ? { getBillingLabel: options.getBillingLabel } : {}),
 		};
 	}
 

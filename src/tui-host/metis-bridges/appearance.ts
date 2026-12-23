@@ -76,6 +76,7 @@ export interface RoutedModelTelemetry {
 	responseModel?: string;
 	thinkingLevel?: string;
 	contextWindow?: number;
+	billingLabel?: string;
 }
 
 export interface ContextUsageTelemetry {
@@ -606,10 +607,14 @@ export class AppearanceMetricsBridge implements MetisBridge {
 
 	getSnapshot(allowCachedContextUsage = false): AppearanceTelemetrySnapshot {
 		const baseModel = toModelTelemetry(this.context?.model, this.context?.thinkingLevel);
-		const model =
-			baseModel && this.routedResponseModel
-				? { ...baseModel, responseModel: this.routedResponseModel }
-				: baseModel;
+		const billingLabel = this.host?.getBillingLabel?.();
+		const model = baseModel
+			? {
+					...baseModel,
+					...(this.routedResponseModel ? { responseModel: this.routedResponseModel } : {}),
+					...(billingLabel ? { billingLabel } : {}),
+				}
+			: baseModel;
 		const baseContext = this.readContextUsage(allowCachedContextUsage);
 		const contextUsage: ContextUsageTelemetry | undefined =
 			baseContext && this.condenseTokens !== undefined

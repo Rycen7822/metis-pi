@@ -1219,7 +1219,7 @@ test("Workspace panel bridges cover Condense form, UTF-8/Abort completions, and 
 		},
 	});
 	const mentionCmp = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "cmp-mention");
-	assert.equal(mentionCmp.payload.items[0].value, "@src/tui-host/entry.ts");
+	assert.equal(mentionCmp.payload.items[0].value, "src/tui-host/entry.ts");
 	assert.equal(mentionCmp.payload.replaceStart, Buffer.byteLength("读取 🚀 ", "utf8"));
 	assert.equal(mentionCmp.payload.replaceEnd, mentionEndBytes);
 
@@ -2355,4 +2355,63 @@ test("SubagentsBridge preserves tool metadata when clamping large entries and av
 	await bridge.inspect("ag-rich", { reset: false });
 	assert.equal(pollCount, 2);
 	assert.equal(patches.length, 0, "unchanged incremental poll must not emit loading/redundant patches");
+});
+
+test("Pi 1.11.0 path completion values omit trigger @ and preserve literal path spelling", async (t) => {
+	const { formatPathCompletionToken } = await import("../../src/tui-host/metis-bridges/completions.ts");
+	const { HostCompletionEngine } = await import("../../src/tui-host/completions-engine.ts");
+
+	assert.equal(formatPathCompletionToken("@types/global.d.ts", true), "@types/global.d.ts");
+	assert.equal(formatPathCompletionToken("src/a b.ts", true), '"src/a b.ts"');
+	assert.equal(formatPathCompletionToken("!date", true), "./!date");
+	assert.equal(formatPathCompletionToken("/export", true), '"/export"');
+
+	const dir = mkdtempSync(path.join(os.tmpdir(), "metis-at-path-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	mkdirSync(path.join(dir, "src", "my sub"), { recursive: true });
+	writeFileSync(path.join(dir, "src", "lib.rs"), "");
+	mkdirSync(path.join(dir, "@types"), { recursive: true });
+	writeFileSync(path.join(dir, "@types", "global.d.ts"), "");
+	writeFileSync(path.join(dir, "!date"), "");
+
+	const session = { sessionManager: { getCwd: () => dir } };
+	const engine = new HostCompletionEngine();
+	const runQuery = async (lineText, trigger = "mention") => {
+		const res = await engine.query(
+			{ sessionEpoch: 1, draftRev: 1, trigger, cursor: lineText.length, coordUnit: "utf16_code_unit", prefix: "", lineText, limit: 10 },
+			new AbortController().signal,
+			session,
+			{},
+			undefined,
+		);
+		return res;
+	};
+
+	const plain = await runQuery("read @lib");
+	assert.equal(plain.items[0].value, "src/lib.rs ");
+	assert.equal(plain.lineText === undefined, true);
+	const replaced = "read @lib".slice(0, plain.replaceStart) + plain.items[0].value + "read @lib".slice(plain.replaceEnd);
+	assert.equal(replaced, "read src/lib.rs ");
+
+	const scoped = await runQuery("read @@types/g");
+	assert.equal(scoped.items[0].value, "@types/global.d.ts ");
+
+	const bang = await runQuery("read @!d");
+	assert.equal(bang.items[0].value, "./!date ");
+
+	const quotedCont = await runQuery('"src/my s', "path");
+	assert.equal(quotedCont.replaceStart, 0);
+	assert.ok(quotedCont.items[0].value.startsWith('"src/my sub/'), JSON.stringify(quotedCont.items));
+});
+
+test("AppearanceMetricsBridge publishes billingLabel from host provider into model telemetry", () => {
+	let label = "(payg)";
+	const bridge = new AppearanceMetricsBridge({ now: () => 1, wall: () => 1 });
+	bridge.attach({ setStatus() {}, getBillingLabel: () => label });
+	bridge.onSessionStart({ sessionId: "s-billing", model: { id: "claude-opus-5-5", provider: "anthropic" } });
+	assert.equal(bridge.getSnapshot().model.billingLabel, "(payg)");
+	label = "(sub)";
+	assert.equal(bridge.getSnapshot().model.billingLabel, "(sub)");
+	label = undefined;
+	assert.equal(bridge.getSnapshot().model.billingLabel, undefined);
 });

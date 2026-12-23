@@ -623,6 +623,7 @@ pub struct FooterSnapshot {
     pub routed_model_id: Option<String>,
     pub provider: Option<String>,
     pub is_subscription: bool,
+    pub billing_label: Option<String>,
     pub thinking_level: Option<String>,
     pub model_context_window: Option<u64>,
     pub context_usage: Option<ContextUsageDisplay>,
@@ -1030,10 +1031,19 @@ fn layout_footer_fields(snapshot: &FooterSnapshot, show: FooterShow, width: usiz
 
     if show.metadata {
         if let Some(model) = snapshot.model_id.as_deref().filter(|s| !s.is_empty()) {
-            fields.push(FooterField {
-                segs: vec![Seg::new(sanitize_untrusted(model, SanitizeMode::SingleLine), Tone::Normal)],
-                sep: sep(),
-            });
+            let mut segs = vec![Seg::new(sanitize_untrusted(model, SanitizeMode::SingleLine), Tone::Normal)];
+            let billing = snapshot
+                .billing_label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| if snapshot.is_subscription { Some("(sub)") } else { None });
+            if let Some(label) = billing {
+                segs.push(Seg::new(
+                    format!(" {}", sanitize_untrusted(label, SanitizeMode::SingleLine)),
+                    Tone::Dim,
+                ));
+            }
+            fields.push(FooterField { segs, sep: sep() });
         }
         if let Some(thinking) = snapshot.thinking_level.as_deref().filter(|s| !s.is_empty()) {
             fields.push(FooterField {

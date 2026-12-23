@@ -6682,3 +6682,61 @@ fn streaming_thinking_peeks_and_auto_folds_even_with_hide_thinking_block_and_ctr
         "explicit ui.thinkingMode=hidden must keep streaming thinking collapsed: {explicit_text:?}"
     );
 }
+
+#[test]
+fn search_daemon_completion_inserts_pure_paths_without_at_trigger() {
+    let mut app = AppState::new("/repo".into(), false);
+    app.search_daemon_enabled = true;
+    let ctx = KeyContext::new(false, false);
+    for ch in "@fo".chars() {
+        let _ = app.handle_key_sequence(&ch.to_string(), ctx, Instant::now());
+    }
+    let candidate = |p: &str| metis_tui_widgets::SearchFileCandidate {
+        relative_path: p.into(),
+        git_status: String::new(),
+        total_frecency_score: 0,
+    };
+    let cmd = app.apply_search_daemon_result(metis_tui_widgets::ServiceOutcome::Ready(
+        metis_tui_widgets::FileAutocompleteResult {
+            generation: 1,
+            query: "fo".into(),
+            total_matched: 6,
+            total_files: 6,
+            items: vec![
+                candidate("src/lib.rs"),
+                candidate("src/my file.rs"),
+                candidate("@types/global.d.ts"),
+                candidate("!date"),
+                candidate("/export"),
+                candidate("src/"),
+            ],
+        },
+    ));
+    assert!(cmd.is_none());
+    let menu = app.composer.autocomplete.as_ref().expect("completion menu");
+    let values: Vec<&str> = menu.items.iter().map(|i| i.value.as_str()).collect();
+    assert_eq!(values, vec![
+        "src/lib.rs ",
+        "\"src/my file.rs\" ",
+        "@types/global.d.ts ",
+        "./!date ",
+        "\"/export\" ",
+        "src/",
+    ]);
+
+    let mut check = metis_tui_app::composer::Composer::new();
+    check.set_text("@fo".into());
+    let q = check.detect_completion_query(1).expect("mention query");
+    let replace_start = q.cursor - (q.prefix.encode_utf16().count() as u32 + 1);
+    let result = app.composer.autocomplete.clone().unwrap();
+    let draft_rev = check.draft_rev();
+    assert!(check.apply_completion_result(CompletionResultPayload {
+        draft_rev,
+        coord_unit: result.coord_unit,
+        replace_start,
+        replace_end: q.cursor,
+        items: result.items,
+    }));
+    assert!(check.accept_completion());
+    assert_eq!(check.text(), "src/lib.rs ");
+}

@@ -1188,6 +1188,7 @@ impl AppStore {
             let provider = str_field(model, &["provider"]);
             let routed = str_field(model, &["responseModel"]);
             let is_sub = bool_field(model, &["isSubscription"]).unwrap_or(self.footer_snapshot.is_subscription);
+            self.footer_snapshot.billing_label = str_field(model, &["billingLabel", "billing_label"]);
             if id.is_some() || provider.is_some() || routed.is_some() {
                 self.set_model_info(
                     provider.or_else(|| self.footer_snapshot.provider.clone()),
@@ -1520,6 +1521,15 @@ mod tests {
             }),
         ));
         assert!(store.doc.get_entry("stale-entry").is_none(), "stale session Before page must be rejected");
+    }
+
+    #[test]
+    fn appearance_telemetry_updates_and_clears_billing_label() {
+        let mut store = AppStore::default();
+        store.apply_appearance_telemetry(r#"{"model":{"id":"m1","provider":"radius","billingLabel":"(payg)"}}"#);
+        assert_eq!(store.footer_snapshot.billing_label.as_deref(), Some("(payg)"));
+        store.apply_appearance_telemetry(r#"{"model":{"id":"m1","provider":"radius"}}"#);
+        assert_eq!(store.footer_snapshot.billing_label, None);
     }
 
     #[test]

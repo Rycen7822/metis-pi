@@ -4602,3 +4602,57 @@ test("cli host supports Pi 1.11.0 model label/rank, auth labels, cold login cata
 	assert.equal(notifications[0].level, "warning");
 	assert.match(notifications[0].message, /expected a JSON object/);
 });
+
+test("Pi 1.11.0 model argument fuzzy ranking prefers swapped/anchor Opus and OAuth select honors default", async (t) => {
+	const { HostCompletionEngine } = await import("../../src/tui-host/completions-engine.ts");
+	const { NativeAuthController } = await import("../../src/tui-host/auth-ops.ts");
+
+	const engine = new HostCompletionEngine();
+	const models = [
+		{ provider: "anthropic", id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+		{ provider: "anthropic", id: "claude-opus-5-5", name: "Claude Opus 5.5" },
+	];
+	const session = { promptTemplates: [], scopedModels: models.map((model) => ({ model })) };
+	for (const q of ["opus55", "opus5", "55opus"]) {
+		const lineText = `/model ${q}`;
+		const res = await engine.query(
+			{ sessionEpoch: 1, draftRev: 1, trigger: "argument", cursor: lineText.length, coordUnit: "utf16_code_unit", prefix: q, lineText, limit: 10 },
+			new AbortController().signal,
+			session,
+			{},
+			undefined,
+		);
+		assert.equal(res.items[0]?.value, "anthropic/claude-opus-5-5", `${q}: ${JSON.stringify(res.items)}`);
+	}
+
+	let selectLabels;
+	let selectedId;
+
+	const provider = {
+		id: "oauth-prov",
+		name: "OAuthProv",
+		auth: { oauth: { name: "OAuthProv OAuth", login: async () => {} } },
+	};
+	const authOps = new NativeAuthController({
+		getUiContext: () => ({
+			select: async (_title, labels) => { selectLabels = labels; return labels[0]; },
+			notify() {},
+		}),
+		getModelRuntime: () => ({
+			getProviders: () => [provider],
+			getProvider: () => provider,
+			login: async (_id, _type, { prompt }) => {
+				selectedId = await prompt({
+					type: "select",
+					message: "Choose method",
+					options: [{ id: "api", label: "API Key" }, { id: "browser", label: "Browser OAuth" }],
+					default: "browser",
+				});
+			},
+		}),
+	});
+	const loginStep = await authOps.loginBegin("oauth-prov");
+	assert.equal(loginStep.done, true);
+	assert.deepEqual(selectLabels, ["Browser OAuth", "API Key"]);
+	assert.equal(selectedId, "browser");
+});

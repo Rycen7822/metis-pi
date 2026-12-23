@@ -129,6 +129,7 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
         routed_model_id: Some("claude-opus".into()),
         provider: Some("anthropic".into()),
         is_subscription: true,
+        billing_label: None,
         thinking_level: Some("high".into()),
         model_context_window: None,
         context_usage: Some(ContextUsageDisplay {
@@ -164,7 +165,7 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     let painted = footer.render(&mut buf, bounds, &snap, &theme);
     assert!(painted >= 3);
     let rendered = buf_text(&buf);
-    assert!(rendered.contains("claude-sonnet · high · anthropic"), "{rendered}");
+    assert!(rendered.contains("claude-sonnet (sub) · high · anthropic"), "{rendered}");
     assert!(rendered.contains("cache 91.2%"), "{rendered}");
     assert!(rendered.contains("gen≈(last) 60 tok/s"), "{rendered}");
     assert!(rendered.contains("+15 -4"), "{rendered}");
@@ -2451,4 +2452,46 @@ fn codemode_and_exploration_granular_click_regions_and_panel_toggles() {
     let after = buf_text(&buf2);
     assert!(!after.contains("secret thought"), "clicking tool must not expand thinking");
     assert!(after.contains("detail-out"), "clicking tool must expand its details");
+}
+
+#[test]
+fn fuzzy_model_ranking_matches_pi_1_11_anchor_and_swap() {
+    let opus = "anthropic anthropic/claude-opus-5-5 anthropic claude-opus-5-5 Claude Opus 5.5";
+    let sonnet = "anthropic anthropic/claude-sonnet-5-5 anthropic claude-sonnet-5-5 Claude Sonnet 5.5";
+    for query in ["opus55", "opus5", "55opus"] {
+        let om = fuzzy_match(query, opus);
+        let sm = fuzzy_match(query, sonnet);
+        assert!(om.matches && sm.matches);
+        assert!(om.score < sm.score, "{query}: opus={} sonnet={}", om.score, sm.score);
+    }
+    assert!((fuzzy_match("55opus", opus).score - (fuzzy_match("opus55", opus).score + 5.0)).abs() < 1e-6);
+
+    let models = vec![sonnet.to_string(), opus.to_string()];
+    for query in ["opus55", "opus5", "55opus"] {
+        let ranked = fuzzy_filter(&models, query, |s| s.clone());
+        assert_eq!(ranked.first(), Some(&opus.to_string()), "{query} ranking");
+    }
+}
+
+#[test]
+fn footer_billing_label_prefers_payg_and_falls_back_to_subscription() {
+    let theme = Theme::metis_default();
+    let mut footer = CodexFooter::default();
+    let mut buf = CellBuffer::new(120, 8);
+    let bounds = buf.bounds();
+    let mut snap = FooterSnapshot {
+        model_id: Some("claude-opus-5-5".into()),
+        is_subscription: true,
+        billing_label: Some("(payg)".into()),
+        ..Default::default()
+    };
+    footer.render(&mut buf, bounds, &snap, &theme);
+    let rendered = buf_text(&buf);
+    assert!(rendered.contains("claude-opus-5-5 (payg)"), "{rendered}");
+    assert!(!rendered.contains("(sub)"), "{rendered}");
+
+    snap.billing_label = None;
+    buf.clear();
+    footer.render(&mut buf, bounds, &snap, &theme);
+    assert!(buf_text(&buf).contains("claude-opus-5-5 (sub)"));
 }

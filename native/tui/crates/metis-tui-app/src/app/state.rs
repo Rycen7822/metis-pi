@@ -503,12 +503,17 @@ impl AppState {
                                 .rsplit('/')
                                 .next()
                                 .unwrap_or(&c.relative_path);
-                            let tail = if is_dir { "" } else { " " };
-                            let value = if needs_quotes {
-                                format!("@\"{}\"{tail}", c.relative_path)
+                            let rel_text = if c.relative_path.starts_with('!') {
+                                format!("./{}", c.relative_path)
                             } else {
-                                format!("@{}{tail}", c.relative_path)
+                                c.relative_path.clone()
                             };
+                            let single_segment_abs = rel_text
+                                .strip_prefix('/')
+                                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
+                            let quote_value = needs_quotes || single_segment_abs;
+                            let token = if quote_value { format!("\"{rel_text}\"") } else { rel_text };
+                            let value = if is_dir { token } else { format!("{token} ") };
                             CompletionItem {
                                 value,
                                 label: if is_dir { format!("{label}/") } else { label.to_string() },

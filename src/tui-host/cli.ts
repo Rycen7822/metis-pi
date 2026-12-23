@@ -261,6 +261,13 @@ export function adaptRuntimeToAdapter(
 	const sessionPathById = new Map<string, string>();
 	const cachedSessionLists = new Map<string, { expiresAt: number; sessions: readonly PiSessionInfoLike[] }>();
 	const completions = new HostCompletionEngine();
+	let billingLabelFn: ((session: unknown) => string | undefined) | undefined;
+	const billingSpecifier = resolvePairedPiModuleUrl("core/billing.js") ?? "@earendil-works/pi-coding-agent/native-host";
+	void import(billingSpecifier)
+		.then((mod: { getBillingLabel?: (session: unknown) => string | undefined }) => {
+			if (typeof mod.getBillingLabel === "function") billingLabelFn = mod.getBillingLabel;
+		})
+		.catch(() => {});
 
 	const resetRunTracking = () => {
 		currentRunId = undefined;
@@ -677,6 +684,15 @@ export function adaptRuntimeToAdapter(
 		},
 		get projectTrusted() {
 			return Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true);
+		},
+		getBillingLabel() {
+			const session = currentSession() as unknown as { state?: { model?: unknown } };
+			if (!billingLabelFn || !session.state?.model) return undefined;
+			try {
+				return billingLabelFn(session);
+			} catch {
+				return undefined;
+			}
 		},
 		diagnostics: initialDiagnostics,
 		subscribe(listener: (event: HeadlessSessionEvent) => void) {

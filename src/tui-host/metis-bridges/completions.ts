@@ -50,6 +50,12 @@ export function buildCompletionResult(
 	return { draftRev: req.draftRev, coordUnit: req.coordUnit, replaceStart, replaceEnd, items };
 }
 
+export function formatPathCompletionToken(rel: string, isAt: boolean, isQuoted = false): string {
+	const text = isAt && rel.startsWith("!") ? `./${rel}` : rel;
+	const singleSegmentAbs = /^\/[^/]+$/.test(text);
+	return isQuoted || /\s/.test(text) || (isAt && singleSegmentAbs) ? `"${text}"` : text;
+}
+
 export function formatSkillCompletionItems(
 	skills: readonly { name: string; description?: string | undefined }[],
 	trigger: string,
@@ -146,7 +152,7 @@ export class CompletionBridge implements MetisBridge, CompletionSourceProvider {
 				if (signal.aborted) return null;
 				if (hits.length > 0) {
 					const items: CompletionItem[] = hits.slice(0, limit).map((hit) => ({
-						value: quoted || /\s/.test(hit.relativePath) ? `@"${hit.relativePath}"` : `@${hit.relativePath}`,
+						value: formatPathCompletionToken(hit.relativePath, true, quoted),
 						label: hit.label,
 						description: hit.relativePath,
 						kind: hit.kind,

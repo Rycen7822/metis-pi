@@ -18,17 +18,31 @@ pub struct FuzzyScratch {
 
 trait FuzzyAtom: Copy + Eq {
     fn is_word_boundary(self) -> bool;
+    fn is_lower_ascii(self) -> bool;
+    fn is_digit_ascii(self) -> bool;
 }
 
 impl FuzzyAtom for char {
     fn is_word_boundary(self) -> bool {
         self.is_whitespace() || matches!(self, '-' | '_' | '.' | '/' | ':')
     }
+    fn is_lower_ascii(self) -> bool {
+        self.is_ascii_lowercase()
+    }
+    fn is_digit_ascii(self) -> bool {
+        self.is_ascii_digit()
+    }
 }
 
 impl FuzzyAtom for u8 {
     fn is_word_boundary(self) -> bool {
         (self as char).is_whitespace() || matches!(self, b'-' | b'_' | b'.' | b'/' | b':')
+    }
+    fn is_lower_ascii(self) -> bool {
+        self.is_ascii_lowercase()
+    }
+    fn is_digit_ascii(self) -> bool {
+        self.is_ascii_digit()
     }
 }
 
@@ -56,47 +70,66 @@ fn score_positions_slice<T: FuzzyAtom>(text: &[T], positions: &[usize]) -> f64 {
     score
 }
 
+fn align_from_slice<T: FuzzyAtom>(query: &[T], text: &[T], start: usize, positions: &mut [usize]) -> bool {
+    let mut next = start;
+    for (k, &qc) in query.iter().enumerate() {
+        let Some(rel) = text[next..].iter().position(|&tc| tc == qc) else {
+            return false;
+        };
+        positions[k] = next + rel;
+        next += rel + 1;
+    }
+    true
+}
+
 fn match_query_slice<T: FuzzyAtom>(query: &[T], text: &[T], positions: &mut [usize]) -> FuzzyMatch {
     if query.is_empty() {
         return FuzzyMatch { matches: true, score: 0.0 };
     }
-    if query.len() > text.len() {
+    if query.len() > text.len() || !align_from_slice(query, text, 0, positions) {
         return FuzzyMatch { matches: false, score: 0.0 };
     }
 
-    let mut search_from = 0usize;
-    for (idx, &qc) in query.iter().enumerate() {
-        let Some(rel) = text[search_from..].iter().position(|&tc| tc == qc) else {
-            return FuzzyMatch { matches: false, score: 0.0 };
-        };
-        let pos = search_from + rel;
-        positions[idx] = pos;
-        search_from = pos + 1;
-    }
-
     let mut score = score_positions_slice(text, positions);
-
-    let qlen = query.len();
-    let first = query[0];
-    let mut start = 0usize;
-    while start + qlen <= text.len() {
-        let Some(rel) = text[start..=text.len() - qlen].iter().position(|&tc| tc == first) else {
+    let anchor_len = if query.len() >= 2 && query[0].is_lower_ascii() && query[1].is_lower_ascii() {
+        query.iter().take_while(|&&c| c.is_lower_ascii()).count()
+    } else if query.len() >= 2 && query[0].is_digit_ascii() && query[1].is_digit_ascii() {
+        query.iter().take_while(|&&c| c.is_digit_ascii()).count()
+    } else {
+        query.len()
+    };
+    let mut from = positions[0] + 1;
+    while from + anchor_len <= text.len() {
+        let Some(rel) = text[from..=text.len() - anchor_len]
+            .windows(anchor_len)
+            .position(|w| w == &query[..anchor_len])
+        else {
             break;
         };
-        let s = start + rel;
-        if &text[s..s + qlen] == query {
-            for (k, slot) in positions.iter_mut().enumerate() {
-                *slot = s + k;
-            }
-            score = score.min(score_positions_slice(text, positions));
+        let start = from + rel;
+        if !align_from_slice(query, text, start, positions) {
+            break;
         }
-        start = s + 1;
+        score = score.min(score_positions_slice(text, positions));
+        from = start + 1;
     }
 
     if query == text {
         score -= 100.0;
     }
     FuzzyMatch { matches: true, score }
+}
+
+fn prefer_swapped(primary: FuzzyMatch, swapped: FuzzyMatch) -> FuzzyMatch {
+    if !swapped.matches {
+        return primary;
+    }
+    let score = swapped.score + 5.0;
+    if primary.matches && primary.score <= score {
+        primary
+    } else {
+        FuzzyMatch { matches: true, score }
+    }
 }
 
 fn match_query_chars(query: &[char], text: &[char], positions: &mut Vec<usize>) -> FuzzyMatch {
@@ -167,21 +200,11 @@ pub fn fuzzy_match(query: &str, text: &str) -> FuzzyMatch {
         let q_lower = &q_buf[..query.len()];
         let t_lower = &t_buf[..text.len()];
         let primary = match_query_bytes_stack(q_lower, t_lower);
-        if primary.matches {
-            return primary;
-        }
         let mut s_buf = [0u8; 64];
         if !swap_alpha_digits_bytes(q_lower, &mut s_buf) {
             return primary;
         }
-        let swapped = match_query_bytes_stack(&s_buf[..q_lower.len()], t_lower);
-        if !swapped.matches {
-            return primary;
-        }
-        return FuzzyMatch {
-            matches: true,
-            score: swapped.score + 5.0,
-        };
+        return prefer_swapped(primary, match_query_bytes_stack(&s_buf[..q_lower.len()], t_lower));
     }
 
     let mut scratch = FuzzyScratch::default();
@@ -194,22 +217,13 @@ pub fn fuzzy_match_with_scratch(query: &str, text: &str, scratch: &mut FuzzyScra
         scratch.t_lower_bytes.extend(text.bytes().map(|b| b.to_ascii_lowercase()));
         let mut q_bytes: Vec<u8> = query.bytes().map(|b| b.to_ascii_lowercase()).collect();
         let primary = match_query_bytes(&q_bytes, &scratch.t_lower_bytes, &mut scratch.positions);
-        if primary.matches {
-            return primary;
-        }
         let mut swapped = vec![0u8; q_bytes.len()];
         if !swap_alpha_digits_bytes(&q_bytes, &mut swapped) {
             return primary;
         }
         std::mem::swap(&mut q_bytes, &mut swapped);
         let swapped_match = match_query_bytes(&q_bytes, &scratch.t_lower_bytes, &mut scratch.positions);
-        if !swapped_match.matches {
-            return primary;
-        }
-        return FuzzyMatch {
-            matches: true,
-            score: swapped_match.score + 5.0,
-        };
+        return prefer_swapped(primary, swapped_match);
     }
 
     let q_lower = query.to_lowercase();
@@ -220,22 +234,13 @@ pub fn fuzzy_match_with_scratch(query: &str, text: &str, scratch: &mut FuzzyScra
     scratch.t_chars.extend(t_lower.chars());
 
     let primary = match_query_chars(&scratch.q_chars, &scratch.t_chars, &mut scratch.positions);
-    if primary.matches {
-        return primary;
-    }
     let Some(swapped) = swap_alpha_digits_vec(&q_lower) else {
         return primary;
     };
     scratch.s_chars.clear();
     scratch.s_chars.extend(swapped.iter().map(|&b| b as char));
     let swapped_match = match_query_chars(&scratch.s_chars, &scratch.t_chars, &mut scratch.positions);
-    if !swapped_match.matches {
-        return primary;
-    }
-    FuzzyMatch {
-        matches: true,
-        score: swapped_match.score + 5.0,
-    }
+    prefer_swapped(primary, swapped_match)
 }
 
 struct PreparedToken {
@@ -284,38 +289,18 @@ impl PreparedToken {
 
     fn match_ascii(&self, text_bytes: &[u8], positions: &mut Vec<usize>) -> FuzzyMatch {
         let primary = match_query_bytes(&self.lower_bytes, text_bytes, positions);
-        if primary.matches {
-            return primary;
-        }
         let Some(swapped) = &self.swapped_bytes else {
             return primary;
         };
-        let swapped_match = match_query_bytes(swapped, text_bytes, positions);
-        if !swapped_match.matches {
-            return primary;
-        }
-        FuzzyMatch {
-            matches: true,
-            score: swapped_match.score + 5.0,
-        }
+        prefer_swapped(primary, match_query_bytes(swapped, text_bytes, positions))
     }
 
     fn match_chars(&self, text_chars: &[char], positions: &mut Vec<usize>) -> FuzzyMatch {
         let primary = match_query_chars(&self.lower_chars, text_chars, positions);
-        if primary.matches {
-            return primary;
-        }
         let Some(swapped) = &self.swapped_chars else {
             return primary;
         };
-        let swapped_match = match_query_chars(swapped, text_chars, positions);
-        if !swapped_match.matches {
-            return primary;
-        }
-        FuzzyMatch {
-            matches: true,
-            score: swapped_match.score + 5.0,
-        }
+        prefer_swapped(primary, match_query_chars(swapped, text_chars, positions))
     }
 }
 

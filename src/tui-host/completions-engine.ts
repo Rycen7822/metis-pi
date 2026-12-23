@@ -5,7 +5,12 @@ import { matchSkillContext } from "../skills/input.ts";
 import type { NativeAuthController } from "./auth-ops.ts";
 import { resolveAvailableModels } from "./control-ops.ts";
 import { emptyCompletionResult } from "./metis-bridges/bridge-helpers.ts";
-import { buildCompletionResult, formatSkillCompletionItems, toUtf16Cursor } from "./metis-bridges/completions.ts";
+import {
+	buildCompletionResult,
+	formatPathCompletionToken,
+	formatSkillCompletionItems,
+	toUtf16Cursor,
+} from "./metis-bridges/completions.ts";
 import type { PiAgentSessionLike, PiModelRuntimeLike, PiRegisteredCommandLike } from "./pi-runtime-types.ts";
 import type { CompletionItem, CompletionQueryPayload, CompletionResultPayload } from "./protocol-types.ts";
 
@@ -61,17 +66,22 @@ function formatSlashDescription(description?: string, argumentHint?: string): st
 	return hint || desc || undefined;
 }
 
-function fuzzyScoreQuery(needleLower: string, textLower: string): number | null {
+function matchFuzzyQuery(needleLower: string, textLower: string): number | null {
 	if (needleLower.length === 0) return 0;
 	if (needleLower.length > textLower.length) return null;
 	const positions: number[] = [];
-	let last = -1;
-	for (let i = 0; i < needleLower.length; i += 1) {
-		const idx = textLower.indexOf(needleLower[i]!, last + 1);
-		if (idx === -1) return null;
-		positions.push(idx);
-		last = idx;
-	}
+	const alignFrom = (start: number): boolean => {
+		positions.length = 0;
+		let next = start;
+		for (const ch of needleLower) {
+			const idx = textLower.indexOf(ch, next);
+			if (idx === -1) return false;
+			positions.push(idx);
+			next = idx + 1;
+		}
+		return true;
+	};
+	if (!alignFrom(0)) return null;
 	const scoreAt = (pos: readonly number[]) => {
 		let score = 0;
 		let prev = -1;
@@ -91,12 +101,23 @@ function fuzzyScoreQuery(needleLower: string, textLower: string): number | null 
 		return score;
 	};
 	let best = scoreAt(positions);
-	for (let start = textLower.indexOf(needleLower); start !== -1; start = textLower.indexOf(needleLower, start + 1)) {
-		const contig = positions.map((_, k) => start + k);
-		best = Math.min(best, scoreAt(contig));
+	const anchor = needleLower.match(/^(?:[a-z]{2,}|[0-9]{2,})/)?.[0] ?? needleLower;
+	for (let start = textLower.indexOf(anchor, positions[0]! + 1); start !== -1; start = textLower.indexOf(anchor, start + 1)) {
+		if (!alignFrom(start)) break;
+		best = Math.min(best, scoreAt(positions));
 	}
 	if (needleLower === textLower) best -= 100;
 	return best;
+}
+
+function fuzzyScoreQuery(needleLower: string, textLower: string): number | null {
+	const primary = matchFuzzyQuery(needleLower, textLower);
+	const parts = /^([a-z]+)([0-9]+)$/.exec(needleLower) ?? /^([0-9]+)([a-z]+)$/.exec(needleLower);
+	if (!parts) return primary;
+	const swapped = matchFuzzyQuery(`${parts[2]}${parts[1]}`, textLower);
+	if (swapped === null) return primary;
+	const swappedScore = swapped + 5;
+	return primary !== null && primary <= swappedScore ? primary : swappedScore;
 }
 
 const RANK_SEARCH_PENALTY = 5;
@@ -135,11 +156,9 @@ function formatPathCompletionItem(
 	isAt: boolean,
 	isQuoted: boolean,
 ): CompletionItem {
-	const needsQuote = isQuoted || rel.includes(" ");
-	const suffix = isDir ? (needsQuote ? '"' : "") : needsQuote ? '" ' : " ";
-	const prefix = isAt ? (needsQuote ? '@"' : "@") : needsQuote ? '"' : "";
+	const token = formatPathCompletionToken(rel, isAt, isQuoted);
 	return {
-		value: `${prefix}${rel}${suffix}`,
+		value: isDir ? token : `${token} `,
 		label,
 		description: rel,
 		kind: isDir ? "directory" : "file",
@@ -328,16 +347,23 @@ export class HostCompletionEngine {
 		const bareAt = quotedAt ? null : /(?:^|[\s([{"'`])@([^\s"'`)\]}]*)$/.exec(beforeCursor);
 		if (!trimmedBefore.startsWith("/") || quotedAt || bareAt) {
 			const isPathTrigger = req.trigger === "path" || req.trigger === "manual";
+			const bareQuoted =
+				!quotedAt && !bareAt && isPathTrigger ? /(?:^|[\s([{])"([^"]*)$/.exec(beforeCursor) : null;
 			const pathMatch =
-				!trimmedBefore.startsWith("/") && !quotedAt && !bareAt && isPathTrigger
+				!trimmedBefore.startsWith("/") && !quotedAt && !bareAt && !bareQuoted && isPathTrigger
 					? /(?:^|[\s([{"'`])([^\s"'`)\]}]*)$/.exec(beforeCursor)
 					: null;
-			if (!quotedAt && !bareAt && !pathMatch) return emptyCompletionResult(req);
+			if (!quotedAt && !bareAt && !bareQuoted && !pathMatch) return emptyCompletionResult(req);
 
 			const isAt = Boolean(quotedAt || bareAt);
-			const isQuoted = Boolean(quotedAt);
-			const rawPrefix = (quotedAt?.[1] ?? bareAt?.[1] ?? pathMatch?.[1] ?? "").replace(/\\/g, "/");
-			const tokenLen = isQuoted ? rawPrefix.length + 2 : isAt ? rawPrefix.length + 1 : rawPrefix.length;
+			const isQuoted = Boolean(quotedAt || bareQuoted);
+			const rawPrefix = (quotedAt?.[1] ?? bareAt?.[1] ?? bareQuoted?.[1] ?? pathMatch?.[1] ?? "").replace(/\\/g, "/");
+			const tokenLen =
+				isQuoted && !bareQuoted
+					? rawPrefix.length + 2
+					: isAt || bareQuoted
+						? rawPrefix.length + 1
+						: rawPrefix.length;
 			const tokenStart = Math.max(0, beforeCursor.length - tokenLen);
 			const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
 			return buildResult(tokenStart, completeFilePaths(cwd, rawPrefix, limit, isAt, isQuoted));

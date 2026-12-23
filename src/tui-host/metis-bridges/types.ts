@@ -61,6 +61,7 @@ export interface MetisBridgeHost {
 	registerCancellableOp(opId: string, onCancel: CancellableOpHandler): () => void;
 	registerCompletionProvider(provider: CompletionSourceProvider): () => void;
 	getSessionEpoch(): number;
+	getBillingLabel?(): string | undefined;
 }
 
 export interface MetisBridge {

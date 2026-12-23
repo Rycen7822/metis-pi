@@ -6,6 +6,7 @@ export interface PiAuthPrompt {
 	message: string;
 	placeholder?: string;
 	options?: readonly { id: string; label: string; description?: string }[];
+	default?: string;
 	signal?: AbortSignal;
 }
 
@@ -210,10 +211,13 @@ export class NativeAuthController {
 
 		const promptHandler = async (authPrompt: PiAuthPrompt): Promise<string> => {
 			if (authPrompt.type === "select" && authPrompt.options && authPrompt.options.length > 0 && ui) {
-				const labels = authPrompt.options.map((o) => o.label);
+				const options = authPrompt.default
+					? [...authPrompt.options].sort((a, b) => (a.id === authPrompt.default ? -1 : b.id === authPrompt.default ? 1 : 0))
+					: authPrompt.options;
+				const labels = options.map((o) => o.label);
 				const chosen = await ui.select(authPrompt.message, labels, { signal: abortController.signal });
 				if (abortController.signal.aborted) throw new Error("Login cancelled");
-				const match = chosen ? authPrompt.options.find((o) => o.label === chosen) : undefined;
+				const match = chosen ? options.find((o) => o.label === chosen) : undefined;
 				if (!match) throw new Error("Login cancelled");
 				return match.id;
 			}
